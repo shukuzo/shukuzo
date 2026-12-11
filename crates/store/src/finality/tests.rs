@@ -231,7 +231,7 @@ fn selected_header_rows_keep_checks() {
             selected
                 .map(|number| {
                     let (payload, _working) =
-                        super::pinned_header_payload(&pin, number, Some(&budget), None)?.unwrap();
+                        super::pinned_header_payload(&pin, number, Some(&budget))?;
                     super::decoded_row_at(number, payload, Some(0), &mut charge)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -1566,6 +1566,10 @@ fn consensus_log_changes_match_the_sdk_complete_decoder() {
                 sc_consensus_grandpa::find_scheduled_change::<shukuzo_core::block::Block>(&header);
             let expected_forced =
                 sc_consensus_grandpa::find_forced_change::<shukuzo_core::block::Block>(&header);
+            assert_eq!(
+                super::signalled(&header, super::Tracking::Forced),
+                (scheduled.clone(), expected_forced.clone())
+            );
             let write = db.begin_write().unwrap();
             crate::finality::record_signals(&write, &header).unwrap();
             let recorded = write
@@ -1603,6 +1607,80 @@ fn consensus_log_changes_match_the_sdk_complete_decoder() {
             }
         }
     }
+}
+
+/// A header signalling both changes records, in one SIGNALS row, the first decodable scheduled
+/// change and the first decodable forced change, as the SDK finds them, scheduled first.
+#[test]
+fn signals_record_both_changes_of_one_header_as_the_sdk_finds_them() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let db = redb::Database::create(directory.path().join("signals.redb")).unwrap();
+    let pair = sp_consensus_grandpa::AuthorityPair::from_seed(&[7; 32]);
+    let change = |delay: u32| ScheduledChange { next_authorities: vec![(pair.public(), 1)], delay };
+    let logs = [
+        vec![1],
+        ConsensusLog::<u32>::ForcedChange(4, change(2)).encode(),
+        ConsensusLog::<u32>::ScheduledChange(change(3)).encode(),
+        ConsensusLog::<u32>::ScheduledChange(change(5)).encode(),
+        ConsensusLog::<u32>::ForcedChange(6, change(7)).encode(),
+    ];
+    let header = Header {
+        number: 10,
+        parent_hash: H256::zero(),
+        state_root: H256::zero(),
+        extrinsics_root: H256::zero(),
+        digest: Digest {
+            logs: logs
+                .into_iter()
+                .map(|log| DigestItem::Consensus(GRANDPA_ENGINE_ID, log))
+                .collect(),
+        },
+    };
+    let scheduled =
+        sc_consensus_grandpa::find_scheduled_change::<shukuzo_core::block::Block>(&header).unwrap();
+    let (median, forced) =
+        sc_consensus_grandpa::find_forced_change::<shukuzo_core::block::Block>(&header).unwrap();
+    assert_eq!((scheduled.delay, median, forced.delay), (3, 4, 2));
+    let write = db.begin_write().unwrap();
+    crate::finality::record_signals(&write, &header).unwrap();
+    let recorded = write
+        .open_table(crate::finality::SIGNALS)
+        .unwrap()
+        .get((header.number, header.hash().0))
+        .unwrap()
+        .map(|value| value.value().to_vec());
+    let signals = [
+        ConsensusLog::<u32>::ScheduledChange(scheduled),
+        ConsensusLog::ForcedChange(median, forced),
+    ];
+    assert_eq!(recorded, Some(signals.to_vec().encode()));
+    write.abort().unwrap();
+}
+
+/// A row's proofs give the first GRANDPA justification added at or before the read's appended
+/// count, past a later one and another engine's, and refuse a trailing byte.
+#[test]
+fn decoded_parts_select_the_first_grandpa_proof_the_read_holds() {
+    let header = Header {
+        number: 10,
+        parent_hash: H256::zero(),
+        state_root: H256::zero(),
+        extrinsics_root: H256::zero(),
+        digest: Digest::default(),
+    };
+    let encoded = header.encode();
+    let proofs: crate::block::Proofs = vec![
+        (5, (GRANDPA_ENGINE_ID, vec![1])),
+        (2, (*b"BABE", vec![2])),
+        (3, (GRANDPA_ENGINE_ID, vec![3])),
+    ];
+    let mut bytes = proofs.encode();
+    let mut admit = Charge::default();
+    let selected = super::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap();
+    assert_eq!(selected, (header, Some(vec![3])));
+    bytes.push(0);
+    let error = super::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap_err();
+    assert!(matches!(error, StoreError::Decode(_)), "{error:?}");
 }
 
 #[test]

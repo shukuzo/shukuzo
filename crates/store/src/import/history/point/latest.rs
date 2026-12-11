@@ -9,11 +9,8 @@ use crate::StoreError;
 use crate::file::{self, Kind, Storage};
 use crate::import::cursor;
 use crate::import::history::merge::{self, Head, Heap};
-use crate::import::history::point::{
-    self, KeyAt, Limit, Scope, Source, files, flat_rows, require_boundary, source_boundary, storage,
-};
+use crate::import::history::point::{self, KeyAt, Limit, Scope, Source, storage};
 use crate::state::held::{Branch, Cursor, Place, Trie};
-use crate::store::view::View;
 use crate::store::{Committed, Core};
 
 /// A file of an entry's history and the logical window its versions serve, as a latest-rows
@@ -28,12 +25,11 @@ pub struct LatestSource {
     pub window: RangeInclusive<u32>,
 }
 
-/// One logical interpretation of physical versions, including a reconstructed snapshot.
+/// One logical interpretation of physical versions.
 struct Recipe {
     kind: Storage,
     physical: RangeInclusive<u32>,
     domain: usize,
-    predecessor_absent: Option<u32>,
 }
 
 struct Domain {
@@ -85,17 +81,12 @@ struct Descriptor {
 /// kept open to its end.
 enum Sources {
     Unbound,
-    Captured { resolved: Vec<Resolved>, flat: Option<Arc<View>> },
+    Captured { resolved: Vec<Resolved> },
     Open(Box<Merge>),
 }
 
-type ResolvedSource = either::Either<crate::pin::Pin<'static>, StateSource>;
-
-enum StateSource {
-    Flat,
-    /// The held part of the finalized head's state, whose writes the windows select.
-    Held(Arc<Branch>),
-}
+/// A kept file, or the held part of the finalized head's state, whose writes the windows select.
+type ResolvedSource = either::Either<crate::pin::Pin<'static>, Arc<Branch>>;
 
 struct Resolved {
     source: ResolvedSource,
@@ -146,8 +137,8 @@ const _: () = assert!(
     "a resolved source is its owner and the windows it serves"
 );
 const _: () = assert!(
-    size_of::<Recipe>() == size_of::<Storage>() + 4 * size_of::<usize>(),
-    "a recipe is its storage plus a range, a domain index and an optional block in four words",
+    size_of::<Recipe>() == size_of::<Storage>() + 3 * size_of::<usize>(),
+    "a recipe is its storage plus a range and a domain index in three words",
 );
 const _: () = assert!(
     size_of::<Domain>() == 5 * size_of::<u32>(),
@@ -199,7 +190,6 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
         mut admit: shukuzo_core::memory::Charge,
         cancelled: C,
         sources: &[LatestSource],
-        mut predecessor_absent: impl FnMut(u32) -> Option<u32>,
         points: impl Iterator<Item = u32>,
     ) -> Result<Self, StoreError> {
         let entry_bytes = crate::availability::entry_bytes(&entry)?;
@@ -223,16 +213,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
                     domains.len() - 1
                 }
             };
-            recipes.push(Recipe {
-                kind: kind.clone(),
-                physical: physical.clone(),
-                domain,
-                predecessor_absent: if matches!(kind, Storage::Snapshot(_)) {
-                    predecessor_absent(*physical.start())
-                } else {
-                    None
-                },
-            });
+            recipes.push(Recipe { kind: kind.clone(), physical: physical.clone(), domain });
         }
         let (versions, versions_bytes) = Versions::new(&mut admit, domains.len(), points)?;
         let bytes = bytes.checked_add(versions_bytes).ok_or(StoreError::SizeOverflow)?;
@@ -270,7 +251,6 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
         let mut used = self.recipe_bytes;
         let resolved = resolve(
             tables,
-            self.core.chain.blocks_per_file(),
             &self.chain,
             &self.entry,
             &self.recipes,
@@ -279,15 +259,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             },
             &self.cancelled,
         )?;
-        let flat = if resolved
-            .iter()
-            .any(|part| matches!(part.source, either::Either::Right(StateSource::Flat)))
-        {
-            Some(Arc::clone(&tables.published.view))
-        } else {
-            None
-        };
-        self.sources = Sources::Captured { resolved, flat };
+        self.sources = Sources::Captured { resolved };
         self.recipes = Vec::new();
         self.recipe_bytes = used;
         if matches!(hold, crate::store::Hold::Read(_)) {
@@ -327,9 +299,9 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             to: Bound::Unbounded,
             active: Some(&|| !cancelled()),
         };
-        if let Sources::Captured { resolved, flat } = &mut self.sources {
-            let (resolved, flat) = (mem::take(resolved), flat.take());
-            self.sources = Sources::Open(open(resolved, flat.as_ref(), &scope, &mut |bytes| {
+        if let Sources::Captured { resolved } = &mut self.sources {
+            let resolved = mem::take(resolved);
+            self.sources = Sources::Open(open(resolved, &scope, &mut |bytes| {
                 point::batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
             })?);
         }
@@ -359,7 +331,6 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
 /// Opens the resolved sources from the entry's first key and pushes those holding a key.
 fn open(
     resolved: Vec<Resolved>,
-    flat: Option<&Arc<View>>,
     scope: &Scope<'_>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<Box<Merge>, StoreError> {
@@ -376,12 +347,7 @@ fn open(
     let mut heap = Heap::with_capacity(sources)?;
     for Resolved { source, descriptors } in resolved {
         let source = match source {
-            either::Either::Right(StateSource::Flat) => {
-                let view = flat.expect("a flat source has a captured view");
-                let (from, to) = (Bound::Unbounded, Bound::Unbounded);
-                Source::Flat(flat_rows(view, entry, prefix, &from, &to, reserve)?)
-            }
-            either::Either::Right(StateSource::Held(branch)) => {
+            either::Either::Right(branch) => {
                 reserve(Cursor::BYTES)?;
                 let (child, _) = storage(entry, &[]);
                 let cursor = branch.cursor(Trie::of(child), &Bound::Included(prefix));
@@ -732,11 +698,7 @@ fn add(
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let existing = resolved.iter().position(|previous| match (&previous.source, &source) {
-        (either::Either::Right(StateSource::Flat), either::Either::Right(StateSource::Flat))
-        | (
-            either::Either::Right(StateSource::Held(_)),
-            either::Either::Right(StateSource::Held(_)),
-        ) => true,
+        (either::Either::Right(_), either::Either::Right(_)) => true,
         (either::Either::Left(left), either::Either::Left(right)) => left.file() == right.file(),
         _ => false,
     });
@@ -756,12 +718,11 @@ fn add(
 
 /// The newest held part within this capture's scope as a source.
 fn held_source(committed: &Committed) -> ResolvedSource {
-    either::Either::Right(StateSource::Held(Arc::clone(committed.held_tip())))
+    either::Either::Right(Arc::clone(committed.held_tip()))
 }
 
 fn resolve(
     committed: &Committed,
-    blocks_per_file: u32,
     chain: &H256,
     entry: &Entry,
     recipes: &[Recipe],
@@ -816,15 +777,9 @@ fn resolve(
                     Descriptor { domain, blocks: range.clone() },
                     reserve,
                 )?,
-                cursor::Source::Snapshot => add_snapshot(
-                    &mut resolved,
-                    scope,
-                    committed,
-                    chain,
-                    entry,
-                    blocks_per_file,
-                    reserve,
-                )?,
+                cursor::Source::Missing => {
+                    return Err(StoreError::MissingHistory { block: *scope.physical.start() });
+                }
                 cursor::Source::Bodies => {
                     unreachable!("latest storage constructor excludes bodies")
                 }
@@ -833,68 +788,6 @@ fn resolve(
         }
     }
     Ok(resolved)
-}
-
-fn add_snapshot(
-    resolved: &mut Vec<Resolved>,
-    scope: &Recipe,
-    committed: &Committed,
-    chain: &H256,
-    entry: &Entry,
-    blocks_per_file: u32,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let published = &committed.published;
-    let domain = scope.domain;
-    let point = *scope.physical.start();
-    let (flat, boundary) = source_boundary(published, entry, point, scope.predecessor_absent);
-    require_boundary(boundary, point)?;
-    if flat && scope.predecessor_absent.is_none_or(|absent| absent <= published.drained()) {
-        add(
-            resolved,
-            either::Either::Right(StateSource::Flat),
-            Descriptor { domain, blocks: published.drained()..=published.drained() },
-            reserve,
-        )?;
-    }
-    // reason: a snapshot at the boundary is merged unless the flat rows hold it.
-    let snapshot = boundary.filter(|_| !flat).and_then(|at| {
-        published
-            .catalogue
-            .row(&(Kind::Storage(Storage::Snapshot(entry.clone())), at))
-            .map(|(key, held)| point::Catalogued { key, held })
-    });
-    files(
-        published,
-        entry,
-        point,
-        snapshot,
-        boundary,
-        blocks_per_file,
-        |kind, _, record, lower, _| {
-            let blocks = lower.max(*record.record().range.blocks().start())
-                ..=point.min(*record.record().range.blocks().end());
-            if !blocks.is_empty() {
-                reserve(crate::availability::entry_bytes(entry)?)?;
-                add(
-                    resolved,
-                    either::Either::Left(record.held(chain, kind).owned()),
-                    Descriptor { domain, blocks },
-                    reserve,
-                )?;
-            }
-            Ok(())
-        },
-    )?;
-    let first = match boundary {
-        Some(boundary) => boundary.max(published.drained()).saturating_add(1),
-        None => published.drained().saturating_add(1),
-    };
-    if first <= point {
-        let blocks = first..=point;
-        add(resolved, held_source(committed), Descriptor { domain, blocks }, reserve)?;
-    }
-    Ok(())
 }
 
 impl Head for Input {
@@ -917,14 +810,6 @@ impl Input {
         self.source.release();
         self.places.clear();
         match &mut self.source.source {
-            Source::Flat(flat) => {
-                flat.advance::<file::Row>(
-                    scope.entry,
-                    scope.prefix,
-                    point::Provenance::Reported,
-                    0,
-                )?;
-            }
             Source::Held(held) => {
                 let (descriptors, places) = (&self.descriptors, &mut self.places);
                 let first = descriptors.iter().map(|descriptor| *descriptor.blocks.start()).min();
@@ -944,8 +829,10 @@ impl Input {
                 keys.advance(scope)?;
                 self.source.source = Source::Keys(keys);
             }
-            // reason: history reads an unapplied range's segments as files.
-            Source::Indexed(_) => unreachable!("a history source is flat, held or a file"),
+            // reason: history reads an unapplied range's segments and every snapshot as files.
+            Source::Flat(_) | Source::Indexed(_) => {
+                unreachable!("a history source is held or a file")
+            }
         }
         Ok(())
     }
@@ -963,10 +850,6 @@ impl Input {
     /// The block of the head key's next version this source hands that its windows hold.
     fn version(&mut self) -> Option<u32> {
         match &self.source.source {
-            Source::Flat(flat) => flat
-                .head()
-                .map(|(_, block)| block)
-                .filter(|&block| serves(&self.descriptors, block)),
             Source::Held(_) => self.places.last().map(|place| place.number()),
             Source::Keys(keys) => {
                 let walked = keys.head.as_ref()?;
@@ -982,7 +865,7 @@ impl Input {
                 }
                 None
             }
-            Source::Fenced(_) | Source::Indexed(_) => None,
+            Source::Flat(_) | Source::Fenced(_) | Source::Indexed(_) => None,
         }
     }
 
@@ -992,7 +875,6 @@ impl Input {
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<file::Row, StoreError> {
         match &mut self.source.source {
-            Source::Flat(flat) => flat.take::<file::Row>(reserve),
             Source::Held(held) => {
                 let place = self.places.pop().expect("a held version is a selected write");
                 let (key, _) = held.cursor.write().expect("a standing held source is at a write");
@@ -1012,7 +894,7 @@ impl Input {
                 point::grow(&mut keys.capacity, required, reserve)?;
                 keys.pages.walked_version(walked, version, required)
             }
-            Source::Fenced(_) | Source::Indexed(_) => {
+            Source::Flat(_) | Source::Fenced(_) | Source::Indexed(_) => {
                 unreachable!("a source hands a version only once open")
             }
         }
@@ -1077,7 +959,6 @@ mod tests {
                 shukuzo_core::memory::Charge::default(),
                 cancelled,
                 &[LatestSource { kind: Storage::Snapshot(entry), physical: 1..=1, window: 1..=1 }],
-                |_| None,
                 core::iter::empty(),
             )
             .unwrap()
@@ -1225,7 +1106,6 @@ mod tests {
                         window: 9..=10,
                     },
                 ],
-                |_| None,
                 absent.into_iter(),
             )
             .unwrap();
@@ -1340,7 +1220,6 @@ mod tests {
                     physical: 1..=1024,
                     window: 1..=1024,
                 }],
-                |_| None,
                 core::iter::empty(),
             )
             .unwrap();
@@ -1380,38 +1259,30 @@ mod tests {
 
             assert_eq!(query.remaining(), query.limit());
         }
-        // A point read decodes only the key's latest version at or below the block, so no
-        // continuation through earlier versions remains to cancel inside.
+        // A point read decodes only the key's latest version at or below the block.
         for block in [1024, 1] {
-            let active = || true;
             let query = crate::store::tests::budget();
-            let mut admit = query.charge(0).unwrap();
-            let (page, reads) = point::read(
-                Arc::new(crate::state::kept::Publication::current(store.core())),
-                &store.chain().genesis_hash(),
-                &entry,
-                crate::store::Hold::Work(store.core().lease(block)),
-                &key,
-                None,
-                point::Limit { rows: 128, bytes: 32 << 10 },
-                point::Absent::Captured(Some(0)),
-                point::Provenance::Applied,
-                &mut admit,
-                &mut |_| Ok(()),
-                Some(&active),
-            );
+            let (page, reads) = point::tests::read(
+                &store,
+                point::Request {
+                    entry: entry.clone(),
+                    block,
+                    prefix: key.clone(),
+                    limit: point::Limit { rows: 128, bytes: 32 << 10 },
+                    absent: point::Absent::Captured(Some(0)),
+                    provenance: point::Provenance::Applied,
+                    admit: query.charge(0).unwrap(),
+                },
+            )
+            .unwrap();
             let payloads = reads.iter().map(|read| read.payloads).sum::<u64>();
-            let page = page.unwrap().unwrap();
+            let page = page.unwrap();
             assert_eq!(page, vec![rows[block as usize - 1].clone()]);
-            let kept = reads.capacity() * size_of::<crate::import::cursor::FileReads>()
-                + page.capacity() * size_of::<file::Row>()
-                + page[0].capacity();
-            assert_eq!(admit.bytes(), kept);
             assert_eq!(
                 payloads, 2,
                 "a point read at {block} decodes the run's header page and its value's page"
             );
-            drop((page, reads, admit));
+            drop((page, reads));
             assert_eq!(query.remaining(), query.limit());
         }
         let refusal = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap()).charge(0).unwrap();
@@ -1426,7 +1297,6 @@ mod tests {
             refusal,
             &cancelled,
             &[LatestSource { kind: Storage::Changes(entry), physical: 1..=1024, window: 1..=1024 }],
-            |_| None,
             core::iter::empty(),
         );
         let error = match refused {
@@ -1436,7 +1306,7 @@ mod tests {
         assert!(matches!(error, crate::StoreError::InsufficientMemory), "{error:?}");
     }
     #[test]
-    fn selected_history_shares_direct_and_reconstructed_payloads_at_cache_zero() {
+    fn selected_history_decodes_each_file_page_once_at_cache_zero() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = store(directory.path());
         let prefix = vec![7; 32];
@@ -1490,83 +1360,65 @@ mod tests {
                 .unwrap();
         }
         store.core().install(store.core().opened(published).unwrap());
-        for reconstructed in [false, true] {
-            let mut sources = vec![
-                LatestSource {
-                    kind: Storage::Snapshot(entry.clone()),
-                    physical: 1..=1,
-                    window: 1..=5,
-                },
-                LatestSource {
-                    kind: Storage::Changes(entry.clone()),
-                    physical: 2..=5,
-                    window: 1..=5,
-                },
-            ];
-            if reconstructed {
-                sources.push(LatestSource {
-                    kind: Storage::Snapshot(entry.clone()),
-                    physical: 8..=8,
-                    window: 9..=10,
-                });
-            }
-            sources.push(LatestSource {
+        let sources = [
+            LatestSource { kind: Storage::Snapshot(entry.clone()), physical: 1..=1, window: 1..=5 },
+            LatestSource { kind: Storage::Changes(entry.clone()), physical: 2..=5, window: 1..=5 },
+            LatestSource {
                 kind: Storage::Changes(entry.clone()),
                 physical: 9..=10,
                 window: 9..=10,
-            });
-            let query = crate::store::tests::budget();
-            let admit = query.charge(0).unwrap();
-            let cancelled = || false;
-            let mut versions = LatestRows::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                entry.clone(),
-                crate::store::Hold::Work(store.core().lease(10)),
-                prefix.clone(),
-                point::Limit { rows: 1, bytes: 32 << 10 },
-                admit,
-                &cancelled,
-                &sources,
-                |_| None,
-                [10].into_iter(),
-            )
-            .unwrap();
-            let mut actual = Vec::new();
-            let mut payloads = 0;
-            for (rows, reads) in &mut versions {
-                let rows = rows.unwrap();
-                assert!(rows.len() <= 1);
-                actual.extend(rows);
-                payloads += reads.iter().map(|read| read.payloads).sum::<u64>();
-            }
-            assert_eq!(
-                actual,
-                vec![
-                    row(1, 1, Some(StorageBytes::inline(b"a"))),
-                    row(1, 5, Some(StorageBytes::inline(b"a"))),
-                    row(1, 10, None),
-                    row(2, 1, Some(StorageBytes::inline(b"b"))),
-                    row(2, 10, None),
-                    row(3, 9, Some(StorageBytes::inline(b"c"))),
-                    row(3, 10, None),
-                ]
-            );
-            assert_eq!(
-                payloads, 2,
-                "versions resume within a key on the carried pages, decoding each file's page \
-                 once"
-            );
-            drop(versions);
-
-            assert_eq!(query.remaining(), query.limit());
+            },
+        ];
+        let query = crate::store::tests::budget();
+        let admit = query.charge(0).unwrap();
+        let cancelled = || false;
+        let mut versions = LatestRows::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            entry.clone(),
+            crate::store::Hold::Work(store.core().lease(10)),
+            prefix.clone(),
+            point::Limit { rows: 1, bytes: 32 << 10 },
+            admit,
+            &cancelled,
+            &sources,
+            [10].into_iter(),
+        )
+        .unwrap();
+        let mut actual = Vec::new();
+        let mut payloads = 0;
+        for (rows, reads) in &mut versions {
+            let rows = rows.unwrap();
+            assert!(rows.len() <= 1);
+            actual.extend(rows);
+            payloads += reads.iter().map(|read| read.payloads).sum::<u64>();
         }
+        assert_eq!(
+            actual,
+            vec![
+                row(1, 1, Some(StorageBytes::inline(b"a"))),
+                row(1, 5, Some(StorageBytes::inline(b"a"))),
+                row(1, 10, None),
+                row(2, 1, Some(StorageBytes::inline(b"b"))),
+                row(2, 10, None),
+                row(3, 9, Some(StorageBytes::inline(b"c"))),
+                row(3, 10, None),
+            ]
+        );
+        assert_eq!(
+            payloads, 2,
+            "versions resume within a key on the carried pages, decoding each file's page \
+             once"
+        );
+        drop(versions);
+
+        assert_eq!(query.remaining(), query.limit());
     }
 
-    /// A selected snapshot at a block the flat rows hold hands out every key the flat rows hold,
-    /// with the value a scan at that block reads.
+    /// A selected snapshot the capture's catalogue lacks is refused, even at a block the flat rows
+    /// hold.
     #[test]
-    fn selected_snapshot_at_the_flat_state_hands_out_the_flat_rows() {
+    fn a_selected_snapshot_the_catalogue_lacks_is_refused() {
         use frame_decode::storage::encode_storage_key_prefix;
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
@@ -1576,8 +1428,6 @@ mod tests {
         let published = store.core().published.load_full();
         let point = published.published.committed.unwrap().number();
         assert!(crate::state::kept::flat_available(&published.published, point));
-        // reason: with no snapshot catalogued at the point, the selection reads it from the
-        // flat rows.
         assert!(
             published
                 .published
@@ -1586,53 +1436,99 @@ mod tests {
                 .is_none()
         );
         drop(published);
-        let admit = shukuzo_core::memory::Charge::default();
-        let mut seen = |_| Ok(());
-        let (scanned, _) = point::read(
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-            &store.chain().genesis_hash(),
-            &entry,
-            crate::store::Hold::Work(store.core().lease(point)),
-            &prefix,
-            None,
-            point::Limit { rows: 1024, bytes: 1 << 20 },
-            point::Absent::Captured(None),
-            point::Provenance::Applied,
-            &mut shukuzo_core::memory::Charge::default(),
-            &mut seen,
-            None,
-        );
-        let scanned: Vec<_> = scanned
-            .unwrap()
-            .unwrap()
-            .iter()
-            .map(|row| (row.key().to_vec(), row.payload().to_vec()))
-            .collect();
-        assert_ne!(scanned, []);
         let cancelled = || false;
-        let cursor = LatestRows::new(
+        let mut cursor = LatestRows::new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             entry.clone(),
             crate::store::Hold::Work(store.core().lease(point)),
-            prefix.clone(),
+            prefix,
             point::Limit { rows: 1024, bytes: 1 << 20 },
-            admit,
+            shukuzo_core::memory::Charge::default(),
             &cancelled,
             &[LatestSource {
-                kind: Storage::Snapshot(entry.clone()),
+                kind: Storage::Snapshot(entry),
                 physical: point..=point,
                 window: point..=point,
             }],
-            |_| None,
             core::iter::empty(),
         )
         .unwrap();
-        let selected: Vec<_> = cursor
-            .flat_map(|(rows, _)| rows.unwrap())
-            .map(|row| (row.key().to_vec(), row.payload().to_vec()))
+        let (refused, _) = cursor.next().unwrap();
+        assert!(
+            matches!(refused, Err(crate::StoreError::MissingHistory { block }) if block == point),
+            "{refused:?}"
+        );
+    }
+
+    /// A latest read of a capture whose sources are a snapshot file and the changes after it hands
+    /// each key's versions, oldest first, as the kept states hold them.
+    #[test]
+    fn a_captured_latest_read_across_files_hands_each_keys_versions_oldest_first() {
+        let code = crate::import::tests::kept::runtime(false);
+        let (_directory, store, _) =
+            crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
+        {
+            let _closing = store.import_lock().upgradable_read();
+            assert_eq!(store.close().unwrap(), Some(4093..=4095));
+        }
+        let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", "Written").to_vec();
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let head = store.finalized(None).unwrap().unwrap();
+        let captured = store
+            .history(
+                &head,
+                &[crate::import::Requested {
+                    entries: Some(std::collections::BTreeSet::from([entry.clone()])),
+                    blocks: 4092..=4095,
+                }],
+                None,
+            )
+            .unwrap();
+        let mut sources = Vec::new();
+        let _ = captured
+            .files(&entry, 4092..=4095, |kind, physical| {
+                sources.push(LatestSource { kind: kind.clone(), physical, window: 0..=4095 });
+                Ok(())
+            })
+            .unwrap();
+        let layout: Vec<_> = sources
+            .iter()
+            .map(|source| (matches!(source.kind, Storage::Snapshot(_)), source.physical.clone()))
             .collect();
-        assert_eq!(selected, scanned);
+        assert_eq!(layout, [(true, 4092..=4092), (false, 4092..=4095)]);
+        let versions: Vec<_> = captured
+            .storage_rows(
+                &entry,
+                &sources,
+                prefix.clone(),
+                &[],
+                1024,
+                8 << 20,
+                shukuzo_core::memory::Charge::default(),
+                || false,
+            )
+            .unwrap()
+            .flat_map(|(batch, _)| batch.unwrap())
+            .map(|row| {
+                let value = file::storage(row.payload()).unwrap().map(|value| value.bytes.to_vec());
+                (row.key().to_vec(), row.block, value)
+            })
+            .collect();
+        let key = |account: u8| [prefix.as_slice(), &[account; 32]].concat();
+        let value = |account: u8| Some(parity_scale_codec::Encode::encode(&u32::from(account)));
+        assert_eq!(
+            versions,
+            [
+                (key(0), 4092, value(0)),
+                (key(0), 4093, None),
+                (key(1), 4093, value(1)),
+                (key(1), 4094, None),
+                (key(2), 4094, value(2)),
+                (key(2), 4095, None),
+                (key(3), 4095, value(3)),
+            ]
+        );
     }
 
     /// A cursor binds the sources of its first page, while a fresh cursor checks the new bound.
@@ -1710,7 +1606,6 @@ mod tests {
                 shukuzo_core::memory::Charge::default(),
                 &cancelled,
                 &sources,
-                |_| None,
                 core::iter::empty(),
             )
             .unwrap()
@@ -1790,7 +1685,6 @@ mod tests {
                 shukuzo_core::memory::Charge::default(),
                 &cancelled,
                 &sources,
-                |_| None,
                 core::iter::empty(),
             )
             .unwrap();

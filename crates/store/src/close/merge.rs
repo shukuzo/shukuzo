@@ -750,7 +750,7 @@ impl<'pin> Merge<'pin> {
                     };
                     above = Some(first..=end);
                 }
-                crate::import::cursor::Source::Bodies | crate::import::cursor::Source::Snapshot => {
+                crate::import::cursor::Source::Bodies | crate::import::cursor::Source::Missing => {
                     unreachable!(
                         "the caller passes only file or generation sources for storage changes"
                     );

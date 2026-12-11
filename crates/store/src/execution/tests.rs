@@ -1421,25 +1421,6 @@ fn below_the_warp_target() {
         &mut shukuzo_core::memory::Charge::default(),
     );
     assert_eq!(value_of(row.unwrap()), None, "a point read at W");
-    let mut rows = crate::import::cursor::Rows::new(
-        Arc::clone(store.core()),
-        &store.chain().genesis_hash(),
-        crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone())),
-        WARP as u32..=WARP as u32,
-        crate::store::Hold::Work(store.core().lease(*(WARP as u32..=WARP as u32).start())),
-    )
-    .unwrap();
-    let mut scanned = Vec::new();
-    while let Some(batch) =
-        rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
-    {
-        scanned.extend(batch.into_iter().map(|row| value_of(Some(row))));
-    }
-    assert_eq!(
-        scanned.into_iter().flatten().collect::<Vec<_>>(),
-        Vec::<Vec<u8>>::new(),
-        "a source scan at W"
-    );
     let finalized = store.finalized(None).unwrap().unwrap();
     let entries = BTreeSet::from([entry.clone()]);
     let captured = store
@@ -1765,23 +1746,6 @@ fn read_at_the_warp_target(written: u8, transient: bool, failures: &mut Vec<Stri
                 )
                 .map(|found| found.map(|found| found.value.bytes)),
             ));
-            let scanned = crate::import::cursor::Rows::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone())),
-                at..=at,
-                crate::store::Hold::Work(store.core().lease(*(at..=at).start())),
-            )
-            .and_then(|mut rows| {
-                let mut read = Vec::new();
-                while let Some(batch) =
-                    rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)?
-                {
-                    read.extend(batch);
-                }
-                Ok(read.last().and_then(value_of))
-            });
-            failures.extend(unsound("a source scan", &scanned));
             let captured = store.history(
                 &finalized,
                 &[crate::import::Requested { entries: Some(entries.clone()), blocks: at..=at }],
@@ -3096,68 +3060,6 @@ fn index_files_derived_before_validation_joins_equal_those_derived_after() {
         );
     }
     assert_eq!(found, expected);
-}
-
-/// An index closing reads its parent's snapshot of a source entry through the execution's own
-/// publication. Where no snapshot lies at the parent, the read rebuilds it from the snapshot and
-/// changes below, which for an execution validation has not joined are its waiting records, named
-/// by no installed publication: the rebuilt rows are those the joined history holds there.
-#[test]
-fn a_rebuilt_parent_snapshot_of_an_unjoined_execution_holds_the_joined_rows() {
-    let parent = 2 * BELOW_FILE - 1;
-    let second = shukuzo_core::merkle::Entry::Main(
-        shukuzo_core::merkle::Entry::of(&frame_decode::storage::encode_storage_key_prefix(
-            "Kept", "Second",
-        ))
-        .into_owned(),
-    );
-    let kind = crate::file::Kind::Storage(crate::file::Storage::Snapshot(second));
-    let read = |store: &Store, through: Option<Arc<crate::store::Committed>>| {
-        let mut cursor = crate::import::cursor::Rows::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
-            kind.clone(),
-            parent..=parent,
-            crate::store::Hold::Work(store.core().lease(*(parent..=parent).start())),
-        )
-        .unwrap();
-        if let Some(through) = through {
-            cursor.read_through(through);
-        }
-        let mut rows = Vec::new();
-        while let Some(page) = cursor
-            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
-            .unwrap()
-        {
-            rows.extend(
-                page.into_iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())),
-            );
-        }
-        rows
-    };
-    let joined = below();
-    joined.genesis();
-    joined.starting();
-    let expected = read(&joined.store, None);
-    assert!(!expected.is_empty(), "the map's members at the parent");
-    let unjoined = below();
-    let execution = unjoined.received(BELOW_STARTING);
-    let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-    execute(
-        &execution,
-        &mut run,
-        &unjoined.headers,
-        BELOW_STARTING + 1..parent + 1,
-        &below_changes,
-        &[],
-    );
-    assert!(unjoined.store.validated().unwrap().is_none_or(|validated| validated < BELOW_STARTING));
-    let own = crate::close::execution::own(&unjoined.store, &run, parent + 1).unwrap();
-    assert!(
-        own.published.catalogue.get(&(kind.clone(), parent)).is_none(),
-        "no snapshot lies at the parent, so the read rebuilds it"
-    );
-    assert_eq!(read(&unjoined.store, Some(own)), expected);
 }
 
 /// A state proof's finality path ends at a justified block at or above the proven one: a store

@@ -2,7 +2,7 @@ use crate::block::BLOCKS;
 use crate::chain::Request;
 use crate::chain::tests::chain;
 use crate::finality::Finalized;
-use crate::import::Direction;
+use crate::import::{Direction, HeaderProof};
 use crate::pruning::Pruning;
 use crate::store::RESUME;
 use crate::{ErrorKind, Store, StoreError};
@@ -589,14 +589,25 @@ fn body_output_admission_refusals_preserve_their_cause() {
 
 fn native_headers(missing: Option<u32>) -> (Scratch, Arc<Store>, Finalized, usize, crate::File) {
     let (directory, store, head) = setup(None, 4);
+    let (file, bytes) = block_file(&store, 1..=4, missing);
+    (directory, store, head, bytes, file)
+}
+
+/// Closes the rows of `blocks` but `missing` into one Block file of `store`'s catalogue: the file
+/// and the capacity of its first row.
+fn block_file(
+    store: &Arc<Store>,
+    blocks: core::ops::RangeInclusive<u32>,
+    missing: Option<u32>,
+) -> (crate::File, usize) {
     let published = store.core().published.load_full();
     let table = published.read.open_table(BLOCKS).unwrap();
     let mut rows = Vec::new();
-    for number in 1..=4 {
+    for number in blocks.clone() {
         if missing == Some(number) {
             continue;
         }
-        let (_, row) = crate::block::at(&table, number, Some(4)).unwrap().unwrap();
+        let (_, row) = crate::block::at(&table, number, Some(*blocks.end())).unwrap().unwrap();
         rows.push(
             crate::file::raw::block(number, row.value().header, None, crate::file::READ_BYTES)
                 .unwrap(),
@@ -610,23 +621,70 @@ fn native_headers(missing: Option<u32>) -> (Scratch, Arc<Store>, Finalized, usiz
         store.pending().unwrap().path(),
         store.chain(),
         &kind,
-        &crate::file::Range::Changes(1..=4),
+        &crate::file::Range::Changes(blocks.clone()),
         &rows,
         32 << 20,
     )
     .unwrap();
     let _ = output.persist(store.core().directory.join(file.name())).unwrap();
-    let record = crate::file::tests::record(&store, file, &kind, 1);
+    let record = crate::file::tests::record(store, file, &kind, *blocks.start());
     let mut next = published.published.clone();
     let write = store.core().db.begin_write().unwrap();
     let _ = crate::store::tests::advance(&write, crate::store::FILES)
         .unwrap()
-        .insert((kind.clone(), 1), &record)
+        .insert((kind.clone(), *blocks.start()), &record)
         .unwrap();
-    next.insert(store.core(), &(kind, 1), &record).unwrap();
+    next.insert(store.core(), &(kind, *blocks.start()), &record).unwrap();
     drop((table, published));
     store.commit_flushed(write, next).unwrap();
-    (directory, store, head, bytes, file)
+    (file, bytes)
+}
+
+/// Walks over closed headers in two Block files and open rows after them hold each file they
+/// cross once, in either direction and split in two, yield the rows exact reads give, and
+/// report each step's reads once: every walk reads what the others read.
+#[test]
+fn header_walks_hold_each_block_file_they_cross() {
+    let walked = |walks: &[(core::ops::RangeInclusive<u32>, Direction)]| {
+        let (_directory, store, head) = setup(None, 10);
+        for blocks in [1..=4, 5..=8] {
+            let _ = block_file(&store, blocks, None);
+        }
+        let captured = store.blocks(&head, 1..=10, None).unwrap();
+        let _ = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
+        let mut reads = crate::file::Reads::default();
+        let mut rows = Vec::new();
+        for (blocks, direction) in walks {
+            let admit = &mut Charge::default();
+            let walk = captured.headers(blocks.clone(), *direction, admit, Some(&mut reads));
+            rows.extend(walk.map(Result::unwrap));
+        }
+        let opened = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
+        for row in &rows {
+            let number = row.header.number;
+            let exact = captured
+                .header_at(number, HeaderProof::Held, &mut Charge::default(), None)
+                .unwrap();
+            assert_eq!(*row, exact, "block {number}");
+        }
+        let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
+        let reads = [
+            reads.span_requests,
+            reads.requested_bytes,
+            reads.unit_decodes,
+            reads.cache_hits,
+            reads.logical_decodes,
+        ];
+        (numbers, opened, reads)
+    };
+    let (numbers, opened, forward) = walked(&[(1..=10, Direction::Forward)]);
+    assert_eq!((numbers, opened), ((1..=10).collect(), 2));
+    assert_eq!(forward[4], 8, "one row decoded per closed header");
+    let (numbers, opened, reverse) = walked(&[(1..=10, Direction::Reverse)]);
+    assert_eq!((numbers, opened, reverse), ((1..=10).rev().collect(), 2, forward));
+    let (numbers, opened, split) =
+        walked(&[(1..=4, Direction::Forward), (5..=10, Direction::Forward)]);
+    assert_eq!((numbers, opened, split), ((1..=10).collect(), 2, forward));
 }
 
 #[test]

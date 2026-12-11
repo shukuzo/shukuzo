@@ -223,6 +223,35 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
     assert!(super::finalizes(&history.store, &rows));
 }
 
+/// An interval proof's path holds one Block file reader across consecutive headers: a path from
+/// the hard fork's file into the next opens each once.
+#[test]
+fn interval_proof_path_opens_each_block_file_once() {
+    let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), Some(vec![1; 40]))])]);
+    for number in 32..=95_u32 {
+        history.store.close_all().unwrap();
+        let _ = history.commit(vec![(b"key".to_vec(), Some(vec![number as u8; 40]))], Vec::new());
+    }
+    history.store.close_all().unwrap();
+    let published = history.store.core().published.load_full();
+    let read = &published.read;
+    let _ = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
+    let rows = super::path(
+        &history.store,
+        read,
+        crate::finality::HeaderTables {
+            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
+            published: &published.published,
+        },
+        32..=40,
+        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
+    )
+    .unwrap();
+    let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
+    assert_eq!(numbers, (31..=40).collect::<Vec<_>>());
+    assert_eq!(crate::probe::tests::take(crate::probe::Site::FinalityFileOpened), 2);
+}
+
 /// Records a single-entry snapshot of the fixture's authenticated state at the boundary.
 fn snapshot_at(
     store: &std::sync::Arc<crate::Store>,

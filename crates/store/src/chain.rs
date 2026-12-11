@@ -125,7 +125,7 @@ impl GrandpaWarpSyncCheckpoint {
     fn hard_fork(&self) -> Result<(AuthoritySetHardFork, H256), StoreError> {
         let header: Header =
             shukuzo_core::scale::decode_all(&decode_checkpoint(&self.finalized_block_header)?)?;
-        if crate::finality::scheduled_change(&header).is_none() {
+        if !crate::finality::schedules(&header) {
             return Err(StoreError::InvalidCheckpoint);
         }
         // reason: a warp proof request begins at the checkpoint's parent.

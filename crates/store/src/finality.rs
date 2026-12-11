@@ -14,7 +14,7 @@ use sp_consensus_grandpa::{
     ScheduledChange,
 };
 use sp_core::H256;
-use sp_runtime::generic::OpaqueDigestItemId;
+use sp_runtime::traits::Hash as _;
 
 use crate::chain::AuthoritySetHardFork;
 use crate::error::VersionedArtifact;
@@ -134,19 +134,6 @@ impl Finalized {
         self.0.justification.as_deref()
     }
 
-    /// `header`, this head's child, finalized as an ancestor of `proven`, which
-    /// [`AuthoritySet::advance_read`] verified over the headers the caller reads again here: a
-    /// source holds a justification only for a block it finalized, so below it each number names
-    /// one block, that block's ancestor.
-    pub fn below(&self, header: &Header, proven: &Self) -> Result<Self, StoreError> {
-        if header.number >= proven.header().number {
-            return Err(StoreError::InvalidHeaderPath);
-        }
-        let hash = header.hash();
-        extends(&(self.hash(), self.header().number), header)?;
-        Self::retained(header, &hash, None, self.0.charge.budget())
-    }
-
     /// `header` as finalized by this head, refused unless it is this head's parent.
     pub fn parent(&self, header: Header) -> Result<Self, StoreError> {
         let budget = self.0.charge.budget();
@@ -213,17 +200,19 @@ pub(crate) fn committed_events(
     events.extend(authorities.enacting());
     let _ = events.insert(target);
     let blocks = read.open_table(crate::block::BLOCKS)?;
-    let tables = HeaderTables { blocks: &blocks, published: &published.published };
     let committed = published.published.committed.map(|head| head.number());
+    let chain = store.chain().genesis_hash();
     let mut headers = Vec::with_capacity(events.len());
     for number in events {
         if !(first..=target).contains(&number) {
             continue;
         }
-        let Some(header) = at(store, tables, number, committed)? else {
+        let Some(source) =
+            capture(&chain, &blocks, &published.published.catalogue, number, committed)?
+        else {
             return Err(StoreError::MissingHeader { block: number });
         };
-        headers.push(header.header().clone());
+        headers.push(source.header(number)?);
     }
     Ok(headers)
 }
@@ -277,19 +266,76 @@ impl<'store> Headers<'store> {
             }
         };
         let (_, pages) = opened.open(self.store.core())?;
-        let key = number.to_be_bytes();
-        let Some(selected) = pages.select(&key, number)? else {
-            return Err(StoreError::InvalidHeaderPath);
-        };
-        let row: file::raw::Row = pages.row(&key, &selected, key.len() + selected.payload())?;
-        if row.block != number {
-            return Err(StoreError::InvalidHeaderPath);
-        }
-        let payload = row.into_payload();
-        let header =
-            header_number(Header::decode_all(&mut file::block_payload(&payload)?.0)?, number)?;
+        let payload =
+            file_payload(pages, number, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let (header, _) = payload_header(&payload, number)?;
         crate::probe::count(crate::probe::Site::FinalityHeaderDecoded, 1);
         Ok(Some(header))
+    }
+}
+
+/// The headers a walk over consecutive blocks of one read takes, each with the proof a read at
+/// appended count `appended` holds: a closed one through the Block file of the last block it read,
+/// found and opened once and stepped across the following blocks it holds, and an open one from
+/// `rows` through `through`. Its reader borrows the catalogue's identity, which keeps the file's
+/// bytes, and its workspace is charged to `budget` while it is held.
+pub(crate) struct HeaderWalk<'read> {
+    chain: H256,
+    catalogue: &'read crate::store::Catalogue,
+    rows: &'read redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+    through: Option<u32>,
+    appended: Option<u64>,
+    budget: Option<Arc<shukuzo_core::memory::Budget>>,
+    held: Option<(
+        core::ops::RangeInclusive<u32>,
+        file::raw::Pages<'read>,
+        shukuzo_core::memory::Charge,
+    )>,
+}
+
+impl<'read> HeaderWalk<'read> {
+    pub(crate) fn new(
+        chain: &H256,
+        catalogue: &'read crate::store::Catalogue,
+        rows: &'read redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+        through: Option<u32>,
+        appended: Option<u64>,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Self {
+        let budget = budget.cloned();
+        Self { chain: *chain, catalogue, rows, through, appended, budget, held: None }
+    }
+
+    /// The header at `number`, its file reads added to `reads`; `None` where neither a Block file
+    /// nor a row holds it.
+    pub(crate) fn row(
+        &mut self,
+        number: u32,
+        admit: &mut shukuzo_core::memory::Charge,
+        reads: Option<&mut file::Reads>,
+    ) -> Result<Option<Row>, StoreError> {
+        let pages = match &mut self.held {
+            Some((blocks, pages, _)) if blocks.contains(&number) => pages,
+            held => {
+                // reason: a read outside the held file releases its workspace before another's.
+                *held = None;
+                let Some(((kind, _), kept)) = block_file(self.catalogue, number) else {
+                    return crate::block::at(self.rows, number, self.through)?
+                        .map(|(_, row)| Source::Row(row).row(number, self.appended, None, admit))
+                        .transpose();
+                };
+                crate::probe::count(crate::probe::Site::FinalityFileOpened, 1);
+                let pin = kept.held(&self.chain, kind);
+                let (region, opening) = pin.region()?;
+                let workspace = pin.region_bytes(&region)?;
+                let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
+                let pages = pin.into_region(&region, opening, workspace)?;
+                &mut held.insert((kept.record().range.blocks(), pages, charge)).1
+            }
+        };
+        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
+        let payload = file_payload(pages, number, &mut working, reads)?;
+        decoded_row_at(number, payload, self.appended, admit).map(Some)
     }
 }
 
@@ -309,15 +355,11 @@ impl Source<'_> {
         appended: Option<u64>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
         admit: &mut shukuzo_core::memory::Charge,
-        reads: Option<&mut file::Reads>,
     ) -> Result<Row, StoreError> {
         match self {
             Self::File(held) => {
                 let pin = held;
-                let Some((payload, _working)) = pinned_header_payload(&pin, number, budget, reads)?
-                else {
-                    return Err(StoreError::MissingHeader { block: number });
-                };
+                let (payload, _working) = pinned_header_payload(&pin, number, budget)?;
                 decoded_row_at(number, payload, appended, admit)
             }
             Self::Row(row) => {
@@ -349,11 +391,9 @@ impl Source<'_> {
         match self {
             Self::File(held) => {
                 let pin = held;
-                let Some((payload, _)) = pinned_header_payload(&pin, number, None, None)? else {
-                    return Err(StoreError::MissingHeader { block: number });
-                };
-                let (header, proofs) = file::block_payload(&payload)?;
-                Ok((header_number(Header::decode_all(&mut &*header)?, number)?, proof(proofs)))
+                let (payload, _) = pinned_header_payload(&pin, number, None)?;
+                let (header, proofs) = payload_header(&payload, number)?;
+                Ok((header, proof(proofs)))
             }
             Self::Row(row) => {
                 let crate::block::Row { header, proofs, body: _, revision: _ } = row.value();
@@ -363,14 +403,10 @@ impl Source<'_> {
     }
 
     pub(crate) fn finalized(self, number: u32, appended: u64) -> Result<Finalized, StoreError> {
-        let Row { header, proof, encoded: _ } = self.row(
-            number,
-            Some(appended),
-            None,
-            &mut shukuzo_core::memory::Charge::default(),
-            None,
-        )?;
-        Finalized::retained(&header, &header.hash(), proof.as_deref(), None)
+        let Row { header, proof, encoded } =
+            self.row(number, Some(appended), None, &mut shukuzo_core::memory::Charge::default())?;
+        let hash = <Header as sp_runtime::traits::Header>::Hashing::hash(&encoded);
+        Finalized::retained(&header, &hash, proof.as_deref(), None)
     }
 }
 
@@ -408,6 +444,13 @@ fn block_file(
         .range(&kind, ..=number)
         .next_back()
         .filter(|(_, record)| record.record().range.blocks().contains(&number))
+}
+
+/// The header of `payload`, a Block-file row's payload at `number`, and the encoded
+/// `block::Proofs` it keeps, undecoded.
+fn payload_header(payload: &[u8], number: u32) -> Result<(Header, Option<&[u8]>), StoreError> {
+    let (header, proofs) = file::block_payload(payload)?;
+    Ok((header_number(Header::decode_all(&mut &*header)?, number)?, proofs))
 }
 
 fn header_number(header: Header, number: u32) -> Result<Header, StoreError> {
@@ -463,13 +506,7 @@ pub(crate) fn read_at(
         };
         source
             .map(|held| {
-                held.row(
-                    number,
-                    Some(appended),
-                    None,
-                    &mut shukuzo_core::memory::Charge::default(),
-                    None,
-                )
+                held.row(number, Some(appended), None, &mut shukuzo_core::memory::Charge::default())
             })
             .transpose()?
     };
@@ -541,7 +578,7 @@ pub(crate) fn header_from_at(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<Row>, StoreError> {
     capture(chain, tables.blocks, &tables.published.catalogue, number, through)?
-        .map(|held| held.row(number, Some(appended), budget, admit, None))
+        .map(|held| held.row(number, Some(appended), budget, admit))
         .transpose()
 }
 
@@ -549,24 +586,34 @@ pub(crate) fn pinned_header_payload(
     pin: &crate::pin::Pin<'_>,
     number: u32,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    reads: Option<&mut file::Reads>,
-) -> Result<Option<(Vec<u8>, shukuzo_core::memory::Charge)>, StoreError> {
+) -> Result<(Vec<u8>, shukuzo_core::memory::Charge), StoreError> {
     let (region, opening) = pin.region()?;
     let workspace = pin.region_bytes(&region)?;
     let mut working = crate::import::charge(budget, workspace)?;
     let mut pages = pin.opened(&region, opening, workspace)?;
-    let key = number.to_be_bytes();
-    let row = selected_row(&mut pages, &mut working, key, number);
+    let payload = file_payload(&mut pages, number, &mut working, None)?;
+    Ok((payload, working))
+}
+
+/// The row payload of block `number` in `pages`, its bytes charged to `working`. The reader's
+/// counters move into `reads`, failed reads included, so a held reader reports each read once.
+fn file_payload(
+    pages: &mut file::raw::Pages<'_>,
+    number: u32,
+    working: &mut shukuzo_core::memory::Charge,
+    reads: Option<&mut file::Reads>,
+) -> Result<Vec<u8>, StoreError> {
+    let row = selected_row(pages, working, number);
+    let taken = core::mem::take(pages.reads_mut());
     if let Some(reads) = reads {
-        reads.span_requests += pages.reads().span_requests;
-        reads.requested_bytes += pages.reads().requested_bytes;
-        reads.unit_decodes += pages.reads().unit_decodes;
-        reads.cache_hits += pages.reads().cache_hits;
-        reads.logical_decodes += pages.reads().logical_decodes;
+        reads.span_requests += taken.span_requests;
+        reads.requested_bytes += taken.requested_bytes;
+        reads.unit_decodes += taken.unit_decodes;
+        reads.cache_hits += taken.cache_hits;
+        reads.logical_decodes += taken.logical_decodes;
     }
-    let row = row?;
-    match row {
-        Some(row) if row.block == number => Ok(Some((row.into_payload(), working))),
+    match row? {
+        Some(row) if row.block == number => Ok(row.into_payload()),
         Some(_) | None => Err(StoreError::InvalidHeaderPath),
     }
 }
@@ -576,9 +623,9 @@ pub(crate) fn pinned_header_payload(
 fn selected_row(
     pages: &mut file::raw::Pages<'_>,
     working: &mut shukuzo_core::memory::Charge,
-    key: [u8; size_of::<u32>()],
     number: u32,
 ) -> Result<Option<file::raw::Row>, StoreError> {
+    let key = number.to_be_bytes();
     let Some(selected) = pages.select(&key, number)? else { return Ok(None) };
     // reason: the returned payload carries this charge.
     let bytes = key.len() + selected.payload();
@@ -1061,71 +1108,6 @@ impl AuthoritySet {
             ControlFlow::Break(_) => None,
             ControlFlow::Continue(finalized) => Some(finalized),
         })
-    }
-
-    /// Folds onto the head the header `read` returns for each block from the head's child to
-    /// `target`, as [`Self::advance`] folds a path that ends there with `proof`, reading each
-    /// header once and keeping none: the run between two justifications takes no memory however
-    /// long it is. A run that ends neither at a justification nor at a configured hard fork, or
-    /// that the head does not reach, is refused.
-    pub fn advance_read<E: From<StoreError>, R: FnMut(u32) -> Result<Header, E>>(
-        &mut self,
-        target: u32,
-        proof: Option<&[u8]>,
-        mut read: R,
-    ) -> Result<Finalized, E> {
-        if !self.adopts(target) && proof.is_none() {
-            return Err(E::from(StoreError::MissingJustification { block: target }));
-        }
-        let mut previous = match &self.head {
-            // reason: a hard-fork head is the fork's own block, a path of that one header.
-            Head::HardFork { hash: _, number } if *number == target => {
-                let header = read(target)?;
-                let Some(head) = self.advance(core::slice::from_ref(&header), proof)? else {
-                    return Err(E::from(StoreError::InvalidHeaderPath));
-                };
-                return Ok(head);
-            }
-            Head::HardFork { hash: _, number: _ } => {
-                return Err(E::from(StoreError::InvalidHeaderPath));
-            }
-            Head::Finalized(head) => (head.hash(), head.header().number),
-        };
-        let fork = self.forks.get(self.next).map(|fork| fork.block.1);
-        if let Some(block) = fork
-            && target > block
-        {
-            return Err(E::from(StoreError::MissingHardFork { block }));
-        }
-        let mut next = self.clone();
-        let Some(first) = previous.1.checked_add(1) else {
-            return Err(E::from(StoreError::InvalidHeaderPath));
-        };
-        for number in first..=target {
-            let header = read(number)?;
-            extends(&previous, &header)?;
-            previous = (header.hash(), header.number);
-            let folded = next.fold_header(&header, target, proof, &Self::verify)?;
-            if let Some(flow) = folded {
-                let ControlFlow::Continue(head) = flow else {
-                    return Err(E::from(StoreError::InvalidHeaderPath));
-                };
-                *self = next;
-                return Ok(head);
-            }
-            if number == target {
-                // reason: a run without a proof returned above unless it ends on a fork, which
-                // `fold_header` records.
-                let proof = proof.expect("a run without a proof ended on a hard fork");
-                next.verify(proof, &previous)?;
-                next.enact(target)?;
-                let head = Finalized::retained(&header, &previous.0, Some(proof), None)?;
-                next.head = Head::Finalized(head.clone());
-                *self = next;
-                return Ok(head);
-            }
-        }
-        Err(E::from(StoreError::InvalidHeaderPath))
     }
 
     pub(crate) fn advance_to(
@@ -1666,24 +1648,6 @@ impl finality_grandpa::Chain<H256, u32> for Ancestry<'_> {
     }
 }
 
-/// The first change `header`'s digest schedules, as the SDK's `find_scheduled_change` reads it
-/// (sc-consensus-grandpa `import.rs:207-220`).
-pub(crate) fn scheduled_change(header: &Header) -> Option<ScheduledChange<u32>> {
-    header.digest.convert_first(|log| {
-        log.try_to(OpaqueDigestItemId::Consensus(&GRANDPA_ENGINE_ID))
-            .and_then(ConsensusLog::try_into_change)
-    })
-}
-
-/// The first forced change `header`'s digest signals and its median, as the SDK's
-/// `find_forced_change` reads it (`import.rs:224-237`).
-pub(crate) fn forced_change(header: &Header) -> Option<(u32, ScheduledChange<u32>)> {
-    header.digest.convert_first(|log| {
-        log.try_to(OpaqueDigestItemId::Consensus(&GRANDPA_ENGINE_ID))
-            .and_then(ConsensusLog::try_into_forced_change)
-    })
-}
-
 /// Whether `header` schedules a change, as the fold reads it.
 pub fn schedules(header: &Header) -> bool {
     signalled(header, Tracking::Scheduled).0.is_some()
@@ -1809,13 +1773,12 @@ pub(crate) fn signal_events(
 }
 
 pub(crate) fn record_signals(write: &WriteTransaction, header: &Header) -> Result<(), StoreError> {
-    let mut signals = Vec::new();
-    if let Some(change) = scheduled_change(header) {
-        signals.push(ConsensusLog::<u32>::ScheduledChange(change));
-    }
-    if let Some((median, change)) = forced_change(header) {
-        signals.push(ConsensusLog::<u32>::ForcedChange(median, change));
-    }
+    let (scheduled, forced) = signalled(header, Tracking::Forced);
+    let signals: Vec<ConsensusLog<u32>> = scheduled
+        .map(ConsensusLog::ScheduledChange)
+        .into_iter()
+        .chain(forced.map(|(median, change)| ConsensusLog::ForcedChange(median, change)))
+        .collect();
     if !signals.is_empty() {
         let _ = write
             .open_table(SIGNALS)?
@@ -1929,22 +1892,16 @@ fn decoded_parts(
         |bytes| admission(admit, bytes),
         crate::error::scale,
     )?;
-    let proofs: crate::block::Proofs = match proofs {
-        Some(proofs) => shukuzo_core::scale::decode_all_with(
-            proofs,
-            |bytes| admission(admit, bytes),
-            crate::error::scale,
-        )?,
-        None => Vec::new(),
-    };
     let mut selected = None;
-    for (added, (engine, proof)) in proofs {
-        if added <= appended && engine == GRANDPA_ENGINE_ID {
+    crate::block::proofs(proofs, |added, (engine, proof)| {
+        if selected.is_none() && added <= appended && engine == GRANDPA_ENGINE_ID {
             selected = Some(proof);
-            break;
         }
-    }
-    Ok((header, selected))
+    })?;
+    let proof = selected
+        .map(|proof| admission(admit, proof.len()).map(|()| Vec::from(proof)))
+        .transpose()?;
+    Ok((header, proof))
 }
 
 pub(crate) fn admission(

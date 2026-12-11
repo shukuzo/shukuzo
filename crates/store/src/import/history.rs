@@ -681,7 +681,7 @@ impl History {
         max_bytes: usize,
         provenance: Provenance,
         admit: shukuzo_core::memory::Charge,
-    ) -> Result<point::Rows<'static, crate::file::Row>, StoreError> {
+    ) -> Result<point::Rows<crate::file::Row>, StoreError> {
         checked_read(&entry, &prefix, max_rows, max_bytes)?;
         self.kept_at(&entry, &(block..=block), self.budget.as_ref())?;
         let absent = self.point_empty(&entry, block)?;
@@ -736,7 +736,6 @@ impl History {
             }
             block = block.min(*window.start());
         }
-        let empty = self.empty(entry, *self.blocks.end())?;
         admit.grow(availability::entry_bytes(entry)?)?;
         let mut rows = point::latest::LatestRows::new(
             Arc::clone(&self.core),
@@ -748,7 +747,6 @@ impl History {
             admit,
             cancelled,
             sources,
-            |point| self.empty_anchor(&empty.blocks, entry, point),
             absent.iter().copied(),
         )?;
         rows.capture_from(&self.sources)?;
@@ -807,9 +805,6 @@ impl History {
             blocks.clone(),
             self.body_source.hold(*blocks.start()),
         )?;
-        if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
-            rows.absent(self.point_empty(entry, *blocks.start())?);
-        }
         rows.capture_through(Arc::clone(&self.sources));
         Ok(rows)
     }

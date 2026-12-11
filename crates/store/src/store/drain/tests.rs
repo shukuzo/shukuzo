@@ -1006,21 +1006,20 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
         &mut shukuzo_core::memory::Charge::default(),
     );
     assert_eq!(row.unwrap().unwrap().block, first + 90);
-    let (rows, _) = crate::import::history::point::read(
-        std::sync::Arc::new(crate::state::kept::Publication::current(&store.core)),
-        &store.chain().genesis_hash(),
-        &entry,
-        crate::store::Hold::Work(store.core.lease(2 * first + 31)),
-        &[0x44; 32],
-        None,
-        crate::import::history::point::Limit { rows: 16, bytes: 1 << 20 },
-        crate::import::history::point::Absent::Captured(None),
-        crate::import::history::point::Provenance::Reported,
-        &mut shukuzo_core::memory::Charge::default(),
-        &mut |_| Ok(()),
-        None,
-    );
-    let rows = rows.unwrap().unwrap();
+    let (rows, _) = crate::import::history::point::tests::read(
+        store,
+        crate::import::history::point::Request {
+            entry,
+            block: 2 * first + 31,
+            prefix: vec![0x44; 32],
+            limit: crate::import::history::point::Limit { rows: 16, bytes: 1 << 20 },
+            absent: crate::import::history::point::Absent::Captured(None),
+            provenance: crate::import::history::point::Provenance::Reported,
+            admit: shukuzo_core::memory::Charge::default(),
+        },
+    )
+    .unwrap();
+    let rows = rows.unwrap();
     assert_eq!(rows.iter().map(|row| row.block).collect::<Vec<_>>(), vec![first + 90]);
     assert_eq!(
         crate::probe::tests::counted(crate::probe::Site::FlatRowGot),

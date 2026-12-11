@@ -67,7 +67,7 @@ pub(crate) struct Request {
 }
 
 /// Logical positions and admitted decoded tails; each batch releases its physical sources.
-pub struct Rows<'borrow, R: StorageRow> {
+pub struct Rows<R: StorageRow> {
     core: Arc<Core>,
     chain: H256,
     entry: Entry,
@@ -84,7 +84,6 @@ pub struct Rows<'borrow, R: StorageRow> {
     reserved: usize,
     ended: bool,
     reads: Reads,
-    seen: Option<&'borrow mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send + 'borrow)>,
     /// The publication this cursor reads for its whole life and the held part it reads over the
     /// block's files.
     layers: (Arc<crate::state::kept::Publication>, Arc<Branch>),
@@ -98,7 +97,7 @@ pub struct Rows<'borrow, R: StorageRow> {
     handed: core::marker::PhantomData<fn() -> R>,
 }
 
-impl<R: StorageRow> fmt::Debug for Rows<'_, R> {
+impl<R: StorageRow> fmt::Debug for Rows<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = f.debug_struct("Rows");
         let _ = shown.field("chain", &self.chain).field("block", &self.block);
@@ -299,7 +298,7 @@ struct Indexed {
     reads: Reads,
 }
 
-impl<R: StorageRow> Rows<'static, R> {
+impl<R: StorageRow> Rows<R> {
     pub(crate) fn new(
         core: Arc<Core>,
         chain: &H256,
@@ -325,7 +324,6 @@ impl<R: StorageRow> Rows<'static, R> {
             reserved: 0,
             ended: false,
             reads: Vec::new(),
-            seen: None,
             layers: (publication, branch),
             held_cursor: None,
             merge: None,
@@ -333,9 +331,7 @@ impl<R: StorageRow> Rows<'static, R> {
             handed: core::marker::PhantomData,
         }
     }
-}
 
-impl<R: StorageRow> Rows<'_, R> {
     /// Reads `branch` over the block's files in place of the publication's held part.
     pub(crate) fn with_branch(mut self, branch: Arc<Branch>) -> Self {
         self.layers.1 = branch;
@@ -436,7 +432,7 @@ impl<R: StorageRow> Rows<'_, R> {
         if self.ended {
             return None;
         }
-        let result = self.read(None, lower);
+        let result = self.read(lower);
         batch(&mut self.ended, result, mem::take(&mut self.reads))
     }
 
@@ -455,11 +451,9 @@ impl<R: StorageRow> Rows<'_, R> {
 
     fn read<T: handout::Handout<R>>(
         &mut self,
-        active: Option<&dyn Fn() -> bool>,
         continue_at: Option<&[u8]>,
     ) -> Result<Option<Vec<T>>, StoreError> {
         self.reads.clear();
-        crate::import::require_active(active)?;
         let tables = self.tables()?;
         let published = &*tables;
         self.hold.check(&published.published, self.block)?;
@@ -508,14 +502,12 @@ impl<R: StorageRow> Rows<'_, R> {
             blocks_per_file: self.core.chain.blocks_per_file(),
             boundary,
             core: &self.core,
-            active,
             continue_at,
         };
         let result = fill::<R, T>(
             &frame,
             &mut inputs,
             opened,
-            &mut self.seen,
             Limit { rows: self.rows, bytes: self.limit.bytes },
             &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
             &mut handed,
@@ -569,7 +561,6 @@ struct Frame<'frame> {
     blocks_per_file: u32,
     boundary: Option<u32>,
     core: &'frame Core,
-    active: Option<&'frame dyn Fn() -> bool>,
     /// Minimum raw head required to continue an existing merge without reseeking.
     continue_at: Option<&'frame [u8]>,
 }
@@ -577,7 +568,7 @@ struct Frame<'frame> {
 impl Frame<'_> {
     /// What the batch's sources walk.
     const fn scope(&self) -> Scope<'_> {
-        Scope { entry: self.entry, prefix: self.prefix, to: self.to, active: self.active }
+        Scope { entry: self.entry, prefix: self.prefix, to: self.to, active: None }
     }
 }
 
@@ -679,12 +670,11 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
-    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     limit: Limit,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     handed: &mut usize,
 ) -> Result<Option<Vec<T>>, StoreError> {
-    open_sources(frame, inputs, opened, seen, reserve)?;
+    open_sources(frame, inputs, opened, reserve)?;
     for input in inputs.iter_mut() {
         if input.head().is_none() && !input.ended {
             input.advance::<R>(frame, reserve)?;
@@ -793,7 +783,6 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
                 step::<R>(frame, &mut heap, inputs, older, reserve)?;
             }
         }
-        crate::import::require_active(frame.active)?;
         bytes = bytes.checked_add(row.bytes()).ok_or(StoreError::SizeOverflow)?;
         output.push(row);
         if output.len() >= rows || bytes >= limit {
@@ -830,7 +819,6 @@ fn open_sources<'frame>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
-    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let Some(Opened { snapshot, flat, held }) = opened else { return Ok(()) };
@@ -848,7 +836,7 @@ fn open_sources<'frame>(
             ended: false,
         });
     } else {
-        open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
+        open_files(frame, inputs, snapshot, from_bytes, reserve)?;
     }
     open_held(frame, inputs, held, reserve)?;
     open_indexed(frame, inputs, from_bytes, reserve)
@@ -861,12 +849,11 @@ fn open_files<'frame>(
     inputs: &mut Vec<Input<'static>>,
     snapshot: Option<Catalogued<'frame>>,
     from_bytes: usize,
-    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let (entry, block, from) = (frame.entry, frame.block, frame.from);
     let (chain, blocks_per_file) = (frame.chain, frame.blocks_per_file);
-    let (published, boundary, active) = (frame.published, frame.boundary, frame.active);
+    let (published, boundary) = (frame.published, frame.boundary);
     files(
         &published.published,
         entry,
@@ -875,7 +862,6 @@ fn open_files<'frame>(
         boundary,
         blocks_per_file,
         |kind, first, record, lower, kept| {
-            crate::import::require_active(active)?;
             // reason: the files an unapplied range's key index names are one source, through
             // that index.
             if crate::state::index::indexed(
@@ -886,9 +872,6 @@ fn open_files<'frame>(
                 return Ok(());
             }
             reserve(3 * size_of::<Input<'static>>() + 3 * READ_ROW_BYTES)?;
-            if let Some(seen) = seen.as_mut() {
-                seen(record.record().file)?;
-            }
             // reason: the source outlives this batch's borrow of the publication.
             let held = record.held(&chain, kind).owned();
             // reason: a changes file's range record keeps its region once its checked row does;
@@ -1532,7 +1515,6 @@ impl Indexed {
         let (prefix, to) = (frame.prefix, frame.to);
         let boundary = frame.boundary;
         self.head = loop {
-            crate::import::require_active(frame.active)?;
             let Some((key, places)) = self
                 .keys
                 .range::<[u8], _>((self.from.as_ref().map(Vec::as_slice), Bound::Unbounded))
@@ -1652,13 +1634,12 @@ impl Input<'_> {
         }
     }
 
-    /// Advances through the captured source, observing cancellation between pages and keys.
+    /// Advances through the captured source.
     fn advance<R: StorageRow>(
         &mut self,
         frame: &Frame<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        crate::import::require_active(frame.active)?;
         match &mut self.source {
             Source::Flat(flat) => flat.advance::<R>(
                 frame.entry,
@@ -1789,7 +1770,7 @@ fn storage<'point>(
     }
 }
 
-impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<'_, R> {
+impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<R> {
     type Item = (Result<Vec<R>, StoreError>, Reads);
     fn next(&mut self) -> Option<Self::Item> {
         self.next_batch(None)
@@ -2843,86 +2824,6 @@ fn read_version(
     Ok(Some(if answering == Answering::Snapshot { row.seed() } else { row }))
 }
 
-/// The same bounded point merge with a caller-borrowed admission owner for one synchronous batch,
-/// read through `publication`, the one its caller reads: an execution's own holds its waiting
-/// records, which no installed publication names.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the synchronous batch borrows its logical bounds and admission and returns separate read counters"
-)]
-pub(crate) fn read(
-    publication: Arc<crate::state::kept::Publication>,
-    chain: &H256,
-    entry: &Entry,
-    hold: crate::store::Hold,
-    prefix: &[u8],
-    after: Option<&[u8]>,
-    limit: Limit,
-    absent: Absent,
-    provenance: Provenance,
-    admit: &mut shukuzo_core::memory::Charge,
-    seen: &mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send),
-    active: Option<&dyn Fn() -> bool>,
-) -> (Result<Option<Vec<file::Row>>, StoreError>, Reads) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an unpositioned synchronous read has no cursor key to keep"
-    )]
-    let after_bytes = after.map_or(0, <[u8]>::len);
-    let mut workspace = admit.split(0);
-    if let Err(error) = crate::finality::admission(
-        &mut workspace,
-        entry.encoded_size() + prefix.len() + after_bytes,
-    ) {
-        return (Err(error), Vec::new());
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an unpositioned synchronous read starts with an unbounded lower key"
-    )]
-    let from = after.map_or(Bound::Unbounded, |key| Bound::Excluded(Vec::from(key)));
-    let core = Arc::clone(publication.core());
-    let block = hold.block();
-    let branch = Arc::clone(publication.layers(block).branch);
-    let mut rows = Rows {
-        core,
-        chain: *chain,
-        entry: entry.clone(),
-        block,
-        prefix: Vec::from(prefix),
-        from,
-        to: Bound::Unbounded,
-        limit,
-        rows: limit.rows,
-        absent,
-        provenance,
-        admit: workspace,
-        reserved: 0,
-        ended: false,
-        reads: Vec::new(),
-        seen: Some(seen),
-        layers: (publication, branch),
-        held_cursor: None,
-        merge: None,
-        hold,
-        handed: core::marker::PhantomData,
-    };
-    let page = rows.read(active, None);
-    let mut charge = mem::take(&mut rows.admit);
-    let reads = mem::take(&mut rows.reads);
-    drop(rows);
-    let mut held = reads.capacity() * READ_ROW_BYTES;
-    if let Ok(Some(batch)) = &page {
-        held += batch.capacity() * size_of::<file::Row>();
-        held += batch.iter().map(file::Row::capacity).sum::<usize>();
-    }
-    if let Err(error) = charge.resize(held) {
-        return (Err(StoreError::from(error)), Vec::new());
-    }
-    admit.absorb(charge);
-    (page, reads)
-}
-
 /// Moves each source's read counters since the last batch into `output`, one row per file.
 fn measured<'input>(
     inputs: impl IntoIterator<Item = &'input mut Input<'static>>,
@@ -3003,6 +2904,14 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// The first batch of `Rows` for `request`, at its block over the store's current publication.
+    pub(crate) fn read(store: &crate::Store, request: Request) -> Batch<file::Row> {
+        let hold = crate::store::Hold::Work(store.core().lease(request.block));
+        let publication = Arc::new(crate::state::kept::Publication::current(store.core()));
+        let chain = store.chain().genesis_hash();
+        Rows::<file::Row>::new(Arc::clone(store.core()), &chain, request, hold, publication).next()
+    }
+
     /// Commits the flat rows `write` holds to the state database and gives `published` its view.
     fn commit_rows(store: &crate::Store, write: redb::WriteTransaction, published: &mut Published) {
         crate::sync::commit(write, &store.core().state_writes).unwrap();
@@ -3022,11 +2931,6 @@ pub(crate) mod tests {
 
     #[test]
     fn passing_irrelevant_pages_observes_cancellation_between_pages() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
         let prefix = [0x5E; 32];
         let value = [7; 64];
         let rows = (0..5_000_u32)
@@ -3040,42 +2944,23 @@ pub(crate) mod tests {
         assert!(descriptor.counts.pages > 3);
         let pages = file::raw::paged::tests::open(&file, &descriptor);
         let identity = crate::File::import(&mut b"cancelled page walk".as_slice()).unwrap();
-        let mut input = Input {
-            source: Source::Keys(Keys {
-                identity,
-                snapshot: false,
-                pages,
-                next: Some(file::raw::paged::At { page: 0, run: 0 }),
-                bounds: None,
-                from: Bound::Unbounded,
-                window: file::raw::paged::Window { lower: 105, block: 105 },
-                head: None,
-                capacity: 0,
-            }),
-            ended: false,
+        let mut keys = Keys {
+            identity,
+            snapshot: false,
+            pages,
+            next: Some(file::raw::paged::At { page: 0, run: 0 }),
+            bounds: None,
+            from: Bound::Unbounded,
+            window: file::raw::paged::Window { lower: 105, block: 105 },
+            head: None,
+            capacity: 0,
         };
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let published = store.core().published.load_full();
         crate::probe::tests::clear(crate::probe::Site::PassPageInspected);
         let active = || crate::probe::tests::counted(crate::probe::Site::PassPageInspected) < 2;
-        let frame = Frame {
-            provenance: Provenance::Applied,
-            published: &published,
-            branch: published.published.held.drained(),
-            entry: &entry,
-            block: 105,
-            prefix: &prefix,
-            from: &Bound::Unbounded,
-            to: Bound::Unbounded,
-            from_bytes: 0,
-            chain: H256::zero(),
-            blocks_per_file: 0,
-            boundary: None,
-            core: store.core(),
-            active: Some(&active),
-            continue_at: None,
-        };
-        let result = input.advance::<file::Row>(&frame, &mut |_| Ok(()));
+        let scope =
+            Scope { entry: &entry, prefix: &prefix, to: Bound::Unbounded, active: Some(&active) };
+        let result = keys.advance(&scope);
         assert!(
             matches!(&result, Err(error) if error.kind() == crate::ErrorKind::Request),
             "cancellation stops the sparse walk: {result:?}"
@@ -4029,36 +3914,6 @@ pub(crate) mod tests {
                     .unwrap();
             }
             store.core().install(store.core().opened(published).unwrap());
-            if overlap {
-                let checks = core::cell::Cell::new(0_usize);
-                let active = || {
-                    let checked = checks.get();
-                    checks.set(checked + 1);
-                    checked < 2
-                };
-                let mut admit = shukuzo_core::memory::Charge::default();
-                let (result, reads) = read(
-                    Arc::new(crate::state::kept::Publication::current(store.core())),
-                    &store.chain().genesis_hash(),
-                    &entry,
-                    crate::store::Hold::Work(store.core().lease(last)),
-                    &prefix,
-                    None,
-                    Limit { rows: row_limit, bytes: byte_limit },
-                    Absent::Captured(None),
-                    Provenance::Applied,
-                    &mut admit,
-                    &mut |_| Ok(()),
-                    Some(&active),
-                );
-                assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Request);
-                assert_eq!(
-                    reads.len(),
-                    1,
-                    "cancellation must stop before opening the second selected native source"
-                );
-                assert_eq!(reads.iter().map(|read| read.payloads).sum::<u64>(), 0);
-            }
             let reserved = Arc::new(AtomicUsize::new(0));
             let budget = Arc::new(
                 shukuzo_core::memory::Budget::with_reservation(512 << 20_u32, {
@@ -4163,7 +4018,6 @@ pub(crate) mod tests {
                 admit,
                 &cancelled,
                 &sources,
-                |_| None,
                 core::iter::empty(),
             )
             .unwrap();
@@ -4676,27 +4530,21 @@ pub(crate) mod tests {
         published.held = crate::state::held::tests::over(1);
         store.core().install(store.core().opened(published).unwrap());
         let mut admit = shukuzo_core::memory::Charge::default();
-        let mut seen = |_| Ok(());
         let (rows, _) = read(
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-            &store.chain().genesis_hash(),
-            &entry,
-            crate::store::Hold::Work(store.core().lease(1)),
-            &prefix,
-            None,
-            Limit { rows: 1, bytes: 1024 },
-            Absent::Captured(None),
-            Provenance::Reported,
-            &mut admit,
-            &mut seen,
-            None,
-        );
+            &store,
+            Request {
+                entry: entry.clone(),
+                block: 1,
+                prefix: prefix.to_vec(),
+                limit: Limit { rows: 1, bytes: 1024 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit: admit.split(0),
+            },
+        )
+        .unwrap();
         assert_eq!(
-            rows.unwrap()
-                .unwrap()
-                .iter()
-                .map(|row| (row.key().to_vec(), row.block))
-                .collect::<Vec<_>>(),
+            rows.unwrap().iter().map(|row| (row.key().to_vec(), row.block)).collect::<Vec<_>>(),
             [(keys[0].clone(), 1)]
         );
         let (row, _) = exact(
@@ -4725,19 +4573,18 @@ pub(crate) mod tests {
         );
         assert!(matches!(row, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
         let (rows, _) = read(
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-            &store.chain().genesis_hash(),
-            &entry,
-            crate::store::Hold::Work(store.core().lease(1)),
-            &prefix,
-            None,
-            Limit { rows: 1, bytes: 1024 },
-            Absent::Captured(None),
-            Provenance::Reported,
-            &mut refuse,
-            &mut seen,
-            None,
-        );
+            &store,
+            Request {
+                entry: entry.clone(),
+                block: 1,
+                prefix: prefix.to_vec(),
+                limit: Limit { rows: 1, bytes: 1024 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit: refuse.split(0),
+            },
+        )
+        .unwrap();
         assert!(matches!(rows, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
     }
 
@@ -4825,27 +4672,21 @@ pub(crate) mod tests {
             &mut admit,
         );
         assert_eq!(row.unwrap().unwrap().block, 1);
-        let mut seen = |_| Ok(());
         let (rows, _) = read(
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-            &store.chain().genesis_hash(),
-            &entry,
-            crate::store::Hold::Work(store.core().lease(drained)),
-            &prefix,
-            None,
-            Limit { rows: 1, bytes: 1024 },
-            Absent::Captured(None),
-            Provenance::Reported,
-            &mut admit,
-            &mut seen,
-            None,
-        );
+            &store,
+            Request {
+                entry: entry.clone(),
+                block: drained,
+                prefix: prefix.to_vec(),
+                limit: Limit { rows: 1, bytes: 1024 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit: admit.split(0),
+            },
+        )
+        .unwrap();
         assert_eq!(
-            rows.unwrap()
-                .unwrap()
-                .iter()
-                .map(|row| (row.key().to_vec(), row.block))
-                .collect::<Vec<_>>(),
+            rows.unwrap().iter().map(|row| (row.key().to_vec(), row.block)).collect::<Vec<_>>(),
             [(keys[0].clone(), 1)]
         );
     }
@@ -4885,22 +4726,20 @@ pub(crate) mod tests {
         let at_head = point(head);
         assert_eq!(at_head.block, written.block);
         assert_eq!(at_head.payload(), written.payload());
-        let mut seen = |_| Ok(());
         let (rows, _) = read(
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-            &genesis,
-            &entry,
-            crate::store::Hold::Work(store.core().lease(head)),
-            &prefix,
-            None,
-            Limit { rows: 1024, bytes: 1 << 20 },
-            Absent::Captured(None),
-            Provenance::Reported,
-            &mut admit,
-            &mut seen,
-            None,
-        );
-        let rows = rows.unwrap().unwrap();
+            &store,
+            Request {
+                entry: entry.clone(),
+                block: head,
+                prefix: prefix.to_vec(),
+                limit: Limit { rows: 1024, bytes: 1 << 20 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit: admit.split(0),
+            },
+        )
+        .unwrap();
+        let rows = rows.unwrap();
         let row = rows.iter().find(|row| row.key() == key).unwrap();
         assert_eq!(row.block, written.block);
     }
@@ -4917,22 +4756,20 @@ pub(crate) mod tests {
             for name in ["Written", "Second"] {
                 let prefix = storage::encode_storage_key_prefix("Kept", name);
                 let entry = Entry::Main(Entry::of(&prefix).into_owned());
-                let mut seen = |_| Ok(());
                 let (rows, _) = read(
-                    Arc::new(crate::state::kept::Publication::current(store.core())),
-                    &genesis,
-                    &entry,
-                    crate::store::Hold::Work(store.core().lease(block)),
-                    &prefix,
-                    None,
-                    Limit { rows: 1024, bytes: 1 << 20 },
-                    Absent::Captured(None),
-                    Provenance::Reported,
-                    &mut admit,
-                    &mut seen,
-                    None,
-                );
-                let rows = rows.unwrap().unwrap();
+                    &store,
+                    Request {
+                        entry: entry.clone(),
+                        block,
+                        prefix: prefix.to_vec(),
+                        limit: Limit { rows: 1024, bytes: 1 << 20 },
+                        absent: Absent::Captured(None),
+                        provenance: Provenance::Reported,
+                        admit: admit.split(0),
+                    },
+                )
+                .unwrap();
+                let rows = rows.unwrap();
                 assert!(!rows.is_empty(), "{name} at {block}");
                 for row in rows {
                     let point = exact(

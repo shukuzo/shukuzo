@@ -256,9 +256,7 @@ impl Blocks {
             self.at.0,
             published.published.committed.map(|head| head.number()),
         )?
-        .map(|source| {
-            source.row(self.at.0, Some(self.appended), self.budget.as_ref(), &mut charge, None)
-        })
+        .map(|source| source.row(self.at.0, Some(self.appended), self.budget.as_ref(), &mut charge))
         .transpose()?
         else {
             return Err(StoreError::MissingHeader { block: self.at.0 });
@@ -309,7 +307,21 @@ impl Blocks {
         } else {
             None
         };
-        HeaderSteps { captured: self, next, range, direction, admit, reads }
+        let walk = self.walk(Some(self.appended));
+        HeaderSteps { captured: self, next, range, direction, admit, reads, walk }
+    }
+
+    /// A walk over this capture's headers whose proofs are those of appended count `appended`.
+    fn walk(&self, appended: Option<u64>) -> finality::HeaderWalk<'_> {
+        let headers = &self.headers;
+        finality::HeaderWalk::new(
+            &self.chain.genesis_hash(),
+            &headers.files,
+            &headers.rows,
+            headers.committed,
+            appended,
+            self.budget.as_ref(),
+        )
     }
 
     /// The first captured header from `from` through `range` in reading order, with its number.
@@ -320,6 +332,7 @@ impl Blocks {
         direction: Direction,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
+        walk: &mut finality::HeaderWalk<'_>,
     ) -> Result<Option<(u32, finality::Row)>, StoreError> {
         let reverse = direction == Direction::Reverse;
         let block_rows = &self.headers.rows;
@@ -343,7 +356,7 @@ impl Blocks {
         let Some(number) = nearest.filter(|number| range.contains(number)) else {
             return Ok(None);
         };
-        let row = self.header_row(number, admit, reads, Some(self.appended))?;
+        let row = self.header_row(number, admit, reads, walk)?;
         Ok(Some((number, row)))
     }
 
@@ -362,39 +375,23 @@ impl Blocks {
             HeaderProof::Held => Some(self.appended),
             HeaderProof::Omit => None,
         };
-        self.header_row(number, admit, reads, appended)
+        self.header_row(number, admit, reads, &mut self.walk(appended))
     }
 
-    /// Reads a captured header and the proofs its captured revision holds.
+    /// Reads a captured header and the proofs its captured revision holds through `walk`.
     fn header_row(
         &self,
         number: u32,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
-        appended: Option<u64>,
+        walk: &mut finality::HeaderWalk<'_>,
     ) -> Result<finality::Row, StoreError> {
         if number == 0 {
             let header = self.chain.genesis();
             finality::admission(admit, header.encoded_size())?;
             return finality::decoded_header(&header.encode(), 0, None, admit);
         }
-        let headers = &self.headers;
-        let kind = Kind::Chain(file::Chain::Block);
-        let kept = headers
-            .files
-            .nearest(&kind, ..=number, Direction::Reverse)
-            .filter(|(_, record)| record.record().range.blocks().contains(&number));
-        let source = match kept {
-            Some((_, record)) => {
-                Some(finality::Source::File(record.held(&self.chain.genesis_hash(), &kind)))
-            }
-            None => crate::block::at(&headers.rows, number, headers.committed)?
-                .map(|(_, row)| finality::Source::Row(row)),
-        };
-        let Some(row) = source
-            .map(|source| source.row(number, appended, self.budget.as_ref(), admit, reads))
-            .transpose()?
-        else {
+        let Some(row) = walk.row(number, admit, reads)? else {
             return Err(StoreError::MissingHeader { block: number });
         };
         self.header_identity(number, row, admit)
@@ -530,7 +527,7 @@ impl Blocks {
                 Ok(last.map(|last| cover(requested, direction, last)).unwrap_or(selected))
             }
             crate::import::cursor::Source::Generation(_)
-            | crate::import::cursor::Source::Snapshot => {
+            | crate::import::cursor::Source::Missing => {
                 // reason: the Extrinsics source selector returns only native body files or local bodies.
                 unreachable!("non-body source for Extrinsics")
             }
@@ -897,6 +894,7 @@ pub struct HeaderSteps<'capture> {
     direction: Direction,
     admit: &'capture mut shukuzo_core::memory::Charge,
     reads: Option<&'capture mut file::Reads>,
+    walk: finality::HeaderWalk<'capture>,
 }
 
 impl fmt::Debug for HeaderSteps<'_> {
@@ -916,7 +914,14 @@ impl Iterator for HeaderSteps<'_> {
         let from = self.next?;
         let step = self
             .captured
-            .step(from, &self.range, self.direction, self.admit, self.reads.as_deref_mut())
+            .step(
+                from,
+                &self.range,
+                self.direction,
+                self.admit,
+                self.reads.as_deref_mut(),
+                &mut self.walk,
+            )
             .transpose()?;
         self.next = match &step {
             Ok((number, _)) => (if self.direction == Direction::Reverse {

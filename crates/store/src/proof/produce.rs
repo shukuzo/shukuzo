@@ -351,14 +351,22 @@ fn path(
         .block
         .1;
     let span = Span { from, target, head };
-    let jumped = jumps(store, read, tables, span, *blocks.start())?;
+    let walk = &mut finality::HeaderWalk::new(
+        &store.chain().genesis_hash(),
+        &tables.published.catalogue,
+        tables.blocks,
+        Some(head),
+        Some(u64::from(tables.published.appended)),
+        None,
+    );
+    let jumped = jumps(read, walk, span, *blocks.start())?;
     if !jumped.is_empty() {
-        let rows = headers(store, tables, span, jumped)?;
+        let rows = headers(store, walk, span, jumped)?;
         if finalizes(store, &rows) {
             return Ok(rows);
         }
     }
-    headers(store, tables, span, Vec::new())
+    headers(store, walk, span, Vec::new())
 }
 
 /// The blocks a finality path spans.
@@ -379,9 +387,8 @@ struct Span {
 /// fold reads a signal only on a path that holds its header, so the jumps stop at the first set
 /// a header before its last block signals, and none crosses a recorded signal.
 fn jumps(
-    store: &Store,
     read: &redb::ReadTransaction,
-    tables: finality::HeaderTables<'_>,
+    walk: &mut finality::HeaderWalk<'_>,
     span: Span,
     start: u32,
 ) -> Result<Vec<finality::Row>, StoreError> {
@@ -399,13 +406,16 @@ fn jumps(
         if signalled(&signals, at + 1..=end)? != [end] {
             return Ok(rows);
         }
-        let row = finality::header(store, tables, end, Some(span.head))?;
+        let row = walk.row(end, &mut shukuzo_core::memory::Charge::default(), None)?;
         let Some(row) = row.filter(|row| row.proof.is_some()) else { return Ok(rows) };
         rows.push(row);
         at = end;
     }
     for number in (at + 1..start).rev() {
-        let Some(row) = finality::header(store, tables, number, Some(span.head))? else { break };
+        let Some(row) = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?
+        else {
+            break;
+        };
         if row.proof.is_some() {
             if signalled(&signals, at + 1..=number)?.is_empty() {
                 rows.push(row);
@@ -450,7 +460,7 @@ fn finalizes(store: &Store, rows: &[finality::Row]) -> bool {
 /// target.
 fn headers(
     store: &Store,
-    tables: finality::HeaderTables<'_>,
+    walk: &mut finality::HeaderWalk<'_>,
     span: Span,
     jumped: Vec<finality::Row>,
 ) -> Result<Vec<finality::Row>, StoreError> {
@@ -477,7 +487,7 @@ fn headers(
     let adopted =
         forks.iter().map(|fork| fork.block.1).filter(|number| *number > 0 && *number <= from);
     for number in adopted {
-        let row = finality::header(store, tables, number, Some(head))?;
+        let row = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?;
         let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
         let complete = justified(forks, target, &row);
         rows.push(row);
@@ -487,7 +497,7 @@ fn headers(
     }
     rows.extend(jumped);
     for number in after + 1..=head {
-        let row = finality::header(store, tables, number, Some(head))?;
+        let row = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?;
         let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
         let complete = justified(forks, target, &row);
         rows.push(row);

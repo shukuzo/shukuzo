@@ -189,7 +189,7 @@ pub(crate) struct HistoryRows<R: StorageRow> {
     held_cursor: Option<Cursor>,
     /// The guard for the last returned flat position, released before the next step.
     flat: Option<FlatPosition>,
-    rows: Option<crate::import::history::point::Rows<'static, R>>,
+    rows: Option<crate::import::history::point::Rows<R>>,
     /// The first batch of the next cursor this reader opens: one row, then where the last
     /// cursor's growth reached, so a projection between keys and pairs keeps its batch size.
     batch: usize,
@@ -674,7 +674,7 @@ impl<R: StorageRow> HistoryRows<R> {
         key: &[u8],
         layers: Layers<'_>,
         child: Option<&ChildInfo>,
-    ) -> Result<crate::import::history::point::Rows<'static, R>, StoreError> {
+    ) -> Result<crate::import::history::point::Rows<R>, StoreError> {
         let Layers { block, branch } = layers;
         let admit =
             crate::import::charge(self.budget.as_ref(), 2 * key.len() + size_of::<Entry>())?;

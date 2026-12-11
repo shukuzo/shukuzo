@@ -3,10 +3,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 
 use crate::Store;
-use crate::close::tests::{open, seed, snapshot};
+use crate::close::tests::{open, seed};
 use crate::file::{Kind, Storage};
 use crate::import::{Direction, History};
 
@@ -125,39 +125,4 @@ fn body_cursor_refuses_a_body_row_short_of_its_count() {
         rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap_err().kind(),
         crate::ErrorKind::Backend
     );
-}
-
-#[test]
-fn snapshot_keeps_its_key_frontier_when_materialized_between_calls() {
-    let (_directory, store) = setup(28);
-    let entry = Entry::Child(b"reverse_snapshot".as_slice().into());
-    let kind = Kind::Storage(Storage::Snapshot(entry));
-    let input = |block| {
-        (0_u32..2049)
-            .map(|key| {
-                crate::file::raw::storage(
-                    &key.to_be_bytes(),
-                    block,
-                    Some(StorageBytes::inline(&key.to_le_bytes())),
-                    crate::file::READ_BYTES,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>()
-    };
-    snapshot(&store, kind.clone(), crate::file::Range::Snapshot(28), input(28));
-    let mut rows = crate::import::cursor::Rows::new(
-        Arc::clone(store.core()),
-        &store.chain().genesis_hash(),
-        kind.clone(),
-        29..=29,
-        crate::store::Hold::Work(store.core().lease(*(29..=29).start())),
-    )
-    .unwrap();
-    rows.select_reverse(Direction::Reverse).unwrap();
-    let mut found = rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().unwrap();
-    assert!(!found.is_empty() && found.len() < 2049);
-    snapshot(&store, kind, crate::file::Range::Snapshot(29), input(29));
-    found.extend(collect(&mut rows));
-    assert_eq!(found, input(29));
 }

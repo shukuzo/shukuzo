@@ -131,9 +131,6 @@ pub struct Rows {
     prefix: Option<Vec<u8>>,
     reads: Vec<FileReads>,
     file: Option<FileProgress>,
-    /// A snapshot read's absence proof: its capture's own, else the store's inventory, as every
-    /// point read asks it.
-    absent: crate::import::history::point::Absent,
     blocks: RangeInclusive<u32>,
     first: u32,
     direction: Direction,
@@ -157,10 +154,14 @@ impl fmt::Debug for Rows {
 }
 
 pub(crate) enum Source<'published> {
-    File { kind: Kind, record: &'published crate::pin::Kept },
+    File {
+        kind: Kind,
+        record: &'published crate::pin::Kept,
+    },
     Generation(Arc<crate::generation::Generation>),
     Bodies,
-    Snapshot,
+    /// The capture holds no snapshot of the kind at the point.
+    Missing,
 }
 
 /// What one source did.
@@ -183,13 +184,6 @@ enum Consumer<'call> {
 }
 
 impl Consumer<'_> {
-    fn snapshot(&mut self, page: &[crate::file::Row]) -> Result<(), StoreError> {
-        let mut versions = page
-            .iter()
-            .map(|row| crate::file::Version::checked(row.key(), row.block, row.payload()));
-        self.receive(&mut versions, page.len())
-    }
-
     fn receive(&mut self, versions: &mut Versions<'_>, retained: usize) -> Result<(), StoreError> {
         match self {
             Self::Count(count) => {
@@ -265,7 +259,6 @@ impl Rows {
             prefix: None,
             reads: Vec::new(),
             file: None,
-            absent: crate::import::history::point::Absent::Baseline,
             blocks,
             first,
             direction: Direction::Forward,
@@ -296,11 +289,6 @@ impl Rows {
     /// Reads only the checked files of this prepared Index.
     pub(crate) fn prepared(&mut self, index: Arc<crate::import::Index>) {
         self.prepared = Some(index);
-    }
-
-    pub(crate) fn absent(&mut self, block: Option<u32>) {
-        self.absent = crate::import::history::point::Absent::Captured(block);
-        self.file = None;
     }
 
     /// Selects block direction before the first read. Rows within one block have no public order.
@@ -571,7 +559,7 @@ impl Rows {
             return self.read_file(call, &kind, file, blocks, 0);
         }
         let core = Arc::clone(&self.core);
-        let files = if self.fixed { None } else { Some(core.files.read()) };
+        let _files_guard = if self.fixed { None } else { Some(core.files.read()) };
         let published = match &self.through {
             Some(published) => Arc::clone(published),
             None => core.published.load_full(),
@@ -598,15 +586,7 @@ impl Rows {
             Source::File { kind, record } => {
                 self.read_file(call, &kind, record, blocks, published.published.revision)
             }
-            Source::Snapshot => {
-                // reason: a reconstructed snapshot reads the publication this cursor
-                // reads, an execution's own with its waiting records.
-                let publication =
-                    Arc::new(crate::state::kept::Publication::new(&core, Arc::clone(&published)));
-                drop(published);
-                drop(files);
-                self.read_snapshot(call, publication)
-            }
+            Source::Missing => Err(StoreError::MissingHistory { block: self.first }),
             Source::Bodies => self.read_bodies(call, &published, blocks),
         }
     }
@@ -903,84 +883,6 @@ impl Rows {
         file.counted = counts;
     }
 
-    /// Reads the snapshot's next page, which the charge holds.
-    fn snapshot_page(
-        &mut self,
-        call: &mut Call<'_>,
-        publication: Arc<crate::state::kept::Publication>,
-    ) -> Result<Option<(Vec<crate::file::Row>, Charge)>, StoreError> {
-        let entry = snapshot_entry(&self.kind.0, *self.blocks.start())?;
-        let mut page_memory = call.admit.split(0);
-        let admitted = call.output;
-        let point = *self.blocks.start();
-        let entry_prefix: &[u8] = match entry {
-            Entry::Main(key) => key.bytes(),
-            Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-        };
-        let prefix = self.prefix.as_deref().unwrap_or(entry_prefix);
-        let position_bytes = call.cursor_bytes + call.rollback_bytes;
-        let counters = &mut self.reads;
-        let page_rows = usize::try_from(crate::file::PAGE_ROWS).expect("a page's rows fit usize");
-        let limit = crate::import::history::point::Limit {
-            rows: call.visit.rows.get().min(page_rows),
-            bytes: crate::file::PAGE_BYTES,
-        };
-        let (page, reads) = crate::import::history::point::read(
-            publication,
-            &self.chain,
-            entry,
-            self.hold.at(point),
-            prefix,
-            self.after.as_ref().map(|(_, key)| key.as_slice()),
-            limit,
-            self.absent,
-            // reason: a snapshot delivery labels each row with its point.
-            crate::import::history::point::Provenance::Applied,
-            &mut page_memory,
-            &mut |file| reserve_counter(counters, admitted, position_bytes, &file),
-            call.active,
-        );
-        for FileReads { file, bytes, payloads, metadata, cached } in reads {
-            self.record_reads(&file, &[bytes, payloads, metadata, cached]);
-        }
-        Ok(page?.map(|rows| (rows, page_memory)))
-    }
-
-    fn read_snapshot(
-        &mut self,
-        call: &mut Call<'_>,
-        publication: Arc<crate::state::kept::Publication>,
-    ) -> Result<Turn, StoreError> {
-        let point = *self.blocks.start();
-        let Some((mut page, page_memory)) = self.snapshot_page(call, publication)? else {
-            self.done = true;
-            return Ok(Turn::Ended);
-        };
-        let last = page.last().map(|row| (row.block, row.key()));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an empty snapshot batch keeps no new cursor key"
-        )]
-        let last_bytes = last.map_or(0, |(_, key)| key.len());
-        let held = self.retained()
-            + call.rollback_bytes
-            + page.capacity() * size_of::<crate::file::Row>()
-            + call.cursor_bytes
-            + last_bytes;
-        let bytes = page.iter().map(crate::file::raw::Row::capacity).sum::<usize>();
-        let after = last.map(|(_, key)| (point, Vec::from(key)));
-        (call.output)(held + bytes)?;
-        page.retain(|row| row.payload().first() != Some(&0));
-        for row in &mut page {
-            row.block = point;
-        }
-        drop(page_memory);
-        call.visit.consumer.snapshot(&page)?;
-        self.keep_position(call);
-        self.after = after;
-        Ok(Turn::Visited)
-    }
-
     fn read_bodies(
         &mut self,
         call: &mut Call<'_>,
@@ -1076,29 +978,6 @@ fn file_workspace(call: &mut Call<'_>, bytes: usize) -> Result<Charge, StoreErro
     let mut charge = call.admit.split(0);
     crate::finality::admission(&mut charge, bytes)?;
     Ok(charge)
-}
-
-fn snapshot_entry(kind: &Kind, block: u32) -> Result<&Entry, StoreError> {
-    match kind {
-        Kind::Storage(Storage::Snapshot(entry @ (Entry::Main(_) | Entry::Child(_)))) => Ok(entry),
-        Kind::Storage(_) | Kind::Chain(_) => Err(StoreError::MissingHistory { block }),
-    }
-}
-
-fn reserve_counter(
-    counters: &mut Vec<FileReads>,
-    output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
-    position_bytes: usize,
-    file: &crate::File,
-) -> Result<(), StoreError> {
-    if !counters.iter().any(|row| row.file == *file) {
-        let retained = counters.capacity() * size_of::<FileReads>() + position_bytes;
-        crate::file::raw::room(counters, |bytes| {
-            output(retained.checked_add(bytes).ok_or(StoreError::SizeOverflow)?)
-        })?;
-        counters.push(FileReads { file: *file, bytes: 0, payloads: 0, metadata: 0, cached: 0 });
-    }
-    Ok(())
 }
 
 /// Where a body walk goes: its blocks and their committed end, its direction, the block it
@@ -1270,7 +1149,7 @@ fn select_source<'published>(
         return Some((
             match catalogue.get(kind) {
                 Some(record) => Source::File { kind: wanted.clone(), record },
-                None => Source::Snapshot,
+                None => Source::Missing,
             },
             point..=point,
         ));
@@ -1589,6 +1468,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A snapshot read at a point whose snapshot the catalogue lacks is refused.
+    #[test]
+    fn a_snapshot_cursor_refuses_a_point_the_catalogue_lacks() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned())));
+        let published = store.core().published.load_full();
+        assert!(published.published.catalogue.get(&(kind.clone(), 1)).is_none());
+        drop(published);
+        let mut rows = Rows::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            kind,
+            1..=1,
+            crate::store::Hold::Work(store.core().lease(1)),
+        )
+        .unwrap();
+        let permit = |_: usize| Ok(());
+        let error = rows
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &permit, None)
+            .unwrap_err();
+        assert!(matches!(error, crate::StoreError::MissingHistory { block: 1 }), "{error:?}");
     }
 
     #[test]
