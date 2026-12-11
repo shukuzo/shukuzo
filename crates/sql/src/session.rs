@@ -86,6 +86,8 @@ pub struct Head {
         reason = "all sessions over a head share its runtime services and use their own pools"
     )]
     runtime: OnceLock<Result<Arc<RuntimeEnv>, Arc<DataFusionError>>>,
+    /// The default catalog the template names, which discovery reports.
+    catalog: String,
     /// The default schema the template names, which declarations register.
     naming: String,
     executor: Option<Arc<Executor>>,
@@ -130,8 +132,8 @@ pub(crate) struct Declaration {
 }
 
 impl Head {
-    pub(crate) const fn template(&self) -> &SessionStateBuilder {
-        &self.template
+    pub(crate) const fn catalog(&self) -> &str {
+        self.catalog.as_str()
     }
 
     /// The owner of what sessions over `store` derive per head and per metadata identity.
@@ -143,6 +145,7 @@ impl Head {
         let mut template = template(&store);
         // reason: DataFusion supplies SessionConfig::default for an absent builder configuration.
         let options = template.config().get_or_insert_default().options();
+        let catalog = options.catalog.default_catalog.clone();
         let naming = options.catalog.default_schema.clone();
         let native_reads = Arc::new(Semaphore::new(options.execution.target_partitions.max(1)));
         Self {
@@ -150,6 +153,7 @@ impl Head {
             template,
             idle_state: Arc::default(),
             runtime: OnceLock::default(),
+            catalog,
             naming,
             executor: None,
             planning: None,
@@ -921,9 +925,10 @@ fn checked_read(
         .with_allow_dml(false)
         .with_allow_statements(false)
         .verify_plan(&plan)?;
-    let plan = plan.replace_params_with_values(parameters)?;
-    control.check(&plan)?;
-    Ok(plan)
+    // reason: substitution swaps each placeholder for a literal and may alias the expression
+    // holding it, which at most doubles the checked weight; physical_plan checks the optimized
+    // plan again.
+    plan.replace_params_with_values(parameters)
 }
 
 fn needs_declared_relation(
@@ -1028,6 +1033,10 @@ fn attach(
 /// recurse once per level; this bound keeps every such tree within a serving thread's stack.
 pub(crate) const MAX_STATEMENT_TOKENS: usize = 1024;
 
+/// Bytes a statement may hold. The tokenizer stores every token before any count, so input is
+/// bounded first; large values belong in parameters.
+pub(crate) const MAX_STATEMENT_BYTES: usize = 64 * MAX_STATEMENT_TOKENS;
+
 /// Deepest nesting a recursive walk over a statement's tree follows: twice the tokens a statement
 /// may hold.
 const MAX_NESTING: usize = 2048;
@@ -1055,10 +1064,15 @@ impl Depth {
     }
 }
 
-/// Parses `sql` as `DataFusion`'s `SessionState::sql_to_statement` does, from tokens it counts
-/// first, so a statement with more than [`MAX_STATEMENT_TOKENS`] is refused before any of its
-/// tree exists.
+/// Parses `sql` as `DataFusion`'s `SessionState::sql_to_statement` does, refusing input over
+/// [`MAX_STATEMENT_BYTES`] bytes before tokenizing and counting tokens first so a statement with
+/// more than [`MAX_STATEMENT_TOKENS`] is refused before any of its tree exists.
 pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
+    if sql.len() > MAX_STATEMENT_BYTES {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "statement is too long: more than {MAX_STATEMENT_BYTES} bytes"
+        )));
+    }
     let options = &state.config_options().sql_parser;
     let generic = SqlDialect;
     let alternate = if options.dialect == Dialect::Generic {

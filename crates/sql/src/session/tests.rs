@@ -18,6 +18,7 @@ use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::TryStreamExt as _;
 use std::fmt;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 pub(crate) const SCALARS: [&str; 160] = [
     "abs",
@@ -198,9 +199,29 @@ pub(crate) fn lock_declarations(head: &Head) -> impl Drop + '_ {
 }
 
 impl Head {
+    pub(crate) const fn template(&self) -> &SessionStateBuilder {
+        &self.template
+    }
+
     pub(crate) fn template_mut(&mut self) -> &mut SessionStateBuilder {
         self.idle_state = Arc::default();
         &mut self.template
+    }
+
+    pub(crate) fn with_target_partitions(mut self, partitions: usize) -> Self {
+        let count = partitions.max(1);
+        self.template_mut()
+            .config()
+            .get_or_insert_default()
+            .options_mut()
+            .execution
+            .target_partitions = count;
+        self.native_reads = Arc::new(Semaphore::new(count));
+        self
+    }
+
+    pub(crate) const fn native_reads(&self) -> &Arc<Semaphore> {
+        &self.native_reads
     }
 }
 
@@ -792,5 +813,22 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
                 .value(0),
             expected
         );
+    }
+}
+
+#[test]
+fn statement_bytes_are_bounded_before_tokenizing() {
+    let state = SessionStateBuilder::new().build();
+    let limit = crate::session::MAX_STATEMENT_BYTES;
+    let exact = format!("SELECT 1{}", " ".repeat(limit - "SELECT 1".len()));
+    assert_eq!(exact.len(), limit);
+    let _ = crate::session::statement(&state, &exact).unwrap();
+    let expected = format!("statement is too long: more than {limit} bytes");
+    for sql in [format!("{exact} "), "1+".repeat(2 << 20)] {
+        let error = crate::session::statement(&state, &sql).unwrap_err();
+        let DataFusionError::ResourcesExhausted(message) = error else {
+            panic!("expected ResourcesExhausted, got {error:?}");
+        };
+        assert_eq!(message, expected, "length {}", sql.len());
     }
 }

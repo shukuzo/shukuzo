@@ -1,6 +1,6 @@
 use crate::flight::{Connection, Server, execution, representable};
 use crate::history::tests::runtimes::{append, setup};
-use crate::session::{Depth, Head, MAX_STATEMENT_TOKENS};
+use crate::session::{Depth, Head, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray, DictionaryArray,
     FixedSizeListArray, Int8Array, ListArray, RecordBatch, StringArray, StringViewArray,
@@ -1855,8 +1855,8 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         .await
         .unwrap_err();
     assert_eq!(unparsable.code(), tonic::Code::InvalidArgument);
-    let addition = "0+".repeat(100_000) + "0";
-    let predicate = "number=0 OR ".repeat(100_000) + "number=1";
+    let addition = "0+".repeat(1_000) + "0";
+    let predicate = "number=0 OR ".repeat(1_000) + "number=1";
     let past = deepest(MAX_STATEMENT_TOKENS).into_iter().map(|sql| sql + " FROM").chain([
         "FROM ".repeat(MAX_STATEMENT_TOKENS + 1),
         format!("SELECT * FROM storage_diff({addition},0)"),
@@ -1873,6 +1873,15 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
             )
         );
     }
+    let oversized =
+        server.get_schema(describe(&connection, &"0+".repeat(2 << 20))).await.unwrap_err();
+    assert_eq!(oversized.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        oversized.message(),
+        format!(
+            "Resources exhausted: statement is too long: more than {MAX_STATEMENT_BYTES} bytes"
+        )
+    );
 }
 
 #[tokio::test]

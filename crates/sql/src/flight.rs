@@ -482,10 +482,7 @@ impl Server {
                 | Command::CommandGetDbSchemas(_)
                 | Command::CommandGetTables(_)) => {
                     let declared = self.declared(at, work.clone()).await?;
-                    let mut template = self.head.template().clone();
-                    // reason: DataFusion supplies SessionConfig::default for an absent builder configuration.
-                    let options = &template.config().get_or_insert_default().options().catalog;
-                    (catalog(&declared.catalog, &options.default_catalog, listing).await?, declared)
+                    (catalog(&declared.catalog, self.head.catalog(), listing).await?, declared)
                 }
                 _ => return Err(Status::unimplemented("unsupported Flight SQL command")),
             }

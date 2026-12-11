@@ -13,6 +13,7 @@ use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use frame_metadata::v15;
+use futures::StreamExt as _;
 use parity_scale_codec::{Compact, Encode};
 use parking_lot::Mutex;
 use scale_info::form::PortableForm;
@@ -1287,4 +1288,61 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn lookup_streams_wait_for_a_native_read_permit() {
+    let event_source =
+        frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let account = AccountId32::new([3; 32]);
+    let block_state = |amount: u64| {
+        let record = AccountRecord {
+            phase: Phase::ApplyExtrinsic(0),
+            event: RuntimeEvent::Balances(Transfers::Transfer {
+                from: account.clone(),
+                to: account.clone(),
+                amount,
+            }),
+            topics: Vec::new(),
+        };
+        BTreeMap::from([
+            (CODE.to_vec(), events_code()),
+            (event_source.clone(), vec![record].encode()),
+        ])
+    };
+    let empty = BTreeMap::from([
+        (CODE.to_vec(), events_code()),
+        (event_source.clone(), Vec::<AccountRecord>::new().encode()),
+    ]);
+    let states = [empty, block_state(1), block_state(2), block_state(3)];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    assert_eq!(tests::close(&store), Some(0..=0));
+    for at in 1..states.len() {
+        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
+    }
+    store.close_all().unwrap();
+
+    let head = Head::new(Arc::clone(&store)).with_target_partitions(1);
+    let permit = head.native_reads().try_acquire().unwrap();
+    assert_eq!(head.native_reads().available_permits(), 0);
+    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let sql = format!(
+        "SELECT * FROM events('sp_core::crypto::AccountId32', '{}', 0, 3)",
+        account.to_ss58check()
+    );
+    let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
+    let wait = Duration::from_secs(2);
+    assert_matches!(tokio::time::timeout(wait, stream.next()).await, Err(_));
+    drop(permit);
+    let first = tokio::time::timeout(wait, stream.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first.num_rows(), 1);
+    let released =
+        tokio::time::timeout(wait, head.native_reads().acquire()).await.unwrap().unwrap();
+    drop(released);
+    let mut rows = first.num_rows();
+    while let Some(batch) = tokio::time::timeout(wait, stream.next()).await.unwrap() {
+        rows += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows, 3);
 }
