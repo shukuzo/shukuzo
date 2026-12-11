@@ -85,7 +85,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
         (version.state_version(), version.extrinsics_root_state_version());
     let document =
         slice.document(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"));
-    let chain = Request::new(&document, &executor, NonZeroU32::new(64));
+    let chain = Request::new(&document, &executor, NonZeroU32::new(64), None);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),

@@ -109,7 +109,7 @@ fn closed() -> Closed {
     });
     let executor = executor();
     let (provisional, storage) =
-        Request::new(&serde_json::to_vec(&document).unwrap(), &executor, NonZeroU32::new(32))
+        Request::new(&serde_json::to_vec(&document).unwrap(), &executor, NonZeroU32::new(32), None)
             .unwrap();
     let mut sdk: sp_state_machine::InMemoryBackend<BlakeTwo256> =
         (storage, StateVersion::V1).into();
@@ -145,7 +145,8 @@ fn closed() -> Closed {
         {"setId": 17, "block": [headers[2].hash(),4089], "authorities": [[second_key.public(),1]], "lastFinalized": null}
     ]);
     let chain_bytes = serde_json::to_vec(&document).unwrap();
-    let (chain, storage) = Request::new(&chain_bytes, &executor, NonZeroU32::new(32)).unwrap();
+    let (chain, storage) =
+        Request::new(&chain_bytes, &executor, NonZeroU32::new(32), None).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let rows = shukuzo_store::genesis::rows(storage, chain.code().version().state_version())
         .collect::<Vec<_>>();
@@ -389,11 +390,11 @@ fn proofs_offline_verified() {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let executor = executor();
     let first_key = AuthorityPair::from_seed(&[7; 32]);
-    let local = Request::new(&chain_bytes, &executor, NonZeroU32::new(32)).unwrap().0;
+    let local = Request::new(&chain_bytes, &executor, NonZeroU32::new(32), None).unwrap().0;
     let mut no_fork = document.clone();
     let _ = no_fork["shukuzo"]["hardForks"].as_array_mut().unwrap().pop();
     let no_fork =
-        Request::new(&serde_json::to_vec(&no_fork).unwrap(), &executor, NonZeroU32::new(32))
+        Request::new(&serde_json::to_vec(&no_fork).unwrap(), &executor, NonZeroU32::new(32), None)
             .unwrap()
             .0;
     let mut wrong_authority = document;
@@ -402,6 +403,7 @@ fn proofs_offline_verified() {
         &serde_json::to_vec(&wrong_authority).unwrap(),
         &executor,
         NonZeroU32::new(4096),
+        None,
     )
     .unwrap()
     .0;
@@ -514,7 +516,7 @@ fn full_row_history_answers_without_commitment_table() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tables(), Vec::<String>::new(), "closing records no commitments table");
-    let (chain, _) = Request::new(&chain_bytes, &executor(), NonZeroU32::new(32)).unwrap();
+    let (chain, _) = Request::new(&chain_bytes, &executor(), NonZeroU32::new(32), None).unwrap();
     let store = Store::open(
         directory.path(),
         chain,
@@ -567,7 +569,7 @@ fn proofs_below_the_kept_history_refuse() {
     assert_eq!(proofs(&store, 4092).map(Result::unwrap), before);
     refused(&store, 4091);
     drop(store);
-    let (chain, _) = Request::new(&chain_bytes, &executor(), NonZeroU32::new(32)).unwrap();
+    let (chain, _) = Request::new(&chain_bytes, &executor(), NonZeroU32::new(32), None).unwrap();
     let store = Store::open(
         directory.path(),
         chain,

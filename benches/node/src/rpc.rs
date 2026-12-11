@@ -41,6 +41,7 @@ pub(crate) fn run() {
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

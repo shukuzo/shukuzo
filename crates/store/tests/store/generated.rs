@@ -87,6 +87,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         &serde_json::to_vec(&document).expect("a document encodes"),
         &executor,
         Some(blocks_per_file),
+        None,
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(

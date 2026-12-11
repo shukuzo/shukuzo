@@ -44,6 +44,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0

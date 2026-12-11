@@ -71,6 +71,7 @@ pub(crate) fn run() {
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &executor,
         NonZeroU32::new(256),
+        None,
     )
     .unwrap();
     let (sender, _requests) = async_channel::bounded(1);

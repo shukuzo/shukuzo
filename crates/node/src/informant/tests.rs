@@ -333,7 +333,8 @@ async fn terminated_network_backend_ends_the_node() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) = service::chain(&config, &document, None, NonZeroU32::new(4096)).unwrap();
+    let (chain, genesis) =
+        service::chain(&config, &document, None, NonZeroU32::new(4096), None).unwrap();
     let pruning = pruning::parse(run.pruning, Existence::New);
     let (store, _) = service::open(
         &config,
@@ -622,6 +623,7 @@ fn block_backfill_progress_ignores_head_growth() {
             &spec::small(&forks),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -769,7 +771,8 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, genesis) = service::chain(&config, &document, None, NonZeroU32::new(32)).unwrap();
+    let (chain, genesis) =
+        service::chain(&config, &document, None, NonZeroU32::new(32), None).unwrap();
     let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,

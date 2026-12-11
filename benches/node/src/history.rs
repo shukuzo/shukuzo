@@ -56,6 +56,7 @@ pub(crate) fn run() {
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(BLOCKS_PER_FILE),
+        None,
     )
     .unwrap();
     assert_eq!(chain.genesis(), &genesis);

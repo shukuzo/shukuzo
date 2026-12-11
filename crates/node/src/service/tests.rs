@@ -425,6 +425,7 @@ pub(crate) fn open(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
@@ -741,7 +742,7 @@ fn started_over(
     document: &[u8],
     pools: shukuzo_store::Pools,
 ) -> Result<Arc<shukuzo_store::Store>, String> {
-    let (chain, _) = crate::service::chain(config, document, None, None).unwrap();
+    let (chain, _) = crate::service::chain(config, document, None, None, None).unwrap();
     crate::service::open(
         config,
         chain,
@@ -933,7 +934,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         let base = root.join("base");
         let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) =
-            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
+            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None)
                 .unwrap();
         let (store, _) = crate::service::open(
             &config,
@@ -966,7 +967,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         // Reopen with a fresh executor. Opening prepares the code of the finalized head.
         let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) =
-            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
+            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None)
                 .unwrap();
         let (store, _) = crate::service::open(
             &config,

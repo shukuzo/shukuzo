@@ -455,7 +455,7 @@ fn run(
         Command::Verify(verify) => output(async |handle| {
             let location = cli::Location { chain: verify.chain.clone(), base: None };
             let (config, document) = located(&location, parallelism, handle)?;
-            let (chain, _) = service::chain(&config, &document, None, None)?;
+            let (chain, _) = service::chain(&config, &document, None, None, None)?;
             Ok(verify.run(&chain, stdout)?)
         })?,
         Command::CheckStore(location) => {
@@ -552,7 +552,7 @@ fn service(
     let config = cli::configuration(run, spec, parallelism, runtime.handle().clone())?;
     let (mut opened, mut tasks) = (None, None);
     let mut start =
-        Box::pin(serve(config, run, &document, parallelism, &mut opened, &mut tasks, startup));
+        Box::pin(serve(config, run, document, parallelism, &mut opened, &mut tasks, startup));
     let served = runtime.block_on(async {
         tokio::select! {
             biased;
@@ -692,7 +692,8 @@ struct Opened {
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
-    document: &[u8],
+    // plainstyle-allow(cow-position): the start keeps the document, built in and borrowed or read from a file and owned.
+    document: Cow<'static, [u8]>,
     slots: NonZeroUsize,
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
@@ -705,7 +706,6 @@ async fn serve(
     let listeners = service::reserve(&config, startup.rpc_clock, startup.filter_seed)
         .map_err(CommandError::Listen)?;
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
-    let document = Vec::from(document);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
     let (store, prepared) = blocking::run(move || -> Result<_, CommandError> {
         service::data_path(config.base_path.path(), &config.data_path)?;
@@ -721,7 +721,8 @@ async fn serve(
         let pools = service::pools()?;
         let cache = config.data_path.join("executor");
         service::data_directories(config.base_path.path(), &cache, pools.effects)?;
-        let (chain, genesis) = service::chain(&config, &document, Some(&cache), None)?;
+        let (chain, genesis) =
+            service::chain(&config, &document, Some(&cache), None, admission.chain())?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
         let (store, key) = service::open_admitted(
             &config,
@@ -917,17 +918,18 @@ fn addresses(sockets: &[listener::Socket]) -> Result<String, CommandError> {
 }
 
 /// Readers open an existing store, on Tokio's blocking pool, with the file range length it
-/// recorded, and never create one.
+/// recorded, and never create one; its admission precedes the typing that its chain inputs serve.
 async fn open_existing(
     config: &Configuration,
     document: &[u8],
     hasher: SeedableRandomState,
 ) -> Result<Arc<Store>, CommandError> {
     let path = service::store_directory(&config.data_path);
-    let (chain, _) = service::chain(config, document, None, None)?;
+    let admission = Store::admit_directory(&path, service::CACHE_BYTES)?;
+    let (chain, _) = service::chain(config, document, None, None, admission.chain())?;
     let pools = service::pools()?;
     Ok(blocking::run(move || {
-        Store::open_existing(&path, chain, Vec::new(), service::resources(pools, hasher))
+        admission.open_existing(chain, Vec::new(), service::resources(pools, hasher))
     })
     .await??)
 }
@@ -1233,7 +1235,8 @@ mod tests {
         (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
         super::CommandError,
     > {
-        crate::serve(config, run, document, PARALLELISM, opened, tasks, startup).await
+        crate::serve(config, run, Vec::from(document).into(), PARALLELISM, opened, tasks, startup)
+            .await
     }
 
     fn startup() -> super::Startup {
@@ -1346,7 +1349,7 @@ mod tests {
         fs::write(&chain_path, &document).unwrap();
         let external_key = directory.path().join("node-key");
         let (run, config) = startup_service(&chain_path, directory.path(), &external_key);
-        let (chain, _) = service::chain(&config, &document, None, None).unwrap();
+        let (chain, _) = service::chain(&config, &document, None, None, None).unwrap();
         let data = config.data_path.clone();
         let path = service::store_directory(&data);
         fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
@@ -1493,7 +1496,7 @@ mod tests {
                 let fixture = tempfile::tempdir_in(work.path()).unwrap();
                 let key = fixture.path().join("network-key");
                 let (run, config) = startup_service(&chain_path, fixture.path(), &key);
-                let (chain, _) = service::chain(&config, &document, None, None).unwrap();
+                let (chain, _) = service::chain(&config, &document, None, None, None).unwrap();
                 let data = config.data_path.clone();
                 let path = service::store_directory(&data);
                 let pools = service::pools().unwrap();

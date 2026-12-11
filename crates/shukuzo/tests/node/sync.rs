@@ -370,6 +370,7 @@ async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
         &input,
         None,
         core::num::NonZeroU32::new(service.parts.backend.chain().blocks_per_file()),
+        None,
     )
     .unwrap();
     let first = aura(&genesis(), 1, Vec::new());
@@ -2488,7 +2489,7 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
         let input = document(&[(target.hash(), target.number)]);
         let (config, mut service) = open(serving.path(), &input, &["--sync=warp"]);
         let (_, storage) =
-            service::chain(&config, &input, None, core::num::NonZeroU32::new(32)).unwrap();
+            service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
         warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
         let (mut serving, network, _, _) = Running::start(config, service);
         let mut follower = sdk_follower::<Litep2pNetworkBackend>(
@@ -2795,7 +2796,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     let (config, command) =
         node::configuration(&input, target_directory.path(), &["--sync=full", &boot], 32);
     let (chain, storage) =
-        service::chain(&config, &input, None, Some(command.blocks_per_file)).unwrap();
+        service::chain(&config, &input, None, Some(command.blocks_per_file), None).unwrap();
     let closing = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let state = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     std::fs::create_dir_all(
@@ -4122,7 +4123,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
     let input = document(&[(genesis().hash(), 0)]);
     let (config, mut service) = open(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) =
-        service::chain(&config, &input, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
     let finalized = service.parts.client.info();
     assert_eq!(
@@ -4250,7 +4251,7 @@ async fn native_babe_ancestors_import_without_babe_built() {
     let input = document(&[(genesis().hash(), 0)]);
     let (config, service) = open(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) =
-        service::chain(&config, &input, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
     // reason: the store takes the warp target's state through its backend, as it holds it after a
     // restart, so no import through the queue builds BABE in this process.
@@ -4538,6 +4539,7 @@ async fn service_open_preserves_the_typed_store_cause() {
         &input,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

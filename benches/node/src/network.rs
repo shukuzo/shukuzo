@@ -217,7 +217,7 @@ fn build(
     let document = serde_json::to_vec(&document).unwrap();
     let executor = runtime::executor();
     let (chain, storage) =
-        Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()))
+        Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()), None)
             .unwrap();
     assert_eq!(chain.genesis(), &headers[0]);
     let directory = shukuzo_test_utils::directory::scratch();

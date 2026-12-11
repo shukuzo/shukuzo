@@ -53,6 +53,7 @@ pub(crate) fn chain(
                     &slice::document(),
                     &shukuzo_test_support::runtime::executor(),
                     Some(core::num::NonZeroU32::new(blocks).unwrap()),
+                    None,
                 )
                 .unwrap();
                 (blocks, chain)

@@ -1,4 +1,3 @@
-pub(crate) mod bootstrap;
 pub(crate) mod delta;
 pub(crate) mod head;
 pub(crate) mod read;

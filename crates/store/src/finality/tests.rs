@@ -1954,6 +1954,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

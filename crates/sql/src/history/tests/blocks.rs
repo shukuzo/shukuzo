@@ -1129,6 +1129,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

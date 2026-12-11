@@ -100,6 +100,8 @@ pub(crate) enum Site<'at> {
     FlatRowGot,
     /// A long value's `values` row got by a flat read.
     FlatValueGot,
+    /// A call of the genesis code for the authorities its GRANDPA set starts with.
+    GenesisAuthoritiesCalled,
     /// A block's hash looked up by its number.
     HashByNumber,
     /// A point read answered by a held block.

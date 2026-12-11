@@ -256,7 +256,7 @@ const CODE_HASH_BYTES: usize = 32;
 
 /// The inputs a store keeps, in the order `Chain::write` encodes them.
 #[derive(Decode)]
-pub(crate) struct Persisted {
+pub struct Persisted {
     blocks_per_file: NonZeroU32,
     genesis: H256,
     inputs: extension::Inputs<
@@ -266,6 +266,12 @@ pub(crate) struct Persisted {
     >,
     substitutes: Vec<(u32, u32, [u8; CODE_HASH_BYTES])>,
     checkpoint: Option<(H256, u32)>,
+}
+
+impl fmt::Debug for Persisted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Persisted").field("genesis", &self.genesis).finish_non_exhaustive()
+    }
 }
 
 impl Persisted {
@@ -384,6 +390,7 @@ fn hard_fork_extension(
     genesis_hash: &H256,
     code: &Code,
     storage: &Storage,
+    stored: Option<&Persisted>,
 ) -> Result<Extension, StoreError> {
     let undeclared = declared.is_none();
     let (mut hard_forks, timestamp, index_aliases) = match declared {
@@ -395,15 +402,25 @@ fn hard_fork_extension(
     // (`sc_consensus_grandpa::GenesisAuthoritySetProvider` for `Client`); its trusted
     // checkpoint, inserted below, is a later element, from which warp sync starts.
     if undeclared {
+        // reason: a store keeps the set its genesis code answered, at the fork whose block names
+        // this genesis, and the SDK client likewise asks genesis only before it persists the set
+        // (`sc_consensus_grandpa::aux_schema::load_persistent`).
+        let authorities = match stored.and_then(|stored| stored.inputs.hard_forks.first()) {
+            Some(fork) if fork.block == (*genesis_hash, 0) => fork.authorities.clone(),
+            _ => {
+                crate::probe::count(crate::probe::Site::GenesisAuthoritiesCalled, 1);
+                shukuzo_core::scale::decode_all(&code.call_over(
+                    storage.clone(),
+                    &crate::runtime::OFFCHAIN,
+                    "GrandpaApi_grandpa_authorities",
+                    &[],
+                )?)?
+            }
+        };
         hard_forks.push(AuthoritySetHardFork {
             set_id: 0,
             block: (*genesis_hash, 0),
-            authorities: shukuzo_core::scale::decode_all(&code.call_over(
-                storage.clone(),
-                &crate::runtime::OFFCHAIN,
-                "GrandpaApi_grandpa_authorities",
-                &[],
-            )?)?,
+            authorities,
             last_finalized: None,
         });
     }
@@ -422,11 +439,14 @@ fn hard_fork_extension(
 }
 
 impl Request {
-    /// Parses a raw chain spec document and returns the request with its genesis storage.
+    /// Parses a raw chain spec document and returns the request with its genesis storage. The
+    /// inputs `stored` that a store of this genesis keeps supply the genesis authorities, which
+    /// the genesis code answers otherwise.
     pub fn new(
         document: &[u8],
         executor: &Executor,
         blocks_per_file: Option<NonZeroU32>,
+        stored: Option<&Persisted>,
     ) -> Result<(Self, Storage), StoreError> {
         let spec: Document<'_> = serde_json::from_slice(document)?;
         let blocks_per_file = blocks_per_file
@@ -454,7 +474,7 @@ impl Request {
             None => genesis_hash,
         };
         let extension =
-            hard_fork_extension(spec.shukuzo, checkpoint, &genesis_hash, &code, &storage)?;
+            hard_fork_extension(spec.shukuzo, checkpoint, &genesis_hash, &code, &storage, stored)?;
         let authority_set =
             AuthoritySet::with_checkpoint(extension.hard_forks(), checkpoint_block.as_ref())?;
         // reason: AuthoritySet::new refused an empty hard-fork list.
@@ -719,14 +739,11 @@ impl Chain {
     /// still bind only the prefix consumed through their requested height.
     pub(crate) fn write(&self, write: &WriteTransaction) -> Result<bool, StoreError> {
         crate::probe::count(crate::probe::Site::ChainInputEncoded, 1);
-        let bytes = [
-            self.blocks_per_file.get().encode(),
-            self.genesis_hash.encode(),
-            self.extension.inputs(u32::MAX).encode(),
-            self.substitute_hashes().encode(),
-            self.checkpoint.encode(),
-        ]
-        .concat();
+        let mut bytes = self.blocks_per_file.get().encode();
+        self.genesis_hash.encode_to(&mut bytes);
+        self.extension.inputs(u32::MAX).encode_to(&mut bytes);
+        self.substitute_hashes().encode_to(&mut bytes);
+        self.checkpoint.encode_to(&mut bytes);
         let mut table = write.open_table(CHAIN)?;
         if table.get(0)?.is_some_and(|row| row.value() == bytes.as_slice()) {
             return Ok(false);

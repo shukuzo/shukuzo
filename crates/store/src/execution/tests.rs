@@ -45,6 +45,7 @@ pub(crate) fn starting_pruned_at(
         &spec::small(&[spec::small_genesis()]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = Store::open(
@@ -762,6 +763,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
             &generated::document(&[(generated::genesis().hash(), 0)]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let store = Store::open(
@@ -2253,6 +2255,7 @@ fn second_execution_root_continues_the_first() {
         &spec::small(&[spec::small_genesis()]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let parent = sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
@@ -2784,6 +2787,7 @@ fn generated_store(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = Store::open(

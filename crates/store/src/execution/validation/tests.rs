@@ -293,6 +293,7 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
         &document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

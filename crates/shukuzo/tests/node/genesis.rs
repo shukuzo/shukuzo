@@ -162,7 +162,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
             let (config, _) =
                 crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
             let (chain, storage) =
-                service::chain(&config, &document, None, NonZeroU32::new(32)).unwrap();
+                service::chain(&config, &document, None, NonZeroU32::new(32), None).unwrap();
             assert_eq!(chain.genesis().state_root, sdk.header.state_root);
             assert_eq!(chain.genesis_hash(), sdk.header.hash());
             assert_eq!(chain.genesis(), &sdk.header);
@@ -210,6 +210,7 @@ fn development_genesis_matches_node_subtensor() {
         raw.as_bytes(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     assert_eq!(storage.top, expected.top);

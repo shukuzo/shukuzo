@@ -73,6 +73,7 @@ fn bootstrap_is_first_snapshot() {
             &serde_json::to_vec(&document).unwrap(),
             &executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0;
@@ -94,7 +95,7 @@ fn bootstrap_is_first_snapshot() {
         );
         let document = serde_json::to_vec(&document).unwrap();
         let (chain, storage) =
-            Request::new(&document, &executor(), core::num::NonZeroU32::new(32)).unwrap();
+            Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap();
         let child = ChildInfo::new_default(b"child");
         let entries = vec![
             Entry::Main(Entry::of(CODE).into_owned()),

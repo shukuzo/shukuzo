@@ -65,7 +65,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
             ],
         );
         config.network.sync_mode = sc_network::config::SyncMode::Full;
-        let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
+        let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
         std::fs::create_dir_all(
             std::path::Path::new(&crate::service::store_directory(&config.data_path))
                 .parent()
@@ -395,7 +395,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
+    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
     std::fs::create_dir_all(
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )
@@ -544,7 +544,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     shukuzo_test_support::service::shutdown(partial.task_manager).await;
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
 
-    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
+    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
     let store = shukuzo_store::testing::open(
         &crate::service::store_directory(&config.data_path),
         chain,

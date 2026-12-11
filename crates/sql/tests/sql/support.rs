@@ -8,6 +8,7 @@ pub fn chain(hard_forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>]) ->
         &spec::small(hard_forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0

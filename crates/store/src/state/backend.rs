@@ -3371,6 +3371,7 @@ pub(crate) mod tests {
             &spec::small(&[spec::small_genesis()]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(4096),
+            None,
         )
         .unwrap();
         let version = chain.code().version().state_version();

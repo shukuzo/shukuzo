@@ -56,13 +56,11 @@ pub(crate) fn build<P: ProcessEncodedNode<H256>>(
 ) -> Result<H256, StoreError> {
     let rows = rows.map(|row| row.map(|row| (row.key, tag(&row.value.as_slice()))));
     visit(rows, |prefix, visited, position| {
-        let encoded = match restore(&visited, |partial, value| {
+        let encoded = restore(&visited, |partial, value| {
             // trie-db keeps a hashed value under its full key (`iter_build.rs:136,203`).
             sink.process_inner_hashed_value(path(&prefix, &partial).as_prefix(), value)
-        })? {
-            Some(restored) => restored.encoded,
-            None => visited,
-        };
+        })?
+        .unwrap_or(visited);
         Ok(sink.process(prefix, encoded, position == Position::Root))
     })
 }
@@ -159,21 +157,13 @@ impl<F: FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, Sto
     }
 }
 
-/// A node the visitor emitted, restored: its partial key, its value in its stored form and its
-/// encoding.
-pub(crate) struct Restored<'visited> {
-    pub partial: NibbleSlice<'visited>,
-    pub value: Option<Form<'visited>>,
-    pub encoded: Vec<u8>,
-}
-
-/// `visited`, a node the visitor emitted, with its value in its stored form: inline, or where
-/// its tag says hashed, under the hash `hashed` gives from the node's partial key and the value.
-/// None for the empty node, which has no value.
+/// The encoding of `visited`, a node the visitor emitted, with its value in its stored form:
+/// inline, or where its tag says hashed, under the hash `hashed` gives from the node's partial
+/// key and the value. None for the empty node, which has no value.
 pub(crate) fn restore<'visited>(
     visited: &'visited [u8],
     hashed: impl FnOnce(NibbleSlice<'visited>, &'visited [u8]) -> H256,
-) -> Result<Option<Restored<'visited>>, StoreError> {
+) -> Result<Option<Vec<u8>>, StoreError> {
     let node = Codec::decode(visited).map_err(shukuzo_core::merkle::MerkleError::from)?;
     let (partial, children, tagged) = match node {
         Node::Leaf(partial, Value::Inline(tagged)) => (partial, None, Some(tagged)),
@@ -231,11 +221,11 @@ pub(crate) fn restore<'visited>(
             stored.expect("a leaf the visitor emits has a value"),
         ),
     };
-    Ok(Some(Restored { partial, value, encoded }))
+    Ok(Some(encoded))
 }
 
 /// The full path of a node at `prefix` with the `partial` key: the key of its value.
-pub(crate) fn path(prefix: &Prefix<'_>, partial: &NibbleSlice<'_>) -> NibbleVec {
+fn path(prefix: &Prefix<'_>, partial: &NibbleSlice<'_>) -> NibbleVec {
     let mut path = NibbleVec::new();
     path.append_partial(NibbleSlice::new(prefix.0).right());
     if let Some(nibble) = prefix.1 {

@@ -17,6 +17,7 @@ fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
         &document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(blocks_per_file),
+        None,
     )
     .unwrap()
     .0;

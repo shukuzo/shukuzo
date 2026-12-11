@@ -295,6 +295,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     shukuzo_store::testing::open(directory, chain, None, crate::tests::pools())

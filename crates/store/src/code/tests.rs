@@ -56,6 +56,7 @@ fn captures_without_files_keep_core() {
         &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let version = chain.code().version().state_version();
@@ -179,6 +180,7 @@ fn code_read_failure_is_not_absence() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0;
@@ -542,6 +544,7 @@ fn coded<const N: usize>(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(blocks_per_file).unwrap()),
+        None,
     )
     .unwrap()
     .0;

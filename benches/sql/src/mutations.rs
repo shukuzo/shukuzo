@@ -132,7 +132,7 @@ pub(crate) fn build(count: u32, child: bool) -> Built {
     }
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
-        Request::new(&serde_json::to_vec(&document).unwrap(), &executor, NonZeroU32::new(32))
+        Request::new(&serde_json::to_vec(&document).unwrap(), &executor, NonZeroU32::new(32), None)
             .unwrap();
     let (directory, store) = small::open(chain);
     let mut authorities = store.authority_set();

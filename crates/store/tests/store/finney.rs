@@ -46,6 +46,7 @@ fn finney_vectors_fold() {
         &serde_json::to_vec(&document).unwrap(),
         &executor(),
         core::num::NonZeroU32::new(4096),
+        None,
     )
     .unwrap();
     let [fork] = chain.extension().hard_forks() else {
@@ -244,6 +245,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
             &serde_json::to_vec(&document).unwrap(),
             &executor(),
             core::num::NonZeroU32::new(4096),
+            None,
         )
         .unwrap();
         assert_eq!(chain.first_hard_fork(), (chain.genesis_hash(), 0));

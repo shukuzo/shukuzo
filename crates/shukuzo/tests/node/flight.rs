@@ -108,6 +108,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         &serde_json::to_vec(&spec::document("generated", state.clone(), &forks)).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

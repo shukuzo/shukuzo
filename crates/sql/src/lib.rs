@@ -17,7 +17,8 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let executor = shukuzo_test_support::runtime::executor();
 //! let files = NonZeroU32::new(32);
-//! let (genesis, storage) = Request::new(&spec::small(&[spec::small_genesis()]), &executor, files)?;
+//! let (genesis, storage) =
+//!     Request::new(&spec::small(&[spec::small_genesis()]), &executor, files, None)?;
 //! let header = Header {
 //!     number: 100,
 //!     parent_hash: Default::default(),
@@ -26,7 +27,7 @@
 //!     digest: Default::default(),
 //! };
 //! let forks = [spec::fork(0, (header.hash(), header.number))];
-//! let (chain, _) = Request::new(&spec::small(&forks), &executor, files)?;
+//! let (chain, _) = Request::new(&spec::small(&forks), &executor, files, None)?;
 //! // The store and its SQL readers run inside a Tokio runtime.
 //! let runtime = tokio::runtime::Runtime::new()?;
 //! let _runtime = runtime.enter();

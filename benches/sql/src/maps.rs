@@ -123,7 +123,7 @@ fn build(
         serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap();
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
-        Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()))
+        Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()), None)
             .unwrap();
     let (directory, store) = small::open(chain);
     let mut authorities = store.authority_set();

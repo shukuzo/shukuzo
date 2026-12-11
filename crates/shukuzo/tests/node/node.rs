@@ -99,6 +99,7 @@ pub(crate) fn store(
         document,
         Some(&shukuzo_test_support::runtime::executor_cache()),
         Some(command.blocks_per_file),
+        None,
     )?;
     let path = service::store_directory(&config.data_path);
     let admission = Store::admit_to_create(&path, service::CACHE_BYTES)?;
@@ -144,6 +145,7 @@ fn blocks_per_file_keeps_sdk_chain_identity() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             Some(NonZeroU32::new(length).unwrap()),
+            None,
         )
         .unwrap()
         .0

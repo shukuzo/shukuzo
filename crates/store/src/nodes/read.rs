@@ -47,9 +47,9 @@ impl Read<'_> {
     ) -> Result<ChildReference<H256>, StoreError> {
         let encoded = match stored::restore(&visited, |_, value| self.keep(Vec::from(value)))? {
             Some(restored) if position == Position::Root && self.depth > 0 => {
-                shukuzo_core::merkle::reposition(&restored.encoded, self.depth)?
+                shukuzo_core::merkle::reposition(&restored, self.depth)?
             }
-            Some(restored) => restored.encoded,
+            Some(restored) => restored,
             None => visited,
         };
         // reason: as the SDK's TrieRoot, a parent embeds a node shorter than a hash, so no read

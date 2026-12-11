@@ -483,6 +483,7 @@ fn opening_uses_only_the_recorded_file_range_length() {
                 &document,
                 &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(64),
+                None,
             )
             .unwrap()
             .0,
@@ -491,9 +492,14 @@ fn opening_uses_only_the_recorded_file_range_length() {
     assert_eq!(created.chain().blocks_per_file(), 64);
     drop(created);
     let request = Arc::new(
-        crate::chain::Request::new(&document, &shukuzo_test_support::runtime::executor(), None)
-            .unwrap()
-            .0,
+        crate::chain::Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            None,
+            None,
+        )
+        .unwrap()
+        .0,
     );
     assert_eq!(request.requested_blocks_per_file(), None);
     let opened = open_arc(directory.path(), Arc::clone(&request));
@@ -1526,6 +1532,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let before = stored_tables(directory.path());
@@ -1813,6 +1820,7 @@ fn chain_of(document: &serde_json::Value) -> (crate::chain::Request, sp_storage:
         &serde_json::to_vec(document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
 }
@@ -2127,7 +2135,7 @@ fn scratch_fan_in_splits_the_merges_share_among_the_pool_threads() {
             pools,
             budgets: Budgets { cache_bytes: 64 << 20 },
         },
-        &OpenMode::Create {
+        &Creating {
             pruning: pruning::Request::default(),
             registry: None,
             randomness: &crate::testing::RANDOMNESS,
@@ -2494,6 +2502,7 @@ fn slice_chain() -> crate::chain::Request {
         &shukuzo_test_support::slice::document(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(4096),
+        None,
     )
     .unwrap()
     .0
@@ -5367,6 +5376,7 @@ pub(crate) fn keyed_through(path: &Path, last: u32) -> Arc<Store> {
         &spec::small(&forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let genesis = store.chain().genesis().clone();

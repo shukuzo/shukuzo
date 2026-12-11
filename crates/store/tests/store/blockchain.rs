@@ -117,6 +117,7 @@ impl History {
                 &shukuzo_test_support::spec::small(forks),
                 &shukuzo_test_support::runtime::executor(),
                 Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
+                None,
             )
             .unwrap()
             .0,

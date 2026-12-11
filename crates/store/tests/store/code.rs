@@ -317,6 +317,7 @@ fn history_from_headers(
         &document,
         &executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+        None,
     )
     .unwrap()
     .0;
@@ -535,6 +536,7 @@ fn open_over(
             document,
             executor,
             Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+            None,
         )
         .unwrap()
         .0,
@@ -2726,6 +2728,7 @@ fn code_pruning_is_required() {
         &document,
         &executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+        None,
     )
     .unwrap()
     .0;

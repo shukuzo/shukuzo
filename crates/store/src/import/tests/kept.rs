@@ -248,6 +248,7 @@ pub(crate) fn history_with_child_values(
         &document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

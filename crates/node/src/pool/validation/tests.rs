@@ -142,6 +142,7 @@ impl Node {
             &document,
             Some(runtime::executor_cache().as_path()),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let (store, _) = service::open(

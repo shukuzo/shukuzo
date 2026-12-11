@@ -20,6 +20,7 @@ pub(crate) fn chain(document: &[u8], blocks_per_file: u32) -> Request {
         document,
         &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
+        None,
     )
     .unwrap()
     .0
@@ -93,6 +94,7 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
         &serde_json::to_vec(&document).unwrap(),
         &runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let mut memory = PrefixedMemoryDB::<BlakeTwo256>::default();
@@ -156,6 +158,7 @@ pub(crate) fn native(
             &generated.document,
             store.chain().executor(),
             Some(core::num::NonZeroU32::new(store.chain().blocks_per_file()).unwrap()),
+            None,
         )
         .unwrap();
         assert!(storage.children_default.is_empty());

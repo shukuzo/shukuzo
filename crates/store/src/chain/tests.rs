@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use crate::StoreError;
 use crate::chain::Request;
+use crate::probe::Site;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::json;
 use shukuzo_test_support::runtime::executor;
@@ -32,15 +35,56 @@ pub(crate) fn chain_with_blocks_per_file(
         &spec::small(hard_forks),
         &executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
+        None,
     )
     .unwrap()
     .0
 }
 
 pub(crate) fn finney(hard_forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>]) -> Request {
-    Request::new(&spec::finney(hard_forks), &executor(), core::num::NonZeroU32::new(4096))
+    Request::new(&spec::finney(hard_forks), &executor(), core::num::NonZeroU32::new(4096), None)
         .unwrap()
         .0
+}
+
+/// The SDK chain spec of `sdk_chain_spec_starts_at_genesis_set`, its genesis changed by the top
+/// trie `rows`.
+fn undeclared(rows: &[(&str, &str)]) -> Vec<u8> {
+    let declared = generated::document(&[(generated::genesis().hash(), 0)]);
+    let mut document: serde_json::Value = serde_json::from_slice(&declared).unwrap();
+    let _ = document.as_object_mut().unwrap().remove("shukuzo").unwrap();
+    for (key, value) in rows {
+        document["genesis"]["raw"]["top"][*key] = json!(value);
+    }
+    serde_json::to_vec(&document).unwrap()
+}
+
+fn resources() -> crate::Resources {
+    crate::Resources {
+        hasher: crate::SeedableRandomState::fixed(),
+        pools: crate::store::tests::pools(),
+        budgets: crate::Budgets { cache_bytes: 64 << 20_u32 },
+    }
+}
+
+/// The chain `document` types on the first startup of a store at `path`, which makes the store.
+fn first_startup(path: &Path, document: &[u8]) -> Request {
+    let admission = crate::Store::admit_to_create(path, 64 << 20_u32).unwrap();
+    let (chain, _) = Request::new(document, &executor(), None, admission.chain()).unwrap();
+    let store = admission
+        .accept(
+            chain.clone(),
+            Vec::new(),
+            crate::pruning::Request::default(),
+            resources(),
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap()
+        .open()
+        .unwrap();
+    store.close_all().unwrap();
+    chain
 }
 
 #[test]
@@ -53,6 +97,7 @@ fn ss58_format_is_imported_once() {
             &serde_json::to_vec(&document).unwrap(),
             &executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .err()
         .unwrap();
@@ -72,9 +117,11 @@ fn sdk_chain_spec_starts_at_genesis_set() {
         &serde_json::to_vec(&document).unwrap(),
         &executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
-    let declared = Request::new(&declared, &executor(), core::num::NonZeroU32::new(32)).unwrap().0;
+    let declared =
+        Request::new(&declared, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
     let [fork] = chain.extension().hard_forks() else { panic!("one hard fork") };
     assert_eq!(fork.set_id, 0);
     assert_eq!(fork.block, (generated::genesis().hash(), 0));
@@ -85,13 +132,17 @@ fn sdk_chain_spec_starts_at_genesis_set() {
 #[test]
 fn blocks_per_file_requires_whole_open_files() {
     let document = spec::small(&[spec::small_genesis()]);
-    let (created, _) = Request::new(&document, &executor(), None).unwrap();
+    let (created, _) = Request::new(&document, &executor(), None, None).unwrap();
     assert_eq!(created.create().blocks_per_file(), crate::chain::DEFAULT_BLOCKS_PER_FILE.get());
     for blocks in [1, 3, 16, 31, 33, u32::MAX] {
-        let error =
-            Request::new(&document, &executor(), Some(core::num::NonZeroU32::new(blocks).unwrap()))
-                .err()
-                .unwrap();
+        let error = Request::new(
+            &document,
+            &executor(),
+            Some(core::num::NonZeroU32::new(blocks).unwrap()),
+            None,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(error, StoreError::InvalidBlocksPerFile), "{blocks}: {error}");
     }
 }
@@ -125,4 +176,40 @@ fn chain_inputs_keep_their_identity_bytes() {
         expected
     );
     assert_eq!(hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(99))), "000000");
+}
+
+/// A store's first startup asks the genesis code for the genesis authorities, as the SDK client
+/// asks before it persists its set.
+#[test]
+fn first_startup_asks_genesis_code_for_the_genesis_authorities() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    crate::probe::tests::clear(Site::GenesisAuthoritiesCalled);
+    let chain = first_startup(&directory.path().join("store"), &undeclared(&[]));
+    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 1);
+    let declared = generated::document(&[(generated::genesis().hash(), 0)]);
+    let declared = Request::new(&declared, &executor(), None, None).unwrap().0;
+    assert_eq!(chain.hard_forks(), declared.hard_forks());
+}
+
+/// An existing store types its chain with the genesis authorities its chain inputs keep, without
+/// asking the genesis code; the chain of another genesis still asks, and the store refuses it.
+#[test]
+fn an_existing_store_types_its_chain_without_asking_genesis_code() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let path = directory.path().join("store");
+    let document = undeclared(&[]);
+    let created = first_startup(&path, &document);
+    let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
+    crate::probe::tests::clear(Site::GenesisAuthoritiesCalled);
+    let (chain, _) = Request::new(&document, &executor(), None, admission.chain()).unwrap();
+    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 0);
+    assert_eq!(chain.hard_forks(), created.hard_forks());
+    let other = undeclared(&[("0x00", "0x00")]);
+    let (other, _) = Request::new(&other, &executor(), None, admission.chain()).unwrap();
+    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 1);
+    let refused = admission.open_existing(other, Vec::new(), resources()).map(drop);
+    let genesis = created.genesis().hash();
+    assert!(matches!(refused, Err(StoreError::ChainMismatch { genesis: kept }) if kept == genesis));
+    let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
+    admission.open_existing(chain, Vec::new(), resources()).unwrap().close_all().unwrap();
 }

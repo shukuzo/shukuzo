@@ -406,6 +406,7 @@ fn reopen_overriding(
         document,
         &executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
+        None,
     )
     .unwrap()
     .0;
@@ -620,7 +621,8 @@ fn bootstrapped<const N: usize>(
     document["properties"] = json!(format.map(|format| json!({"ss58Format": format})));
     document["shukuzo"]["indexAliases"] = json!(aliases);
     let document = serde_json::to_vec(&document).unwrap();
-    let chain = Request::new(&document, &executor(), core::num::NonZeroU32::new(32)).unwrap().0;
+    let chain =
+        Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
     let directory = shukuzo_test_utils::directory::scratch();
     let store =
         shukuzo_store::testing::open(directory.path(), chain, Some(Pruning::default()), pools());
@@ -709,6 +711,7 @@ pub(crate) fn peer(
         &serde_json::to_vec(&forked).unwrap(),
         &executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

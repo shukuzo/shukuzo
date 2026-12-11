@@ -53,6 +53,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
         &slice::document(),
         &executor,
         Some(NonZeroU32::new(blocks_per_file).expect("blocks per file is not zero")),
+        None,
     )
     .expect("the slice document builds a chain");
     let (store, directory) = open(chain, randomness);

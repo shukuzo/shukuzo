@@ -39,7 +39,7 @@ fn runtime(state_version: u8) -> Vec<u8> {
 
 /// The chain `document` declares, under the test executor.
 fn new(document: &[u8]) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(document, &executor(), core::num::NonZeroU32::new(32))
+    Request::new(document, &executor(), core::num::NonZeroU32::new(32), None)
 }
 
 fn document() -> Value {

@@ -101,6 +101,7 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();

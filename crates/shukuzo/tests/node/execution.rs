@@ -30,7 +30,7 @@ fn historical_execution_names_request_above_finality() {
         let (store, _service) = client::start(directory.path(), &document);
         let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
         let (_, storage) =
-            service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+            service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
         let backend =
             shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
         let recording = execution::Import::new(
@@ -108,7 +108,7 @@ async fn sealed_header(missing_method: bool) {
     let (store, _service) = client::start(directory.path(), &document);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let mut header = history::child(&genesis, root);
@@ -168,7 +168,7 @@ pub(crate) async fn joined_ranges() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=warp"], 32);
     let (chain, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
     std::fs::create_dir_all(&config.data_path).unwrap();
     let store = shukuzo_store::testing::open(
         &service::store_directory(&config.data_path),
@@ -566,7 +566,7 @@ async fn babe_restart(stopped: u32, recorded: u32) {
     assert_eq!(before.finalized_number, 85);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
     let client_config = service::client_config(&config, store.chain());
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
     let recording = execution::Import::new(
@@ -622,7 +622,7 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
     let (store, _following) = client::start(directory.path(), &document);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+        service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
     let expected = storage.top.clone();
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
     let header = crate::sync::aura(&genesis, 1, Vec::new());

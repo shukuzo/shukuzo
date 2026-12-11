@@ -3209,14 +3209,11 @@ pub(crate) fn descriptor_limit(files: usize) -> Result<(), StoreError> {
     }
 }
 
-/// Whether opening may create a store and record an explicit pruning policy.
-pub(crate) enum OpenMode<'caller> {
-    Create {
-        pruning: pruning::Request,
-        registry: Option<&'caller Registry>,
-        randomness: &'caller Randomness,
-    },
-    Existing,
+/// The inputs of an open that may create a store and record an explicit pruning policy.
+pub(crate) struct Creating<'caller> {
+    pub pruning: pruning::Request,
+    pub registry: Option<&'caller Registry>,
+    pub randomness: &'caller Randomness,
 }
 
 /// A piece of the long work the open of an existing store does before the store serves, which
@@ -3554,7 +3551,7 @@ impl Store {
             chain,
             overrides,
             resources,
-            &OpenMode::Create { pruning, registry, randomness },
+            &Creating { pruning, registry, randomness },
             MERGE_DESCRIPTORS,
         )
     }
@@ -3575,20 +3572,26 @@ impl Store {
             chain,
             overrides,
             resources,
-            &OpenMode::Create { pruning, registry, randomness },
+            &Creating { pruning, registry, randomness },
             MERGE_DESCRIPTORS,
         )
     }
 
-    /// Opens a store that already exists; readers never create one. Opening still recovers an
-    /// interrupted close, so the database is writable.
+    /// [`Admission::open_existing`] of the store at `path`.
+    #[cfg(any(test, feature = "testing"))]
     pub fn open_existing<Source: Into<crate::chain::Request>>(
         path: &Path,
         chain: Source,
         overrides: Vec<Vec<u8>>,
         resources: Resources,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::open_at(path, chain, overrides, resources, &OpenMode::Existing, MERGE_DESCRIPTORS)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "callers hand over a chain or its request through the public parameter bound"
+        )]
+        let chain = chain.into();
+        Self::admit_directory(path, resources.budgets.cache_bytes)?
+            .open_existing(chain, overrides, resources)
     }
 
     /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
@@ -3616,7 +3619,7 @@ impl Store {
         chain: Source,
         overrides: Vec<Vec<u8>>,
         resources: Resources,
-        mode: &OpenMode<'_>,
+        creating: &Creating<'_>,
         merge_descriptors: u64,
     ) -> Result<Arc<Self>, StoreError> {
         #[expect(
@@ -3624,13 +3627,9 @@ impl Store {
             reason = "callers hand over a chain or its request through the public parameter bound"
         )]
         let chain = chain.into();
-        let admission =
-            if matches!(mode, OpenMode::Create { pruning: _, registry: _, randomness: _ }) {
-                Self::admit_to_create(path, resources.budgets.cache_bytes)?
-            } else {
-                Self::admit_directory(path, resources.budgets.cache_bytes)?
-            };
-        Self::accepted(admission, chain, overrides, resources, mode, merge_descriptors)?.open()
+        let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
+        let creating = Some(creating);
+        Self::accepted(admission, chain, overrides, resources, creating, merge_descriptors)?.open()
     }
 
     fn accepted<'open>(
@@ -3638,15 +3637,15 @@ impl Store {
         request: crate::chain::Request,
         overrides: Vec<Vec<u8>>,
         resources: Resources,
-        mode: &OpenMode<'open>,
+        creating: Option<&Creating<'open>>,
         merge_descriptors: u64,
     ) -> Result<Accepted<'open>, StoreError> {
         let overrides = runtime::overrides(overrides, request.executor())?;
-        let (requested, registry, randomness) = match *mode {
-            OpenMode::Create { pruning, registry, randomness } => {
+        let (requested, registry, randomness) = match creating {
+            Some(&Creating { pruning, registry, randomness }) => {
                 (pruning, registry, Some(randomness))
             }
-            OpenMode::Existing => (pruning::Request::default(), None, None),
+            None => (pruning::Request::default(), None, None),
         };
         let Resources { hasher, pools, budgets: Budgets { cache_bytes } } = resources;
         if Arc::ptr_eq(&pools.state, &pools.closing) {
@@ -4173,7 +4172,7 @@ impl Store {
             prune::first(&received, self.pruning().states, next.first_kept) <= *floor
         });
         let write = self.core.db.begin_write()?;
-        let (proven, authorities, recorder) =
+        let ((proven, head), authorities, recorder) =
             self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
         // reason: write_state verifies exactly one header and keeps its merkle values.
         next.merkle = proven.first().0.clone();
@@ -4182,7 +4181,7 @@ impl Store {
         next.view = Arc::new(view::View::new(&self.core.state)?);
         next.generations = Arc::default();
         let (tries, merkle) = crate::state::tries::drained(
-            crate::state::tries::dense(&next.view.read)?,
+            head,
             &next,
             &self.chain.genesis_hash(),
             finalized.header().number,
@@ -4245,7 +4244,7 @@ impl Store {
         imported: StateImport<'_, impl IntoIterator<Item = (u64, u32)>>,
         floor: Option<u32>,
         body: Option<&(StateVersion, &[u8])>,
-    ) -> Result<(Proven, AuthoritySet, Recorder), StoreError> {
+    ) -> Result<((Proven, crate::nodes::head::Head), AuthoritySet, Recorder), StoreError> {
         let StateImport { finalized, authorities, recorder, kept, enacted, aux, body: _ } =
             imported;
         let mut blocks = write.open_table(crate::block::BLOCKS)?;
@@ -5055,7 +5054,7 @@ impl Store {
         rows: impl Iterator<Item = Result<Row, StoreError>>,
         finalized: &Finalized,
         floor: Option<u32>,
-    ) -> Result<Proven, StoreError> {
+    ) -> Result<(Proven, crate::nodes::head::Head), StoreError> {
         let StateTables { blocks, bodies, resume, metadata } = tables;
         if !resume.is_empty()? {
             return Err(StoreError::UnexpectedState);
@@ -5069,7 +5068,7 @@ impl Store {
             let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
             import_rows(rows, finalized.header().number, &mut flat, &mut live)?;
-            let merkle = crate::nodes::bootstrap::merkle(&flat)?;
+            let (head, merkle) = crate::state::tries::imported(&flat)?;
             let header = finalized.header();
             let _ = stated
                 .open_table(view::APPLIED)?
@@ -5113,7 +5112,7 @@ impl Store {
             record_committed(resume, &CommittedHead::new(header.number, &finalized.hash()))?;
             write.open_table(crate::execution::EXECUTED)?.retain(|_, _| false)?;
             begin(metadata, header.number, floor)?;
-            proven
+            (proven, head)
         };
         crate::sync::commit(stated, &self.core.state_writes)?;
         Ok(result)

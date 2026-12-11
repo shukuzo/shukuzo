@@ -864,6 +864,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             &generated::document(&[(generated::genesis().hash(), 0)]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let mut upper = lower.clone();

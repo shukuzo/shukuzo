@@ -2055,6 +2055,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
+        None,
     )
     .unwrap()
     .0;

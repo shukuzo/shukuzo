@@ -19,6 +19,7 @@ fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
         &spec::small(&[spec::small_genesis()]),
         input.executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .1

@@ -402,6 +402,7 @@ mod tests {
                 &spec::small(&forks),
                 &runtime::executor(),
                 core::num::NonZeroU32::new(32),
+                None,
             )
             .unwrap();
             let mut operation = store.begin_operation().unwrap();

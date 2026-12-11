@@ -10,6 +10,7 @@ pub(crate) fn chain(
         &shukuzo_test_support::spec::small(hard_forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0
@@ -88,6 +89,7 @@ pub(crate) fn closing_store_over(
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

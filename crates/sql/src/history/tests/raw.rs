@@ -1423,6 +1423,7 @@ async fn history_preserves_child_tries() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

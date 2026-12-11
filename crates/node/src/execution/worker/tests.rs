@@ -43,6 +43,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = shukuzo_store::testing::open(
@@ -520,7 +521,7 @@ fn configured_store(
         ],
     );
     let (chain, storage) =
-        crate::service::chain(&config, document, None, NonZeroU32::new(32)).unwrap();
+        crate::service::chain(&config, document, None, NonZeroU32::new(32), None).unwrap();
     let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
     (store, storage, config)
 }
@@ -627,6 +628,7 @@ fn joining_scratch_survives_twenty_kills() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let store = shukuzo_store::testing::open(&path, chain, None, crate::tests::pools());
@@ -822,7 +824,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     );
     let service = Arc::new(configured);
     let (chain, storage) =
-        crate::service::chain(&service, &document, None, NonZeroU32::new(32)).unwrap();
+        crate::service::chain(&service, &document, None, NonZeroU32::new(32), None).unwrap();
     let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
@@ -1021,6 +1023,7 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
         &document,
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());

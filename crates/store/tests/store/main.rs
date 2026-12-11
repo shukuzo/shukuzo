@@ -73,7 +73,9 @@ fn blocks_per_file_is_recorded_and_refused_before_recovery() {
     for stored in [32, 64, 4096] {
         let path = root.path().join(stored.to_string());
         let configured = |blocks| {
-            Request::new(&document, &executor(), Some(NonZeroU32::new(blocks).unwrap())).unwrap().0
+            Request::new(&document, &executor(), Some(NonZeroU32::new(blocks).unwrap()), None)
+                .unwrap()
+                .0
         };
         let identity = configured(stored).identity(0);
         drop(open_chain(&path, configured(stored)).unwrap());
@@ -112,7 +114,7 @@ fn a_declared_file_range_is_the_new_stores() {
         if let Some(blocks) = blocks {
             input["shukuzo"]["blocksPerFile"] = json!(blocks);
         }
-        Request::new(&serde_json::to_vec(&input).unwrap(), &executor(), None)
+        Request::new(&serde_json::to_vec(&input).unwrap(), &executor(), None, None)
     };
     let store = open_chain(&path, declared(Some(64)).unwrap().0).unwrap();
     assert_eq!(store.chain().blocks_per_file(), 64);
@@ -378,7 +380,7 @@ fn input() -> Value {
 }
 
 fn chain_of(input: &Value) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(&serde_json::to_vec(input).unwrap(), &executor(), NonZeroU32::new(32))
+    Request::new(&serde_json::to_vec(input).unwrap(), &executor(), NonZeroU32::new(32), None)
 }
 
 fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
@@ -450,7 +452,7 @@ fn cosmetic_chain_spec_edit_opens() {
     assert_eq!(store.chain().name(), "renamed chain");
     drop(store);
     let pretty = serde_json::to_vec_pretty(&edited).unwrap();
-    let (chain, _) = Request::new(&pretty, &executor(), NonZeroU32::new(32)).unwrap();
+    let (chain, _) = Request::new(&pretty, &executor(), NonZeroU32::new(32), None).unwrap();
     assert_eq!(chain.identity(0), identity);
     drop(open_input(directory.path(), &original).unwrap());
 }
@@ -687,7 +689,7 @@ fn interpretation_changes_refused_before_recovery() {
     drop(store);
     future["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
     let (changed, _) =
-        Request::new(&serde_json::to_vec(&future).unwrap(), &executor(), NonZeroU32::new(32))
+        Request::new(&serde_json::to_vec(&future).unwrap(), &executor(), NonZeroU32::new(32), None)
             .unwrap();
     assert_ne!(changed.identity(0).0, identity.0);
     assert_eq!(changed.identity(0).1, identity.1);

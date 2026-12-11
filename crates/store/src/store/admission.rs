@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, DecodeAll as _};
 use rustix::fs::OFlags;
@@ -115,6 +116,33 @@ impl Admission {
         }
     }
 
+    /// The chain inputs the admitted store keeps, which type its chain without asking the genesis
+    /// code again; a store not yet made keeps none.
+    pub fn chain(&self) -> Option<&Persisted> {
+        match &self.source {
+            Source::Existing { lock: _, admitted } | Source::Unnamed { lock: _, admitted } => {
+                Some(&admitted.chain)
+            }
+            Source::Absent | Source::Fresh(_) => None,
+        }
+    }
+
+    /// Opens the admitted store, which already exists; readers never create one. Opening still
+    /// recovers an interrupted close, so the database is writable.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::MissingStore`] where nothing is admitted, and the refusals of the open.
+    pub fn open_existing(
+        self,
+        chain: crate::chain::Request,
+        overrides: Vec<Vec<u8>>,
+        resources: crate::Resources,
+    ) -> Result<Arc<crate::Store>, StoreError> {
+        let share = crate::store::MERGE_DESCRIPTORS;
+        crate::Store::accepted(self, chain, overrides, resources, None, share)?.open()
+    }
+
     /// Accepts the inputs of a creating open of the admitted store, its runtime `overrides`, its
     /// pools and its descriptor budget, making and changing nothing.
     ///
@@ -131,9 +159,9 @@ impl Admission {
         registry: Option<&'open substrate_prometheus_endpoint::Registry>,
         randomness: &'open crate::Randomness,
     ) -> Result<crate::Accepted<'open>, StoreError> {
-        let mode = crate::store::OpenMode::Create { pruning, registry, randomness };
+        let creating = crate::store::Creating { pruning, registry, randomness };
         let share = crate::store::MERGE_DESCRIPTORS;
-        crate::Store::accepted(self, chain, overrides, resources, &mode, share)
+        crate::Store::accepted(self, chain, overrides, resources, Some(&creating), share)
     }
 
     pub(crate) fn create_directory(

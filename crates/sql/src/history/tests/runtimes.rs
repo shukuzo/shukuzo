@@ -137,6 +137,7 @@ fn setup_keeping_blocks_per_file(
         &document,
         &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
+        None,
     )
     .unwrap()
     .0;

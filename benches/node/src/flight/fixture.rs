@@ -49,7 +49,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
     let document = serde_json::to_vec(&spec::document("flight-state", top, &forks)).unwrap();
     let executor = runtime::executor();
     let (chain, storage) =
-        Request::new(&document, &executor, NonZeroU32::new(blocks_per_file)).unwrap();
+        Request::new(&document, &executor, NonZeroU32::new(blocks_per_file), None).unwrap();
     assert_eq!(chain.genesis(), &headers[0]);
     let directory = shukuzo_test_utils::directory::scratch();
     let hasher = SeedableRandomState::fixed();

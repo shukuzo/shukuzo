@@ -181,6 +181,7 @@ pub(crate) fn runtime_client_at_fork() -> (
         &spec::small(&forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let executor = store.chain().executor().clone();
@@ -1567,6 +1568,7 @@ async fn runtime_version_answers_without_compiling() {
         &spec::small(&[spec::small_genesis()]),
         &store_executor,
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

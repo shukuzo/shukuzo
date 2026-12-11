@@ -72,7 +72,7 @@ use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
-use shukuzo_store::chain::{Chain, Request};
+use shukuzo_store::chain::{Chain, Persisted, Request};
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
@@ -320,7 +320,8 @@ pub fn global_pool() -> Result<(), std::io::Error> {
 /// (`node/src/service.rs:46-48,662`).
 pub const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
 
-/// The chain input `document` under `config`, its chain typed by the process's one executor.
+/// The chain input `document` under `config`, its chain typed by the process's one executor with
+/// the inputs `stored` that its store keeps.
 ///
 /// The client built over a store of that chain executes on this executor. The caller supplies the
 /// SDK cache path for execution; offline readers leave it absent so a missing store creates
@@ -330,9 +331,10 @@ pub fn chain(
     document: &[u8],
     cache_path: Option<&Path>,
     blocks_per_file: Option<NonZeroU32>,
+    stored: Option<&Persisted>,
 ) -> Result<(Request, Storage), shukuzo_store::StoreError> {
     let _chain_guard = phase(config, "chain")?;
-    Request::new(document, &executor(&config.executor, cache_path)?, blocks_per_file)
+    Request::new(document, &executor(&config.executor, cache_path)?, blocks_per_file, stored)
 }
 
 /// One observation of the cold-start phase `phase`, from now to the timer's drop, in `config`'s

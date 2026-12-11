@@ -1672,6 +1672,7 @@ async fn head_tables_follow_state_import() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0,

@@ -49,6 +49,7 @@ fn open(
         &generated::document(&[(checkpoint.hash(), CHECKPOINT)]),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = Store::open(
@@ -376,9 +377,13 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
         &[fork],
     ))
     .unwrap();
-    let (chain, storage) =
-        Request::new(&document, &shukuzo_test_support::runtime::executor(), NonZeroU32::new(32))
-            .unwrap();
+    let (chain, storage) = Request::new(
+        &document,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     assert_eq!(chain.genesis(), &headers[0]);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
@@ -489,6 +494,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         assert_eq!(chain.genesis(), &headers[0]);
@@ -610,9 +616,13 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
         &[fork(0, 0, &genesis_key), fork(1, FORK, &next)],
     ))
     .unwrap();
-    let (chain, storage) =
-        Request::new(&document, &shukuzo_test_support::runtime::executor(), NonZeroU32::new(32))
-            .unwrap();
+    let (chain, storage) = Request::new(
+        &document,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     assert_eq!(chain.first_hard_fork(), (headers[0].hash(), 0));
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
@@ -752,9 +762,13 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         &[fork(0, &headers[0], &genesis_key), fork(5, &headers[FORK], &forked)],
     ))
     .unwrap();
-    let (chain, storage) =
-        Request::new(&document, &shukuzo_test_support::runtime::executor(), NonZeroU32::new(32))
-            .unwrap();
+    let (chain, storage) = Request::new(
+        &document,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),
@@ -854,6 +868,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         (chain, storage)
@@ -1024,6 +1039,7 @@ fn checkpoint_warp(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1141,6 +1157,7 @@ fn checkpoint_origin_is_part_of_chain_identity() {
             &serde_json::to_vec(document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0
@@ -1188,6 +1205,7 @@ fn withheld_enactment_justification_holds_validated() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;
@@ -1248,6 +1266,7 @@ fn reopening_accepts_a_consistent_checkpoint_origin() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;
@@ -1286,6 +1305,7 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
+            None,
         )
         .unwrap()
         .0;
@@ -1362,6 +1382,7 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;
@@ -1421,6 +1442,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
+        None,
     )
     .unwrap()
     .0;

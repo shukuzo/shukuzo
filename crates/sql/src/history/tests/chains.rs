@@ -28,6 +28,7 @@ async fn preserve_accepted_input() {
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -89,7 +90,7 @@ async fn preserve_accepted_input() {
             Request::new(
                 &serde_json::to_vec(&document).unwrap(),
                 &shukuzo_test_support::runtime::executor(),
-                core::num::NonZeroU32::new(32),
+                core::num::NonZeroU32::new(32), None,
             ),
             Err(StoreError::ParseChainSpec(source)) if source.to_string().contains("invalid type: integer `42`, expected a string")
         ));

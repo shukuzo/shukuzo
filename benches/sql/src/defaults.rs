@@ -135,6 +135,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
         &serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap(),
         &executor,
         Some(NonZeroU32::new(WIDTH).unwrap()),
+        None,
     )
     .unwrap();
     let (directory, store) = small::open(chain);

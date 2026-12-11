@@ -153,7 +153,7 @@ fn open(chain: &Signed, path: &std::path::Path, pools: &Pools) -> Arc<Store> {
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
-        &crate::store::OpenMode::Create {
+        &crate::store::Creating {
             pruning: crate::pruning::Request::from(&crate::pruning::Pruning::default()),
             registry: None,
             randomness: &crate::testing::RANDOMNESS,

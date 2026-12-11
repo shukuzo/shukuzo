@@ -784,6 +784,7 @@ fn opened(
         document,
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
+        None,
     )
     .unwrap();
     let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());

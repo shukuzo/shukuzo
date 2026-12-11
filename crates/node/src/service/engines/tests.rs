@@ -25,7 +25,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
             "--no-prometheus",
         ],
     );
-    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
+    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
     std::fs::create_dir_all(
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )

@@ -645,6 +645,7 @@ mod tests {
             &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let store = crate::Store::open(

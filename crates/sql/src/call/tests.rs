@@ -30,7 +30,9 @@ fn refused_pins_are_unavailable() {
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) };
     let chain =
-        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32)).unwrap().0;
+        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
+            .unwrap()
+            .0;
     let store = shukuzo_store::testing::open(directory.path(), chain, Some(pruning), pools());
     let mut authority = store.authority_set();
     let first = authority.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
@@ -99,7 +101,9 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
         serde_json::to_vec(&spec::document("call-backfill", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let chain =
-        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32)).unwrap().0;
+        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
+            .unwrap()
+            .0;
     let store = shukuzo_store::testing::open(directory.path(), chain, None, pools());
     let fragments: Vec<_> = headers[1..]
         .iter()

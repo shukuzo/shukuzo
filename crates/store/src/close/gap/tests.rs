@@ -762,6 +762,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
             &document,
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
+            None,
         )
         .unwrap();
         let store = Store::open(

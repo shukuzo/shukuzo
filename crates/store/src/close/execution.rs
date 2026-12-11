@@ -1890,6 +1890,7 @@ pub(crate) mod tests {
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(chain.blocks_per_file),
+            None,
         )
         .unwrap()
         .0;
