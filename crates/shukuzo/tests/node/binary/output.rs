@@ -12,6 +12,7 @@ use core::time::Duration;
 use shukuzo_node::cli::{self, output};
 use shukuzo_sql::export;
 use shukuzo_test_utils::wait;
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
@@ -320,6 +321,26 @@ fn status(rpc: &str, prometheus: &str) {
         exposition.len(),
         exposition.lines().filter(|line| line.starts_with("# TYPE ")).count()
     );
+    let (_, table) = include_str!("../../../../../docs/OPERATING.md")
+        .split_once("Shukuzo also exposes these metrics:\n\n")
+        .unwrap();
+    let mut documented = BTreeSet::new();
+    for row in table.lines().skip(2).take_while(|row| !row.is_empty()) {
+        let mut cells = row.split('|').skip(1);
+        let (names, kind) = (cells.next().unwrap(), cells.next().unwrap().trim());
+        for name in names.split('`').skip(1).step_by(2) {
+            let _ = documented.insert((name.split('{').next().unwrap(), kind));
+        }
+    }
+    let exposed: BTreeSet<(&str, &str)> = exposition
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE ")?.split_once(' '))
+        .filter(|(name, _)| name.starts_with("shukuzo_"))
+        .collect();
+    // reason: no head block executes at this scrape, and the guide gives its gauge as absent
+    // when idle.
+    assert!(documented.remove(&("shukuzo_executing_block_seconds", "gauge")));
+    assert_eq!(exposed, documented, "{exposition}");
     let descriptors = |name| {
         phases
             .lines()
@@ -1018,7 +1039,7 @@ fn only_announced_and_p2p(id: u32, announced: [&[String]; 3]) {
 #[cfg(target_os = "linux")]
 fn listening(id: u32) -> Vec<u16> {
     let process = Path::new("/proc").join(id.to_string());
-    let mut sockets = std::collections::BTreeSet::new();
+    let mut sockets = BTreeSet::new();
     for entry in fs::read_dir(process.join("fd")).unwrap() {
         // reason: a descriptor the node closes after the listing names nothing.
         let link = match fs::read_link(entry.unwrap().path()) {

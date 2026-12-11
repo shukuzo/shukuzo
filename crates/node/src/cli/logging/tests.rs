@@ -321,6 +321,25 @@ fn every_event_states_its_fields() {
         ],
         "{written}"
     );
+    let (_, section) = include_str!("../../../../../SHUKUZO.md")
+        .split_once("\n### 10.1 Operator output\n")
+        .unwrap();
+    let (table, _) = section.split_once("\n## 11. ").unwrap();
+    let mut missing = Vec::new();
+    for line in written.lines() {
+        let (level, event) = line.split_once(": ").unwrap();
+        let level = level.split_whitespace().next().unwrap().to_ascii_lowercase();
+        let words = event.split(' ').take_while(|word| !word.contains('=')).collect::<Vec<_>>();
+        let word = format!("`{}`", words.join(" "));
+        let documented = table.lines().filter(|row| row.starts_with("| `")).any(|row| {
+            let mut cells = row.split('|').skip(1);
+            cells.next().unwrap().contains(&word) && cells.next().unwrap().contains(&level)
+        });
+        if !documented {
+            missing.push(format!("{level} {word}"));
+        }
+    }
+    assert!(missing.is_empty(), "SHUKUZO.md section 10.1 has no row for {}", missing.join(", "));
 }
 
 #[test]

@@ -309,6 +309,53 @@ fn published_guides_have_parsed_commands_and_sql() {
     }
 }
 
+/// Every option a guide names in running text is one a command reads, with any value given.
+#[test]
+fn documented_options_are_read() {
+    let read = |given: &[&str]| {
+        usages().into_iter().any(|(command, _)| {
+            let line = format!("shukuzo {command} {}", given.join(" "));
+            let line = line.split_whitespace().map(OsString::from).collect::<Vec<_>>();
+            !cli::options::parse(&line).is_err_and(|error| {
+                matches!(
+                    *error.misuse,
+                    cli::options::Misuse::Unexpected(_)
+                        | cli::options::Misuse::UnexpectedValue(_)
+                        | cli::options::Misuse::InvalidValue(_)
+                )
+            })
+        })
+    };
+    let placeholder = |word: &str| {
+        word.contains('|')
+            || (word.contains(|symbol: char| symbol.is_ascii_uppercase())
+                && !word.contains(|symbol: char| symbol.is_ascii_lowercase()))
+    };
+    let mut refused = Vec::new();
+    for (path, source) in [
+        ("README.md", include_str!("../../../../README.md")),
+        ("SHUKUZO.md", include_str!("../../../../SHUKUZO.md")),
+        ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md")),
+        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md")),
+        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md")),
+    ] {
+        let spans =
+            source.split("```").step_by(2).flat_map(|part| part.split('`').skip(1).step_by(2));
+        for span in spans.filter(|span| span.starts_with("--") && *span != "--") {
+            let words = span.split_whitespace().collect::<Vec<_>>();
+            for index in (0..words.len()).filter(|&index| words[index].starts_with("--")) {
+                let valued = words
+                    .get(index + 1)
+                    .is_some_and(|word| !word.starts_with("--") && !placeholder(word));
+                if !read(&words[index..=index + usize::from(valued)]) {
+                    refused.push(format!("{path}: `{span}`"));
+                }
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?} name options no command reads, or values it refuses");
+}
+
 #[tokio::test]
 async fn status_names_an_unreachable_uri_without_claiming_a_stopped_node() {
     let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
