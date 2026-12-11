@@ -1,5 +1,5 @@
 use crate::error::{SqlError, external};
-use crate::relation::comparison;
+use crate::relation::{self, Exact, Span};
 use crate::session::Depth;
 use crate::table;
 use arrow::array::{
@@ -21,9 +21,7 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::StorageBytes;
 
 use datafusion::logical_expr::interval_arithmetic::Interval;
-use datafusion::logical_expr::{
-    Expr, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
-};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries, analyze};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
@@ -42,7 +40,7 @@ use datafusion::physical_plan::{
 use scale_info::TypeDefPrimitive;
 
 use core::num::NonZeroUsize;
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::{Bound, ControlFlow, RangeInclusive};
 use either::Either;
 use shukuzo_store::{code, import};
 use sp_core::traits::CallContext;
@@ -218,10 +216,10 @@ impl TableProvider for BlocksTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut pushdown = Vec::with_capacity(filters.len());
         for filter in filters {
-            pushdown.push(if exact_number_filter(filter, "number") {
-                TableProviderFilterPushDown::Exact
-            } else {
-                TableProviderFilterPushDown::Unsupported
+            pushdown.push(match relation::span(filter, "number", literal, Depth::ROOT) {
+                Some((_, Exact::Yes)) => TableProviderFilterPushDown::Exact,
+                Some((_, Exact::Hull)) => TableProviderFilterPushDown::Inexact,
+                None => TableProviderFilterPushDown::Unsupported,
             });
         }
         Ok(pushdown)
@@ -249,7 +247,7 @@ impl TableProvider for BlocksTable {
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
         let mut range = self.range.clone();
         for filter in filters {
-            if let Some(selected) = exact_bounds(filter, "number", range.clone()) {
+            if let Some(selected) = narrowed_bounds(filter, "number", range.clone()) {
                 range = selected;
             }
         }
@@ -612,7 +610,7 @@ pub(crate) fn physical_bounds(
 }
 
 pub(crate) fn exact_number_filter(filter: &Expr, name: &str) -> bool {
-    integer_bounds(filter, name, Depth::ROOT).is_some()
+    exact_bounds(filter, name, 0..=u32::MAX).is_some()
 }
 
 /// The exact integer selection, or none when the expression needs `DataFusion` evaluation.
@@ -621,59 +619,46 @@ pub(crate) fn exact_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (first, last) = integer_bounds(filter, name, Depth::ROOT)?;
+    let (span, Exact::Yes) = relation::span(filter, name, literal, Depth::ROOT)? else {
+        return None;
+    };
+    Some(clamp(&span, blocks))
+}
+
+/// The integer range covering every block `filter` can admit, including inexact hulls.
+pub(crate) fn narrowed_bounds(
+    filter: &Expr,
+    name: &str,
+    blocks: RangeInclusive<u32>,
+) -> Option<RangeInclusive<u32>> {
+    let (span, _) = relation::span(filter, name, literal, Depth::ROOT)?;
+    Some(clamp(&span, blocks))
+}
+
+fn clamp(span: &Span<u32>, blocks: RangeInclusive<u32>) -> RangeInclusive<u32> {
+    let first = match span.low {
+        Bound::Unbounded => 0_i128,
+        Bound::Included(value) => i128::from(value),
+        Bound::Excluded(value) => i128::from(value) + 1,
+    };
+    let last = match span.high {
+        Bound::Unbounded => i128::from(u32::MAX),
+        Bound::Included(value) => i128::from(value),
+        Bound::Excluded(value) => i128::from(value) - 1,
+    };
     let first = first.max(i128::from(*blocks.start()));
     let last = last.min(i128::from(*blocks.end()));
     if first > last {
-        return Some(RangeInclusive::new(1, 0));
+        return RangeInclusive::new(1, 0);
     }
     let first = u32::try_from(first).expect("the first bound is clamped to the block range");
     let last = u32::try_from(last).expect("the last bound is clamped to the block range");
-    Some(first..=last)
+    first..=last
 }
 
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only exactly bounded predicates over the UInt32 block domain are enforced"
-)]
-fn integer_bounds(filter: &Expr, name: &str, depth: Depth) -> Option<(i128, i128)> {
-    let below = depth.descend()?;
-    let last = i128::from(u32::MAX);
-    Some(match filter {
-        Expr::BinaryExpr(expr) if expr.op == Operator::And => {
-            let (left_low, left_high) = integer_bounds(&expr.left, name, below)?;
-            let (right_low, right_high) = integer_bounds(&expr.right, name, below)?;
-            (left_low.max(right_low), left_high.min(right_high))
-        }
-        Expr::BinaryExpr(expr) => {
-            let (column, op, value) = comparison(expr)?;
-            if column.name != name {
-                return None;
-            }
-            let value = literal(value)?;
-            match op {
-                Operator::Eq => (value, value),
-                Operator::Lt => (0, value - 1),
-                Operator::LtEq => (0, value),
-                Operator::Gt => (value + 1, last),
-                Operator::GtEq => (value, last),
-                _ => return None,
-            }
-        }
-        Expr::Between(expr) if !expr.negated && is_number(&expr.expr, name) => {
-            (literal(&expr.low)?, literal(&expr.high)?)
-        }
-        _ => return None,
-    })
-}
-
-fn is_number(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Column(column) if column.name == name)
-}
-
-fn literal(expr: &Expr) -> Option<i128> {
+fn literal(expr: &Expr) -> Option<u32> {
     let Expr::Literal(ScalarValue::UInt32(Some(value)), _) = expr else { return None };
-    Some(i128::from(*value))
+    Some(*value)
 }
 
 struct Input {

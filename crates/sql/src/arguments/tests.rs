@@ -81,7 +81,6 @@ fn call_bounds_are_keyed_by_authored_occurrence() {
     let values = ParamValues::List(Vec::new());
     let (_, bound) = crate::session::planning::Planning::controlled_statement(
         &sql,
-        crate::session::planning::Normalization::Preserved,
         crate::session::control::StatementControl::new(None),
         Some(arguments::Arguments::new(&state, None, &values)),
     )

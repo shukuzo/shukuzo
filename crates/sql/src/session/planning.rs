@@ -6,7 +6,6 @@ use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion, TreeNodeVi
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::{CopyToSource, Statement};
-use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
     self, ArrayElemTypeDef, Expr, Query, Select, SetExpr, TableFactor, TypedString, Visit as _,
     Visitor,
@@ -26,12 +25,6 @@ pub(crate) struct Shape {
 enum Nesting {
     Sibling,
     Subquery,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Normalization {
-    Preserved,
-    Applied,
 }
 
 impl Shape {
@@ -86,16 +79,11 @@ impl Planning {
 
     pub(crate) fn controlled_statement(
         mut statement: &Statement,
-        normalize: Normalization,
         control: Arc<StatementControl>,
         arguments: Option<Arguments<'_>>,
     ) -> Result<(Arc<Self>, Bindings)> {
         control.check()?;
-        let mut visitor = StatementShape {
-            frames: vec![Frame::default()],
-            normalizer: IdentNormalizer::new(matches!(normalize, Normalization::Applied)),
-            arguments,
-        };
+        let mut visitor = StatementShape { frames: vec![Frame::default()], arguments };
         let outcome = loop {
             match statement {
                 Statement::Statement(statement) => break statement.visit(&mut visitor),
@@ -201,7 +189,6 @@ struct Cte {
 struct StatementShape<'call> {
     // plainstyle-allow(bulk-size): visitor depth is bounded by the statement limit, independently of the compiler's layout of the standard-library maps.
     frames: Vec<Frame>,
-    normalizer: IdentNormalizer,
     arguments: Option<Arguments<'call>>,
 }
 
@@ -231,7 +218,7 @@ impl Visitor for StatementShape<'_> {
                     (
                         core::ptr::from_ref::<Query>(cte.query.as_ref()).addr(),
                         Definition {
-                            name: self.normalizer.normalize(cte.alias.name.clone()),
+                            name: cte.alias.name.value.clone(),
                             columns: cte
                                 .alias
                                 .columns
@@ -335,16 +322,13 @@ impl Visitor for StatementShape<'_> {
         } = table
             && let [part] = name.0.as_slice()
             && let Some(ident) = part.as_ident()
+            && let Some(cte) =
+                self.frames.iter().rev().find_map(|frame| frame.ctes.get(&ident.value).copied())
         {
-            let normalized = self.normalizer.normalize(ident.clone());
-            if let Some(cte) =
-                self.frames.iter().rev().find_map(|frame| frame.ctes.get(&normalized).copied())
-            {
-                if let Some(arguments) = &mut self.arguments {
-                    arguments.cte(name, cte.identity);
-                }
-                return self.add(cte.shape);
+            if let Some(arguments) = &mut self.arguments {
+                arguments.cte(name, cte.identity);
             }
+            return self.add(cte.shape);
         }
         self.add(Shape { nodes: 1, depth: 0 })
     }

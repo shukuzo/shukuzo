@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 type Ranges = BTreeSet<(u32, u32)>;
 type Columns = Vec<(String, Arc<Ranges>)>;
-type Ctes = BTreeMap<String, Columns>;
+type Ctes = BTreeMap<usize, Columns>;
 
 struct Relation {
     name: Option<TableReference>,
@@ -67,7 +67,8 @@ impl Binding<'_> {
             for cte in &with.cte_tables {
                 let mut columns = self.query(&cte.query, &ctes, below)?;
                 rename(&mut columns, &cte.alias);
-                let _ = ctes.insert(cte.alias.name.value.clone(), columns);
+                let _ =
+                    ctes.insert(core::ptr::from_ref::<Query>(cte.query.as_ref()).addr(), columns);
             }
         }
         Ok(ctes)
@@ -177,8 +178,10 @@ impl Binding<'_> {
                     };
                 let reference = object_name_to_table_reference(name.clone(), false)?;
                 let columns = if !function
-                    && reference.schema().is_none()
-                    && let Some(columns) = ctes.get(reference.table())
+                    && let Some(columns) = self
+                        .variants
+                        .cte(name.span().start)
+                        .and_then(|definition| ctes.get(&definition))
                 {
                     columns.clone()
                 } else if let Some(call) = self

@@ -551,7 +551,7 @@ async fn the_last_admitted_shape_bounds_native_validation() {
     }
     let statement =
         state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
-    let control = Planning::statement(&statement, true).unwrap();
+    let control = Planning::statement(&statement).unwrap();
     assert_eq!(control.work(), planning::MAX_WORK);
     assert!(
         Tokenizer::new(&GenericDialect {}, &sql)
@@ -572,10 +572,7 @@ async fn the_last_admitted_shape_bounds_native_validation() {
     sql.push_str(&format!(", {}", columns + 1));
     let statement =
         state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
-    assert!(matches!(
-        Planning::statement(&statement, true),
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
+    assert!(matches!(Planning::statement(&statement), Err(DataFusionError::ResourcesExhausted(_))));
 }
 
 #[tokio::test]

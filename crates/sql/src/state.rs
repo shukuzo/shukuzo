@@ -1,4 +1,4 @@
-use crate::relation::comparison;
+use crate::relation::{Exact, Span, span};
 use crate::session::Depth;
 use crate::tables::Statement;
 use crate::{error::external, status, table};
@@ -16,9 +16,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion::logical_expr::{
-    Expr, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
-};
+use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -45,12 +43,6 @@ mod intervals;
 mod read;
 
 type Entries = Vec<(Entry, RangeInclusive<u32>)>;
-
-/// The lower and upper bound of a byte range.
-struct Span<T> {
-    low: Bound<T>,
-    high: Bound<T>,
-}
 
 /// The raw `state` relation: each entry's value intervals over the requested range.
 pub(crate) fn table(
@@ -230,10 +222,7 @@ impl TableProvider for StateTable {
             prefix: Arc::from(prefix),
             child: Arc::from(child),
             until: if matches!(self.output, Output::Intervals(_)) {
-                filters
-                    .iter()
-                    .filter_map(|filter| until(filter, Depth::ROOT))
-                    .fold(u32::MAX, u32::min)
+                filters.iter().filter_map(until).fold(u32::MAX, u32::min)
             } else {
                 self.until
             },
@@ -280,7 +269,9 @@ impl TableProvider for StateTable {
 fn key_prefix(filters: &[Expr]) -> &[u8] {
     let mut first: Option<&[u8]> = None;
     let mut last: Option<&[u8]> = None;
-    for Span { low, high } in filters.iter().filter_map(|filter| bounds(filter, "key")) {
+    for (Span { low, high }, _) in
+        filters.iter().filter_map(|filter| span(filter, "key", bytes, Depth::ROOT))
+    {
         if let Bound::Included(low) | Bound::Excluded(low) = low {
             first = Some(match first {
                 Some(value) => value.max(low),
@@ -317,7 +308,7 @@ fn child_spans(
 ) -> Result<Vec<Span<Arc<[u8]>>>> {
     let mut bytes = prefix;
     let mut count = 0;
-    for Span { low, high } in filters.iter().filter_map(|filter| bounds(filter, "child_trie_key")) {
+    for Span { low, high } in filters.iter().filter_map(exact_child_span) {
         count += 1;
         bytes += 2 * size_of::<Span<Arc<[u8]>>>()
             + [low, high]
@@ -333,51 +324,27 @@ fn child_spans(
     child.extend(
         filters
             .iter()
-            .filter_map(|filter| bounds(filter, "child_trie_key"))
+            .filter_map(exact_child_span)
             .map(|Span { low, high }| Span { low: low.map(Arc::from), high: high.map(Arc::from) }),
     );
     Ok(child)
 }
 
-/// Byte bounds supply a prefix seek; only trie names are completely enforced at source selection.
-#[expect(clippy::wildcard_enum_match_arm, reason = "other predicates stay with DataFusion")]
-fn bounds<'filter>(filter: &'filter Expr, name: &str) -> Option<Span<&'filter [u8]>> {
-    let (low, high) = match filter {
-        Expr::BinaryExpr(expr) => {
-            let (column, op, value) = comparison(expr)?;
-            if column.name != name {
-                return None;
-            }
-            let value = bytes(value)?;
-            match op {
-                Operator::Eq => (Bound::Included(value), Bound::Included(value)),
-                Operator::Lt => (Bound::Unbounded, Bound::Excluded(value)),
-                Operator::LtEq => (Bound::Unbounded, Bound::Included(value)),
-                Operator::Gt => (Bound::Excluded(value), Bound::Unbounded),
-                Operator::GtEq => (Bound::Included(value), Bound::Unbounded),
-                _ => return None,
-            }
-        }
-        Expr::Between(expr) if !expr.negated && is_column(&expr.expr, name) => {
-            (Bound::Included(bytes(&expr.low)?), Bound::Included(bytes(&expr.high)?))
-        }
-        _ => return None,
+/// Exact child-trie bounds only; a hull would admit tries lying between listed keys.
+fn exact_child_span(filter: &Expr) -> Option<Span<&[u8]>> {
+    let (bounds, Exact::Yes) = span(filter, "child_trie_key", bytes, Depth::ROOT)? else {
+        return None;
     };
-    Some(Span { low, high })
-}
-
-/// Whether `expr` is the column `name`.
-fn is_column(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Column(column) if column.name == name)
+    Some(bounds)
 }
 
 /// How much of `filter` the source enforces: exactly the trie names, inexactly the key bounds and
 /// the upper interval end.
 fn pushdown(output: &Output, filter: &Expr) -> TableProviderFilterPushDown {
-    if bounds(filter, "child_trie_key").is_some() {
+    if exact_child_span(filter).is_some() {
         TableProviderFilterPushDown::Exact
-    } else if bounds(filter, "key").is_some()
-        || matches!(output, Output::Intervals(_)) && until(filter, Depth::ROOT).is_some()
+    } else if span(filter, "key", bytes, Depth::ROOT).is_some()
+        || matches!(output, Output::Intervals(_)) && until(filter).is_some()
     {
         TableProviderFilterPushDown::Inexact
     } else {
@@ -395,36 +362,12 @@ fn number(expr: &Expr) -> Option<u64> {
 }
 
 /// A transition at this block closes every interval whose end can pass the upper bound.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "predicates without an upper interval end stay with DataFusion"
-)]
-fn until(filter: &Expr, depth: Depth) -> Option<u32> {
-    // A conjunction nested deeper than the budget leaves its bound to DataFusion.
-    let below = depth.descend()?;
-    let value = match filter {
-        Expr::BinaryExpr(expr) if expr.op == Operator::And => {
-            return match (until(&expr.left, below), until(&expr.right, below)) {
-                (Some(left), Some(right)) => Some(left.min(right)),
-                (left, right) => left.or(right),
-            };
-        }
-        Expr::BinaryExpr(expr) => {
-            let (column, op, value) = comparison(expr)?;
-            if column.name != "to_block" {
-                return None;
-            }
-            let value = number(value)?;
-            match op {
-                Operator::Eq | Operator::LtEq => value,
-                Operator::Lt => value.saturating_sub(1),
-                _ => return None,
-            }
-        }
-        Expr::Between(expr) if !expr.negated && is_column(&expr.expr, "to_block") => {
-            number(&expr.high)?
-        }
-        _ => return None,
+fn until(filter: &Expr) -> Option<u32> {
+    let (bounds, _) = span(filter, "to_block", number, Depth::ROOT)?;
+    let value = match bounds.high {
+        Bound::Included(value) => value,
+        Bound::Excluded(value) => value.saturating_sub(1),
+        Bound::Unbounded => return None,
     };
     Some(u32::try_from(value.min(u64::from(u32::MAX))).expect("the bound is clamped to a u32"))
 }

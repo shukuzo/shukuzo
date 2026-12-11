@@ -1,13 +1,15 @@
 #[cfg(target_os = "linux")]
 use crate::state::intervals::{Intervals, Ranges};
-use crate::state::{Keys, payload_len, reserve};
+use crate::state::{Keys, Output, child_spans, key_prefix, payload_len, pushdown, reserve};
 use core::hash::BuildHasherDefault;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
+use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
 #[cfg(target_os = "linux")]
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use sp_core::H256;
 use std::collections::HashMap;
 use std::hash::DefaultHasher;
 use std::sync::Arc;
@@ -23,7 +25,7 @@ fn reservation(bytes: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
 #[test]
 fn output_refuses_before_constructing_binary_builders() {
     let (pool, memory) = reservation(128);
-    let output = crate::state::Output::Diff;
+    let output = Output::Diff;
     let schema = Arc::new(arrow::datatypes::Schema::empty());
     let mut batches = crate::state::Batches {
         output: &output,
@@ -108,6 +110,35 @@ fn replacements_release_the_previous_owned_value_after_each_batch() {
     drop(payload);
     drop(working);
     assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn key_in_list_narrows_prefix_and_child_trie_hull_stays_unsupported() {
+    let binary = |bytes: &[u8]| lit(ScalarValue::Binary(Some(bytes.to_vec())));
+    let key_in = col("key").in_list(vec![binary(b"prefix\x01"), binary(b"prefix\x09")], false);
+    let key_or = col("key").eq(binary(b"prefix\x01")).or(col("key").eq(binary(b"prefix\x09")));
+    for filter in [&key_in, &key_or] {
+        assert_eq!(key_prefix(core::slice::from_ref(filter)), b"prefix", "{filter}");
+        assert_eq!(pushdown(&Output::Diff, filter), TableProviderFilterPushDown::Inexact);
+        assert_eq!(
+            pushdown(&Output::Intervals(H256::zero()), filter),
+            TableProviderFilterPushDown::Inexact
+        );
+    }
+    let child_in =
+        col("child_trie_key").in_list(vec![binary(b"child_a"), binary(b"child_c")], false);
+    let child_or = col("child_trie_key")
+        .eq(binary(b"child_a"))
+        .or(col("child_trie_key").eq(binary(b"child_c")));
+    for filter in [&child_in, &child_or] {
+        assert_eq!(pushdown(&Output::Diff, filter), TableProviderFilterPushDown::Unsupported);
+        assert_eq!(
+            pushdown(&Output::Intervals(H256::zero()), filter),
+            TableProviderFilterPushDown::Unsupported
+        );
+    }
+    let (_pool, working) = reservation(1024);
+    assert!(child_spans(&[child_in, child_or], 0, &working).unwrap().is_empty());
 }
 
 #[cfg(target_os = "linux")]

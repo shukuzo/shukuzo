@@ -72,6 +72,11 @@ impl Coordinates {
         self.uses.contains_key(&location)
     }
 
+    /// The CTE definition each authored relation name resolves to.
+    pub(crate) fn into_ctes(self) -> BTreeMap<Location, usize> {
+        self.uses
+    }
+
     pub(crate) fn define(&mut self, identity: usize, output: Option<Output>, aliases: &[String]) {
         if let Some(mut output) = output {
             if !aliases.is_empty() {

@@ -926,11 +926,7 @@ async fn statement_captures_code_history_once() {
             session.state(),
             (references, crate::tables::Points::Rows),
             Vec::new(),
-            crate::session::planning::Planning::statement(
-                &parsed,
-                session.state().config_options().sql_parser.enable_ident_normalization,
-            )
-            .unwrap(),
+            crate::session::planning::Planning::statement(&parsed).unwrap(),
         )
         .unwrap();
         // reason: status reads the statement's capture after planning.

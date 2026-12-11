@@ -383,5 +383,74 @@ async fn binding_keeps_its_public_signature_and_name() {
     );
 }
 
+#[tokio::test]
+async fn a_shadowing_cte_binds_each_scope_to_its_own_ranges() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    for sql in [
+        "WITH extrinsics AS ( \
+             SELECT variant(call, 'Ledger', 'Store') AS first_call, \
+                    (SELECT call FROM extrinsics WHERE block = 4095) AS call \
+             FROM extrinsics WHERE block = 4094 \
+         ) \
+         SELECT first_call, variant(call, 'Ledger', 'Store') AS second_call FROM extrinsics",
+        "WITH earlier AS ( \
+             WITH calls AS (SELECT call FROM extrinsics WHERE block = 4094) \
+             SELECT variant(call, 'Ledger', 'Store') AS first_call FROM calls \
+         ), \
+         calls AS (SELECT call FROM extrinsics WHERE block = 4095) \
+         SELECT earlier.first_call, variant(calls.call, 'Ledger', 'Store') AS second_call \
+         FROM earlier CROSS JOIN calls",
+    ] {
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.num_rows(), 1, "{sql}");
+        let first = rows.column(0).as_struct();
+        let second = rows.column(1).as_struct();
+        assert_eq!(first.num_columns(), 1, "{sql}");
+        assert_eq!(first.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
+        assert_eq!(second.num_columns(), 2, "{sql}");
+        assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
+        assert!(second.column(1).as_boolean().value(0));
+    }
+}
+
+#[tokio::test]
+async fn a_cte_referenced_twice_keeps_both_occurrences_ranges() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "WITH earlier AS (SELECT call FROM extrinsics WHERE block = 4094), \
+              later AS (SELECT call FROM extrinsics WHERE block = 4095) \
+         SELECT variant(a.call, 'Ledger', 'Store'), variant(b.call, 'Ledger', 'Store'), \
+                variant(c.call, 'Ledger', 'Store'), variant(d.call, 'Ledger', 'Store') \
+         FROM earlier a CROSS JOIN earlier b CROSS JOIN later c CROSS JOIN later d",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    for column in [0, 1] {
+        let value = rows.column(column).as_struct();
+        assert_eq!(value.num_columns(), 1);
+        assert_eq!(value.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
+    }
+    for column in [2, 3] {
+        let value = rows.column(column).as_struct();
+        assert_eq!(value.num_columns(), 2);
+        assert_eq!(value.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
+        assert!(value.column(1).as_boolean().value(0));
+    }
+    let report = refusal(
+        &session,
+        "WITH calls AS (SELECT block, call FROM extrinsics WHERE block BETWEEN 4094 AND 4095) \
+         SELECT variant(earlier.call, 'Ledger', 'Store'), variant(later.call, 'Ledger', 'Store') \
+         FROM calls earlier CROSS JOIN calls later \
+         WHERE earlier.block = 4094 AND later.block = 4095",
+    )
+    .await;
+    for expected in ["Ledger.Store", "4095", "spec 1", "spec 2"] {
+        assert!(report.contains(expected), "{report}");
+    }
+}
+
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
 mod reindexed;

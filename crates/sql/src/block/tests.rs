@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::Schema;
 use datafusion::catalog::TableProvider as _;
+use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
 use parity_scale_codec::Encode as _;
@@ -170,7 +171,7 @@ fn block_batches_stop_before_cancelled_headers() {
 }
 
 #[test]
-fn blocks_push_only_exact_number_filters() {
+fn blocks_push_exact_ranges_and_inexact_hulls() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
     let head = &proven.blocks().last().unwrap().1;
     let preparation =
@@ -185,16 +186,67 @@ fn blocks_push_only_exact_number_filters() {
         reverse: false,
         limit: None,
     };
+    let in_hull = col("number").in_list(vec![lit(5_u32), lit(9_u32)], false);
+    let or_hull = col("number").eq(lit(5_u32)).or(col("number").eq(lit(9_u32)));
+    for filter in [&in_hull, &or_hull] {
+        assert!(!crate::block::exact_number_filter(filter, "number"), "{filter}");
+        assert_eq!(crate::block::exact_bounds(filter, "number", 0..=u32::MAX), None, "{filter}");
+        assert_eq!(
+            crate::block::narrowed_bounds(filter, "number", 0..=u32::MAX),
+            Some(5..=9),
+            "{filter}"
+        );
+    }
     for (filter, expected) in [
         (col("number").between(lit(1_u32), lit(3_u32)), TableProviderFilterPushDown::Exact),
         (col("number").not_eq(lit(2_u32)), TableProviderFilterPushDown::Unsupported),
         (
             col("number").eq(lit(1_u32)).or(col("number").eq(lit(3_u32))),
-            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Inexact,
         ),
+        (in_hull, TableProviderFilterPushDown::Inexact),
         (col("number").gt(lit(0.5_f64)), TableProviderFilterPushDown::Unsupported),
         (col("timestamp"), TableProviderFilterPushDown::Unsupported),
     ] {
         assert_eq!(source.supports_filters_pushdown(&[&filter]).unwrap(), [expected], "{filter}");
+    }
+}
+
+#[test]
+fn spans_break_bound_ties_and_cover_hulls() {
+    for (filter, exact, expected) in [
+        (col("block").gt(lit(5_u32)).and(col("block").gt_eq(lit(5_u32))), true, 6..=u32::MAX),
+        (col("block").lt(lit(5_u32)).and(col("block").lt_eq(lit(5_u32))), true, 0..=4),
+        (col("block").gt(lit(5_u32)).or(col("block").gt_eq(lit(5_u32))), false, 5..=u32::MAX),
+        (col("block").lt(lit(5_u32)).or(col("block").lt_eq(lit(5_u32))), false, 0..=5),
+        (
+            col("block")
+                .between(lit(1_u32), lit(5_u32))
+                .or(col("block").between(lit(3_u32), lit(9_u32))),
+            false,
+            1..=9,
+        ),
+        (col("block").lt(lit(3_u32)).or(col("block").gt(lit(7_u32))), false, 0..=u32::MAX),
+        (
+            col("block")
+                .gt(lit(5_u32))
+                .and(col("block").in_list(vec![lit(9_u32), lit(5_u32)], false)),
+            false,
+            6..=9,
+        ),
+    ] {
+        assert_eq!(crate::block::exact_number_filter(&filter, "block"), exact, "{filter}");
+        assert_eq!(
+            crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX),
+            Some(expected),
+            "{filter}"
+        );
+    }
+    for filter in [
+        col("block").eq(lit(5_u32)).or(col("timestamp").gt(lit(0_u64))),
+        col("block").in_list(vec![lit(5_u32), lit(9_u32)], true),
+        col("block").in_list(vec![lit(5_u32), lit(ScalarValue::UInt32(None))], false),
+    ] {
+        assert_eq!(crate::block::narrowed_bounds(&filter, "block", 0..=u32::MAX), None, "{filter}");
     }
 }

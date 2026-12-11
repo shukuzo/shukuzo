@@ -1,4 +1,4 @@
-use super::{LogicalPlan, Normalization, Planning, Shape, Statement, StatementControl};
+use super::{LogicalPlan, Planning, Shape, Statement, StatementControl};
 use datafusion::common::Result;
 use std::sync::Arc;
 
@@ -11,9 +11,8 @@ impl Planning {
         self.admitted.work()
     }
 
-    pub(crate) fn statement(statement: &Statement, normalize: bool) -> Result<Arc<Self>> {
-        let normalize = if normalize { Normalization::Applied } else { Normalization::Preserved };
-        Self::controlled_statement(statement, normalize, StatementControl::new(None), None)
+    pub(crate) fn statement(statement: &Statement) -> Result<Arc<Self>> {
+        Self::controlled_statement(statement, StatementControl::new(None), None)
             .map(|(control, _)| control)
     }
 }

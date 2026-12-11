@@ -85,10 +85,12 @@ pub(crate) struct Bindings {
     pub variants: Variants,
 }
 
-/// The member paths requested from each named variant in the authored statement.
+/// The member paths requested from each named variant in the authored statement, with the CTE
+/// definition each relation name resolves to.
 #[derive(Default)]
 pub(crate) struct Variants {
     members: BTreeMap<Location, VariantUse>,
+    ctes: BTreeMap<Location, usize>,
 }
 
 pub(crate) struct VariantUse {
@@ -102,6 +104,10 @@ impl Variants {
 
     pub(crate) fn take(&mut self, location: Location) -> Option<VariantUse> {
         self.members.remove(&location)
+    }
+
+    pub(crate) fn cte(&self, location: Location) -> Option<usize> {
+        self.ctes.get(&location).copied()
     }
 }
 
@@ -408,7 +414,9 @@ impl<'call> Arguments<'call> {
                 calls.push(call);
             }
         }
-        Bindings { calls, parameters: self.parameters, versions_only, variants: self.variants }
+        let variants =
+            Variants { members: self.variants.members, ctes: self.coordinates.into_ctes() };
+        Bindings { calls, parameters: self.parameters, versions_only, variants }
     }
 
     pub(crate) fn expression(&mut self, expression: &ast::Expr) -> Result<()> {

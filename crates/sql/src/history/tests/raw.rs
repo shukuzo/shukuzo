@@ -1628,6 +1628,11 @@ async fn history_preserves_child_tries() {
         // entries of the selected tries opens at most their share of every entry's reads.
         assert!(total(&plan, "entries_read") * held.len() <= opened * matched, "{predicate}");
     }
+    let hull = col("child_trie_key").in_list(
+        vec![literal(Vec::new()), literal(second_child.prefixed_storage_key().to_vec())],
+        false,
+    );
+    let _ = filtered(&context, &schema, &hull).await;
 }
 
 /// One source partition folds every entry, whatever the number of entries.
@@ -1730,6 +1735,8 @@ async fn state_and_diff_complete_in_pool() {
         (col("from_block").eq(lit(4095_u64)), 4095, full_rows),
         (col("to_block").lt(lit(0_u64)), 4095, full_rows),
         (col("to_block").lt_eq(lit(u64::MAX)), 4095, full_rows),
+        (col("to_block").in_list(vec![lit(4093_u64), lit(4094_u64)], false), 4094, full_rows),
+        (col("to_block").lt(lit(4093_u64)).or(col("to_block").eq(lit(4094_u64))), 4094, full_rows),
     ] {
         let (_, plan) = filtered(&context, &schema, &predicate).await;
         let last = tests::metric(&plan, "last_block_read");

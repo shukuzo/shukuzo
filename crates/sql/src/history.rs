@@ -1245,7 +1245,7 @@ fn emptied(input: &mut Input, filters: &[Expr]) -> bool {
 
 fn narrowed(mut blocks: RangeInclusive<u32>, filters: &[Expr]) -> RangeInclusive<u32> {
     for filter in filters {
-        if let Some(selected) = crate::block::exact_bounds(filter, "block", blocks.clone()) {
+        if let Some(selected) = crate::block::narrowed_bounds(filter, "block", blocks.clone()) {
             blocks = selected;
         }
     }
