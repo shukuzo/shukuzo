@@ -13,7 +13,6 @@ fn core_trie_cause_survives_store_conversion() {
     ));
     let error = StoreError::from(core);
     assert_eq!(error.kind(), ErrorKind::Source);
-    assert!(error.file().is_none());
     assert!(core::error::Error::source(&error).unwrap().is::<shukuzo_core::merkle::MerkleError>());
     let StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::Decode(
         sp_trie::Error::InvalidRecording(key, true),
@@ -61,7 +60,6 @@ fn store_error_stays_within_48_bytes() {
 fn only_foreign_errors_over_48_bytes_are_boxed() {
     for (name, size) in [
         ("redb::Error", size_of::<redb::Error>()),
-        ("redb::TableError", size_of::<redb::TableError>()),
         ("sp_blockchain::Error", size_of::<sp_blockchain::Error>()),
         ("sc_executor::error::Error", size_of::<sc_executor::error::Error>()),
         ("StorageInfoError", size_of::<frame_decode::storage::StorageInfoError<'static>>()),
@@ -69,10 +67,6 @@ fn only_foreign_errors_over_48_bytes_are_boxed() {
         assert!(size > 48, "{name} takes {size} bytes and is boxed");
     }
     for (name, size) in [
-        ("redb::StorageError", size_of::<redb::StorageError>()),
-        ("redb::TransactionError", size_of::<redb::TransactionError>()),
-        ("redb::CommitError", size_of::<redb::CommitError>()),
-        ("redb::DatabaseError", size_of::<redb::DatabaseError>()),
         ("ArrowError", size_of::<arrow::error::ArrowError>()),
         ("WasmError", size_of::<sc_executor::error::WasmError>()),
         ("sp_maybe_compressed_blob::Error", size_of::<sp_maybe_compressed_blob::Error>()),
@@ -91,8 +85,33 @@ fn only_foreign_errors_over_48_bytes_are_boxed() {
 fn messages_name_the_payload_and_not_the_cause() {
     assert_eq!(
         StoreError::MissingHistory { block: 7 }.to_string(),
-        "no history is kept at block 7"
+        "no history is kept at block 7; `shukuzo status` names the history this store keeps"
     );
+    assert_eq!(
+        format!("{}", StoreError::MissingStore { path: std::path::PathBuf::from("/x/store") }),
+        "no store at /x/store; pass the --base-path and --chain the node runs with"
+    );
+    assert_eq!(
+        format!("{}", StoreError::OccupiedPath { path: std::path::PathBuf::from("/x/store") }),
+        "/x/store is taken; a new store needs an absent path or an empty directory"
+    );
+    assert_eq!(
+        format!("{}", StoreError::CheckpointMismatch { block: 42 }),
+        "the warp sync checkpoint at block 42 contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path"
+    );
+    assert_eq!(
+        format!("{}", StoreError::StoreBusy),
+        "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
+    );
+    assert_eq!(
+        format!("{}", StoreError::UnsupportedGenesis),
+        "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)"
+    );
+    let access =
+        crate::error::access(std::path::Path::new("/x/pending"))(io::Error::other("refused"));
+    assert_eq!(access.kind(), ErrorKind::Backend);
+    assert_eq!(format!("{access}"), "the file system refused /x/pending");
+    assert_eq!(shukuzo_core::error::report(&access), "the file system refused /x/pending: refused");
     let found = H256::repeat_byte(1);
     assert_eq!(
         StoreError::StateRootMismatch { block: 3, found }.to_string(),
@@ -247,16 +266,6 @@ fn kind_classifies_each_failure() {
     }
 }
 
-/// Only the variants that name a kept file return it.
-#[test]
-fn file_names_the_kept_file_of_its_variants() {
-    let file = kept_file();
-    assert_eq!(StoreError::MalformedFile { file }.file(), Some(file));
-    assert_eq!(StoreError::MissingFile { file }.file(), Some(file));
-    assert_eq!(StoreError::FileLengthMismatch { file }.file(), Some(file));
-    assert_eq!(StoreError::MissingHistory { block: 1 }.file(), None);
-}
-
 /// A wrapping variant returns its inner error as its source, and a variant of the store's own
 /// condition returns none.
 #[test]
@@ -287,4 +296,53 @@ fn sdk_errors_the_store_holds_return_unchanged() {
         panic!("a held blockchain error keeps its variant");
     };
     assert_eq!(message, "State already discarded");
+}
+
+/// Every redb sub-error converts into `AccessDatabase`, where layout mismatches classify as
+/// damaged and storage faults flag `storage_failed`.
+#[test]
+fn access_database_classifies_layout_and_storage_failures() {
+    let mismatched = StoreError::from(redb::TableError::TableTypeMismatch {
+        table: String::from("chain"),
+        key: redb::TypeName::new("u8"),
+        value: redb::TypeName::new("u8"),
+    });
+    let changed = StoreError::from(redb::TableError::TypeDefinitionChanged {
+        name: redb::TypeName::new("u8"),
+        alignment: 1,
+        width: Some(1),
+    });
+    for layout_error in [mismatched, changed] {
+        assert_eq!(layout_error.kind(), ErrorKind::Damaged);
+        assert!(!layout_error.storage_failed());
+        assert_eq!(
+            format!("{layout_error}"),
+            "database table has another store layout; keep it and sync into a new base path"
+        );
+    }
+
+    for failed in [
+        StoreError::from(redb::StorageError::Io(io::Error::other("disk"))),
+        StoreError::from(redb::TransactionError::Storage(redb::StorageError::PreviousIo)),
+        StoreError::from(redb::CommitError::Storage(redb::StorageError::Corrupted(String::from(
+            "corrupt",
+        )))),
+        StoreError::from(redb::DatabaseError::Storage(redb::StorageError::LockPoisoned(
+            core::panic::Location::caller(),
+        ))),
+    ] {
+        assert_eq!(failed.kind(), ErrorKind::Backend);
+        assert!(failed.storage_failed(), "{failed:?}");
+        assert!(core::error::Error::source(&failed).unwrap().is::<redb::Error>());
+        assert_eq!(format!("{failed}"), "the database refused the operation");
+    }
+
+    for benign in [
+        StoreError::from(redb::Error::DatabaseClosed),
+        StoreError::from(redb::TableError::TableDoesNotExist(String::from("missing"))),
+    ] {
+        assert_eq!(benign.kind(), ErrorKind::Backend);
+        assert!(!benign.storage_failed(), "{benign:?}");
+        assert_eq!(format!("{benign}"), "the database refused the operation");
+    }
 }

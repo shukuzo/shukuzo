@@ -251,7 +251,7 @@ fn write_run<'row>(
     let _buffer_guard = crate::import::charge(budget, IO_BUFFER)?;
     let mut output = BufWriter::with_capacity(
         IO_BUFFER,
-        std::fs::File::create_new(&path).map_err(StoreError::Create)?,
+        std::fs::File::create_new(&path).map_err(crate::error::access(&path))?,
     );
     for term in rows {
         let Term { row, present, source: _ } = term?;
@@ -268,7 +268,10 @@ fn write_run<'row>(
 }
 
 fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreError> {
-    Ok(BufReader::with_capacity(IO_BUFFER, std::fs::File::open(path).map_err(StoreError::Open)?))
+    Ok(BufReader::with_capacity(
+        IO_BUFFER,
+        std::fs::File::open(path).map_err(crate::error::access(path))?,
+    ))
 }
 
 fn next_run<'row>(
@@ -431,7 +434,7 @@ fn merge_level(
         write_run(directory, *next_run, next_level, merged_runs(group, budget)?, budget)?;
     *next_run += 1;
     for run in group {
-        std::fs::remove_file(&run.path).map_err(StoreError::Remove)?;
+        std::fs::remove_file(&run.path).map_err(crate::error::access(&run.path))?;
     }
     #[expect(
         clippy::disallowed_methods,
@@ -463,7 +466,7 @@ fn finish_runs(
             next.push(write_run(directory, *next_run, level, merged_runs(group, budget)?, budget)?);
             *next_run += 1;
             for run in group {
-                std::fs::remove_file(&run.path).map_err(StoreError::Remove)?;
+                std::fs::remove_file(&run.path).map_err(crate::error::access(&run.path))?;
             }
         }
         let previous = runs.capacity() * size_of::<Run>();

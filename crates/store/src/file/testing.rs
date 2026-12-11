@@ -131,7 +131,8 @@ fn read_rows_test<Seekable: io::Read + io::Seek>(
     source: Option<(&Kind, u32)>,
 ) -> Result<ReadFile, StoreError> {
     io::Seek::rewind(input).map_err(StoreError::Read)?;
-    let mut copy = tempfile::tempfile().map_err(StoreError::Create)?;
+    let mut copy =
+        tempfile::tempfile().map_err(crate::error::access(std::path::Path::new("copy")))?;
     let _ = io::copy(input, &mut copy).map_err(StoreError::Write)?;
     io::Seek::rewind(&mut copy).map_err(StoreError::Read)?;
     let file = File::import(&mut copy).map_err(StoreError::Read)?;

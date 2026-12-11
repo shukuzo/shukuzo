@@ -92,3 +92,27 @@ fn trie_decode_keeps_recording_allocation_and_std_capabilities() {
     assert_eq!(key.as_ptr(), pointer);
     assert_eq!(key, &[0, 128, 255]);
 }
+
+#[test]
+fn decode_memory_layer_does_not_repeat_its_source() {
+    let errors = [
+        crate::decode::DecodeError::Memory(crate::memory::MemoryError::Overflow),
+        crate::decode::DecodeError::Memory(crate::memory::MemoryError::Reservation(Box::new(
+            std::io::Error::other("reservation refused"),
+        ))),
+    ];
+    for error in &errors {
+        let mut current: &(dyn core::error::Error + 'static) = error;
+        while let Some(next) = current.source() {
+            let outer = format!("{current}");
+            let inner = format!("{next}");
+            assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+            current = next;
+        }
+    }
+    assert_eq!(report(&errors[0]), "memory size overflow");
+    assert_eq!(
+        report(&errors[1]),
+        "external memory reservation refused growth: reservation refused"
+    );
+}

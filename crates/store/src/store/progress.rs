@@ -301,7 +301,11 @@ mod tests {
         let closing = fail(&progress, StoreError::MalformedFile { file });
         assert!(holds(&progress.ended().unwrap(), &closing));
         let waited = progress.changed().map(drop).unwrap_err();
-        assert_eq!((waited.kind(), waited.file()), (crate::ErrorKind::Damaged, Some(file)));
+        assert_eq!(waited.kind(), crate::ErrorKind::Damaged);
+        assert!(
+            matches!(waited.innermost(), StoreError::MalformedFile { file: found } if *found == file),
+            "{waited:?}"
+        );
         assert!(own(Err(waited), &closing));
     }
 

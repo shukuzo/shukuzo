@@ -110,9 +110,9 @@ fn record<'store>(
             )?;
             if let Some((claim, _)) = &written {
                 let target = store.core().directory.join(claim.file.name());
-                if !target.try_exists().map_err(StoreError::Inspect)? {
-                    let mut path =
-                        tempfile::TempPath::try_from_path(target).map_err(StoreError::Inspect)?;
+                if !target.try_exists().map_err(crate::error::access(&target))? {
+                    let mut path = tempfile::TempPath::try_from_path(target.as_path())
+                        .map_err(crate::error::access(&target))?;
                     path.disable_cleanup(true);
                     cleanup_path = Some(path);
                 }

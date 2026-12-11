@@ -303,11 +303,13 @@ fn created_directories_are_counted() {
 #[test]
 fn a_store_is_created_only_where_its_parent_exists() {
     let root = shukuzo_test_utils::directory::scratch();
-    let refused = open(&root.path().join("a").join("b"), &Signed::new(), None).map(drop);
+    let missing = root.path().join("a").join("b");
+    let refused = open(&missing, &Signed::new(), None).map(drop);
     assert!(
         matches!(
             refused,
-            Err(crate::StoreError::Create(ref error)) if error.kind() == std::io::ErrorKind::NotFound
+            Err(crate::StoreError::AccessPath { ref path, ref source })
+                if *path == missing && source.kind() == std::io::ErrorKind::NotFound
         ),
         "{refused:?}"
     );

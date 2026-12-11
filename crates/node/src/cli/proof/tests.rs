@@ -25,3 +25,39 @@ fn verify_reports_a_future_proof_version_before_decoding_its_body() {
     assert_eq!(error.to_string(), "proof version 3 is unsupported, expected 2");
     assert_eq!(output, Vec::<u8>::new());
 }
+
+#[tokio::test]
+async fn proof_error_does_not_repeat_its_source() {
+    let handle = tokio::spawn(async {
+        core::future::pending::<()>().await;
+    });
+    handle.abort();
+    let join = handle.await.unwrap_err();
+    let serialized = serde_json::from_str::<u8>("bad").unwrap_err();
+    let errors = [
+        super::ProofError::Join(join),
+        super::ProofError::Write(std::io::Error::other("broken pipe")),
+        super::ProofError::Output(crate::cli::output::OutputError::Create {
+            directory: std::path::PathBuf::from("/x"),
+            source: std::io::Error::other("denied"),
+        }),
+        super::ProofError::Serialize(serialized),
+        super::ProofError::Store(Box::new(shukuzo_store::StoreError::Read(std::io::Error::other(
+            "disk",
+        )))),
+    ];
+    for error in &errors {
+        let mut current: &(dyn core::error::Error + 'static) = error;
+        while let Some(next) = current.source() {
+            let outer = format!("{current}");
+            let inner = format!("{next}");
+            assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+            current = next;
+        }
+    }
+    assert_eq!(
+        shukuzo_core::error::report(&errors[2]),
+        "cannot create output in output directory /x: denied"
+    );
+    assert_eq!(shukuzo_core::error::report(&errors[4]), "file read failed: disk");
+}

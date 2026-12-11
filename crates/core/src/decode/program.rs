@@ -9,7 +9,7 @@
 //! as one group.
 
 use crate::decode::{Column, DecodeError, Depth, NESTED_TYPES, admission, select};
-use crate::memory::Charge;
+use crate::memory::{Charge, MemoryError};
 use crate::scale::MAX_RECURSION;
 use crate::schema::{Mapping, Schema, TYPE_PATH};
 use arrow::array::{
@@ -554,7 +554,7 @@ impl Program {
     ) -> Result<Self, DecodeError> {
         let full = &root.1;
         let requested = scanner_workspace(schema, full, reported.len())
-            .ok_or(DecodeError::AllocationOverflow)?;
+            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         admission::reserve(admit, requested)?;
         let field = select(full, &[])?;
         let mut program =
@@ -589,15 +589,16 @@ impl Program {
         charge: &mut Charge,
     ) -> Result<Self, DecodeError> {
         let root = schema.column(column)?;
-        let width = root.1.size().checked_mul(3).ok_or(DecodeError::AllocationOverflow)?;
+        let width =
+            root.1.size().checked_mul(3).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         let path_bytes = paths
             .len()
             .checked_mul(2 * size_of::<&[usize]>())
-            .ok_or(DecodeError::AllocationOverflow)?;
+            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         let mut fields = charge.split(0);
         admission::reserve(
             &mut fields,
-            width.checked_add(path_bytes).ok_or(DecodeError::AllocationOverflow)?,
+            width.checked_add(path_bytes).ok_or(DecodeError::Memory(MemoryError::Overflow))?,
         )?;
         let field = select(&root.1, &paths.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
         if field == root.1 {
@@ -608,7 +609,7 @@ impl Program {
         let retained = field
             .size()
             .checked_add(2 * size_of::<usize>())
-            .ok_or(DecodeError::AllocationOverflow)?;
+            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         fields.resize(retained).map_err(DecodeError::Memory)?;
         let program = Self::build(schema, root, field, &BTreeSet::new())
             .map_err(CompileError::decode)?
@@ -713,9 +714,12 @@ impl Program {
         field: &FieldRef,
         charge: &mut Charge,
     ) -> Result<(), DecodeError> {
-        let walks = scanner_workspace(schema, field, 0).ok_or(DecodeError::AllocationOverflow)?;
-        let positions = whole_workspace(schema, field).ok_or(DecodeError::AllocationOverflow)?;
-        let bytes = walks.checked_add(positions).ok_or(DecodeError::AllocationOverflow)?;
+        let walks = scanner_workspace(schema, field, 0)
+            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
+        let positions =
+            whole_workspace(schema, field).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
+        let bytes =
+            walks.checked_add(positions).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         charge.grow(bytes).map_err(DecodeError::Memory)
     }
 
@@ -934,7 +938,7 @@ impl Program {
         ];
         let mut total = 0_usize;
         for part in workspace {
-            total = total.checked_add(part).ok_or(DecodeError::AllocationOverflow)?;
+            total = total.checked_add(part).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         }
         // A copied byte column doubles as it grows: its old and new buffers coexist.
         admission::reserve(admit, admission::multiply(total, 3)?)?;

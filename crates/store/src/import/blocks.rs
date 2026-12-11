@@ -303,28 +303,6 @@ impl Blocks {
         admit: &'call mut shukuzo_core::memory::Charge,
         reads: Option<&'call mut file::Reads>,
     ) -> HeaderSteps<'call> {
-        self.headers_projected(blocks, direction, admit, reads, Some(self.appended))
-    }
-
-    /// The captured headers without loading their separate justification values.
-    pub fn headers_without_proofs<'call>(
-        &'call self,
-        blocks: RangeInclusive<u32>,
-        direction: Direction,
-        admit: &'call mut shukuzo_core::memory::Charge,
-        reads: Option<&'call mut file::Reads>,
-    ) -> HeaderSteps<'call> {
-        self.headers_projected(blocks, direction, admit, reads, None)
-    }
-
-    fn headers_projected<'call>(
-        &'call self,
-        blocks: RangeInclusive<u32>,
-        direction: Direction,
-        admit: &'call mut shukuzo_core::memory::Charge,
-        reads: Option<&'call mut file::Reads>,
-        appended: Option<u64>,
-    ) -> HeaderSteps<'call> {
         let range =
             (*blocks.start()).max(*self.blocks.start())..=(*blocks.end()).min(*self.blocks.end());
         let next = if !range.is_empty() {
@@ -332,7 +310,7 @@ impl Blocks {
         } else {
             None
         };
-        HeaderSteps { captured: self, next, range, direction, admit, reads, appended }
+        HeaderSteps { captured: self, next, range, direction, admit, reads }
     }
 
     /// The first captured header from `from` through `range` in reading order, with its number.
@@ -343,7 +321,6 @@ impl Blocks {
         direction: Direction,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
-        appended: Option<u64>,
     ) -> Result<Option<(u32, finality::Row)>, StoreError> {
         let reverse = direction == Direction::Reverse;
         let block_rows = &self.headers.rows;
@@ -367,7 +344,7 @@ impl Blocks {
         let Some(number) = nearest.filter(|number| range.contains(number)) else {
             return Ok(None);
         };
-        let row = self.header_row(number, admit, reads, appended)?;
+        let row = self.header_row(number, admit, reads, Some(self.appended))?;
         Ok(Some((number, row)))
     }
 
@@ -928,7 +905,6 @@ pub struct HeaderSteps<'capture> {
     direction: Direction,
     admit: &'capture mut shukuzo_core::memory::Charge,
     reads: Option<&'capture mut file::Reads>,
-    appended: Option<u64>,
 }
 
 impl fmt::Debug for HeaderSteps<'_> {
@@ -948,14 +924,7 @@ impl Iterator for HeaderSteps<'_> {
         let from = self.next?;
         let step = self
             .captured
-            .step(
-                from,
-                &self.range,
-                self.direction,
-                self.admit,
-                self.reads.as_deref_mut(),
-                self.appended,
-            )
+            .step(from, &self.range, self.direction, self.admit, self.reads.as_deref_mut())
             .transpose()?;
         self.next = match &step {
             Ok((number, _)) => (if self.direction == Direction::Reverse {

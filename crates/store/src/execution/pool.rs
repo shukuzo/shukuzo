@@ -225,7 +225,7 @@ impl Pool {
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(StoreError::Create)?;
+            .map_err(crate::error::access(&path))?;
         let mut builder = redb::Database::builder();
         let _ = builder.set_cache_size(cache);
         let writes = store.core().writes.database("reception");

@@ -275,7 +275,17 @@ fn scratch_open_refuses_damage_on_second_start() {
         };
         match damage {
             "physical" => {
-                assert!(matches!(error, crate::StoreError::OpenDatabase(_)), "{damage}: {error:?}");
+                assert!(
+                    matches!(
+                        &error,
+                        crate::StoreError::AccessDatabase(source)
+                            if matches!(
+                                **source,
+                                redb::Error::Io(ref io) if io.kind() == io::ErrorKind::InvalidData
+                            )
+                    ),
+                    "{damage}: {error:?}"
+                );
             }
             "root" | "rc" => {
                 assert!(
@@ -1449,7 +1459,7 @@ fn positioning_preserves_local_read_and_seed_errors() {
             assert_eq!(message, expected);
         } else {
             assert!(fired.load(Ordering::Relaxed));
-            assert!(message.contains("database table read or write failed"), "{message}");
+            assert!(message.contains("the database refused the operation"), "{message}");
             assert!(message.contains("reception read refused"), "{message}");
             assert_eq!(seeding.view().unwrap().nodes.len().unwrap(), 0);
         }

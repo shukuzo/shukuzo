@@ -153,7 +153,7 @@ impl fmt::Display for CommandError {
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::StoreHeld => f.write_str(
-                "another Shukuzo process has this store open; to query it, omit -d and --chain, or name its Flight SQL URI with --connect",
+                "another Shukuzo process has this store open; to query it, omit --base-path and --chain, or name its Flight SQL URI with --connect",
             ),
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
         }
@@ -163,26 +163,27 @@ impl fmt::Display for CommandError {
 impl error::Error for CommandError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Configuration(source) => source.source(),
-            Self::Connect(source) | Self::ServeFlight(source) => Some(source),
-            Self::Edit(source) => Some(source),
-            Self::Execute(source) => Some(&**source),
-            Self::Flight(source) => Some(source),
-            Self::InvalidUri(source) => Some(source),
-            Self::Io(source) => Some(source),
-            Self::Join(source) => Some(source),
-            Self::Listen(source) => Some(&**source),
-            Self::Logging(source) => Some(source),
-            Self::MalformedStatement(source) => Some(source),
-            Self::MalformedSchema(source) => Some(source),
-            Self::MalformedStatus(source) => Some(source),
-            Self::Open(source) => source.source(),
-            Self::Output(source) => Some(source),
-            Self::Proof(source) => Some(source),
-            Self::Register(source) => Some(source),
-            Self::Service(source) => Some(&**source),
-            Self::Status(source) => Some(source),
-            Self::Store(source) => Some(&**source),
+            Self::Configuration(source) => error::Error::source(source),
+            Self::Connect(source) => error::Error::source(source),
+            Self::Edit(source) => error::Error::source(source),
+            Self::Execute(source) => error::Error::source(&**source),
+            Self::Flight(source) => error::Error::source(source),
+            Self::InvalidUri(source) => error::Error::source(source),
+            Self::Io(source) => error::Error::source(source),
+            Self::Join(source) => error::Error::source(source),
+            Self::Listen(source) => error::Error::source(&**source),
+            Self::Logging(source) => error::Error::source(source),
+            Self::MalformedStatement(source) => error::Error::source(source),
+            Self::MalformedSchema(source) => error::Error::source(source),
+            Self::MalformedStatus(source) => error::Error::source(source),
+            Self::Open(source) => error::Error::source(source),
+            Self::Output(source) => error::Error::source(source),
+            Self::Proof(source) => error::Error::source(source),
+            Self::Register(source) => error::Error::source(source),
+            Self::ServeFlight(source) => Some(source),
+            Self::Service(source) => error::Error::source(&**source),
+            Self::Status(source) => error::Error::source(source),
+            Self::Store(source) => error::Error::source(&**source),
             Self::MissingHead
             | Self::MissingTicket
             | Self::ServingClosed
@@ -1567,5 +1568,56 @@ mod tests {
             }
         }
         write.commit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_error_does_not_repeat_its_source() {
+        let handle = tokio::spawn(async {
+            core::future::pending::<()>().await;
+        });
+        handle.abort();
+        let join = handle.await.unwrap_err();
+        let bad_uri = "http://[invalid".parse::<tonic::codegen::http::Uri>().unwrap_err();
+        let bad_utf8 = core::str::from_utf8(Vec::from([0xFF_u8]).as_slice()).unwrap_err();
+        let errors = [
+            super::CommandError::Io(std::io::Error::other("broken pipe")),
+            super::CommandError::Join(join),
+            super::CommandError::InvalidUri(bad_uri),
+            super::CommandError::MalformedSchema(arrow::error::ArrowError::ComputeError(
+                String::from("bad schema"),
+            )),
+            super::CommandError::MalformedStatus(bad_utf8),
+            super::CommandError::Output(cli::output::OutputError::Create {
+                directory: std::path::PathBuf::from("/x"),
+                source: std::io::Error::other("denied"),
+            }),
+            super::CommandError::Proof(cli::proof::ProofError::Open {
+                path: std::path::PathBuf::from("/p"),
+                source: std::io::Error::other("missing"),
+            }),
+            super::CommandError::Store(Box::new(shukuzo_store::StoreError::Read(
+                std::io::Error::other("disk"),
+            ))),
+            super::CommandError::Listen(Box::new(std::io::Error::other("bind refused"))),
+            super::CommandError::Logging(cli::logging::LoggingError::InvalidDirective {
+                directive: Box::from("shukuzo["),
+                source: "shukuzo[".parse::<tracing_subscriber::filter::Directive>().unwrap_err(),
+            }),
+        ];
+        for error in &errors {
+            let mut current: &(dyn core::error::Error + 'static) = error;
+            while let Some(next) = current.source() {
+                let outer = format!("{current}");
+                let inner = format!("{next}");
+                assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+                current = next;
+            }
+        }
+        assert_eq!(
+            shukuzo_core::error::report(&errors[5]),
+            "cannot create output in output directory /x: denied"
+        );
+        assert_eq!(shukuzo_core::error::report(&errors[6]), "cannot open proof /p: missing");
+        assert_eq!(shukuzo_core::error::report(&errors[7]), "file read failed: disk");
     }
 }

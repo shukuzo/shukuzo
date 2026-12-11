@@ -10,7 +10,7 @@ use redb::{
     TableDefinition,
 };
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 /// The last block of the last range applied to the flat rows and branch rows, or of the imported
@@ -144,8 +144,10 @@ pub(crate) fn open(
 ) -> Result<Database, StoreError> {
     let writes = writes.database("state");
     let db = match super::existing(directory.join(FILE), builder, writes.clone()) {
-        Err(StoreError::Open(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StoreError::MissingStore);
+        Err(StoreError::AccessPath { path: _, source })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Err(StoreError::MissingStore { path: PathBuf::from(directory) });
         }
         opened => opened?,
     };
@@ -188,7 +190,7 @@ pub(crate) fn create(
     drop(metadata);
     let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;
     crate::sync::commit(write, &writes)?;
-    fs::rename(&creating, &path).map_err(StoreError::Rename)?;
+    fs::rename(&creating, &path).map_err(crate::error::access(&path))?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
     Ok(db)

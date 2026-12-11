@@ -4569,8 +4569,11 @@ async fn service_open_preserves_the_typed_store_cause() {
     let service::OpenError::Store(stored) = &error else {
         panic!("the store's own refusal: {error}")
     };
-    assert_eq!(stored.kind(), shukuzo_store::ErrorKind::Backend);
-    assert!(matches!(**stored, shukuzo_store::StoreError::Create(_)), "{stored:?}");
+    assert_eq!(stored.kind(), shukuzo_store::ErrorKind::Request);
+    assert!(
+        matches!(**stored, shukuzo_store::StoreError::OccupiedPath { path: ref refused } if *refused == path),
+        "{stored:?}"
+    );
     assert_eq!(error.to_string(), stored.to_string());
     assert_eq!(shukuzo_core::error::report(&error), shukuzo_core::error::report(&**stored));
     assert_eq!(std::fs::read(path).unwrap(), b"a file cannot be a store directory");

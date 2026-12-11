@@ -372,7 +372,10 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
             Directory::check(&input, claim.file, crc, binding, BUDGET, &store.core().checked)
                 .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-        assert_eq!(error.file(), Some(claim.file));
+        assert!(
+            matches!(error, StoreError::MalformedFile { file } if file == claim.file),
+            "{error:?}"
+        );
         assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
     }
     for ((first, last), budget, kind) in [
@@ -402,10 +405,14 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         .err()
         .unwrap();
         assert_eq!(error.kind(), kind);
-        assert_eq!(error.file(), (kind == crate::ErrorKind::Damaged).then_some(claim.file));
         if kind == crate::ErrorKind::Damaged {
+            assert!(
+                matches!(error, StoreError::MalformedFile { file } if file == claim.file),
+                "{error:?}"
+            );
             assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
         } else {
+            assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
             assert!(
                 store
                     .core()
@@ -426,7 +433,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     file.write_all(&[bytes[BINDING.len()] ^ 128]).unwrap();
     let error = reader.point_at(b"", 1, |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-    assert_eq!(error.file(), Some(claim.file));
+    assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
     assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
 }
 
@@ -494,7 +501,7 @@ fn packed_directory_facts_require_full_validation() {
     )
     .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-    assert_eq!(error.file(), Some(claim.file));
+    assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file), "{error:?}");
     let checked = store.core().checked.lock();
     let facts = checked.rows().get(&claim.file.hash()).unwrap();
     assert!(facts.damaged());

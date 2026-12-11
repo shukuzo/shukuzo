@@ -66,7 +66,10 @@ pub(crate) fn same_refusal(reference: &DecodeError, decoded: &DecodeError) -> bo
         | (DecodeError::RecursionTooDeep, DecodeError::RecursionTooDeep)
         | (DecodeError::ValueTooDeep, DecodeError::ValueTooDeep)
         | (DecodeError::LengthOverflow, DecodeError::LengthOverflow)
-        | (DecodeError::AllocationOverflow, DecodeError::AllocationOverflow) => true,
+        | (
+            DecodeError::Memory(crate::memory::MemoryError::Overflow),
+            DecodeError::Memory(crate::memory::MemoryError::Overflow),
+        ) => true,
         (DecodeError::Decode(first), DecodeError::Decode(second)) => first == second,
         (DecodeError::MalformedText(first), DecodeError::MalformedText(second)) => first == second,
         (

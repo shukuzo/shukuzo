@@ -326,7 +326,9 @@ impl Identity {
         let (input, metadata) = match regular(&path, rustix::fs::OFlags::RDONLY) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Err(StoreError::MistypedEntry { name: named(&path) }),
-            Err(StoreError::Open(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Err(StoreError::AccessPath { path: _, source })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
                 return Err(StoreError::MissingFile { file: self.file });
             }
             Err(error) => return Err(error),
@@ -946,10 +948,11 @@ pub(crate) fn open_row(
 }
 
 pub(crate) fn remove(store: &Store, hash: &H256) -> Result<(), StoreError> {
-    if let Err(error) = fs::remove_file(store.core().directory.join(format!("{hash:x}")))
+    let path = store.core().directory.join(format!("{hash:x}"));
+    if let Err(error) = fs::remove_file(&path)
         && error.kind() != io::ErrorKind::NotFound
     {
-        return Err(StoreError::Remove(error));
+        return Err(crate::error::access(&path)(error));
     }
     Ok(())
 }

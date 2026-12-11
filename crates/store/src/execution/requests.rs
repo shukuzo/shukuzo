@@ -132,7 +132,7 @@ impl Requests {
     pub fn open(store: Arc<Store>, cache: usize) -> Result<Self, StoreError> {
         let directory = store.core().directory.join(super::DIRECTORY);
         if !super::real_directory(&directory)? {
-            fs::create_dir_all(&directory).map_err(StoreError::Create)?;
+            fs::create_dir_all(&directory).map_err(crate::error::access(&directory))?;
         }
         let path = directory.join(FILE);
         let mut builder = redb::Database::builder();
@@ -140,15 +140,18 @@ impl Requests {
         let writes = store.core().writes.database("state_requests");
         let db = if check_existing(&builder, &path, Roots::Opening)? {
             let Some((file, _)) = crate::store::regular(&path, rustix::fs::OFlags::RDWR)? else {
-                return Err(super::wrong_type(&path, "a regular file"));
+                return Err(StoreError::MistypedEntry { name: crate::store::named(&path) });
             };
             builder.create_with_backend(FileBackend { file, path, writes: writes.clone() })?
         } else {
             let pending = store.pending()?;
-            let temporary =
-                tempfile::NamedTempFile::new_in(pending.path()).map_err(StoreError::Create)?;
+            let temporary = tempfile::NamedTempFile::new_in(pending.path())
+                .map_err(crate::error::access(pending.path()))?;
             let db = builder.create_with_backend(FileBackend {
-                file: temporary.as_file().try_clone().map_err(StoreError::Open)?,
+                file: temporary
+                    .as_file()
+                    .try_clone()
+                    .map_err(crate::error::access(temporary.path()))?,
                 path: path.clone(),
                 writes: writes.clone(),
             })?;
@@ -156,7 +159,7 @@ impl Requests {
             let _ = write.open_table(VERSIONS)?.insert((), VERSION)?;
             let _ = write.open_table(REQUESTS)?;
             crate::sync::commit(write, &writes)?;
-            fs::rename(temporary.path(), &path).map_err(StoreError::Rename)?;
+            fs::rename(temporary.path(), &path).map_err(crate::error::access(&path))?;
             crate::sync::directory(writes.effects, &directory);
             db
         };

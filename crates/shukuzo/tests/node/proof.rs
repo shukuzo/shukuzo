@@ -294,12 +294,16 @@ async fn proof_export_selects_kept_files() {
         ),
         "{reported}"
     );
-    let first: &(dyn core::error::Error + 'static) = &refusal;
     assert!(
-        core::iter::successors(Some(first), |cause| cause.source()).any(|cause| matches!(
-            cause.downcast_ref::<shukuzo_store::StoreError>(),
-            Some(shukuzo_store::StoreError::InsufficientMemory)
-        )),
+        matches!(
+            &refusal,
+            ProofError::Unverified { budget: 1, source }
+                if matches!(
+                    **source,
+                    ProofError::Store(ref error)
+                        if matches!(**error, shukuzo_store::StoreError::InsufficientMemory)
+                )
+        ),
         "{reported}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");

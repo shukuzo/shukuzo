@@ -19,7 +19,7 @@ use shukuzo_core::decode::program::Program;
 use shukuzo_core::decode::{DecodeError, select};
 use shukuzo_core::encode::EncodeError;
 use shukuzo_core::error::ErrorKind;
-use shukuzo_core::memory::Charge;
+use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::{Schema, SchemaError};
 use shukuzo_core::storage::{KeyBatch, StorageError};
 use shukuzo_core::{encode, storage};
@@ -977,7 +977,7 @@ fn a_batch_whose_size_overflows_is_refused() {
     let mut charge = Charge::default();
     let appended =
         program.decoder(usize::MAX, 0, &mut charge).unwrap().append(&encoded, &mut charge);
-    assert!(matches!(appended.map(drop).unwrap_err(), DecodeError::AllocationOverflow));
+    assert!(matches!(appended.map(drop).unwrap_err(), DecodeError::Memory(MemoryError::Overflow)));
 }
 
 #[test]
@@ -1056,7 +1056,10 @@ fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
                 assert_eq!(error.kind(), ErrorKind::Exhausted);
                 if length == usize::MAX {
                     // Each scan has already charged at least its record count.
-                    assert!(matches!(error, DecodeError::AllocationOverflow), "{error:?}");
+                    assert!(
+                        matches!(error, DecodeError::Memory(MemoryError::Overflow)),
+                        "{error:?}"
+                    );
                 } else {
                     assert!(
                         matches!(error, DecodeError::InsufficientMemory { requested } if requested == length),

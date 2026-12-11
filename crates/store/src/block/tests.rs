@@ -642,7 +642,6 @@ fn impossible_body_counts_are_refused_before_iteration() {
             Ok(_) => panic!("body count was accepted before iteration: {bytes:?}"),
         };
         assert!(matches!(error, crate::StoreError::MalformedRecord), "{error:?}");
-        assert_eq!(error.file(), None);
     }
 
     let mut exact = block::extrinsics(&[8, 0, 0], block::damaged).unwrap();

@@ -67,12 +67,13 @@ impl fmt::Display for OutputError {
 impl error::Error for OutputError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Create { directory: _, source }
-            | Self::Io(source)
-            | Self::Persist { path: _, source } => Some(source),
-            Self::Join(source) => Some(source),
+            Self::Create { directory: _, source } | Self::Persist { path: _, source } => {
+                Some(source)
+            }
+            Self::Io(source) => error::Error::source(source),
+            Self::Join(source) => error::Error::source(source),
             Self::MissingFileName { path: _ } => None,
-            Self::Write(source) => Some(source),
+            Self::Write(source) => error::Error::source(source),
         }
     }
 }

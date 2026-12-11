@@ -538,7 +538,10 @@ fn repair(hold_descriptor: bool) {
     let read = || store.pin(&kind, 0).and_then(|pin| pin.into_raw(WORK));
     let error = read().err().expect("reader must refuse damaged footer");
     assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-    assert_eq!(error.file(), Some(file));
+    assert!(
+        matches!(error, crate::StoreError::MalformedFile { file: found } if found == file),
+        "{error:?}"
+    );
     assert_eq!(read().err().unwrap().to_string(), error.to_string());
     assert_eq!(std::fs::read(&path).unwrap(), damaged);
     assert!(!store.files(None, 0, u32::MAX).unwrap().contains(&crate::testing::KeptFile {

@@ -329,9 +329,15 @@ fn descriptors(id: u32) -> u32 {
 #[test]
 fn read_only_commands_create_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
+    let document = setup::blocks(29, 31).document;
     let chain = directory.path().join("chain.json");
-    fs::write(&chain, setup::blocks(29, 31).document).unwrap();
+    fs::write(&chain, &document).unwrap();
     let base = directory.path().join("absent");
+    let expected_store = store_directory(&base, &document);
+    let missing_store = format!(
+        "no store at {}; pass the --base-path and --chain the node runs with",
+        expected_store.display()
+    );
     let chain = chain.to_str().unwrap();
     let base_path = base.to_str().unwrap();
     let output = directory.path().join("proof");
@@ -361,7 +367,7 @@ fn read_only_commands_create_nothing() {
         let refusal = if args[0] == "status" {
             "unexpected argument '--chain' found"
         } else {
-            "no store is at the path"
+            missing_store.as_str()
         };
         assert!(stderr.contains(refusal), "{args:?}: {stderr}");
         assert!(!base.exists(), "{args:?} created {}", base.display());
@@ -1385,25 +1391,17 @@ fn admission_refuses_links_in_execution_paths() {
         let error =
             shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES)
                 .expect_err("execution links must be refused");
-        if name == "executions" {
-            assert!(
-                matches!(
-                    &error,
-                    shukuzo_store::StoreError::Open(cause)
-                        if cause.kind() == std::io::ErrorKind::NotADirectory
-                ),
-                "{name}: {error}"
-            );
-        } else {
-            let cause = match &error {
-                shukuzo_store::StoreError::ExecutionEntry { cause, path } => {
-                    assert_eq!(*path, link);
-                    cause.as_ref()
-                }
-                _ => &error,
-            };
-            assert!(matches!(cause, shukuzo_store::StoreError::Inspect(_)), "{name}: {error}");
-        }
+        let cause = match &error {
+            shukuzo_store::StoreError::ExecutionEntry { cause, path } => {
+                assert_eq!(*path, link);
+                cause.as_ref()
+            }
+            _ => &error,
+        };
+        assert!(
+            matches!(cause, shukuzo_store::StoreError::MistypedEntry { name: found } if *found == format!("{}", link.display())),
+            "{name}: {error}"
+        );
         assert_eq!(fs::read_link(&link).unwrap(), target);
         assert_eq!(fs::read(&target_file).unwrap(), b"outside the store");
         for (database, bytes) in ["store.redb", "state.redb"].into_iter().zip(before) {
@@ -1426,7 +1424,12 @@ fn check_store_command_checks_pages_offline() {
     let locked = collected(&mut command(&args), None, wait::START);
     assert!(!locked.status.success());
     let stderr = String::from_utf8_lossy(&locked.stderr);
-    assert!(stderr.contains("another Shukuzo process has this store open"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
+        ),
+        "{stderr}"
+    );
     assert!(!stderr.contains("--connect"), "{stderr}");
     drop(store);
     assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
@@ -1456,7 +1459,7 @@ fn query_of_a_held_store_names_its_connection() {
     let stderr = String::from_utf8_lossy(&held.stderr);
     assert!(
         stderr.contains(
-            "another Shukuzo process has this store open; to query it, omit -d and --chain, or name its Flight SQL URI with --connect"
+            "another Shukuzo process has this store open; to query it, omit --base-path and --chain, or name its Flight SQL URI with --connect"
         ),
         "{stderr}"
     );

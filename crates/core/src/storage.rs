@@ -2,7 +2,7 @@ use crate::decode::program::Program;
 use crate::decode::{Column, DecodeError, admission};
 use crate::encode::{self, EncodeError};
 use crate::error::ErrorKind;
-use crate::memory::Charge;
+use crate::memory::{Charge, MemoryError};
 use crate::schema::Schema;
 use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryArray};
 use arrow::datatypes::{DataType, FieldRef};
@@ -264,7 +264,7 @@ fn hash_part<'programs>(
     let bytes = admission::multiply(width, starts.len())?;
     let allocation = admission::multiply(bytes, 3)?
         .checked_add(field.size())
-        .ok_or(DecodeError::AllocationOverflow)?;
+        .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
     admission::builder_header(admit)?;
     admission::reserve(admit, allocation)?;
     let bits =

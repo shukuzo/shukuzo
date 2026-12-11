@@ -109,8 +109,10 @@ impl<'pending> DirectoryWriter<'pending> {
         } else {
             if self.spill.is_none() {
                 self.spill = Some((
-                    tempfile::tempfile_in(self.pending).map_err(StoreError::Create)?,
-                    tempfile::tempfile_in(self.pending).map_err(StoreError::Create)?,
+                    tempfile::tempfile_in(self.pending)
+                        .map_err(crate::error::access(self.pending))?,
+                    tempfile::tempfile_in(self.pending)
+                        .map_err(crate::error::access(self.pending))?,
                 ));
             }
             // reason: the second leaf creates the spill files above.
@@ -288,7 +290,7 @@ impl<'writer> Packed<'writer> {
         if domain.first > domain.last {
             return Err(StoreError::InvalidOrder);
         }
-        let input = output.try_clone().map_err(StoreError::Open)?;
+        let input = output.try_clone().map_err(crate::error::access(pending))?;
         let mut file = crate::file::Identity::new(BufWriter::with_capacity(OUTPUT, output));
         let mut facts = Vec::new();
         if facts.try_reserve_exact(OUTPUT).is_err() {
@@ -522,7 +524,8 @@ impl Staged {
                 Ok(())
             }
             Self::Held(held) => {
-                let mut file = tempfile::tempfile_in(pending).map_err(StoreError::Create)?;
+                let mut file =
+                    tempfile::tempfile_in(pending).map_err(crate::error::access(pending))?;
                 file.write_all(held).map_err(StoreError::Write)?;
                 file.write_all(bytes).map_err(StoreError::Write)?;
                 *self = Self::Spilled(BufWriter::with_capacity(OUTPUT, file));

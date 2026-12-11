@@ -1369,7 +1369,17 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
     )
     .err()
     .unwrap();
-    assert!(matches!(error, StoreError::CheckpointMismatch), "{error:?}");
+    assert!(
+        matches!(error, StoreError::CheckpointMismatch { block } if block == conflicting.number),
+        "{error:?}"
+    );
+    assert_eq!(
+        format!("{error}"),
+        format!(
+            "the warp sync checkpoint at block {} contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path",
+            conflicting.number
+        )
+    );
 }
 
 /// A future checkpoint is checked when its header arrives, without requiring a new store.

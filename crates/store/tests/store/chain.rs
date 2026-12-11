@@ -569,8 +569,12 @@ fn chain_input_refuses_invalid_boundaries() {
     ] {
         let mut bad = input.clone();
         bad["genesis"] = genesis;
-        assert!(
-            matches!(new(&serde_json::to_vec(&bad).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedGenesis))
+        let error = new(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert!(matches!(error, StoreError::UnsupportedGenesis), "{error:?}");
+        assert_eq!(
+            format!("{error}"),
+            "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)"
         );
     }
     {

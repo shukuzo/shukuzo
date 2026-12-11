@@ -245,11 +245,8 @@ fn code_read_failure_is_not_absence() {
             // failed page read can surface from opening it as well as from the table read.
             error.as_ref().is_some_and(|error| error.kind() == ErrorKind::Backend
                 && causes(error).any(|cause| matches!(
-                    cause.downcast_ref::<redb::StorageError>(),
-                    Some(redb::StorageError::Io(_))
-                ) || matches!(
-                    cause.downcast_ref::<redb::TableError>(),
-                    Some(redb::TableError::Storage(redb::StorageError::Io(_)))
+                    cause.downcast_ref::<redb::Error>(),
+                    Some(redb::Error::Io(_))
                 ))),
             "{error:?}"
         );
@@ -263,15 +260,7 @@ fn code_read_failure_is_not_absence() {
         .err()
         .unwrap();
         assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
-        assert!(
-            causes(&error).any(|cause| cause.is::<redb::Error>()
-                || cause.is::<redb::StorageError>()
-                || cause.is::<redb::TableError>()
-                || cause.is::<redb::TransactionError>()
-                || cause.is::<redb::CommitError>()
-                || cause.is::<redb::DatabaseError>()),
-            "{error:?}"
-        );
+        assert!(causes(&error).any(|cause| cause.is::<redb::Error>()), "{error:?}");
     }
 }
 
@@ -1739,7 +1728,6 @@ fn conflicting_runtime_identities_are_refused_without_writes() {
                     } else {
                         let error = result.unwrap_err();
                         assert!(matches!(error, StoreError::RecordMismatch), "{error}");
-                        assert_eq!(error.file(), None);
                     }
                     let rows = table
                         .iter()

@@ -653,7 +653,10 @@ mod tests {
                         .unwrap();
                     assert_eq!(error.kind(), ErrorKind::Damaged, "{error:?}");
                     if damage == 4 {
-                        assert_eq!(error.file(), Some(file));
+                        assert!(
+                            matches!(error, StoreError::MalformedFile { file: found } if found == file),
+                            "{error:?}"
+                        );
                     }
                     let diagnostic = format!("{error:?}");
                     if let Some(previous) = previous.replace(diagnostic.clone()) {
@@ -727,7 +730,6 @@ mod tests {
         assert!(matches!(&woken, StoreError::ProgressClosed(woken) if Arc::ptr_eq(woken, failure)));
         let commit = recovery.commit(&store, 2).unwrap_err();
         assert_eq!(commit.kind(), closing.kind());
-        assert_eq!(commit.file(), closing.file());
         assert!(
             matches!(&commit, StoreError::ProgressClosed(ended) if Arc::ptr_eq(ended, failure))
         );

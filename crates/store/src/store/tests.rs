@@ -830,7 +830,9 @@ pub(crate) fn queued(store: &Store, count: usize) {
 /// A remover that fails after it took `claim`.
 fn remove_aborted(claim: Claim) -> Result<(), StoreError> {
     let _claim_guard = claim;
-    Err(StoreError::Remove(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
+    Err(crate::error::access(Path::new("removed"))(std::io::Error::from(
+        std::io::ErrorKind::PermissionDenied,
+    )))
 }
 
 /// A remover that unwinds after it took `claim`.
@@ -1352,8 +1354,8 @@ fn unreadable_code_history_refuses_the_commit_it_would_publish() {
         .unwrap();
     let refused = store.commit_unfinalized(write).unwrap_err();
     assert!(
-        matches!(&refused, StoreError::OpenTable(error)
-            if matches!(error.as_ref(), redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })),
+        matches!(&refused, StoreError::AccessDatabase(error)
+            if matches!(error.as_ref(), redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
         "{refused:?}"
     );
     assert!(Arc::ptr_eq(&published, &store.core.published.load_full()));
@@ -1679,8 +1681,8 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
             assert!(
                 matches!(
                     &error,
-                    StoreError::OpenTable(source)
-                        if matches!(**source, redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
+                    StoreError::AccessDatabase(source)
+                        if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })
                 ),
                 "{damaged}: {error:?}"
             );
@@ -1910,7 +1912,17 @@ fn contradictory_checkpoint_refuses_before_recovery() {
     .err()
     .unwrap();
     assert_eq!(error.kind(), crate::ErrorKind::Request);
-    assert!(matches!(error, StoreError::CheckpointMismatch), "{error:?}");
+    assert!(
+        matches!(error, StoreError::CheckpointMismatch { block } if block == conflicting.number),
+        "{error:?}"
+    );
+    assert_eq!(
+        format!("{error}"),
+        format!(
+            "the warp sync checkpoint at block {} contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path",
+            conflicting.number
+        )
+    );
     assert!(stored_tables(directory.path()) == before, "a refused open changed the files table");
     assert!(kept(&seeded), "a refused open removed disposable work");
     let reopened = Store::open(
@@ -4470,7 +4482,7 @@ fn admission_refuses_a_fifo_root_without_waiting_for_a_writer() {
 
 /// Whether `error` is the kernel's refusal of a name that is no directory.
 fn not_a_directory(error: &StoreError) -> bool {
-    matches!(error, StoreError::Open(source) if source.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()))
+    matches!(error, StoreError::AccessPath { path: _, source } if source.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()))
 }
 
 /// A regular file at the store path is no directory: the read-only inspection and an open of an
@@ -4485,7 +4497,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
     assert!(admitted.as_ref().is_err_and(not_a_directory), "{admitted:?}");
     let to_create = Store::admit_to_create(&file, 64 << 20).map(drop);
     assert!(
-        matches!(to_create, Err(StoreError::Create(ref error)) if error.kind() == std::io::ErrorKind::AlreadyExists),
+        matches!(to_create, Err(StoreError::OccupiedPath { ref path }) if *path == file),
         "{to_create:?}"
     );
     let existing = Store::open_existing(
@@ -4514,23 +4526,33 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         &crate::testing::RANDOMNESS,
     );
     assert!(
-        matches!(created, Err(StoreError::Create(ref error)) if error.kind() == std::io::ErrorKind::AlreadyExists),
+        matches!(created, Err(StoreError::OccupiedPath { ref path }) if *path == file),
         "{:?}",
         created.as_ref().err()
     );
     assert_eq!(fs::read(&file).unwrap(), b"not a directory");
 }
 
-/// In a directory holding no store, a file at a name the store owns is refused as no directory
-/// before admission looks through it, as in an existing store.
+/// In a directory holding no store, a file at a name the store owns is refused as a mistyped
+/// entry before admission looks through it, as in an existing store.
 #[test]
 fn an_unfinished_root_refuses_an_owned_name_that_is_not_a_directory() {
     let directory = shukuzo_test_utils::directory::scratch();
     let root = directory.path().join("store");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("pending"), b"file").unwrap();
-    let refused = Store::admit_directory(&root, 64 << 20).map(drop);
-    assert!(refused.as_ref().is_err_and(not_a_directory), "{refused:?}");
+    let refused = Store::admit_directory(&root, 64 << 20).map(drop).unwrap_err();
+    let expected = format!("{}", fs::canonicalize(&root).unwrap().join("pending").display());
+    assert!(
+        matches!(&refused, StoreError::MistypedEntry { name } if *name == expected),
+        "{refused:?}"
+    );
+    assert_eq!(
+        format!("{refused}"),
+        format!(
+            "the store holds {expected} with another type than its format declares; keep it and sync into a new base path"
+        )
+    );
     assert_eq!(fs::read(root.join("pending")).unwrap(), b"file");
 }
 
@@ -4576,6 +4598,8 @@ fn admission_refuses_an_owned_name_that_is_not_a_directory() {
                 fs::write(&owned, b"obstruction").unwrap();
             }
             let before = tree(directory.path());
+            let expected =
+                format!("{}", fs::canonicalize(directory.path()).unwrap().join(name).display());
             let refusals = [
                 Store::admit_directory(directory.path(), 64 << 20).map(drop),
                 open_existing_of(directory.path(), &chain).map(drop),
@@ -4584,8 +4608,7 @@ fn admission_refuses_an_owned_name_that_is_not_a_directory() {
                 assert!(
                     matches!(
                         refused,
-                        Err(StoreError::Open(ref error))
-                            if error.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error())
+                        Err(StoreError::MistypedEntry { name: ref found }) if *found == expected
                     ),
                     "{name} {link}: {refused:?}"
                 );
@@ -5192,10 +5215,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
         )
         .and_then(Accepted::open);
     assert!(
-        matches!(
-            opened,
-            Err(StoreError::Create(ref error)) if error.kind() == std::io::ErrorKind::AlreadyExists
-        ),
+        matches!(opened, Err(StoreError::OccupiedPath { path: ref refused }) if *refused == path),
         "{:?}",
         opened.as_ref().err()
     );

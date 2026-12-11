@@ -864,3 +864,17 @@ fn a_usage_error_names_the_misuse_then_the_usage() {
         assert!(error.ends_with("For more information, try '--help'."), "{error}");
     }
 }
+
+#[test]
+fn hex_argument_error_does_not_repeat_its_source() {
+    let error = cli::bytes("0xzz").unwrap_err();
+    let mut current: &(dyn core::error::Error + 'static) = &error;
+    while let Some(next) = current.source() {
+        let outer = format!("{current}");
+        let inner = format!("{next}");
+        assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+        current = next;
+    }
+    assert!(core::error::Error::source(&error).is_none());
+    assert_eq!(shukuzo_core::error::report(&error), format!("{error}"));
+}

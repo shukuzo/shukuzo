@@ -44,8 +44,8 @@ pub(crate) fn persisted(
     file: File,
     workspace: &mut shukuzo_core::memory::Charge,
 ) -> Result<file::raw::Pages<'static>, StoreError> {
-    let input =
-        fs::File::open(store.core().directory.join(file.name())).map_err(StoreError::Open)?;
+    let path = store.core().directory.join(file.name());
+    let input = fs::File::open(&path).map_err(crate::error::access(&path))?;
     let (reader, _) = file::testing::native(
         input,
         &file,
@@ -203,7 +203,8 @@ pub(crate) fn written(
         Kind::Storage(file::Storage::Snapshot(_)) => file::Range::Snapshot(*blocks.start()),
         Kind::Storage(_) | Kind::Chain(_) => file::Range::Changes(blocks),
     };
-    let mut output = tempfile::NamedTempFile::new().map_err(StoreError::Create)?;
+    let mut output = tempfile::NamedTempFile::new()
+        .map_err(crate::error::access(std::path::Path::new("written")))?;
     close::write(
         store,
         &state,
@@ -491,7 +492,7 @@ fn changes_refuse_an_incompatible_table() {
     let _ = write.open_table(TableDefinition::<u32, u32>::new("live_counts")).unwrap();
     write.commit().unwrap();
     assert!(
-        matches!(store.close(), Err(ref error) if error.kind() == crate::ErrorKind::Damaged && (caused_by::<redb::Error>(error) || caused_by::<redb::StorageError>(error) || caused_by::<redb::TableError>(error) || caused_by::<redb::TransactionError>(error) || caused_by::<redb::CommitError>(error) || caused_by::<redb::DatabaseError>(error)))
+        matches!(store.close(), Err(ref error) if error.kind() == crate::ErrorKind::Damaged && caused_by::<redb::Error>(error))
     );
     assert!(records(&store).is_empty());
 }

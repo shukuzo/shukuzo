@@ -188,7 +188,7 @@ fn damaged_pages_refuse_through_the_reader() {
     let read = |file: &std::fs::File, descriptor: &Descriptor, direction| {
         let pages = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::new(
-                file.try_clone().map_err(StoreError::Open)?,
+                file.try_clone().map_err(crate::error::access(std::path::Path::new("cursor")))?,
             )),
             0,
             descriptor.clone(),
@@ -204,7 +204,7 @@ fn damaged_pages_refuse_through_the_reader() {
     let walk = |file: &std::fs::File, descriptor: &Descriptor| {
         let mut pages = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::new(
-                file.try_clone().map_err(StoreError::Open)?,
+                file.try_clone().map_err(crate::error::access(std::path::Path::new("cursor")))?,
             )),
             0,
             descriptor.clone(),

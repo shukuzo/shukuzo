@@ -572,7 +572,7 @@ fn forward_completion_names_nothing_for_a_refused_request() {
         },
     )
     .map(drop);
-    assert!(matches!(existing, Err(StoreError::MissingStore)), "{existing:?}");
+    assert!(matches!(existing, Err(StoreError::MissingStore { path: _ })), "{existing:?}");
     assert!(crate::store::tests::tree(&root) == before, "the existing-only open changed it");
 }
 
@@ -686,8 +686,8 @@ fn record(
     use std::io::Write as _;
     let (kind, from, bytes) = &files[index];
     let pending = store.pending()?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(pending.path()).map_err(StoreError::Create)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(pending.path())
+        .map_err(crate::error::access(pending.path()))?;
     temporary.write_all(bytes).map_err(StoreError::Write)?;
     let budget = crate::store::tests::budget();
     let _ = crate::close::testing::written(store, temporary, &budget, kind, *from)?.record()?;
@@ -862,7 +862,8 @@ impl Reference {
             panic!("seed {seed}: kept reader accepted a damaged footer")
         };
         assert!(
-            error.kind() == ErrorKind::Damaged && error.file() == Some(file),
+            error.kind() == ErrorKind::Damaged
+                && matches!(error, StoreError::MalformedFile { file: found } if found == file),
             "seed {seed}: {error:?}"
         );
         assert!(damaged.exists());
@@ -1025,7 +1026,7 @@ fn recover_creation(
         }
         Err(error) => {
             assert!(
-                loss <= calls && matches!(&error, StoreError::MissingStore),
+                loss <= calls && matches!(&error, StoreError::MissingStore { path: _ }),
                 "loss {loss}, seed {seed}: {error:?}, names {:?}",
                 image.keys().collect::<Vec<_>>()
             );

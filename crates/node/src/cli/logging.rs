@@ -72,8 +72,8 @@ impl fmt::Display for LoggingError {
 impl error::Error for LoggingError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::InstallLogger(source) => Some(source),
-            Self::InstallSubscriber(source) => Some(source),
+            Self::InstallLogger(source) => error::Error::source(source),
+            Self::InstallSubscriber(source) => error::Error::source(source),
             Self::InvalidDirective { directive: _, source } => Some(source),
         }
     }

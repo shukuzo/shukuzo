@@ -61,7 +61,7 @@ fn claim(bytes: &[u8]) -> Claim {
 }
 
 fn packed_open(bytes: &[u8], binding: &[u8], budget: usize) -> Result<Directory> {
-    let mut file = tempfile::tempfile().map_err(StoreError::Create)?;
+    let mut file = tempfile::tempfile().map_err(crate::error::access(Path::new("packed")))?;
     file.write_all(bytes).map_err(StoreError::Write)?;
     let claim = claim(bytes);
     Directory::open(&file, claim.file, claim.footer_crc, binding, budget)
@@ -1064,7 +1064,6 @@ fn packed_directory_refuses_invalid_tree_structure() {
         let error = packed_open(&bytes, BINDING, BUDGET).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Source, "{reason:?}");
         assert_eq!(discriminant(&error), discriminant(&reason));
-        assert!(error.file().is_none());
     };
     for (at, word, reason) in [
         (0, vec![1], StoreError::MalformedPage),

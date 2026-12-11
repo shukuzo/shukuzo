@@ -1953,7 +1953,7 @@ fn open_chain(
             && heads.committed.is_some_and(|head| number <= head.number)
             && read.open_table(KEY_LOOKUP)?.get(hash.0)?.map(|row| row.value()) != Some(number)
         {
-            return Err(StoreError::CheckpointMismatch);
+            return Err(StoreError::CheckpointMismatch { block: number });
         }
         let requested = requested.admit(&pruning)?;
         if requested == pruning {
@@ -2253,8 +2253,9 @@ fn open_database(
     if staged {
         crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
-        fs::hard_link(self::database(&pending), self::database(directory))
-            .map_err(StoreError::Create)?;
+        let destination = self::database(directory);
+        fs::hard_link(self::database(&pending), &destination)
+            .map_err(crate::error::access(&destination))?;
     }
     // reason: a creation that named its main and stopped can leave the name unsynchronized beside
     // the staged proof in `pending`; the name is made durable before this open writes the pair,
@@ -2324,7 +2325,9 @@ fn open_source(
             Ok((lock, opened))
         }
         admission::Source::Fresh(lock) => {
-            let Some(randomness) = randomness else { return Err(StoreError::MissingStore) };
+            let Some(randomness) = randomness else {
+                return Err(StoreError::MissingStore { path: PathBuf::from(directory) });
+            };
             let opened = create_database(
                 directory,
                 builder,
@@ -2351,7 +2354,7 @@ fn open_source(
             Ok((lock, opened))
         }
         admission::Source::Absent | admission::Source::Unnamed { lock: _, admitted: _ } => {
-            Err(StoreError::MissingStore)
+            Err(StoreError::MissingStore { path: PathBuf::from(directory) })
         }
     }
 }
@@ -2383,7 +2386,7 @@ fn create_database(
     // reason: a staged main proves a published state for as long as it is named, so a state an
     // earlier binary unlinked without synchronizing is durably absent before the staged main goes.
     let staged_main = pending.join("store.redb");
-    if staged_main.try_exists().map_err(StoreError::Inspect)? {
+    if staged_main.try_exists().map_err(crate::error::access(&staged_main))? {
         crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
     }
@@ -2395,7 +2398,8 @@ fn create_database(
         crate::sync::directory(writes.effects, &pending);
         writes.directory_syncs.inc();
     }
-    fs::create_dir_all(pending.join(admission::CREATING)).map_err(StoreError::Create)?;
+    let creating_dir = pending.join(admission::CREATING);
+    fs::create_dir_all(&creating_dir).map_err(crate::error::access(&creating_dir))?;
     // reason: a staged database can only be discarded when its creation intent is durable.
     for path in [&pending, directory] {
         crate::sync::directory(writes.effects, path);
@@ -2415,7 +2419,7 @@ fn create_database(
     let state = view::create(directory, &builder(state_cache), &randomness.identity, writes)?;
     // reason: keep the staged name until the published name is durable. The next open can
     // identify the synchronized companion even if the published main name was interrupted.
-    fs::hard_link(&creating, &store_file).map_err(StoreError::Create)?;
+    fs::hard_link(&creating, &store_file).map_err(crate::error::access(&store_file))?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
     Ok(Opened { db, state, chain, pruning, upgrading: None })
@@ -2426,7 +2430,7 @@ fn discarded(path: &Path) -> Result<bool, StoreError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(StoreError::Remove(error)),
+        Err(error) => Err(crate::error::access(path)(error)),
     }
 }
 
@@ -2455,7 +2459,7 @@ pub(crate) fn regular(
     access: OFlags,
 ) -> Result<Option<(fs::File, fs::Metadata)>, StoreError> {
     let Some(file) = open_leaf(path, access)? else { return Ok(None) };
-    let metadata = file.metadata().map_err(StoreError::Inspect)?;
+    let metadata = file.metadata().map_err(crate::error::access(path))?;
     Ok(if metadata.is_file() { Some((file, metadata)) } else { None })
 }
 
@@ -2465,7 +2469,7 @@ pub(crate) fn open_leaf(path: &Path, access: OFlags) -> Result<Option<fs::File>,
     match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
         Ok(descriptor) => Ok(Some(fs::File::from(descriptor))),
         Err(rustix::io::Errno::LOOP) => Ok(None),
-        Err(error) => Err(StoreError::Open(std::io::Error::from(error))),
+        Err(error) => Err(crate::error::access(path)(std::io::Error::from(error))),
     }
 }
 
@@ -2482,7 +2486,7 @@ pub(crate) fn created(
         .write(true)
         .create_new(true)
         .open(creating)
-        .map_err(StoreError::Create)?;
+        .map_err(crate::error::access(creating))?;
     Ok(builder.create_with_backend(FileBackend { file, path, writes })?)
 }
 
@@ -2491,9 +2495,9 @@ fn lock(path: &Path) -> Result<(PathBuf, Lock), StoreError> {
     let directory = match fs::canonicalize(path) {
         Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StoreError::MissingStore);
+            return Err(StoreError::MissingStore { path: PathBuf::from(path) });
         }
-        Err(error) => return Err(StoreError::Inspect(error)),
+        Err(error) => return Err(crate::error::access(path)(error)),
     };
 
     // reason: a directory-only open refuses any other kind of file at the open itself, which
@@ -2501,12 +2505,12 @@ fn lock(path: &Path) -> Result<(PathBuf, Lock), StoreError> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let lock = match rustix::fs::open(&directory, flags, rustix::fs::Mode::empty()) {
         Ok(descriptor) => fs::File::from(descriptor),
-        Err(error) => return Err(StoreError::Open(std::io::Error::from(error))),
+        Err(error) => return Err(crate::error::access(&directory)(std::io::Error::from(error))),
     };
     // reason: the lock is the directory's advisory lock, which records no holder.
     lock.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => StoreError::StoreBusy,
-        TryLockError::Error(error) => StoreError::Lock(error),
+        TryLockError::Error(error) => crate::error::access(&directory)(error),
     })?;
     let lock = Lock(lock);
     Ok((directory, lock))
@@ -3405,15 +3409,17 @@ fn remove_leftovers(directory: &Path) -> Result<(), StoreError> {
     // other file of that name is not the store's.
     let nodes = directory.join("nodes");
     match fs::symlink_metadata(&nodes) {
-        Ok(found) if found.is_dir() => fs::remove_dir_all(nodes).map_err(StoreError::Remove)?,
+        Ok(found) if found.is_dir() => {
+            fs::remove_dir_all(&nodes).map_err(crate::error::access(&nodes))?;
+        }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StoreError::Inspect(error)),
+        Err(error) => return Err(crate::error::access(&nodes)(error)),
     }
     // reason: scratch is derived data a crashed process may leave.
     let pending = directory.join("pending");
-    if pending.try_exists().map_err(StoreError::Inspect)? {
-        fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
+    if pending.try_exists().map_err(crate::error::access(&pending))? {
+        fs::remove_dir_all(&pending).map_err(crate::error::access(&pending))?;
     }
     Ok(())
 }
@@ -3482,7 +3488,7 @@ impl Store {
         let (directory, source) =
             Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
         let admission::Source::Existing { lock: _lock, admitted } = source else {
-            return Err(StoreError::MissingStore);
+            return Err(StoreError::MissingStore { path: directory });
         };
         drop(admitted);
         crate::execution::check_directory(&directory, Roots::Verified)?;
@@ -5512,8 +5518,8 @@ impl Store {
     /// store's lock empties at open, so one a killed process leaves goes with the next open.
     pub fn pending(&self) -> Result<tempfile::TempDir, StoreError> {
         let pending = self.core.directory.join("pending");
-        fs::create_dir_all(&pending).map_err(StoreError::Create)?;
-        tempfile::tempdir_in(pending).map_err(StoreError::Create)
+        fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
+        tempfile::tempdir_in(&pending).map_err(crate::error::access(&pending))
     }
 
     /// Loads the publication a query's separate source captures share.
@@ -5801,16 +5807,16 @@ impl Store {
 
     /// The length of the head's state database, which a historical execution's seed copies.
     pub fn state_bytes(&self) -> Result<u64, StoreError> {
-        Ok(fs::metadata(self.core.directory.join(view::FILE)).map_err(StoreError::Inspect)?.len())
+        let path = self.core.directory.join(view::FILE);
+        Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())
     }
 
     /// Bytes held by the database and its referenced immutable files.
     pub fn bytes(&self) -> Result<u64, StoreError> {
         let published = self.core.published.load_full();
         let mut counted = BTreeSet::new();
-        let mut bytes = fs::metadata(self.core.directory.join("store.redb"))
-            .map_err(StoreError::Inspect)?
-            .len();
+        let path = self.core.directory.join("store.redb");
+        let mut bytes = fs::metadata(&path).map_err(crate::error::access(&path))?.len();
         for (_, record) in &published.published.catalogue {
             if !counted.insert(record.record().file.hash()) {
                 continue;

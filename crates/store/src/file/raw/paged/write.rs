@@ -121,8 +121,8 @@ impl<'query> PageSpill<'query> {
         active: &'query dyn Fn() -> bool,
     ) -> Result<Self, StoreError> {
         Ok(Self {
-            rows: tempfile::tempfile_in(scratch).map_err(StoreError::Create)?,
-            fences: tempfile::tempfile_in(scratch).map_err(StoreError::Create)?,
+            rows: tempfile::tempfile_in(scratch).map_err(crate::error::access(scratch))?,
+            fences: tempfile::tempfile_in(scratch).map_err(crate::error::access(scratch))?,
             pages: 0,
             fence_end: 0,
             owner: 0,
@@ -1195,10 +1195,9 @@ impl Emit for Compressor<'_, '_> {
         let compressed = self.encoder.compress(page)?;
         let file = match &mut self.staged.file {
             Some(file) => file,
-            None => self
-                .staged
-                .file
-                .insert(tempfile::tempfile_in(self.scratch).map_err(StoreError::Create)?),
+            None => self.staged.file.insert(
+                tempfile::tempfile_in(self.scratch).map_err(crate::error::access(self.scratch))?,
+            ),
         };
         file.write_all(compressed).map_err(StoreError::Write)?;
         self.staged.at += wide(compressed.len());

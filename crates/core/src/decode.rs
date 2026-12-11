@@ -61,8 +61,6 @@ pub(crate) const NESTED_TYPES: Depth = Depth::new(MAX_NESTED_TYPES);
 /// Reasons SCALE values are not decoded into Arrow columns.
 #[derive(Debug)]
 pub enum DecodeError {
-    /// The size of a decoded allocation does not fit in `usize`.
-    AllocationOverflow,
     /// A column would hold more items than an Arrow list addresses.
     ColumnTooLong {
         /// Portable type of the column's values.
@@ -138,7 +136,6 @@ impl DecodeError {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Memory(_)
-            | Self::AllocationOverflow
             | Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::LengthOverflow => ErrorKind::Exhausted,
@@ -182,7 +179,6 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(source) => source.fmt(f),
-            Self::AllocationOverflow => f.write_str("decoded allocation size overflows usize"),
             Self::ColumnTooLong { ty, items } => write!(
                 f,
                 "column for portable type {ty} needs {items} items, beyond Arrow's i32 extent"
@@ -229,12 +225,11 @@ impl fmt::Display for DecodeError {
 impl error::Error for DecodeError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Memory(source) => Some(source),
+            Self::Memory(source) => error::Error::source(source),
             Self::Decode(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
             Self::MalformedText(source) => Some(source),
-            Self::AllocationOverflow
-            | Self::ColumnTooLong { ty: _, items: _ }
+            Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::InvalidChar { code: _ }
             | Self::InvalidCompact { ty: _ }

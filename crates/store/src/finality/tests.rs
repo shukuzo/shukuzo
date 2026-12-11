@@ -2171,7 +2171,6 @@ fn checkpoint_hash_and_signature_are_refused_without_advancing() {
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::Source);
-                assert_eq!(error.file(), None);
                 if altered == 1 {
                     assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 3 }));
                 } else {

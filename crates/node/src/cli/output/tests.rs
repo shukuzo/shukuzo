@@ -223,3 +223,37 @@ async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
         )
     );
 }
+
+#[tokio::test]
+async fn output_error_does_not_repeat_its_source() {
+    let handle = tokio::spawn(async {
+        core::future::pending::<()>().await;
+    });
+    handle.abort();
+    let join = handle.await.unwrap_err();
+    let errors = [
+        super::OutputError::Io(std::io::Error::other("broken pipe")),
+        super::OutputError::Join(join),
+        super::OutputError::Write(arrow::error::ArrowError::ComputeError(String::from(
+            "bad column",
+        ))),
+        super::OutputError::Create {
+            directory: std::path::PathBuf::from("/x"),
+            source: std::io::Error::other("denied"),
+        },
+    ];
+    for error in &errors {
+        let mut current: &(dyn core::error::Error + 'static) = error;
+        while let Some(next) = current.source() {
+            let outer = format!("{current}");
+            let inner = format!("{next}");
+            assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
+            current = next;
+        }
+    }
+    assert_eq!(shukuzo_core::error::report(&errors[0]), "broken pipe");
+    assert_eq!(
+        shukuzo_core::error::report(&errors[3]),
+        "cannot create output in output directory /x: denied"
+    );
+}

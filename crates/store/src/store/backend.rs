@@ -162,7 +162,7 @@ impl FinalizedReimport<'_> {
                 let claim = &file.record;
                 let destination = store.core.directory.join(claim.file.name());
                 std::fs::rename(directory.path().join(claim.file.name()), &destination)
-                    .map_err(StoreError::Rename)?;
+                    .map_err(crate::error::access(&destination))?;
                 self.persisted.push(claim.file);
             }
             if !self.persisted.is_empty() {

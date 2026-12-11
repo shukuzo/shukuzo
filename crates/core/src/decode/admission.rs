@@ -11,8 +11,8 @@ use crate::memory::{Charge, MemoryError};
 pub(crate) fn reserve(admit: &mut Charge, bytes: usize) -> Result<(), DecodeError> {
     admit.grow(bytes).map_err(|error| match error {
         MemoryError::Exhausted => DecodeError::InsufficientMemory { requested: bytes },
-        MemoryError::Overflow => DecodeError::AllocationOverflow,
-        MemoryError::Reservation(_)
+        MemoryError::Overflow
+        | MemoryError::Reservation(_)
         | MemoryError::Allocation
         | MemoryError::InvalidLimit
         | MemoryError::CannotWait => DecodeError::Memory(error),
@@ -21,7 +21,7 @@ pub(crate) fn reserve(admit: &mut Charge, bytes: usize) -> Result<(), DecodeErro
 
 pub(crate) fn multiply(count: usize, bytes: usize) -> Result<usize, DecodeError> {
     let Some(product) = count.checked_mul(bytes) else {
-        return Err(DecodeError::AllocationOverflow);
+        return Err(DecodeError::Memory(MemoryError::Overflow));
     };
     Ok(product)
 }
@@ -154,7 +154,7 @@ pub(crate) fn grow(
     match coefficient {
         Some(bytes) => reserve(admit, multiply(count, bytes)?),
         None if count == 0 => Ok(()),
-        None => Err(DecodeError::AllocationOverflow),
+        None => Err(DecodeError::Memory(MemoryError::Overflow)),
     }
 }
 

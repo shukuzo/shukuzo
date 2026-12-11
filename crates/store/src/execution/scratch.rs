@@ -230,7 +230,7 @@ impl Stored {
             }
         };
         if clear_spill {
-            fs::remove_dir_all(&spill).map_err(StoreError::Remove)?;
+            fs::remove_dir_all(&spill).map_err(crate::error::access(&spill))?;
         }
         if execution.number < store.window().start {
             drop((scratch, execution, lease));
@@ -308,12 +308,12 @@ fn open(
             .write(true)
             .create_new(true)
             .open(file_path)
-            .map_err(StoreError::Open)?,
+            .map_err(crate::error::access(file_path))?,
         Opening::Existing => {
             let Some((file, metadata)) =
                 crate::store::regular(file_path, rustix::fs::OFlags::RDWR)?
             else {
-                return Err(super::wrong_type(file_path, "a regular file"));
+                return Err(StoreError::MistypedEntry { name: crate::store::named(file_path) });
             };
             if metadata.len() == 0 {
                 return Err(StoreError::DatabaseEmpty);
@@ -344,9 +344,9 @@ pub(crate) fn remove_directory(
     let mut name = std::ffi::OsString::from("retired-");
     name.push(file_name);
     let retired = root.join(name);
-    fs::rename(directory, &retired).map_err(StoreError::Rename)?;
+    fs::rename(directory, &retired).map_err(crate::error::access(&retired))?;
     crate::sync::directory(effects, root);
-    fs::remove_dir_all(retired).map_err(StoreError::Remove)?;
+    fs::remove_dir_all(&retired).map_err(crate::error::access(&retired))?;
     Ok(())
 }
 
@@ -369,13 +369,13 @@ impl Seeding {
     ) -> Result<Self, StoreError> {
         let root = store.core().directory.join(super::DIRECTORY);
         if !super::real_directory(&root)? {
-            fs::create_dir_all(&root).map_err(StoreError::Create)?;
+            fs::create_dir_all(&root).map_err(crate::error::access(&root))?;
         }
         let directory = root.join(hex::encode(start.hash()));
         let temporary = tempfile::Builder::new()
             .prefix("seed-")
             .tempdir_in(&root)
-            .map_err(StoreError::Create)?;
+            .map_err(crate::error::access(&root))?;
         let path = directory.join(CHECKPOINT_DATABASE);
         let writes = store.core().writes.database("execution");
         let db =
@@ -422,7 +422,7 @@ impl Seeding {
             .parent()
             .expect("the scratch directory is a child of the store directory, built by the store");
         // The accepted name is exposed only after the seed's flushed commit.
-        fs::rename(temporary.path(), &directory).map_err(StoreError::Rename)?;
+        fs::rename(temporary.path(), &directory).map_err(crate::error::access(&directory))?;
         crate::sync::directory(writes.effects, root);
         Ok(Scratch {
             writes,
@@ -728,9 +728,10 @@ impl Scratch {
 }
 
 fn read_checkpoint(path: &Path, roots: Roots) -> Result<redb::ReadTransaction, StoreError> {
-    let Some(metadata) = super::regular_metadata(path)? else {
-        return Err(StoreError::Open(std::io::Error::from(std::io::ErrorKind::NotFound)));
-    };
+    let metadata = fs::symlink_metadata(path).map_err(crate::error::access(path))?;
+    if !metadata.is_file() {
+        return Err(StoreError::MistypedEntry { name: crate::store::named(path) });
+    }
     if metadata.len() == 0 {
         return Err(StoreError::DatabaseEmpty);
     }

@@ -887,7 +887,7 @@ impl fmt::Display for ArgumentError {
 impl error::Error for ArgumentError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Hex(source) => Some(source),
+            Self::Hex(source) => error::Error::source(source),
             Self::Prefix | Self::Item | Self::Entry | Self::Block | Self::Command => None,
         }
     }

@@ -84,7 +84,7 @@ fn aura_slot_duration_persists_before_sharing() {
     for _ in 0..2 {
         let error = code.aura_slot_duration().err().unwrap();
         assert!(
-            matches!(&error, StoreError::OpenTable(source) if matches!(**source, redb::TableError::TableTypeMismatch { .. })),
+            matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { .. })),
             "{error}"
         );
         assert_eq!(facts.encode(), before);
@@ -160,7 +160,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
 
     let error = code.metadata().unwrap_err();
     assert!(
-        matches!(&error, StoreError::OpenTable(source) if matches!(**source, redb::TableError::TableTypeMismatch { .. })),
+        matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { .. })),
         "{error}"
     );
     assert!(facts.typed.get().is_none(), "failed flush must not share typing");

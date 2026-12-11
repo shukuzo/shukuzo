@@ -75,7 +75,8 @@ impl<'store> Writing<'store> {
     }
 
     pub(crate) fn scratch(&self) -> Result<index::Scratch, StoreError> {
-        let directory = tempfile::tempdir_in(self.pending.path()).map_err(StoreError::Create)?;
+        let directory = tempfile::tempdir_in(self.pending.path())
+            .map_err(crate::error::access(self.pending.path()))?;
         Ok(index::Scratch { directory, fan_in: self.fan_in })
     }
 }
@@ -2322,9 +2323,10 @@ pub(crate) fn persist_at<T, U>(
 ) -> Result<Option<(file::raw::Claim, U)>, StoreError> {
     let result = (|| {
         let pending = directory.join("pending");
-        fs::create_dir_all(&pending).map_err(StoreError::Create)?;
-        let (mut output, temporary) =
-            tempfile::NamedTempFile::new_in(&pending).map_err(StoreError::Create)?.into_parts();
+        fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
+        let (mut output, temporary) = tempfile::NamedTempFile::new_in(&pending)
+            .map_err(crate::error::access(&pending))?
+            .into_parts();
         let Some((claim, written)) = write(&mut output)? else { return Ok(None) };
         if flush != Flush::Unflushed {
             crate::sync::file(writes.effects, &output, &temporary);
@@ -2333,9 +2335,10 @@ pub(crate) fn persist_at<T, U>(
         writes.history_bytes.inc_by(claim.file.bytes());
         let derived = derive(&output, written)?;
         drop(output);
+        let destination = directory.join(claim.file.name());
         temporary
-            .persist(directory.join(claim.file.name()))
-            .map_err(|error| StoreError::Rename(error.error))?;
+            .persist(&destination)
+            .map_err(|error| crate::error::access(&destination)(error.error))?;
         Ok(Some((claim, derived)))
     })();
     if flush == Flush::Flushed {

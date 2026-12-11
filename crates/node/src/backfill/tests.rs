@@ -3804,7 +3804,7 @@ fn backfill_attributes_only_source_errors_to_peers() {
         };
         assert_eq!(returned.kind(), error.kind());
         assert_eq!(core::mem::discriminant(&returned), core::mem::discriminant(&error));
-        assert_eq!(returned.file(), error.file());
+        assert_eq!(format!("{returned}"), format!("{error}"));
     }
 }
 

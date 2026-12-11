@@ -628,7 +628,18 @@ fn pruning_refuses_an_unreadable_file() {
         let database = fs::read(directory.path().join("store.redb")).unwrap();
         let result = store.prune();
         assert!(
-            matches!(result, Err(ref error) if error.kind() == ErrorKind::Damaged && error.file() == Some(file)),
+            matches!(
+                result,
+                Err(ref error)
+                    if error.kind() == ErrorKind::Damaged
+                        && matches!(
+                            error,
+                            StoreError::FileLengthMismatch { file: found }
+                                | StoreError::MalformedFile { file: found }
+                                | StoreError::MissingFile { file: found }
+                                if *found == file
+                        )
+            ),
             "{damage}: pruning must refuse and name the unreadable file, got {result:?}"
         );
         assert!(Arc::ptr_eq(&published, &store.core().published.load_full()));

@@ -593,7 +593,14 @@ impl Directory {
     ) -> Result<(Self, Vec<u8>), StoreError> {
         let bytes = identity.bytes();
         if bytes < wide(PACKED_FOOTER)
-            || file.metadata().map_err(StoreError::Inspect)?.len() != bytes
+            || file
+                .metadata()
+                .map_err(|source| StoreError::AccessPath {
+                    path: std::path::PathBuf::from(identity.name()),
+                    source,
+                })?
+                .len()
+                != bytes
         {
             return Err(StoreError::InvalidExtent);
         }

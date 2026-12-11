@@ -227,7 +227,7 @@ fn store_of_another_layout_is_refused() {
         write.commit().unwrap();
     }
     assert!(
-        matches!(open(&path).err().unwrap(), StoreError::OpenTable(source) if matches!(*source, redb::TableError::TableTypeMismatch { table: _, key: _, value: _ }))
+        matches!(open(&path).err().unwrap(), StoreError::AccessDatabase(source) if matches!(*source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ }))
     );
 }
 
@@ -305,7 +305,10 @@ fn store_requires_exclusive_ownership() {
     let store = open(root.path()).unwrap();
     let Err(error) = open(root.path()) else { panic!("a second open shared the store") };
     assert!(error.kind() == ErrorKind::Request && matches!(error, StoreError::StoreBusy));
-    assert_eq!(error.to_string(), "another Shukuzo process has this store open");
+    assert_eq!(
+        format!("{error}"),
+        "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
+    );
     drop(store);
     drop(open(root.path()).unwrap());
 }
@@ -315,9 +318,15 @@ fn store_rejects_invalid_files() {
     let root = shukuzo_test_utils::directory::scratch();
     let file = root.path().join("file");
     fs::write(&file, b"not a directory").unwrap();
-    let cause = fs::create_dir_all(&file).unwrap_err().to_string();
-    assert!(
-        matches!(open(&file), Err(StoreError::Create(ref error_source)) if error_source.to_string() == cause)
+    let error = open(&file).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Request);
+    assert!(matches!(&error, StoreError::OccupiedPath { path } if *path == file), "{error:?}");
+    assert_eq!(
+        format!("{error}"),
+        format!(
+            "{} is taken; a new store needs an absent path or an empty directory",
+            file.display()
+        )
     );
 
     let empty = root.path().join("empty");
@@ -357,7 +366,7 @@ fn damaged_redb_page_is_refused() {
     fs::write(path.join("store.redb"), bytes).unwrap();
     drop(open(&path).unwrap());
     assert!(
-        matches!(Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).err().unwrap(), StoreError::OpenDatabase(source) if source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit")
+        matches!(Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).err().unwrap(), StoreError::AccessDatabase(source) if matches!(*source, redb::Error::Corrupted(_)) && source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit")
     );
 }
 
@@ -923,13 +932,25 @@ fn check_store_is_exclusive_and_never_creates() {
     let path = root.path().join("store");
     let absent = Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap_err();
     assert_eq!(absent.kind(), ErrorKind::Request);
-    assert!(matches!(absent, StoreError::MissingStore), "{absent:?}");
+    assert!(
+        matches!(&absent, StoreError::MissingStore { path: refused } if *refused == path),
+        "{absent:?}"
+    );
+    assert_eq!(
+        format!("{absent}"),
+        format!(
+            "no store at {}; pass the --base-path and --chain the node runs with",
+            path.display()
+        )
+    );
     assert!(!path.exists());
     let store = open(&path).unwrap();
-    assert!(matches!(
-        Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed),
-        Err(StoreError::StoreBusy)
-    ));
+    let busy = Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap_err();
+    assert!(matches!(busy, StoreError::StoreBusy), "{busy:?}");
+    assert_eq!(
+        format!("{busy}"),
+        "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
+    );
     drop(store);
     assert!(Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap());
 }
@@ -995,7 +1016,7 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend);
         assert!(
-            matches!(&error, StoreError::OpenDatabase(source) if source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit"),
+            matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::Corrupted(_)) && source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit"),
             "{error:?}"
         );
         assert_eq!(

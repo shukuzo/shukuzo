@@ -108,14 +108,19 @@ fn distinct(ends: &mut BTreeSet<u32>, path: &Path, block: u32) -> Result<(), Sto
 }
 
 /// Whether `cause` refuses the store rather than its checkpoint: a format this binary does not
-/// read, which a newer binary opens, or an entry the store never makes, such as a link, which
-/// something outside the store placed. Any other failure of a checkpoint's checks is damage to
-/// derived state, which the execution discards and computes again.
+/// read, which a newer binary opens, an entry the store never makes, such as a link, which
+/// something outside the store placed, or a checkpoint path the file system refuses for a reason
+/// other than its absence. Any other failure of a checkpoint's checks is damage to derived state,
+/// which the execution discards and computes again.
 fn refuses(cause: &StoreError) -> bool {
     matches!(
         cause.innermost(),
         StoreError::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
-            | StoreError::Inspect(_)
+            | StoreError::MistypedEntry { name: _ }
+    ) || matches!(
+        cause.innermost(),
+        StoreError::AccessPath { path: _, source }
+            if source.kind() != std::io::ErrorKind::NotFound
     )
 }
 
@@ -152,23 +157,17 @@ fn subdirectories(root: &Path) -> Result<Subdirectories, StoreError> {
     if !real_directory(root)? {
         return Ok(directories);
     }
-    let entries =
-        fs::read_dir(root).map_err(|error| entry_error(root, StoreError::Inspect(error)))?;
+    let entries = fs::read_dir(root).map_err(crate::error::access(root))?;
     for entry in entries {
-        let entry = entry.map_err(|error| entry_error(root, StoreError::Inspect(error)))?;
+        let entry = entry.map_err(crate::error::access(root))?;
         let name = entry.file_name();
         let path = entry.path();
         // reason: DirEntry metadata does not traverse a symbolic link.
-        let metadata =
-            entry.metadata().map_err(|error| entry_error(&path, StoreError::Inspect(error)))?;
+        let metadata = entry.metadata().map_err(crate::error::access(&path))?;
         match (metadata.is_dir(), metadata.is_file(), metadata.is_symlink()) {
             (false, true, false) if name == requests::FILE => continue,
             (true, false, false) if name != requests::FILE => {}
-            _ => {
-                let expected =
-                    if name == requests::FILE { "a regular file" } else { "a directory" };
-                return Err(wrong_type(&path, expected));
-            }
+            _ => return Err(StoreError::MistypedEntry { name: crate::store::named(&path) }),
         }
         if name
             .to_str()
@@ -176,7 +175,7 @@ fn subdirectories(root: &Path) -> Result<Subdirectories, StoreError> {
         {
             // reason: an interrupted seed or retirement may lack either entry.
             let database = path.join(CHECKPOINT_DATABASE);
-            let _ = regular_metadata(&database).map_err(|cause| entry_error(&database, cause))?;
+            let _ = regular_metadata(&database)?;
             let _ = real_directory(&path.join("spill"))?;
             directories.disposable.push(path);
         } else {
@@ -192,34 +191,29 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(StoreError::Inspect(error)),
+        Err(error) => Err(crate::error::access(path)(error)),
     }
 }
 
 fn real_directory(path: &Path) -> Result<bool, StoreError> {
-    match metadata(path).map_err(|cause| entry_error(path, cause))? {
+    match metadata(path)? {
         Some(metadata) if metadata.is_dir() => Ok(true),
-        Some(_) => Err(wrong_type(path, "a directory")),
+        Some(_) => Err(StoreError::MistypedEntry { name: crate::store::named(path) }),
         None => Ok(false),
     }
 }
 
 fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
     match metadata(path)? {
-        Some(metadata) if !metadata.is_file() => Err(wrong_type(path, "a regular file")),
+        Some(metadata) if !metadata.is_file() => {
+            Err(StoreError::MistypedEntry { name: crate::store::named(path) })
+        }
         found => Ok(found),
     }
 }
 
 fn entry_error(path: &Path, cause: StoreError) -> StoreError {
     StoreError::ExecutionEntry { path: PathBuf::from(path), cause: Arc::new(cause) }
-}
-
-fn wrong_type(path: &Path, expected: &str) -> StoreError {
-    StoreError::Inspect(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("{} must be {expected}", path.display()),
-    ))
 }
 
 /// The first storage failure and native executor failure of one serial runtime call.
@@ -425,7 +419,7 @@ impl Backend {
             kept.stored.push(state);
         }
         for path in directories.disposable {
-            fs::remove_dir_all(path).map_err(StoreError::Remove)?;
+            fs::remove_dir_all(&path).map_err(crate::error::access(&path))?;
         }
         Ok(kept)
     }

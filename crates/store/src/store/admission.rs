@@ -95,22 +95,6 @@ impl Admission {
         matches!(self.source, Source::Existing { lock: _, admitted: _ })
     }
 
-    /// Whether an admitted store has published a finalized head, the one its open starts from.
-    ///
-    /// # Errors
-    ///
-    /// The read of the head record in the admitted databases.
-    pub fn has_head(&self) -> Result<bool, StoreError> {
-        match &self.source {
-            Source::Existing { lock: _, admitted } => {
-                Ok(resume(&admitted.read)?.committed.is_some())
-            }
-            Source::Absent | Source::Fresh(_) | Source::Unnamed { lock: _, admitted: _ } => {
-                Ok(false)
-            }
-        }
-    }
-
     /// Refuses `requested` where the admitted store records a pruning its open would not change
     /// to it; a store not yet made takes any.
     ///
@@ -171,16 +155,19 @@ impl Admission {
         match fs::DirBuilder::new().create(&self.directory) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(StoreError::Create(error)),
+            Err(error) => return Err(crate::error::access(&self.directory)(error)),
         }
         let locked = crate::Store::admit_directory(&self.directory, cache_bytes)
             .map_err(|error| creating(&self.directory, error))?;
         // reason: the caller chose its new store for an absent path; a store or an unfinished
         // creation another process left there since is not the one it chose.
         if !matches!(locked.source, Source::Fresh(_))
-            || fs::read_dir(&locked.directory).map_err(StoreError::Inspect)?.next().is_some()
+            || fs::read_dir(&locked.directory)
+                .map_err(crate::error::access(&locked.directory))?
+                .next()
+                .is_some()
         {
-            return Err(StoreError::Create(std::io::Error::from(rustix::io::Errno::EXIST)));
+            return Err(StoreError::OccupiedPath { path: self.directory });
         }
         // reason: whoever made the directory, this creator or one that stopped, the name is
         // durable only when its parent is synchronized.
@@ -201,7 +188,7 @@ impl Admission {
     pub(crate) fn inspect(path: &Path, cache_bytes: u64, roots: Roots) -> Result<Self, StoreError> {
         let (directory, held) = match lock(path) {
             Ok(locked) => locked,
-            Err(StoreError::MissingStore) => {
+            Err(StoreError::MissingStore { path: _ }) => {
                 return Ok(Self { directory: path.to_path_buf(), source: Source::Absent });
             }
             Err(error) => return Err(error),
@@ -231,11 +218,11 @@ impl Admission {
 pub(crate) fn creating(path: &Path, error: StoreError) -> StoreError {
     let not_directory = matches!(
         &error,
-        StoreError::Open(source)
+        StoreError::AccessPath { path: _, source }
             if source.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error())
     );
     if not_directory && fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
-        StoreError::Create(std::io::Error::from(rustix::io::Errno::EXIST))
+        StoreError::OccupiedPath { path: PathBuf::from(path) }
     } else {
         error
     }
@@ -252,7 +239,7 @@ fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(StoreError::Inspect(error)),
+        Err(error) => Err(crate::error::access(path)(error)),
     }
 }
 
@@ -296,11 +283,12 @@ const OWNED: [&str; 2] = ["pending", "executions"];
 
 fn owned_directories(directory: &Path) -> Result<(), StoreError> {
     for name in OWNED {
-        match fs::symlink_metadata(directory.join(name)) {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(StoreError::Open(std::io::Error::from(rustix::io::Errno::NOTDIR))),
+            Ok(_) => return Err(StoreError::MistypedEntry { name: named(&path) }),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(StoreError::Inspect(error)),
+            Err(error) => return Err(crate::error::access(&path)(error)),
         }
     }
     Ok(())
@@ -487,7 +475,7 @@ fn admit_binding(
     let input = match regular(&directory.join(file.name()), OFlags::RDONLY) {
         Ok(Some((input, _))) => input,
         Ok(None) => return Err(StoreError::MalformedFile { file: *file }),
-        Err(StoreError::Open(error)) if error.kind() == ErrorKind::NotFound => {
+        Err(StoreError::AccessPath { path: _, source }) if source.kind() == ErrorKind::NotFound => {
             return Err(StoreError::MissingFile { file: *file });
         }
         Err(error) => return Err(error),
@@ -616,7 +604,7 @@ fn read(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadTransaction, 
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(StoreError::MissingEntry { name: named(path) });
         }
-        Err(error) => return Err(StoreError::Inspect(error)),
+        Err(error) => return Err(crate::error::access(path)(error)),
     };
     if !metadata.is_file() {
         return Err(StoreError::MistypedEntry { name: named(path) });
@@ -630,10 +618,11 @@ fn read(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadTransaction, 
 }
 
 fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), StoreError> {
-    for entry in fs::read_dir(directory).map_err(StoreError::Inspect)? {
-        let entry = entry.map_err(StoreError::Inspect)?;
+    for entry in fs::read_dir(directory).map_err(crate::error::access(directory))? {
+        let entry = entry.map_err(crate::error::access(directory))?;
         let name = entry.file_name();
-        let metadata = entry.metadata().map_err(StoreError::Inspect)?;
+        let entry_path = entry.path();
+        let metadata = entry.metadata().map_err(crate::error::access(&entry_path))?;
         let allowed = if metadata.is_dir() {
             directories
         } else if metadata.is_file() {
@@ -642,7 +631,7 @@ fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), St
             &[]
         };
         if !name.to_str().is_some_and(|name| allowed.contains(&name)) {
-            let path = named(&entry.path());
+            let path = named(&entry_path);
             let declared = entry
                 .file_name()
                 .to_str()

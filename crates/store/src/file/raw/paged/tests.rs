@@ -2649,7 +2649,6 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         let error = result.expect_err("invalid rows must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
-        assert_eq!(error.file(), None);
         assert_eq!(output, Vec::<u8>::new());
     }
     let oversized = vec![0; super::DICTIONARY + 1];
@@ -2858,7 +2857,6 @@ fn array_headers_refuse_offsets_and_inline_overlap() {
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
-        assert_eq!(error.file(), None);
     }
 }
 

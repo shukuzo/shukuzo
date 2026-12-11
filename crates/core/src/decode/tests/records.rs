@@ -1,7 +1,7 @@
 use crate::decode::tests::ReferenceError;
 use crate::decode::tests::visitor::{Resolver, Values};
 use crate::decode::{self, admission};
-use crate::memory::Charge;
+use crate::memory::{Charge, MemoryError};
 use crate::schema::{Mapping, Schema};
 use arrow::array::{
     ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal256Builder, FixedSizeBinaryBuilder,
@@ -848,7 +848,7 @@ fn bytes_charge(
     additional: usize,
 ) -> Result<(), decode::DecodeError> {
     let Some(required) = current.checked_add(additional) else {
-        return Err(decode::DecodeError::AllocationOverflow);
+        return Err(decode::DecodeError::Memory(MemoryError::Overflow));
     };
     if required > capacity {
         admission::reserve(admit, admission::multiply(capacity, 2)?.max(required).max(8))?;

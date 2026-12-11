@@ -120,8 +120,11 @@ fn persisted(
         &store.core().writes,
         crate::close::Flush::Flushed,
         |destination| {
-            let _ = std::io::copy(&mut temporary.reopen().map_err(StoreError::Open)?, destination)
-                .map_err(StoreError::Write)?;
+            let _ = std::io::copy(
+                &mut temporary.reopen().map_err(crate::error::access(temporary.path()))?,
+                destination,
+            )
+            .map_err(StoreError::Write)?;
             Ok(Some((file::raw::Claim { file, footer_crc: record.crc }, ())))
         },
         |_, ()| Ok(()),
@@ -229,7 +232,8 @@ pub fn record_test<R: std::io::Read>(
     budget: &Arc<Budget>,
 ) -> Result<Option<Changes>, StoreError> {
     let pending = target.pending()?;
-    let mut temporary = NamedTempFile::new_in(pending.path()).map_err(StoreError::Create)?;
+    let mut temporary =
+        NamedTempFile::new_in(pending.path()).map_err(crate::error::access(pending.path()))?;
     let _ = std::io::copy(input, &mut temporary).map_err(StoreError::Write)?;
     written(target, temporary, budget, kind, from)?.record()
 }
@@ -253,8 +257,8 @@ pub(crate) fn produce(
     budget: &Arc<Budget>,
 ) -> Result<Pending, StoreError> {
     let pending = target.core().directory.join("pending");
-    std::fs::create_dir_all(&pending).map_err(StoreError::Create)?;
-    let mut temporary = NamedTempFile::new_in(&pending).map_err(StoreError::Create)?;
+    std::fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
+    let mut temporary = NamedTempFile::new_in(&pending).map_err(crate::error::access(&pending))?;
     let from = *range.blocks().start();
     let read = source.core().db.begin_read()?;
     let exact = read
@@ -299,7 +303,8 @@ pub fn record_rows(
     budget: &Arc<Budget>,
 ) -> Result<Option<Changes>, StoreError> {
     let pending = store.pending()?;
-    let mut temporary = NamedTempFile::new_in(pending.path()).map_err(StoreError::Create)?;
+    let mut temporary =
+        NamedTempFile::new_in(pending.path()).map_err(crate::error::access(pending.path()))?;
     let _ = file::write_test(
         temporary.as_file_mut(),
         pending.path(),
@@ -359,7 +364,7 @@ pub(crate) fn written(
     let file = File::import(temporary.as_file_mut()).map_err(StoreError::Read)?;
     let mut charge = budget.charge(0)?;
     let (mut reader, (kind, range, footer)) = file::testing::native_at(
-        temporary.as_file().try_clone().map_err(StoreError::Open)?,
+        temporary.as_file().try_clone().map_err(crate::error::access(temporary.path()))?,
         &file,
         &store.chain().genesis_hash(),
         &mut charge,

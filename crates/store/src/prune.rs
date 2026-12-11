@@ -1071,9 +1071,10 @@ fn removed<'removals>(
 /// replaced files a pin kept.
 pub(crate) fn unreferenced(store: &Store) -> Result<(), StoreError> {
     let mut held = Vec::new();
-    for entry in fs::read_dir(&store.core().directory).map_err(StoreError::Inspect)? {
-        let entry = entry.map_err(StoreError::Inspect)?;
-        let kind = entry.file_type().map_err(StoreError::Inspect)?;
+    let directory = &store.core().directory;
+    for entry in fs::read_dir(directory).map_err(crate::error::access(directory))? {
+        let entry = entry.map_err(crate::error::access(directory))?;
+        let kind = entry.file_type().map_err(crate::error::access(&entry.path()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let is_hash_name = name.len() == HASH_NAME_LEN

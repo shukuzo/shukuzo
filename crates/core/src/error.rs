@@ -10,7 +10,8 @@ pub enum ErrorKind {
 }
 
 /// Renders an error and its causes once each. Shukuzo layers display only themselves; upstream
-/// layers such as `DataFusion`'s also display their cause, which is then not repeated.
+/// layers such as `DataFusion` and `sp_blockchain` also display their cause, which is then not
+/// repeated.
 pub fn report(error: &(dyn core::error::Error + 'static)) -> String {
     let mut message = render(error);
     let mut cause = error.source();

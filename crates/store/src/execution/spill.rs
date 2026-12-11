@@ -22,12 +22,12 @@ pub(crate) struct Spill {
 
 impl Spill {
     pub(crate) fn new(directory: &Path, parent: u32) -> Result<Arc<Self>, StoreError> {
-        std::fs::create_dir_all(directory).map_err(StoreError::Create)?;
+        std::fs::create_dir_all(directory).map_err(crate::error::access(directory))?;
         Ok(Arc::new(Self {
             directory: tempfile::Builder::new()
                 .prefix(&format!("{parent}-"))
                 .tempdir_in(directory)
-                .map_err(StoreError::Create)?,
+                .map_err(crate::error::access(directory))?,
         }))
     }
 
@@ -539,8 +539,8 @@ impl Run {
             .map(|record| (record.file.hash(), record.file))
             .collect();
         for file in files.into_values() {
-            std::fs::remove_file(self.spill.path().join(file.name()))
-                .map_err(StoreError::Remove)?;
+            let path = self.spill.path().join(file.name());
+            std::fs::remove_file(&path).map_err(crate::error::access(&path))?;
             self.store.core().checked.lock().remove(&file.hash());
         }
         *self.backend.lease.lock() = self.store.core().lease(number);

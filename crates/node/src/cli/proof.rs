@@ -83,15 +83,14 @@ impl fmt::Display for ProofError {
 impl error::Error for ProofError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Join(source) => Some(source),
+            Self::Join(source) => error::Error::source(source),
             Self::MissingHead | Self::ProofTooLarge => None,
-            Self::Open { path: _, source }
-            | Self::Read { path: _, source }
-            | Self::Write(source) => Some(source),
-            Self::Output(source) => Some(source),
-            Self::Serialize(source) => Some(source),
-            Self::Store(source) => Some(&**source),
+            Self::Open { path: _, source } | Self::Read { path: _, source } => Some(source),
+            Self::Output(source) => error::Error::source(source),
+            Self::Serialize(source) => error::Error::source(source),
+            Self::Store(source) => error::Error::source(&**source),
             Self::Unverified { budget: _, source } => Some(&**source),
+            Self::Write(source) => error::Error::source(source),
         }
     }
 }

@@ -447,7 +447,15 @@ async fn preserve_closed_bodies() {
             }
             let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
             assert!(
-                matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Damaged && error.file() == Some(file))),
+                matches!(
+                    error.find_root(),
+                    DataFusionError::External(error)
+                        if matches!(
+                            error.downcast_ref::<shukuzo_store::StoreError>(),
+                            Some(error @ shukuzo_store::StoreError::MalformedFile { file: found })
+                                if error.kind() == ErrorKind::Damaged && *found == file
+                        )
+                ),
                 "{error}"
             );
             std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
@@ -683,7 +691,10 @@ async fn block_timestamps_preserve_closed_sources() {
             .timestamps(captured.blocks(), &mut shukuzo_core::memory::Charge::default())
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Damaged);
-        assert_eq!(error.file(), Some(file));
+        assert!(
+            matches!(error, shukuzo_store::StoreError::MalformedFile { file: found } if found == file),
+            "{error:?}"
+        );
         std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
             .unwrap();
         assert_eq!(

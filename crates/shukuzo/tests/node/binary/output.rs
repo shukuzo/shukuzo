@@ -258,7 +258,7 @@ fn node_starts_and_stops() {
         // error-type prefix.
         assert!(
             errors[0].ends_with(
-                " ERROR shukuzo::node: Failed error=\"another Shukuzo process has this store open\" status=1"
+                " ERROR shukuzo::node: Failed error=\"another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI\" status=1"
             ),
             "{refused:#?}"
         );
