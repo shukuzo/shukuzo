@@ -28,11 +28,7 @@ impl Aligned {
         Arc::clone(&self.fields)
     }
 
-    pub(crate) fn project(&self, batch: RecordBatch, output: &SchemaRef) -> Result<RecordBatch> {
-        self.project_charged(batch, output, &mut Charge::default())
-    }
-
-    pub(crate) fn project_charged(
+    pub(crate) fn project(
         &self,
         batch: RecordBatch,
         output: &SchemaRef,
@@ -56,6 +52,9 @@ impl Aligned {
                 *array = domain.project_as(array, field).map_err(external("storage value"))?;
             }
             if array.data_type() != field.data_type() {
+                let views = shukuzo_store::schema::view_bytes(array.as_ref())
+                    .map_err(external("storage value"))?;
+                charge.grow(views).map_err(StoreError::from).map_err(external("storage value"))?;
                 *array = arrow::compute::cast(array, field.data_type())?;
             }
         }

@@ -3,8 +3,8 @@ use crate::lookup::{self, Prepared};
 use crate::storage::Aligned;
 use crate::tables::Statement;
 use crate::{history, outcome, table};
-use arrow::array::{AsArray as _, BooleanArray, RecordBatch, UInt32Array};
-use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
+use arrow::array::{BooleanArray, RecordBatch, UInt32Array};
+use arrow::datatypes::SchemaRef;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::catalog::streaming::StreamingTable;
@@ -277,7 +277,7 @@ impl Relation {
                 values,
             ],
         )?;
-        self.aligned.project_charged(body, &self.fields.body, &mut scratch)
+        self.aligned.project(body, &self.fields.body, &mut scratch)
     }
 }
 
@@ -288,63 +288,4 @@ fn signer(row: &shukuzo_store::file::Row, prefix: &[u8]) -> Result<(u32, u32)> {
         return Err(external("signer posting")(StoreError::UnexpectedKey));
     }
     Ok((row.block, ordinal))
-}
-
-pub(crate) fn reads_account(
-    declaration: &Table,
-    selected: Option<&schema::Selected>,
-    columns: Option<&[usize]>,
-) -> bool {
-    let field = match selected {
-        Some(selected) => selected.field(),
-        None => declaration.field(),
-    };
-    columns.is_none_or(|columns| columns.contains(&3))
-        && matches!(field.data_type(), DataType::Struct(fields) if fields.find("signed_account").is_some())
-}
-
-/// A selected signer column uses the same strict address reading as the derived postings.
-pub(crate) fn strict(
-    body: &RecordBatch,
-    declaration: &Table,
-    selected: Option<&schema::Selected>,
-    columns: Option<&[usize]>,
-    charge: &mut Charge,
-) -> Result<()> {
-    if !reads_account(declaration, selected, columns) {
-        return Ok(());
-    }
-    let ordinals = body.column(0).as_primitive::<UInt32Type>();
-    let blocks = body.column(1).as_primitive::<UInt32Type>();
-    let values = body.column(3).as_binary::<i32>();
-    // reason: the index and bytes columns come from the same raw body batch.
-    for (at, (index, value)) in ordinals.iter().zip(values.iter()).enumerate() {
-        if let (Some(index), Some(value)) = (index, value) {
-            check(declaration, blocks.value(at), index, value, charge)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn check(
-    declaration: &Table,
-    block: u32,
-    index: u32,
-    bytes: &[u8],
-    charge: &mut Charge,
-) -> Result<()> {
-    let mut scratch = charge.split(0);
-    let _ = declaration
-        .strict_signed_account(bytes, &mut scratch)
-        .map_err(|error| account_error(error, block, index))?;
-    Ok(())
-}
-
-fn account_error(
-    error: shukuzo_core::extrinsic::ExtrinsicError,
-    block: u32,
-    index: u32,
-) -> DataFusionError {
-    external("signed_account")(StoreError::from(error).reservation())
-        .context(format!("signed_account of extrinsic {index} at block {block}"))
 }

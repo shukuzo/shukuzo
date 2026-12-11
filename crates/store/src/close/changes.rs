@@ -404,19 +404,6 @@ pub(crate) struct Windows<'input> {
 }
 
 impl Windows<'_> {
-    pub(crate) fn validate<E>(
-        &self,
-        mut check: impl FnMut(u32, u32, &[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for row in 0..self.count {
-            let Body { index, block, hashed: _, body } = self.input.part(row);
-            if let (Some(index), Some(bytes)) = (index, body) {
-                check(block, index, bytes)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The typed rows of the next window, or `None` past the last row.
     pub(crate) fn window(
         &mut self,

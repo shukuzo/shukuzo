@@ -101,6 +101,12 @@ impl Pallet {
         Entries(self.storage.iter())
     }
 
+    /// The name and identity of the storage entry at `index` in declaration order.
+    pub fn entry(&self, index: usize) -> Option<(&str, &Entry)> {
+        let declaration = self.storage.get(index)?;
+        Some((declaration.name.as_str(), &declaration.entry))
+    }
+
     pub(crate) fn schema(
         &self,
         entry: &Entry,
@@ -312,14 +318,6 @@ pub struct ExtrinsicBatches<'input> {
 impl<'input> ExtrinsicBatches<'input> {
     pub(crate) const fn new(windows: changes::Windows<'input>, charge: Charge) -> Self {
         Self { windows, charge }
-    }
-
-    /// Checks stored extrinsics in order, with their block, ordinal and encoded bytes.
-    pub fn validate<E, Check: FnMut(u32, u32, &[u8]) -> Result<(), E>>(
-        &self,
-        check: Check,
-    ) -> Result<(), E> {
-        self.windows.validate(check)
     }
 
     /// Decodes one batch into its caller's output charge. The caller retains that charge

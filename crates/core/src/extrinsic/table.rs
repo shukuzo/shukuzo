@@ -529,25 +529,10 @@ impl Table {
     /// The account a Signed extrinsic's address names, by the SCALE index of its SDK
     /// `MultiAddress` variant and the account's fixed byte width: `Id` is the account; a byte
     /// payload names the account its leading account-width bytes spell, `Raw` when it holds at
-    /// least that many and `Address32` or `Address20` when its width is the account's; `Index`
-    /// names none. Without a fixed width only `Id` names one, and an address that is the account
-    /// type itself reads as `Id`. The account is skipped to by type rather than decoded; None for
-    /// a bare or general envelope.
+    /// least that many and `Address32` or `Address20` when its width is the account's. Without a
+    /// fixed width only `Id` names one, and an address that is the account type itself reads as
+    /// `Id`. An address that names no account is refused; a bare or general envelope has none.
     pub fn signed_account<'encoded>(
-        &self,
-        encoded: &'encoded [u8],
-        admit: &mut Charge,
-    ) -> Result<Option<&'encoded [u8]>, ExtrinsicError> {
-        let mut input = crate::extrinsic::payload(encoded)?;
-        if !matches!(Preamble::<(), (), ()>::decode(&mut input)?, Preamble::Signed(..)) {
-            return Ok(None);
-        }
-        self.account_bytes::<false>(input, admit)
-    }
-
-    /// Resolves the declared account of a signed extrinsic, refusing an address that names none.
-    /// An envelope carrying no address has no signed account.
-    pub fn strict_signed_account<'encoded>(
         &self,
         encoded: &'encoded [u8],
         admit: &mut Charge,
@@ -565,7 +550,7 @@ impl Table {
                 if !self.extensions.contains_key(&0) {
                     return Err(ExtrinsicError::UnknownVersion { version: 0 });
                 }
-                if let Some(account) = self.account_bytes::<true>(input, admit)? {
+                if let Some(account) = self.account_bytes(input, admit)? {
                     return Ok(Some(account));
                 }
                 let program = self.programs.first().expect("the first root is the address");
@@ -575,7 +560,7 @@ impl Table {
         }
     }
 
-    fn account_bytes<'encoded, const CHECKED: bool>(
+    fn account_bytes<'encoded>(
         &self,
         mut input: &'encoded [u8],
         admit: &mut Charge,
@@ -594,11 +579,7 @@ impl Table {
                 }
                 Encoding::Walked(program) => {
                     let start = input;
-                    if CHECKED {
-                        program.pass_checked(&mut input, admit)?;
-                    } else {
-                        program.pass(&mut input, admit)?;
-                    }
+                    program.pass_checked(&mut input, admit)?;
                     // reason: the pass consumed a prefix of the account's input.
                     start.get(..start.len() - input.len())
                 }
@@ -627,7 +608,8 @@ impl Table {
 
     /// Each row's signed account: read from its bytes by [`Table::signed_account`] when the
     /// account has a fixed width, otherwise the decoded `address`'s `Id` value, the only form
-    /// that names such an account.
+    /// that names such an account. A Signed row whose address names no account is refused; a
+    /// runtime without an account type has a Null column.
     fn signed_accounts(
         &self,
         encoded: &[Option<&[u8]>],
@@ -642,10 +624,17 @@ impl Table {
         let Encoding::Fixed(width) = declared.encoding else {
             // reason: a decode builds the complete address whenever this account is selected.
             let mut array = Arc::clone(address.expect("an unfixed account has a decoded address"));
-            let mut nulls = array.logical_nulls();
+            let signed = array.logical_nulls();
+            let mut nulls = signed.clone();
             for &index in &declared.fields {
                 array = Arc::clone(array.as_struct().column(index));
                 nulls = NullBuffer::union(nulls.as_ref(), array.logical_nulls().as_ref());
+            }
+            // The account's nulls contain the address's, so a count above it is a Signed row
+            // whose address is not `Id`.
+            let unnamed = nulls.as_ref().map(NullBuffer::null_count).unwrap_or(0);
+            if unnamed != signed.as_ref().map(NullBuffer::null_count).unwrap_or(0) {
+                return Err(ExtrinsicError::UnsupportedSignedAddress);
             }
             if nulls == array.logical_nulls() {
                 return Ok(array);

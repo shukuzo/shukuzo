@@ -74,7 +74,7 @@ pub(crate) fn signer<'encoded>(
     let input = || IndexInput::Signer(position);
     let table = table.ok_or_else(|| at_input(block, input(), StoreError::UnsupportedMetadata))?;
     table
-        .strict_signed_account(encoded, admit)
+        .signed_account(encoded, admit)
         .map_err(|error| at_input(block, input(), StoreError::from(error).reservation()))
 }
 

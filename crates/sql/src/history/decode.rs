@@ -40,7 +40,7 @@ pub(crate) struct Decoding<'shape> {
 #[derive(Clone)]
 pub(crate) enum Recipe {
     Storage(Arc<schema::StorageProjection>),
-    Body { projection: Arc<schema::BodyProjection>, signed: bool },
+    Body(Arc<schema::BodyProjection>),
 }
 
 pub(crate) enum Declaration {
@@ -103,17 +103,10 @@ impl Shapes {
                     .map_err(external("history projection"))?;
                 Recipe::Storage(projection)
             }
-            Declaration::Body(table) => {
-                let signed = crate::signers::reads_account(
-                    table,
-                    selected.as_deref(),
-                    columns.map(AsRef::as_ref),
-                );
-                let projection =
-                    schema::body_projection(table, columns.cloned(), selected, charge.split(0))
-                        .map_err(external("history projection"))?;
-                Recipe::Body { projection, signed }
-            }
+            Declaration::Body(table) => Recipe::Body(
+                schema::body_projection(table, columns.cloned(), selected, charge.split(0))
+                    .map_err(external("history projection"))?,
+            ),
         };
         charge
             .grow(2 * size_of::<Shape>())
@@ -124,14 +117,14 @@ impl Shapes {
     }
 }
 
-fn finish_body(
+fn finish(
     batch: RecordBatch,
     aligned: Option<&crate::storage::Aligned>,
     fields: &SchemaRef,
     mut charge: Charge,
 ) -> Result<RecordBatch> {
     if let Some(aligned) = aligned {
-        let batch = aligned.project_charged(batch, fields, &mut charge)?;
+        let batch = aligned.project(batch, fields, &mut charge)?;
         schema::output::owned(batch, charge).map_err(external("history"))
     } else {
         view(batch, fields, &mut charge)
@@ -258,7 +251,7 @@ fn stored(
         Some(Recipe::Storage(projection)) => {
             projection.versions(rows, entry, limit, charge.split(0))
         }
-        Some(Recipe::Body { projection: _, signed: _ }) | None => storage.decode_versions(
+        Some(Recipe::Body(_)) | None => storage.decode_versions(
             rows,
             entry,
             typed.columns.as_deref(),
@@ -269,11 +262,8 @@ fn stored(
     }
     .map_err(external("history"))?;
     while let Some(batch) = batches.read(&mut charge).map_err(external("history"))? {
-        let batch = match &typed.aligned {
-            Some(aligned) => aligned.project(batch, decoding.fields)?,
-            None => batch,
-        };
-        out.push(view(batch, decoding.fields, &mut charge)?);
+        let held = charge.bytes();
+        out.push(finish(batch, typed.aligned.as_deref(), decoding.fields, charge.split(held))?);
     }
     Ok(())
 }
@@ -297,16 +287,10 @@ fn imported(
     }
     let mut raw = decoding.decoded.split(0);
     if let Some(typed) = typed
-        && let Some(Recipe::Body { projection, signed }) = &typed.projection
+        && let Some(Recipe::Body(projection)) = &typed.projection
     {
-        let mut charge = raw.split(0);
+        let charge = raw.split(0);
         let batches = projection.versions(rows, mode, raw).map_err(external("history"))?;
-        if *signed {
-            let declaration = typed.extrinsics.as_ref().expect("the body recipe has a declaration");
-            batches.validate(|block, index, bytes| {
-                crate::signers::check(declaration, block, index, bytes, &mut charge)
-            })?;
-        }
         return push_bodies(batches, Some(typed), decoding, charge, out);
     }
     let bytes = shukuzo_store::import::batch_bytes(entry, rows).map_err(external("history"))?;
@@ -321,13 +305,6 @@ fn imported(
     if let Some(extrinsics) = typed.and_then(|typed| typed.extrinsics.as_ref()) {
         let charge = raw.split(0);
         let selected = value_selection(decoding.value_paths, typed)?;
-        crate::signers::strict(
-            &batch,
-            extrinsics,
-            selected.as_deref(),
-            columns.map(Arc::as_ref),
-            &mut raw,
-        )?;
         let batches =
             schema::decode_extrinsics_selected(batch, extrinsics, columns.cloned(), selected, raw)
                 .map_err(external("history"))?;
@@ -351,7 +328,7 @@ fn push_bodies(
         let Some(batch) = batches.read(&mut window).map_err(external("history"))? else {
             return Ok(());
         };
-        let batch = finish_body(batch, aligned, decoding.fields, window)?;
+        let batch = finish(batch, aligned, decoding.fields, window)?;
         push_sliced(&batch, decoding.batch_size, out);
     }
 }

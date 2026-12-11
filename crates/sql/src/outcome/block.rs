@@ -288,12 +288,15 @@ fn error_column(
         .and_then(|status| status.error.as_ref())
         .expect("an error column has one local error declaration");
     let failures = rows.iter().map(|row| row.failure);
-    let labels = failures.clone().map(|failure| match failure {
+    let mut labels = Vec::new();
+    let mut scratch = charge.split(0);
+    scratch.reserve(&mut labels, rows.len()).map_err(memory)?;
+    labels.extend(failures.clone().map(|failure| match failure {
         Some(failure) => error.labels(failure),
         None => (None, None),
-    });
+    }));
     let mut copied = 0_usize;
-    for (pallet, name) in labels.clone() {
+    for &(pallet, name) in &labels {
         let next = copied
             .checked_add(pallet.map(str::len).unwrap_or(0))
             .and_then(|sum| sum.checked_add(name.map(str::len).unwrap_or(0)));
@@ -304,8 +307,8 @@ fn error_column(
     }
     reservation(charge, rows.len(), 2 * 17 + 1)?;
     reservation(charge, copied, 2)?;
-    let pallet: StringViewArray = labels.clone().map(|(pallet, _)| pallet).collect();
-    let name: StringViewArray = labels.map(|(_, name)| name).collect();
+    let pallet: StringViewArray = labels.iter().map(|&(pallet, _)| pallet).collect();
+    let name: StringViewArray = labels.iter().map(|&(_, name)| name).collect();
     let (_, value_field) = fields.find("value").expect("an error record has a value field");
     let value = match &projection.plan.domain {
         Some(domain) => error.values(domain, value_field, failures.clone(), charge)?,

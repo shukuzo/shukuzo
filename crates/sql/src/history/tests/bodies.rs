@@ -1195,9 +1195,10 @@ async fn finalized_raw_address_signer_is_its_signed_account() {
     assert_eq!(selected, [(raw_signer::RAW as u32, Some(raw_signer::ACCOUNT.to_vec()))]);
 }
 
-/// `signed_account` reads every address form as the extrinsic table does: `Id`, and a `Raw` or
-/// `Address32` payload holding the account's 32 bytes, name the account its leading bytes spell;
-/// a shorter `Raw`, `Address20`, `Index` and a bare extrinsic name none.
+/// `signed_account` reads the address forms that name an account as the extrinsic table does:
+/// `Id`, and a `Raw` or `Address32` payload holding the account's 32 bytes, name the account its
+/// leading bytes spell, and a bare extrinsic names none. A shorter `Raw`, `Address20` and `Index`
+/// name no account, and a decode that selects it refuses them.
 #[tokio::test]
 async fn signed_account_reads_each_address_form() {
     let types = Table::new(
@@ -1207,25 +1208,21 @@ async fn signed_account_reads_each_address_form() {
     .unwrap()
     .unwrap();
     let account = [[5; 16], [6; 16]].concat();
-    let preambles = [
+    let encode = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
+        let mut payload = preamble.encode();
+        payload.extend(Call::Ledger(Ledger::Empty).encode());
+        payload.encode()
+    };
+    let extrinsics: Vec<Vec<u8>> = [
         Preamble::Signed(MultiAddress::Id(AccountId32::new([5; 32])), [9; 64], ()),
         Preamble::Signed(MultiAddress::Raw(account.clone()), [9; 64], ()),
         Preamble::Signed(MultiAddress::Raw([&account[..], &[7; 9]].concat()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Raw(account[..31].to_vec()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Raw(Vec::new()), [9; 64], ()),
         Preamble::Signed(MultiAddress::Address32([6; 32]), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Address20([6; 20]), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
         Preamble::Bare(4),
-    ];
-    let extrinsics: Vec<Vec<u8>> = preambles
-        .into_iter()
-        .map(|preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
-            let mut payload = preamble.encode();
-            payload.extend(Call::Ledger(Ledger::Empty).encode());
-            payload.encode()
-        })
-        .collect();
+    ]
+    .into_iter()
+    .map(encode)
+    .collect();
     let actual = signed_accounts(
         &types,
         4094,
@@ -1237,12 +1234,8 @@ async fn signed_account_reads_each_address_form() {
         .zip([
             Some(vec![5; 32]),
             Some(account.clone()),
-            Some(account),
-            None,
-            None,
+            Some(account.clone()),
             Some(vec![6; 32]),
-            None,
-            None,
             None,
         ])
         .collect();
@@ -1253,6 +1246,80 @@ async fn signed_account_reads_each_address_form() {
             account.as_deref()
         );
     }
+    for preamble in [
+        Preamble::Signed(MultiAddress::Raw(account[..31].to_vec()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Raw(Vec::new()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Address20([6; 20]), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
+    ] {
+        let encoded = encode(preamble);
+        for refused in [
+            types.rows(&[Some(&encoded)], &mut shukuzo_core::memory::Charge::default()).map(drop),
+            types.signed_account(&encoded, &mut shukuzo_core::memory::Charge::default()).map(drop),
+        ] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(shukuzo_core::extrinsic::ExtrinsicError::UnsupportedSignedAddress)
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+}
+
+/// A selected `signed_account` over an address that names no account refuses once; a query that
+/// leaves the column out answers.
+#[tokio::test]
+async fn selected_signed_account_refuses_an_index_address() {
+    let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let blob = metadata_code(
+        1,
+        1,
+        frame_metadata::RuntimeMetadataPrefixed(
+            frame_metadata::META_RESERVED,
+            frame_metadata::RuntimeMetadata::V15(metadata),
+        ),
+    );
+    let states = (0..3).map(|_| BTreeMap::from([(CODE.to_vec(), blob.clone())])).collect();
+    let bodies = [
+        Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Signed(
+            MultiAddress::Id(AccountId32::new([3; 32])),
+            [9; 64],
+            (),
+        ),
+        Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
+    ]
+    .into_iter()
+    .map(|preamble| {
+        let mut payload = preamble.encode();
+        payload.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&payload)).unwrap()
+    })
+    .collect();
+    let (_directory, store, _, _document) =
+        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, true, &[], &[], false);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let answered = tests::rows(
+        &mut session,
+        "SELECT index FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY index",
+    )
+    .await;
+    assert_eq!(answered.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
+    let sql = "SELECT signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095";
+    let parameters = datafusion::common::ParamValues::List(Vec::new());
+    let error = match session.prepare(sql, parameters, false).await {
+        Ok((plan, _)) => datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap_err(),
+        Err(error) => error,
+    };
+    assert_eq!(
+        shukuzo_core::error::report(&error),
+        "history\ncaused by\nExternal error: extrinsic does not decode: the signed address \
+         does not name an account"
+    );
 }
 
 async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {

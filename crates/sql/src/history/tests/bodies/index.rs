@@ -93,6 +93,7 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
     let _ = middle.insert([prefix("First"), vec![3; 32]].concat(), 2_u32.encode());
     let _ = middle.insert([prefix("First"), vec![5; 32]].concat(), 2_u32.encode());
     let _ = middle.remove(&[prefix("Second"), vec![5; 32]].concat());
+    let _ = middle.insert([prefix("Pair"), vec![7; 32], vec![8; 32]].concat(), 1_u32.encode());
     let mut after = middle.clone();
     let _ = after.insert(CODE.to_vec(), runtime(true));
     let _ = after.insert([prefix("First"), Other([5; 32]).encode()].concat(), 2_u32.encode());
@@ -470,6 +471,28 @@ async fn accepts_a_proven_empty_source_without_its_snapshot() {
     let reopened = tests::reopen(directory.path(), &document);
     let mut session = tests::session(&reopened, 64 << 20).await;
     assert_eq!(tests::rows(&mut session, sql).await, expected);
+}
+
+/// A key of `Pair`, the last storage entry the runtime declares, is named.
+#[tokio::test]
+async fn names_a_key_of_the_last_declared_entry() {
+    let (_directory, store, _document) = store();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
+            X'0707070707070707070707070707070707070707070707070707070707070707', 4094, 4095)",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 4094);
+    assert_eq!(rows.column(1).as_string_view().value(0), "Ledger");
+    assert_eq!(rows.column(2).as_string_view().value(0), "Pair");
+    assert_eq!(
+        rows.column(3).as_binary_view().value(0),
+        [prefix("Pair"), vec![7; 32], vec![8; 32]].concat()
+    );
+    assert!(rows.column(4).as_boolean().value(0));
 }
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
@@ -1223,9 +1246,10 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 .collect()
                 .await
                 .unwrap_err();
-            assert!(
-                shukuzo_core::error::report(&error).contains("extrinsic 0 at block 4095"),
-                "{error}"
+            assert_eq!(
+                shukuzo_core::error::report(&error),
+                "history\ncaused by\nExternal error: extrinsic does not decode: the signed address \
+                 does not name an account"
             );
             let positions = tests::rows(
                 &mut session,
