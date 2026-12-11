@@ -263,24 +263,21 @@ fn a_store_refused_while_loading_leaves_its_registry_to_a_retry() {
         write.commit().unwrap();
     }
     let _store = open(directory.path(), &chain, Some(&registry)).unwrap();
-    let samples: BTreeMap<_, _> = registry
-        .gather()
-        .into_iter()
-        .filter(|family| family.get_name().starts_with("shukuzo_open_"))
-        .filter(|family| family.get_name().ends_with("_time"))
-        .map(|family| {
-            (
-                family.get_name().to_owned(),
-                family.get_metric()[0].get_histogram().get_sample_count(),
-            )
+    let families = registry.gather();
+    let samples: BTreeMap<_, _> = families
+        .iter()
+        .filter(|family| family.get_name() == "shukuzo_start_seconds")
+        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
+        .map(|metric| {
+            let phase = metric
+                .get_label()
+                .iter()
+                .find(|label| label.get_name() == "phase")
+                .expect("start phase histogram must name its phase");
+            (phase.get_value(), metric.get_histogram().get_sample_count())
         })
         .collect();
-    assert_eq!(
-        samples,
-        BTreeMap::from(
-            ["recovery", "prune"].map(|phase| (format!("shukuzo_open_{phase}_time"), 1))
-        )
-    );
+    assert_eq!(samples, BTreeMap::from([("recovery", 1), ("prune", 1)]));
 }
 
 /// Creating a store names its directory by synchronizing the directory's parent once, and

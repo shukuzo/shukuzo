@@ -1374,7 +1374,15 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
     let output = collected(&mut check, None, wait::START);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "execution checkpoint {} is damaged: database file is empty; \
+             the next start discards and recomputes it",
+            database.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sync into a new base path"), "{stderr}");
     assert!(database.exists(), "check-store changes nothing");
 
     let (running, lines) = node(&chain, &base);
@@ -1387,8 +1395,13 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
         }
         seen.push(line);
     };
-    assert!(warning.contains(&format!("discarded=\"{}\"", accepted.display())), "{warning}");
-    assert!(warning.ends_with(" cause=database file is empty"), "{warning}");
+    assert!(
+        warning.ends_with(&format!(
+            "discarded=\"{}\" cause=\"database file is empty\" recomputing=true",
+            accepted.display()
+        )),
+        "{warning}"
+    );
     let _ = running.stop("-INT", wait::START);
     assert!(!accepted.exists(), "the node removes the checkpoint it discards");
 }

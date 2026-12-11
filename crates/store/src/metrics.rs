@@ -92,10 +92,10 @@ impl Status {
     }
 }
 
-/// Bucket bounds in seconds, 1 us to 268 s in powers of four, so a state read and a file range's
-/// closing each fall inside the bounds.
+/// Bucket bounds in seconds, 1 us to 1,074 s in powers of four, so a state read and a migration
+/// block's execution each fall inside the bounds.
 fn options(name: &str, help: &str) -> Result<HistogramOpts, PrometheusError> {
-    Ok(HistogramOpts::new(name, help).buckets(exponential_buckets(1e-6, 4.0, 15)?))
+    Ok(HistogramOpts::new(name, help).buckets(exponential_buckets(1e-6, 4.0, 16)?))
 }
 
 /// The histogram `name` in `registry`, in seconds.
@@ -211,46 +211,40 @@ impl Metrics {
     pub(crate) fn build() -> Result<Self, PrometheusError> {
         let reads = HistogramVec::new(
             options(
-                "shukuzo_state_read_time",
-                "Time [s] of each value read from a block's state, at the finalized head or above it, or at a historical block the store keeps",
+                "shukuzo_state_read_seconds",
+                "Time of each value read from a block's state, at the finalized head or above it, or at a historical block the store keeps",
             )?,
             &["block"],
         )?;
         Ok(Self {
             execution: unregistered(
-                "shukuzo_block_execution_time",
-                "Time [s] of each Trusted state the client executes a live or historical block over, from `state_at` to its drop: the block's execution, then the root of its changes",
+                "shukuzo_block_execution_seconds",
+                "Time of each Trusted state the client executes a live or historical block over, from `state_at` to its drop: the block's execution, then the root of its changes",
             )?,
             commit: unregistered(
-                "shukuzo_block_commit_time",
-                "Time [s] of each committed block import operation or archive block",
+                "shukuzo_block_commit_seconds",
+                "Time of each committed block import operation or archive block",
             )?,
             finality: unregistered(
-                "shukuzo_block_finality_time",
-                "Time [s] of each committed operation finalizing blocks the store holds",
+                "shukuzo_block_finality_seconds",
+                "Time of each committed operation finalizing blocks the store holds",
             )?,
             closing: unregistered(
-                "shukuzo_closing_time",
-                "Time [s] of each closing of a file range or snapshot",
+                "shukuzo_closing_seconds",
+                "Time of each closing of a file range or snapshot",
             )?,
             backfill: unregistered(
-                "shukuzo_backfill_range_time",
-                "Time [s] of each backfilled file range's closing",
+                "shukuzo_backfill_range_seconds",
+                "Time of each backfilled file range's closing",
             )?,
             gap: unregistered(
-                "shukuzo_gap_batch_time",
-                "Time [s] of each committed batch of authenticated gap blocks",
+                "shukuzo_gap_batch_seconds",
+                "Time of each committed batch of authenticated gap blocks",
             )?,
             head: reads.with_label_values(&["head"]),
             historical: reads.with_label_values(&["historical"]),
-            recovery: unregistered(
-                "shukuzo_open_recovery_time",
-                "Time [s] of recovering and loading the committed state at open",
-            )?,
-            prune: unregistered(
-                "shukuzo_open_prune_time",
-                "Time [s] of removing unreferenced files at open",
-            )?,
+            recovery: phase("recovery")?,
+            prune: phase("prune")?,
             reads,
         })
     }
@@ -285,6 +279,14 @@ pub(crate) fn open_files() -> Result<Gauge<U64>, PrometheusError> {
     Gauge::new(
         "shukuzo_open_files",
         "History files the store holds a descriptor for, one per file whatever its readers",
+    )
+}
+
+/// The counter of held imports' waits for the drain, one for each check that found the backlog full.
+pub(crate) fn import_waits() -> Result<Counter<U64>, PrometheusError> {
+    Counter::new(
+        "shukuzo_import_waits_total",
+        "Checks at which a held import found the backlog full and waited for the drain",
     )
 }
 
@@ -359,7 +361,7 @@ impl Writes {
             &["file", "flush"],
         )?;
         let flushes = HistogramVec::new(
-            options("shukuzo_flush_time", "Time [s] of each flushed commit, by file")?,
+            options("shukuzo_flush_seconds", "Time of each flushed commit, by file")?,
             &["file"],
         )?;
         Ok(Self {
@@ -405,6 +407,22 @@ impl Writes {
     }
 }
 
+/// The help of `shukuzo_start_seconds`, which every start phase's histogram shares.
+const START: &str =
+    "Seconds of each phase of the node's start and its store's open, observed once per process";
+
+/// The histogram of start phase `phase`.
+///
+/// It has only the implicit `+Inf` bucket, so its sum is the phase's seconds. The node's start and
+/// the store's open each register theirs, so the family holds every phase.
+pub fn phase(phase: &str) -> Result<Histogram, PrometheusError> {
+    Histogram::with_opts(
+        HistogramOpts::new("shukuzo_start_seconds", START)
+            .const_label("phase", phase)
+            .buckets(vec![f64::INFINITY]),
+    )
+}
+
 /// The help of `shukuzo_cache_bytes`, which every cache owner's gauge shares.
 const CACHE_BYTES: &str = "Payload bytes [B] each cache's eviction counts, as its owner estimates them; not allocator bytes";
 
@@ -431,8 +449,6 @@ struct Occupancy {
     generations: [Gauge<U64>; GENERATION_STATUSES],
     bytes: [Gauge<U64>; 2],
     entries: Vec<Gauge<U64>>,
-    /// The held imports that waited for the drain since open.
-    waits: Gauge<U64>,
 }
 
 pub(crate) fn occupancy(
@@ -463,10 +479,6 @@ pub(crate) fn occupancy(
                 )
             })
             .collect::<Result<_, _>>()?,
-        waits: Gauge::new(
-            "shukuzo_import_waits",
-            "Held imports that waited for the drain since open",
-        )?,
     }))
 }
 
@@ -486,7 +498,6 @@ impl Occupancy {
             .chain(&self.generations)
             .chain(&self.bytes)
             .chain(&self.entries)
-            .chain(core::iter::once(&self.waits))
     }
 }
 
@@ -514,7 +525,6 @@ impl Collector for Occupancy {
         for (gauge, count) in self.entries.iter().zip(store.runtimes().entries()) {
             gauge.set(u64::try_from(count).expect("an entry count fits in 64 bits"));
         }
-        self.waits.set(store.import_waits());
         self.gauges().flat_map(Collector::collect).collect()
     }
 }
@@ -669,7 +679,7 @@ mod tests {
             registry
                 .gather()
                 .iter()
-                .find(|family| family.get_name() == "shukuzo_block_execution_time")
+                .find(|family| family.get_name() == "shukuzo_block_execution_seconds")
                 .unwrap()
                 .get_metric()[0]
                 .get_histogram()
@@ -868,5 +878,66 @@ mod tests {
         reads(&registry, &entries(0, 1, 3, 2, 4));
         drop(store);
         assert!(occupancy(&registry).is_empty());
+    }
+
+    /// Opening a store with a registry registers its start phases as bucketless histograms under
+    /// `shukuzo_start_seconds`, registers `shukuzo_import_waits_total` as a counter, and leaves no
+    /// `shukuzo_*_time` family.
+    #[test]
+    fn open_registers_start_phases_and_waits_counter() {
+        use substrate_prometheus_endpoint::prometheus::proto::MetricType;
+
+        let directory = shukuzo_test_utils::directory::scratch();
+        let registry = Registry::new();
+        let store = crate::Store::open(
+            directory.path(),
+            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
+            Vec::new(),
+            Some(crate::pruning::Pruning::default()),
+            crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            },
+            Some(&registry),
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+        let families = registry.gather();
+
+        let start = families
+            .iter()
+            .find(|family| family.get_name() == "shukuzo_start_seconds")
+            .expect("shukuzo_start_seconds must be registered");
+        assert_eq!(start.get_field_type(), MetricType::HISTOGRAM);
+        let phases: BTreeMap<_, _> = start
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                let [label] = metric.get_label() else {
+                    panic!("expected one phase label, found {:?}", metric.get_label());
+                };
+                assert_eq!(label.get_name(), "phase");
+                let histogram = metric.get_histogram();
+                (label.get_value(), (histogram.get_bucket().len(), histogram.get_sample_count()))
+            })
+            .collect();
+        assert_eq!(phases, BTreeMap::from([("prune", (0, 1)), ("recovery", (0, 1))]));
+
+        let waits = families
+            .iter()
+            .find(|family| family.get_name() == "shukuzo_import_waits_total")
+            .expect("shukuzo_import_waits_total must be registered");
+        assert_eq!(waits.get_field_type(), MetricType::COUNTER);
+        assert_eq!(waits.get_metric().len(), 1);
+        assert_eq!(waits.get_metric()[0].get_counter().get_value(), 0.0);
+
+        let legacy: Vec<_> = families
+            .iter()
+            .map(super::MetricFamily::get_name)
+            .filter(|name| name.starts_with("shukuzo_") && name.ends_with("_time"))
+            .collect();
+        assert!(legacy.is_empty(), "{legacy:?}");
+        drop(store);
     }
 }

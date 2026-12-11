@@ -271,8 +271,12 @@ fn every_event_states_its_fields() {
         event::Execution::Restart { from: 1023, to: 2047 }.emit();
         event::Execution::Unsaved { at: 1023, to: 2047 }.emit();
         event::Execution::Retired { at: 1023 }.emit();
-        event::Warning::DescriptorLimit { limit: 1024, recommended: 10_000 }.emit();
-        event::Warning::DescriptorError { error: &error, recommended: 10_000 }.emit();
+        event::Warning::Descriptors { error: &error }.emit();
+        event::Warning::Discarded {
+            path: "/data/store/executions/0-1",
+            cause: "database file is empty",
+        }
+        .emit();
         event::Warning::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
         event::Ending::Waiting { tasks: "closing", closing: Some((1023, 2047)), seconds: 59 }
             .emit();
@@ -302,8 +306,8 @@ fn every_event_states_its_fields() {
             "DEBUG shukuzo::sync: Execution resumed=1023 to=2047",
             "DEBUG shukuzo::sync: Execution saved=1023 to=2047",
             "DEBUG shukuzo::sync: Execution discarded=1023",
-            " WARN shukuzo::node: Descriptors limit=1024 recommended=10000",
-            " WARN shukuzo::node: Descriptors error=setrlimit refused recommended=10000",
+            " WARN shukuzo::node: Descriptors error=setrlimit refused",
+            " WARN shukuzo::sync: Checkpoint discarded=\"/data/store/executions/0-1\" cause=\"database file is empty\" recomputing=true",
             " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
             " INFO shukuzo::node: Waiting tasks=\"closing\" from=1023 to=2047 seconds=59",
             " WARN shukuzo::node: Waiting held=\"closing\"",

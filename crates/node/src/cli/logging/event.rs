@@ -602,18 +602,13 @@ pub enum Warning<'text> {
         external: &'text str,
         listen: &'text str,
     },
-    DescriptorLimit {
-        limit: u64,
-        recommended: u64,
-    },
-    DescriptorError {
+    Descriptors {
         error: &'text (dyn core::error::Error + 'static),
-        recommended: u64,
     },
-    /// An execution checkpoint failed a check and was discarded; its blocks execute again.
+    /// An execution checkpoint failed a check, was discarded and is recomputed.
     Discarded {
         path: &'text str,
-        cause: &'text (dyn core::error::Error + 'static),
+        cause: &'text str,
     },
     /// A peer spent its duplicate block-request budget.
     Spent {
@@ -648,27 +643,15 @@ impl Warning<'_> {
                     "Stalled"
                 )
             }
-            Self::DescriptorLimit { limit, recommended } => {
-                tracing::warn!(
-                    target: "shukuzo::node",
-                    limit = *limit,
-                    recommended = *recommended,
-                    "Descriptors"
-                )
-            }
-            Self::DescriptorError { error, recommended } => {
-                tracing::warn!(
-                    target: "shukuzo::node",
-                    error = *error,
-                    recommended = *recommended,
-                    "Descriptors"
-                )
+            Self::Descriptors { error } => {
+                tracing::warn!(target: "shukuzo::node", error = *error, "Descriptors")
             }
             Self::Discarded { path, cause } => {
                 tracing::warn!(
                     target: "shukuzo::sync",
                     discarded = *path,
                     cause = *cause,
+                    recomputing = true,
                     "Checkpoint"
                 )
             }

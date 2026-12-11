@@ -422,7 +422,7 @@ fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
 fn head_read_samples(registry: &substrate_prometheus_endpoint::Registry) -> u64 {
     let mut total = 0;
     for family in registry.gather() {
-        if family.get_name() != "shukuzo_state_read_time" {
+        if family.get_name() != "shukuzo_state_read_seconds" {
             continue;
         }
         for metric in family.get_metric() {

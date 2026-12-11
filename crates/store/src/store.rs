@@ -43,7 +43,7 @@ use sp_core::traits::CallContext;
 use sp_state_machine::{StorageKey, StorageValue};
 use sp_storage::{ChildInfo, StateVersion};
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
-use substrate_prometheus_endpoint::{Gauge, Histogram, Registry, U64};
+use substrate_prometheus_endpoint::{Counter, Gauge, Histogram, Registry, U64, register};
 
 use crate::chain::Chain;
 use crate::code::history::{Family as _, HeapPages};
@@ -1261,6 +1261,8 @@ pub(crate) struct Core {
     pub reconstructed: Mutex<Option<Reconstructed>>,
     /// The kept and spilled files whose identity holds an open descriptor.
     pub open_files: Gauge<U64>,
+    /// Checks at which a held import found the backlog full and waited for the drain.
+    pub import_waits: Counter<U64>,
     /// The run files one scratch merge reads at once, from the merges' share of the descriptors.
     pub scratch_fan_in: usize,
     pub directory: PathBuf,
@@ -1691,12 +1693,6 @@ pub struct Store {
     tree: RwLock<Tree>,
     /// Each commit and the store's end. Its guard follows tree and takes no other.
     progress: Arc<progress::Progress>,
-    /// The held imports that waited for the drain.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "import threads add to the count while the reporting thread reads it"
-    )]
-    import_waits: AtomicU64,
     chain: Arc<Chain>,
     pool: Arc<ThreadPool>,
     closing_pool: Arc<ThreadPool>,
@@ -3727,6 +3723,7 @@ impl Store {
             values: crate::cache::Values::new(cache.values, hasher),
             reconstructed: Mutex::new(None),
             open_files: crate::metrics::open_files()?,
+            import_waits: crate::metrics::import_waits()?,
             scratch_fan_in,
             directory,
             files: RwLock::new(()),
@@ -3751,7 +3748,7 @@ impl Store {
 
     #[expect(
         clippy::disallowed_types,
-        reason = "the loader creates the store's counters, which threads of every role add to or read"
+        reason = "the runtime cache holds a weak reference to the store it lives inside"
     )]
     fn assemble(
         core: Arc<Core>,
@@ -3779,7 +3776,6 @@ impl Store {
                 headers,
                 tree: RwLock::new(tree),
                 progress,
-                import_waits: AtomicU64::new(0),
                 chain,
                 pool: pools.state,
                 closing_pool: pools.closing,
@@ -4062,6 +4058,7 @@ impl Store {
             }
             self.core.writes.register(registry)?;
             crate::metrics::descriptors(registry, &self.core.open_files)?;
+            let _ = register(self.core.import_waits.clone(), registry)?;
             crate::metrics::occupancy(registry, self)?;
         }
         Ok(Opening::Ready(Arc::clone(self)))
@@ -4709,8 +4706,7 @@ impl Store {
             let (finalized, frozen) = self.overlay.read().undrained();
             let admitted = !frozen || finalized + self.tree.read().len() < BACKLOG_BLOCKS;
             if !admitted {
-                // reason: the count is a statistic; no other memory is published through it.
-                let _ = self.import_waits.fetch_add(1, Ordering::Relaxed);
+                self.core.import_waits.inc();
             }
             Ok(admitted)
         })
@@ -4737,12 +4733,6 @@ impl Store {
             }
             changed?.wait()?;
         }
-    }
-
-    /// The held imports that waited for the drain.
-    pub fn import_waits(&self) -> u64 {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.import_waits.load(Ordering::Relaxed)
     }
 
     /// Waits until the overlay has room for `blocks`, then holds the guards their commit takes. A

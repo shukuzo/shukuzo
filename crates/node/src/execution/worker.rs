@@ -85,15 +85,16 @@ async fn open_stored(
     })
     .await??;
     for discarded in &kept.discarded {
-        warn_discarded(&discarded.path, &*discarded.cause);
+        warn_discarded(discarded);
     }
     Ok(kept.stored.into_iter().map(|scratch| (scratch.number(), scratch)).collect())
 }
 
-/// Warns that the saved state at `path` failed a check for `cause` and was discarded.
-fn warn_discarded(path: &std::path::Path, cause: &(dyn core::error::Error + 'static)) {
-    crate::cli::logging::event::Warning::Discarded { path: &format!("{}", path.display()), cause }
-        .emit();
+/// Warns that `discarded` failed a check, was removed and is recomputed.
+fn warn_discarded(discarded: &shukuzo_store::execution::Discarded) {
+    let path = format!("{}", discarded.path.display());
+    let cause = format!("{}", core::fmt::from_fn(|out| discarded.cause.fmt_fact(out)));
+    crate::cli::logging::event::Warning::Discarded { path: &path, cause: &cause }.emit();
 }
 
 /// Reads the window, the target, the executed ranges and the validation status of the store.
@@ -391,7 +392,7 @@ async fn restored(
             None
         }
         shukuzo_store::execution::Restored::Discarded(damaged) => {
-            warn_discarded(&damaged.path, &*damaged.cause);
+            warn_discarded(&damaged);
             run.lease.retire();
             None
         }

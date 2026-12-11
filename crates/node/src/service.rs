@@ -80,8 +80,8 @@ use sp_core::crypto::AccountId32;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 use sp_storage::Storage;
 use substrate_frame_rpc_system::{System, SystemApiServer};
-use substrate_prometheus_endpoint::PrometheusError;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
+use substrate_prometheus_endpoint::{PrometheusError, register};
 
 use crate::service::engines::client_error;
 use crate::service::proof::WarpProvider;
@@ -331,27 +331,16 @@ pub fn chain(
     cache_path: Option<&Path>,
     blocks_per_file: Option<NonZeroU32>,
 ) -> Result<(Request, Storage), shukuzo_store::StoreError> {
-    let _chain_guard = phase(
-        config,
-        "shukuzo_start_chain_time",
-        "Time [s] of typing the chain input by its runtime at start",
-    )?;
+    let _chain_guard = phase(config, "chain")?;
     Request::new(document, &executor(&config.executor, cache_path)?, blocks_per_file)
 }
 
-/// One observation of the cold-start phase `name`, from now to the timer's drop, in `config`'s
-/// registry where it has one; each phase runs once per process, so it registers its own.
-fn phase(
-    config: &Configuration,
-    name: &str,
-    help: &str,
-) -> Result<Option<HistogramTimer>, PrometheusError> {
-    config
-        .prometheus_registry()
-        .map(|registry| {
-            shukuzo_store::metrics::histogram(registry, name, help).map(|phase| phase.start_timer())
-        })
-        .transpose()
+/// One observation of the cold-start phase `phase`, from now to the timer's drop, in `config`'s
+/// registry where it has one; each phase runs once per process, so it registers its own member of
+/// the family.
+fn phase(config: &Configuration, phase: &str) -> Result<Option<HistogramTimer>, PrometheusError> {
+    let Some(registry) = config.prometheus_registry() else { return Ok(None) };
+    Ok(Some(register(shukuzo_store::metrics::phase(phase)?, registry)?.start_timer()))
 }
 
 /// Shukuzo's executor for sc-cli's runtime settings, with `HEAP_PAGES`: `max_runtime_instances`
@@ -815,11 +804,7 @@ pub fn new_partial(
     store: Arc<Store>,
     genesis: Storage,
 ) -> Result<Service, sc_service::Error> {
-    let _client_guard = phase(
-        config,
-        "shukuzo_start_client_time",
-        "Time [s] of assembling the client, transaction pool and import queue at start",
-    )?;
+    let _client_guard = phase(config, "client")?;
     {
         // reason: a stop between a hard fork's import and its crossing leaves it held; GRANDPA
         // reads the declared set only once the store has crossed it.
@@ -990,11 +975,7 @@ fn new_full(
         head_executing,
     } = parts;
     let consensus = engines.state();
-    let _network_guard = phase(
-        &config,
-        "shukuzo_start_network_time",
-        "Time [s] of starting the network, JSON-RPC, GRANDPA's voter and the node's tasks at start",
-    )?;
+    let _network_guard = phase(&config, "network")?;
     let registry = config.prometheus_registry().cloned();
     let spawn: &dyn SpawnNamed = &task_manager.spawn_handle();
     let essential: &dyn SpawnEssentialNamed = &task_manager.spawn_essential_handle();

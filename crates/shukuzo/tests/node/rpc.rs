@@ -462,7 +462,7 @@ fn reads(registry: &Registry) -> u64 {
     registry
         .gather()
         .iter()
-        .filter(|family| family.get_name().ends_with("shukuzo_state_read_time"))
+        .filter(|family| family.get_name().ends_with("shukuzo_state_read_seconds"))
         .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
         .map(|metric| metric.get_histogram().get_sample_count())
         .sum()

@@ -59,15 +59,15 @@ pub(crate) fn admit_directory(directory: &Path, roots: Roots) -> Result<(), Stor
     for (path, admitted) in admitted(directory, roots)? {
         match admitted {
             Ok(block) => distinct(&mut ends, &path, block)?,
-            Err(error) if refuses(&error) => return Err(error),
-            Err(_) => {}
+            Err(StoreError::MalformedCheckpoint { path: _, cause: _ }) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())
 }
 
-/// Check every kept execution database as `check-store` reports it: a damaged checkpoint refuses
-/// with its path and its failure.
+/// Check every kept execution database as `check-store` reports it: a damaged checkpoint is
+/// reported with its path and failure as discarded and recomputed at the next start.
 pub(crate) fn check_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
     let mut ends = BTreeSet::new();
     for (path, admitted) in admitted(directory, roots)? {
@@ -212,6 +212,14 @@ fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
 
 fn entry_error(path: &Path, cause: StoreError) -> StoreError {
     StoreError::ExecutionEntry { path: PathBuf::from(path), cause: Arc::new(cause) }
+}
+
+fn checkpoint_error(path: &Path, cause: StoreError) -> StoreError {
+    if refuses(&cause) {
+        entry_error(path, cause)
+    } else {
+        StoreError::MalformedCheckpoint { path: PathBuf::from(path), cause: Arc::new(cause) }
+    }
 }
 
 /// The first storage failure and native executor failure of one serial runtime call.

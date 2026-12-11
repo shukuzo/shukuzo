@@ -175,7 +175,7 @@ fn flush_times_follow_database_files() {
     let samples = registry
         .gather()
         .into_iter()
-        .find(|family| family.get_name() == "shukuzo_flush_time")
+        .find(|family| family.get_name() == "shukuzo_flush_seconds")
         .unwrap()
         .get_metric()
         .iter()
@@ -379,8 +379,8 @@ fn damaged_checkpoint_is_discarded_at_restore() {
 }
 
 /// A checkpoint of an older format version does not refuse the store: opening admits the
-/// directory, starting the execution discards and removes the checkpoint, and `check-store`
-/// still refuses with its path.
+/// directory, starting the execution discards and removes the checkpoint without resync advice,
+/// and `check-store` reports that the next start discards and recomputes it.
 #[test]
 fn checkpoint_of_an_older_version_is_discarded() {
     let (_directory, store, backend) = crate::execution::tests::starting();
@@ -396,22 +396,75 @@ fn checkpoint_of_an_older_version_is_discarded() {
     write.commit().unwrap();
     drop(db);
 
-    let expected = "execution checkpoint version 0 is not version 1, the one this binary opens; \
-         keep it and sync into a new base path";
+    let fact = "execution checkpoint version 0 is not version 1, the one this binary opens";
+    let expected = format!(
+        "execution checkpoint {} is damaged: {fact}; the next start discards and recomputes it",
+        database.display()
+    );
     let directory = &store.core().directory;
     let roots = crate::store::Roots::Opening;
     crate::execution::admit_directory(directory, roots).unwrap();
     let error = crate::execution::check_directory(directory, roots).unwrap_err();
-    let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
-        panic!("{error}");
+    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = &error else {
+        panic!("{error:?}");
     };
-    assert_eq!(refused, database);
-    assert_eq!(cause.to_string(), expected);
+    assert_eq!(*damaged, database);
+    assert_eq!(format!("{}", core::fmt::from_fn(|out| cause.fmt_fact(out))), fact);
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(shukuzo_core::error::report(&error), expected);
     let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
     assert!(kept.stored.is_empty());
     let [discarded] = kept.discarded.as_slice() else { panic!("{:?}", kept.discarded) };
     assert_eq!(discarded.path, path);
-    assert_eq!(discarded.cause.to_string(), expected);
+    assert_eq!(format!("{}", core::fmt::from_fn(|out| discarded.cause.fmt_fact(out))), fact);
+    assert!(!path.exists());
+}
+
+/// A checkpoint whose redb table has another layout is discarded and recomputed without store
+/// resync advice even though a table-layout mismatch is `Damaged` on the store's own databases.
+#[test]
+fn checkpoint_with_wrong_table_layout_is_discarded_without_resync_advice() {
+    let (_directory, store, backend) = crate::execution::tests::starting();
+    let state = backend.blockchain.execution.read();
+    let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
+    let path = scratch.directory().to_owned();
+    drop(state);
+    drop((scratch, backend));
+    let database = path.join("state.redb");
+    fs::remove_file(&database).unwrap();
+    let wrong: redb::TableDefinition<'_, u64, u64> = redb::TableDefinition::new("metadata");
+    let db = redb::Database::create(&database).unwrap();
+    let write = db.begin_write().unwrap();
+    let _ = write.open_table(wrong).unwrap().insert(0, 1).unwrap();
+    write.commit().unwrap();
+    drop(db);
+
+    let directory = &store.core().directory;
+    let roots = crate::store::Roots::Opening;
+    crate::execution::admit_directory(directory, roots).unwrap();
+    let error = crate::execution::check_directory(directory, roots).unwrap_err();
+    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*damaged, database);
+    assert_eq!(cause.kind(), crate::ErrorKind::Damaged);
+    let expected = format!(
+        "execution checkpoint {} is damaged: database table has another store layout; \
+         the next start discards and recomputes it",
+        database.display()
+    );
+    assert_eq!(error.to_string(), expected);
+    let reported = shukuzo_core::error::report(&error);
+    assert!(reported.starts_with(&expected), "{reported}");
+    assert!(!reported.contains("sync into a new base path"), "{reported}");
+    let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+    assert!(kept.stored.is_empty());
+    let [discarded] = kept.discarded.as_slice() else { panic!("{:?}", kept.discarded) };
+    assert_eq!(discarded.path, path);
+    assert_eq!(
+        format!("{}", core::fmt::from_fn(|out| discarded.cause.fmt_fact(out))),
+        "database table has another store layout"
+    );
     assert!(!path.exists());
 }
 
@@ -486,8 +539,12 @@ fn retired_scratch_cleanup_restarts_without_an_operator() {
         crate::execution::admit_directory(directory, roots).unwrap();
         let error = crate::execution::check_directory(directory, roots).unwrap_err();
         assert!(
-            matches!(&error, crate::StoreError::ExecutionEntry { path: refused, cause: _ } if *refused == path.join("state.redb")),
+            matches!(&error, crate::StoreError::MalformedCheckpoint { path: damaged, cause: _ } if *damaged == path.join("state.redb")),
             "{error:?}"
+        );
+        assert!(
+            error.to_string().ends_with("; the next start discards and recomputes it"),
+            "{error}"
         );
         let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
         assert!(kept.stored.is_empty());

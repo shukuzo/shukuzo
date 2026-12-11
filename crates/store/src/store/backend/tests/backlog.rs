@@ -55,7 +55,7 @@ fn held_import_waits_for_the_drain() {
     assert_eq!(store.head(), Some((headers[first].number, headers[first].hash())));
     assert_eq!(store.finalized_head(), Some((headers[0].number, headers[0].hash())));
     assert_eq!(store.tree.read().len(), UNFINALIZED_BLOCKS + 1 - first);
-    assert_eq!(store.import_waits(), 0);
+    assert_eq!(store.core.import_waits.get(), 0);
 
     // The first batch finalizes the committed segment, which drains; the second spans two whole
     // segments, which freeze, and five blocks of the next.
@@ -70,11 +70,11 @@ fn held_import_waits_for_the_drain() {
         next(&chain, &store, &mut headers).unwrap();
     }
     assert!(store.tree.read().len() < UNFINALIZED_BLOCKS);
-    assert_eq!(store.import_waits(), 0);
+    assert_eq!(store.core.import_waits.get(), 0);
     let mut resumed = headers.clone();
     headers = std::thread::scope(|scope| {
         let waiting = scope.spawn(|| next(&chain, &store, &mut resumed).map(|()| resumed));
-        while store.import_waits() == 0 {
+        while store.core.import_waits.get() == 0 {
             assert!(!waiting.is_finished(), "the import did not wait");
             std::thread::yield_now();
         }

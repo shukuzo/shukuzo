@@ -384,20 +384,12 @@ fn status(rpc: &str, prometheus: &str) {
         assert!(sample(series) >= 0.0, "{series}: {phases}");
     }
     for phase in ["chain", "client", "network"] {
-        let metric = format!("shukuzo_start_{phase}_time");
-        let sample = |suffix| {
-            let name = format!("{metric}_{suffix}");
-            phases
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .find(|(found, _)| found.split('{').next() == Some(name.as_str()))
-                .unwrap()
-                .1
-                .parse::<f64>()
-                .unwrap()
-        };
-        assert_eq!(sample("count"), 1.0, "{phases}");
-        let sum = sample("sum");
+        assert_eq!(
+            sample(&format!("shukuzo_start_seconds_count{{phase=\"{phase}\"")),
+            1.0,
+            "{phases}"
+        );
+        let sum = sample(&format!("shukuzo_start_seconds_sum{{phase=\"{phase}\""));
         assert!(sum > 0.0, "{phases}");
         eprintln!("startup {phase} seconds={sum}");
     }

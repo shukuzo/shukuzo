@@ -330,6 +330,13 @@ pub enum StoreError {
     },
     /// A block body does not decode.
     MalformedBody,
+    /// An execution checkpoint failed a check; the next start discards and recomputes it.
+    MalformedCheckpoint {
+        /// The checkpoint file being inspected.
+        path: PathBuf,
+        /// The failed check.
+        cause: Arc<Self>,
+    },
     /// The kept file `file` holds bytes other than the store wrote.
     MalformedFile {
         /// The kept file.
@@ -690,6 +697,7 @@ impl StoreError {
             | Self::CatalogueMismatch
             | Self::DatabaseEmpty
             | Self::DuplicateScratch { block: _ }
+            | Self::MalformedCheckpoint { path: _, cause: _ }
             | Self::MalformedRecord
             | Self::MalformedScratch
             | Self::MissingNode { hash: _ }
@@ -907,88 +915,88 @@ impl StoreError {
         }
         error
     }
-}
 
-impl fmt::Display for StoreError {
+    /// Writes the failure's fact without the store-wide remedy `Display` appends for irreparable
+    /// damage or a newer format.
     #[expect(clippy::too_many_lines, reason = "one arm per variant of StoreError")]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let fact = match self {
-            Self::AccessDatabase(source) => f.write_str(if layout(source) {
+    pub fn fmt_fact(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AccessDatabase(source) => out.write_str(if layout(source) {
                 "database table has another store layout"
             } else {
                 "the database refused the operation"
             }),
             Self::AccessPath { path, source: _ } => {
-                write!(f, "the file system refused {}", path.display())
+                write!(out, "the file system refused {}", path.display())
             }
             Self::AncestryMismatch => {
-                f.write_str("authenticated ancestry changed while it was recorded")
+                out.write_str("authenticated ancestry changed while it was recorded")
             }
             Self::AuthoritySetExpired { block, set } => {
-                write!(f, "crossed to set {set} at block {block}; the next start continues")
+                write!(out, "crossed to set {set} at block {block}; the next start continues")
             }
             Self::AuthoritySetMismatch { block } => {
-                write!(f, "authority set at block {block} differs from the one declared")
+                write!(out, "authority set at block {block} differs from the one declared")
             }
-            Self::AuthoritySetOverflow => f.write_str("authority set id overflows"),
-            Self::BindingMismatch => f.write_str("kept file declaration differs from its catalogue record"),
+            Self::AuthoritySetOverflow => out.write_str("authority set id overflows"),
+            Self::BindingMismatch => out.write_str("kept file declaration differs from its catalogue record"),
             Self::BlockHashMismatch { block, found } => {
                 write!(
-                    f,
+                    out,
                     "block {block} has hash {found:#x}, not the one the configured hard fork names; correct the hard fork, or sync this chain into a new base path"
                 )
             }
-            Self::BranchBelowCommitted(branch) => fmt::Display::fmt(branch, f),
-            Self::BlockNumberOverflow => f.write_str("block number overflows"),
+            Self::BranchBelowCommitted(branch) => fmt::Display::fmt(branch, out),
+            Self::BlockNumberOverflow => out.write_str("block number overflows"),
             Self::BlocksPerFileMismatch { stored } => {
                 write!(
-                    f,
+                    out,
                     "store keeps files of {stored} blocks; declare blocksPerFile {stored} in the chain spec's shukuzo section, or omit it"
                 )
             }
-            Self::BuildBatch(_) => f.write_str("Arrow batch does not build"),
-            Self::CallClient(_) => f.write_str("blockchain call failed"),
-            Self::CallRuntime(_) => f.write_str("runtime call failed"),
-            Self::CatalogueMismatch => f.write_str("captured catalogue changed before the write"),
+            Self::BuildBatch(_) => out.write_str("Arrow batch does not build"),
+            Self::CallClient(_) => out.write_str("blockchain call failed"),
+            Self::CallRuntime(_) => out.write_str("runtime call failed"),
+            Self::CatalogueMismatch => out.write_str("captured catalogue changed before the write"),
             Self::ChainMismatch { genesis } => write!(
-                f,
+                out,
                 "store holds the chain with genesis {genesis:#x}; use the chain spec it was created with, or another store directory"
             ),
             Self::ChainSpecMismatch { block } => write!(
-                f,
+                out,
                 "chain spec changes inputs the store has used through block {block}; restore them, or sync the chain into another store directory"
             ),
             Self::ChangesMismatch => {
-                f.write_str("storage changes differ from those their root was checked with")
+                out.write_str("storage changes differ from those their root was checked with")
             }
-            Self::ChangesTooLarge => f.write_str("encoded changes exceed 32-bit offsets"),
+            Self::ChangesTooLarge => out.write_str("encoded changes exceed 32-bit offsets"),
             Self::CheckpointMismatch { block } => write!(
-                f,
+                out,
                 "the warp sync checkpoint at block {block} contradicts the stored canonical chain; pass the checkpoint this store was synced with, or sync into a new base path"
             ),
-            Self::ChecksumMismatch => f.write_str("kept file region does not match its checksum"),
+            Self::ChecksumMismatch => out.write_str("kept file region does not match its checksum"),
             Self::ChildRootMismatch => {
-                f.write_str("child trie rebuilds to another root than the main state names")
+                out.write_str("child trie rebuilds to another root than the main state names")
             }
-            Self::ColumnTooLarge => f.write_str("binary column exceeds 32-bit offsets"),
-            Self::Compress(_) => f.write_str("zstd frame does not compress"),
-            Self::CountOverflow => f.write_str("count overflows"),
-            Self::CreateRuntime(_) => f.write_str("runtime code does not compile"),
-            Self::DatabaseEmpty => f.write_str("database file is empty"),
-            Self::Decode(_) => f.write_str("SCALE bytes do not decode"),
-            Self::Decompress(_) => f.write_str("runtime code does not decompress"),
+            Self::ColumnTooLarge => out.write_str("binary column exceeds 32-bit offsets"),
+            Self::Compress(_) => out.write_str("zstd frame does not compress"),
+            Self::CountOverflow => out.write_str("count overflows"),
+            Self::CreateRuntime(_) => out.write_str("runtime code does not compile"),
+            Self::DatabaseEmpty => out.write_str("database file is empty"),
+            Self::Decode(_) => out.write_str("SCALE bytes do not decode"),
+            Self::Decompress(_) => out.write_str("runtime code does not decompress"),
             Self::DescriptorLimit { files, limit } => {
                 let beside = crate::store::DESCRIPTORS_BESIDE_FILES;
                 let needed = files.saturating_add(beside);
                 write!(
-                    f,
+                    out,
                     "the store's {files} history files and {beside} other descriptors need \
                      {needed} open files, above the hard open-file limit of {limit}; the hard \
                      limit must be raised to at least {needed}"
                 )
             }
             Self::MergeDescriptorLimit { threads, each, share } => write!(
-                f,
+                out,
                 "the store's {threads} closing and state threads need {} descriptors to merge two \
                  runs each at once, above the {share} the node keeps for merges; the node must run \
                  on at most {} threads",
@@ -996,268 +1004,278 @@ impl fmt::Display for StoreError {
                 share / each
             ),
             Self::DuplicateCheckpoint => {
-                f.write_str("hard forks restate the warp sync checkpoint's block")
+                out.write_str("hard forks restate the warp sync checkpoint's block")
             }
             Self::DuplicateCodeSubstitute { block } => {
-                write!(f, "more than one code substitute starts at block {block}")
+                write!(out, "more than one code substitute starts at block {block}")
             }
-            Self::DuplicatePool => f.write_str("state and closing pools are one pool"),
+            Self::DuplicatePool => out.write_str("state and closing pools are one pool"),
             Self::DuplicateScratch { block } => write!(
-                f,
+                out,
                 "two execution checkpoints record end block {block}"
             ),
             Self::DuplicateSpecVersion { version } => {
-                write!(f, "more than one runtime has spec_version {version}")
+                write!(out, "more than one runtime has spec_version {version}")
             }
-            Self::MissingEventDeclaration => f.write_str("the runtime does not declare a unique event record"),
+            Self::MissingEventDeclaration => out.write_str("the runtime does not declare a unique event record"),
             Self::ExecutionEntry { path, cause: _ } => {
-                write!(f, "execution entry {} is refused", path.display())
+                write!(out, "execution entry {} is refused", path.display())
             }
             Self::ExtrinsicsRootMismatch { block, found } => {
-                write!(f, "extrinsics root at block {block} is {found:#x}, another than its header's")
+                write!(out, "extrinsics root at block {block} is {found:#x}, another than its header's")
             }
-            Self::FileLengthMismatch { file } => write!(f, "kept file {} has another length than catalogued", file.name()),
+            Self::FileLengthMismatch { file } => write!(out, "kept file {} has another length than catalogued", file.name()),
             Self::GenesisMismatch { found } => {
-                write!(f, "genesis {found:#x} differs from the chain's")
+                write!(out, "genesis {found:#x} differs from the chain's")
             }
-            Self::InsufficientMemory => f.write_str("memory budget refused the request"),
-            Self::MemoryAdmission(_) => f.write_str("caller refused a memory reservation"),
+            Self::InsufficientMemory => out.write_str("memory budget refused the request"),
+            Self::MemoryAdmission(_) => out.write_str("caller refused a memory reservation"),
             Self::InvalidAliases => {
-                f.write_str("index aliases name fewer than two complete type paths")
+                out.write_str("index aliases name fewer than two complete type paths")
             }
-            Self::InvalidArrays(_) => f.write_str("Arrow values do not encode as SCALE"),
-            Self::InvalidAuthorities => f.write_str("authority list is absent, empty or invalid"),
-            Self::InvalidAuthorityChanges => f.write_str("authority set changes overlap"),
+            Self::InvalidArrays(_) => out.write_str("Arrow values do not encode as SCALE"),
+            Self::InvalidAuthorities => out.write_str("authority list is absent, empty or invalid"),
+            Self::InvalidAuthorityChanges => out.write_str("authority set changes overlap"),
             Self::InvalidBlock { hash } => {
-                write!(f, "block {hash:#x} conflicts with the store's chain")
+                write!(out, "block {hash:#x} conflicts with the store's chain")
             }
             Self::InvalidBlocksPerFile => {
-                f.write_str("blocks per file is not a multiple of the segment length")
+                out.write_str("blocks per file is not a multiple of the segment length")
             }
-            Self::InvalidCheckpoint => f.write_str("warp sync checkpoint is invalid"),
-            Self::InvalidChildRoot => f.write_str("child root is not a 32-byte hash"),
-            Self::InvalidCodeSubstitute => f.write_str("code substitute block number is invalid"),
-            Self::InvalidColumns => f.write_str("batch columns differ from the decoder's"),
-            Self::InvalidCursor => f.write_str("cursor is read out of order"),
-            Self::InvalidExtent => f.write_str("kept file extent lies outside its bounds"),
-            Self::InvalidExtrinsic(_) => f.write_str("extrinsic does not decode"),
-            Self::InvalidIndexDomain(cause) => cause.fmt(f),
-            Self::InvalidHardForks => f.write_str("configured hard forks are invalid"),
-            Self::InvalidHeaderPath => f.write_str("header path is not contiguous"),
-            Self::InvalidLimit => f.write_str("limit is zero"),
-            Self::InvalidMerkle(_) => f.write_str("merkle values do not verify"),
-            Self::InvalidOrder => f.write_str("keys or rows are out of order"),
-            Self::InvalidPrefix => f.write_str("key or prefix lies outside its storage entry"),
-            Self::InvalidProof => f.write_str("proof does not verify"),
-            Self::InvalidRange => f.write_str("range is empty or outside the operation"),
-            Self::InvalidScale(_) => f.write_str("SCALE value does not decode"),
-            Self::InvalidSchema(_) => f.write_str("portable schema is invalid"),
-            Self::InvalidSource => f.write_str("source does not serve the read"),
+            Self::InvalidCheckpoint => out.write_str("warp sync checkpoint is invalid"),
+            Self::InvalidChildRoot => out.write_str("child root is not a 32-byte hash"),
+            Self::InvalidCodeSubstitute => out.write_str("code substitute block number is invalid"),
+            Self::InvalidColumns => out.write_str("batch columns differ from the decoder's"),
+            Self::InvalidCursor => out.write_str("cursor is read out of order"),
+            Self::InvalidExtent => out.write_str("kept file extent lies outside its bounds"),
+            Self::InvalidExtrinsic(_) => out.write_str("extrinsic does not decode"),
+            Self::InvalidIndexDomain(cause) => fmt::Display::fmt(cause, out),
+            Self::InvalidHardForks => out.write_str("configured hard forks are invalid"),
+            Self::InvalidHeaderPath => out.write_str("header path is not contiguous"),
+            Self::InvalidLimit => out.write_str("limit is zero"),
+            Self::InvalidMerkle(_) => out.write_str("merkle values do not verify"),
+            Self::InvalidOrder => out.write_str("keys or rows are out of order"),
+            Self::InvalidPrefix => out.write_str("key or prefix lies outside its storage entry"),
+            Self::InvalidProof => out.write_str("proof does not verify"),
+            Self::InvalidRange => out.write_str("range is empty or outside the operation"),
+            Self::InvalidScale(_) => out.write_str("SCALE value does not decode"),
+            Self::InvalidSchema(_) => out.write_str("portable schema is invalid"),
+            Self::InvalidSource => out.write_str("source does not serve the read"),
             Self::InvalidSs58Format => {
-                f.write_str("SS58 format is not a non-reserved 14-bit integer")
+                out.write_str("SS58 format is not a non-reserved 14-bit integer")
             }
-            Self::InvalidStorageKey(_) => f.write_str("storage key does not encode"),
-            Self::InvalidTag => f.write_str("tag names no kind this release reads"),
-            Self::InvalidValue(_) => f.write_str("SCALE value does not decode into Arrow"),
+            Self::InvalidStorageKey(_) => out.write_str("storage key does not encode"),
+            Self::InvalidTag => out.write_str("tag names no kind this release reads"),
+            Self::InvalidValue(_) => out.write_str("SCALE value does not decode into Arrow"),
             Self::InvalidIndexInput { block, input, cause } => {
-                write!(f, "{input} at block {block} cannot be indexed because {cause}")?;
+                write!(out, "{input} at block {block} cannot be indexed because {cause}")?;
                 let mut source = error::Error::source(cause.as_ref());
                 while let Some(inner) = source {
-                    write!(f, " ({inner})")?;
+                    write!(out, " ({inner})")?;
                     source = inner.source();
                 }
                 Ok(())
             }
-            Self::KeyTooLong => f.write_str("key exceeds its encoded length"),
-            Self::MalformedBody => f.write_str("block body does not decode"),
-            Self::MalformedFile { file } => write!(f, "kept file {} holds bytes other than the store wrote", file.name()),
-            Self::MalformedFrame => f.write_str("zstd frame header is refused"),
-            Self::MalformedPage => f.write_str("kept page or row does not decode"),
-            Self::MalformedRecord => f.write_str("database record does not decode"),
-            Self::MalformedScratch => f.write_str(
+            Self::KeyTooLong => out.write_str("key exceeds its encoded length"),
+            Self::MalformedBody => out.write_str("block body does not decode"),
+            Self::MalformedCheckpoint { path, cause } => {
+                write!(out, "execution checkpoint {} is damaged: ", path.display())?;
+                cause.fmt_fact(out)?;
+                out.write_str("; the next start discards and recomputes it")
+            }
+            Self::MalformedFile { file } => write!(out, "kept file {} holds bytes other than the store wrote", file.name()),
+            Self::MalformedFrame => out.write_str("zstd frame header is refused"),
+            Self::MalformedPage => out.write_str("kept page or row does not decode"),
+            Self::MalformedRecord => out.write_str("database record does not decode"),
+            Self::MalformedScratch => out.write_str(
                 "execution checkpoint records are missing, malformed or inconsistent",
             ),
-            Self::MalformedTrie => f.write_str("trie holds a value at an incomplete key"),
-            Self::MissingAdmission => f.write_str("read lacks its memory admission"),
-            Self::MissingAncestry => f.write_str("no authenticated ancestry is kept"),
+            Self::MalformedTrie => out.write_str("trie holds a value at an incomplete key"),
+            Self::MissingAdmission => out.write_str("read lacks its memory admission"),
+            Self::MissingAncestry => out.write_str("no authenticated ancestry is kept"),
             Self::MissingAuthoritySet => {
-                f.write_str("no authority set is kept below the warp target")
+                out.write_str("no authority set is kept below the warp target")
             }
-            Self::MissingBody { block } => write!(f, "no body is kept at block {block}"),
-            Self::MissingChildRoot => f.write_str("child trie has no root in the main state"),
-            Self::MissingCode { block } => write!(f, "no runtime code is kept at block {block}"),
+            Self::MissingBody { block } => write!(out, "no body is kept at block {block}"),
+            Self::MissingChildRoot => out.write_str("child trie has no root in the main state"),
+            Self::MissingCode { block } => write!(out, "no runtime code is kept at block {block}"),
             Self::MissingCodeEntry { block } => {
-                write!(f, "state at block {block} has no :code value")
+                write!(out, "state at block {block} has no :code value")
             }
-            Self::MissingEpoch => f.write_str("genesis carries no BABE epoch"),
-            Self::MissingFile { file } => write!(f, "kept file {} is absent", file.name()),
+            Self::MissingEpoch => out.write_str("genesis carries no BABE epoch"),
+            Self::MissingFile { file } => write!(out, "kept file {} is absent", file.name()),
             Self::MissingHardFork { block } => write!(
-                f,
+                out,
                 "#{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
                 crate::store::unsupported::grouped(*block)
             ),
-            Self::MissingHead => f.write_str("store holds no head"),
-            Self::MissingHeader { block } => write!(f, "no header is kept at block {block}"),
+            Self::MissingHead => out.write_str("store holds no head"),
+            Self::MissingHeader { block } => write!(out, "no header is kept at block {block}"),
             Self::MissingHistory { block } => write!(
-                f,
+                out,
                 "no history is kept at block {block}; `shukuzo status` names the history this store keeps"
             ),
             Self::MissingJustification { block } => {
-                write!(f, "block {block} has no justification")
+                write!(out, "block {block} has no justification")
             }
             Self::MissingMetadata { block } => {
-                write!(f, "no storage metadata is kept at block {block}")
+                write!(out, "no storage metadata is kept at block {block}")
             }
-            Self::MissingNode { hash } => write!(f, "trie node {hash:#x} is absent"),
+            Self::MissingNode { hash } => write!(out, "trie node {hash:#x} is absent"),
             Self::MissingParentState { block } => {
-                write!(f, "no state of block {block}'s parent is kept")
+                write!(out, "no state of block {block}'s parent is kept")
             }
-            Self::MissingRecord => f.write_str("database lacks a record"),
-            Self::MissingRegion => f.write_str("kept file lacks its catalogued region"),
+            Self::MissingRecord => out.write_str("database lacks a record"),
+            Self::MissingRegion => out.write_str("kept file lacks its catalogued region"),
             Self::MissingSegment { block } => {
-                write!(f, "key index names the segment at {block}, which is not held")
+                write!(out, "key index names the segment at {block}, which is not held")
             }
             Self::MissingStore { path } => write!(
-                f,
+                out,
                 "no store at {}; pass the --base-path and --chain the node runs with",
                 path.display()
             ),
             Self::MissingVersion { block } => {
-                write!(f, "key index place holds no version at or before block {block}")
+                write!(out, "key index place holds no version at or before block {block}")
             }
-            Self::MissingWarpTarget => f.write_str("no warp target is set"),
-            Self::MissingWorker => f.write_str("a worker the node cannot run without failed"),
-            Self::NonCanonicalProof => f.write_str("proof SCALE encoding is not canonical"),
+            Self::MissingWarpTarget => out.write_str("no warp target is set"),
+            Self::MissingWorker => out.write_str("a worker the node cannot run without failed"),
+            Self::NonCanonicalProof => out.write_str("proof SCALE encoding is not canonical"),
             Self::NonCanonicalValue => {
-                f.write_str("value is stored hashed below the SDK's threshold")
+                out.write_str("value is stored hashed below the SDK's threshold")
             }
-            Self::UnsupportedPruning => f.write_str("the store's pruning record is not one this binary reads"),
+            Self::UnsupportedPruning => out.write_str("the store's pruning record is not one this binary reads"),
             Self::OccupiedPath { path } => write!(
-                f,
+                out,
                 "{} is taken; a new store needs an absent path or an empty directory",
                 path.display()
             ),
-            Self::OrdinalOverflow => f.write_str("revision or ordinal overflows"),
-            Self::OutOfMemory => f.write_str("allocator refused the request"),
+            Self::OrdinalOverflow => out.write_str("revision or ordinal overflows"),
+            Self::OutOfMemory => out.write_str("allocator refused the request"),
             Self::ParentMismatch { block } => {
-                write!(f, "block {block} does not extend the block it must follow")
+                write!(out, "block {block} does not extend the block it must follow")
             }
-            Self::ParseChainSpec(_) => f.write_str("chain spec does not parse"),
-            Self::ProgressClosed(_) => f.write_str("the store's progress ended by its own failure"),
-            Self::ProofRangeMismatch => f.write_str("proof does not cover its block range"),
-            Self::PruningMismatch { stored: None } => f.write_str(
+            Self::ParseChainSpec(_) => out.write_str("chain spec does not parse"),
+            Self::ProgressClosed(_) => out.write_str("the store's progress ended by its own failure"),
+            Self::ProofRangeMismatch => out.write_str("proof does not cover its block range"),
+            Self::PruningMismatch { stored: None } => out.write_str(
                 "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical",
             ),
             Self::PruningMismatch { stored: Some(stored) } => write!(
-                f,
+                out,
                 "store keeps the states of the last {stored} blocks; omit --state-pruning or give it a number of blocks"
             ),
-            Self::QueryClosed => f.write_str("query was cancelled"),
-            Self::Read(_) => f.write_str("file read failed"),
-            Self::ReadMetadata(_) => f.write_str("runtime metadata does not describe its storage"),
-            Self::ReadState => f.write_str("state read failed"),
+            Self::QueryClosed => out.write_str("query was cancelled"),
+            Self::Read(_) => out.write_str("file read failed"),
+            Self::ReadMetadata(_) => out.write_str("runtime metadata does not describe its storage"),
+            Self::ReadState => out.write_str("state read failed"),
             Self::RebuiltRootMismatch { block, roots } => write!(
-                f,
+                out,
                 "the head state at block {block} disagrees with its records: its rows build the root \
                  {:#x}, its records name {:#x}; the history files are intact; restore the store \
                  from a backup or sync into a new base path",
                 roots.1, roots.0
             ),
-            Self::RecordMismatch => f.write_str("database records disagree"),
-            Self::RegisterMetrics(_) => f.write_str("metric is not registered"),
-            Self::SizeOverflow => f.write_str("size overflows"),
-            Self::SlotOverflow => f.write_str("epoch end slot overflows"),
+            Self::RecordMismatch => out.write_str("database records disagree"),
+            Self::RegisterMetrics(_) => out.write_str("metric is not registered"),
+            Self::SizeOverflow => out.write_str("size overflows"),
+            Self::SlotOverflow => out.write_str("epoch end slot overflows"),
             Self::StateRootMismatch { block, found } => {
-                write!(f, "state root at block {block} is {found:#x}, another than its header's")
+                write!(out, "state root at block {block} is {found:#x}, another than its header's")
             }
-            Self::StoreBusy => f.write_str(
+            Self::StoreBusy => out.write_str(
                 "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI",
             ),
-            Self::StoreClosed { cause } => write!(f, "the node is stopping: {cause}"),
-            Self::StoreEmpty => f.write_str("store database is empty"),
-            Self::TooManyBlocks => f.write_str("too many finalized blocks"),
-            Self::TooManyExtrinsics => f.write_str("too many extrinsics"),
-            Self::TooManyRows => f.write_str("row limit exhausted"),
+            Self::StoreClosed { cause } => write!(out, "the node is stopping: {cause}"),
+            Self::StoreEmpty => out.write_str("store database is empty"),
+            Self::TooManyBlocks => out.write_str("too many finalized blocks"),
+            Self::TooManyExtrinsics => out.write_str("too many extrinsics"),
+            Self::TooManyRows => out.write_str("row limit exhausted"),
             Self::TooManySiblingBlocks { number } => {
-                write!(f, "too many sibling blocks at #{number}")
+                write!(out, "too many sibling blocks at #{number}")
             }
             Self::TooManyUnfinalizedBlocks => {
-                f.write_str("too many blocks held before the store's first state")
+                out.write_str("too many blocks held before the store's first state")
             }
-            Self::TrainDictionary(_) => f.write_str("zstd dictionary does not train"),
+            Self::TrainDictionary(_) => out.write_str("zstd dictionary does not train"),
             Self::TrieTooDeep => write!(
-                f,
+                out,
                 "a trie of the state holds a key below more than {} branches",
                 crate::nodes::head::MAX_LEVELS
             ),
-            Self::UnexpectedBytes => f.write_str("bytes follow the value"),
-            Self::UnexpectedEnd => f.write_str("record ends inside a value"),
+            Self::UnexpectedBytes => out.write_str("bytes follow the value"),
+            Self::UnexpectedEnd => out.write_str("record ends inside a value"),
             Self::MissingEntry { name } => {
-                write!(f, "the store lacks {name}, which its format names")
+                write!(out, "the store lacks {name}, which its format names")
             }
             Self::MistypedEntry { name } => {
-                write!(f, "the store holds {name} with another type than its format declares")
+                write!(out, "the store holds {name} with another type than its format declares")
             }
             Self::UnexpectedEntry { name } => {
-                write!(f, "the store holds {name}, which its format does not declare")
+                write!(out, "the store holds {name}, which its format does not declare")
             }
-            Self::UnexpectedKey => f.write_str("key lies outside its entry"),
-            Self::UnexpectedState => f.write_str("state is unexpected"),
-            Self::UnknownBlock { hash } => write!(f, "block {hash:#x} is unknown"),
-            Self::UnknownCode { hash } => write!(f, "runtime code {hash:#x} is not kept"),
+            Self::UnexpectedKey => out.write_str("key lies outside its entry"),
+            Self::UnexpectedState => out.write_str("state is unexpected"),
+            Self::UnknownBlock { hash } => write!(out, "block {hash:#x} is unknown"),
+            Self::UnknownCode { hash } => write!(out, "runtime code {hash:#x} is not kept"),
             Self::UnknownEntry { block } => {
-                write!(f, "storage entry is not declared at block {block}")
+                write!(out, "storage entry is not declared at block {block}")
             }
-            Self::UnknownIndex { block } => write!(f, "index is not a candidate at block {block}"),
+            Self::UnknownIndex { block } => write!(out, "index is not a candidate at block {block}"),
             Self::UnknownJustification { block } => {
-                write!(f, "no justification of block {block} is kept")
+                write!(out, "no justification of block {block} is kept")
             }
-            Self::UnknownMetadata => f.write_str("metadata is not recorded with portable types"),
-            Self::UnknownType { id } => write!(f, "metadata type {id} does not exist"),
-            Self::Unpreparable(code) => crate::store::lacking(f, code),
-            Self::Unsupported(unsupported) => fmt::Display::fmt(unsupported, f),
-            Self::UnsupportedChange => f.write_str("the SDK's trie cannot write the change"),
-            Self::UnsupportedEntry => f.write_str("entry requires another commitment route"),
-            Self::UnsupportedGenesis => f.write_str(
+            Self::UnknownMetadata => out.write_str("metadata is not recorded with portable types"),
+            Self::UnknownType { id } => write!(out, "metadata type {id} does not exist"),
+            Self::Unpreparable(code) => crate::store::lacking(out, code),
+            Self::Unsupported(unsupported) => fmt::Display::fmt(unsupported, out),
+            Self::UnsupportedChange => out.write_str("the SDK's trie cannot write the change"),
+            Self::UnsupportedEntry => out.write_str("entry requires another commitment route"),
+            Self::UnsupportedGenesis => out.write_str(
                 "the chain spec's genesis is not raw; pass the chain's raw spec (its node's `build-spec --raw`)",
             ),
-            Self::UnsupportedHardFork => f.write_str("hard forks with last_finalized are unsupported"),
-            Self::UnsupportedJustification => f.write_str("only GRANDPA justifications are kept"),
+            Self::UnsupportedHardFork => out.write_str("hard forks with last_finalized are unsupported"),
+            Self::UnsupportedJustification => out.write_str("only GRANDPA justifications are kept"),
             Self::UnsupportedMetadata => {
-                f.write_str("runtime supplies no supported metadata version")
+                out.write_str("runtime supplies no supported metadata version")
             }
             Self::UnsupportedArtifactVersion { artifact, found, expected } => match found {
-                None => write!(f, "{artifact} records no readable version, expected {expected}"),
+                None => write!(out, "{artifact} records no readable version, expected {expected}"),
                 Some(version) => {
-                    write!(f, "{artifact} version {version} is not version {expected}, the one this binary opens")
+                    write!(out, "{artifact} version {version} is not version {expected}, the one this binary opens")
                 }
             },
             Self::UnsupportedDerivedTable { name } => write!(
-                f,
+                out,
                 "derived table {name} is another version than the one this binary keeps"
             ),
-            Self::UnsupportedFlatLayout { found: None } => f.write_str("the state database records no flat row format version"),
+            Self::UnsupportedFlatLayout { found: None } => out.write_str("the state database records no flat row format version"),
             Self::UnsupportedFlatLayout { found: Some(version) } => {
-                write!(f, "flat row format version {version} is unsupported")
+                write!(out, "flat row format version {version} is unsupported")
             }
-            Self::UnsupportedFlatRevision { found: None } => f.write_str("the chain database records no flat row derivation version"),
+            Self::UnsupportedFlatRevision { found: None } => out.write_str("the chain database records no flat row derivation version"),
             Self::UnsupportedFlatRevision { found: Some(version) } => {
-                write!(f, "flat row derivation version {version} is unsupported")
+                write!(out, "flat row derivation version {version} is unsupported")
             }
             Self::UnsupportedProofVersion { version } => {
-                write!(f, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
+                write!(out, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
             }
-            Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
-            Self::UnsupportedRequest => f.write_str("the store serves no such request"),
+            Self::UnsupportedEventShape => out.write_str("the outer variant does not wrap one pallet event"),
+            Self::UnsupportedRequest => out.write_str("the store serves no such request"),
             Self::UnsupportedVersion { found: None, opens: _ } => {
-                f.write_str("the database records no store version")
+                out.write_str("the database records no store version")
             }
             Self::UnsupportedVersion { found: Some(version), opens } => {
-                write!(f, "store version {version} is not one this binary opens, up to version {opens}")
+                write!(out, "store version {version} is not one this binary opens, up to version {opens}")
             }
-            Self::Write(_) => f.write_str("file write failed"),
-        };
-        fact?;
+            Self::Write(_) => out.write_str("file write failed"),
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_fact(f)?;
         // reason: a wrapper's text comes before its cause's, which names the action.
         if !core::ptr::eq(self.innermost(), self) {
             return Ok(());
@@ -1308,6 +1326,8 @@ impl error::Error for StoreError {
             Self::ReadMetadata(source) => Some(source),
             Self::RegisterMetrics(source) => Some(source),
             Self::StoreClosed { cause } => Some(cause),
+            // reason: the checkpoint's text carries its cause's fact, without the cause's remedy.
+            Self::MalformedCheckpoint { path: _, cause } => error::Error::source(cause.as_ref()),
             Self::AncestryMismatch
             | Self::Unpreparable(_)
             | Self::Unsupported(_)

@@ -38,9 +38,6 @@ const DIRECTIVES: [&str; 13] = [
     "rustls::conn=off",
 ];
 
-/// The low open-file limit below which sc-cli warns (`sc_cli::RECOMMENDED_OPEN_FILE_DESCRIPTOR_LIMIT`).
-const FILE_DESCRIPTORS: u64 = 10_000;
-
 /// Reasons the event stream is not installed.
 #[derive(Debug)]
 pub enum LoggingError {
@@ -134,14 +131,8 @@ pub fn init(
         tracing_subscriber::registry().with(filter).with(output),
     )
     .map_err(LoggingError::InstallSubscriber)?;
-    match fdlimit::raise_fd_limit() {
-        Ok(fdlimit::Outcome::LimitRaised { to, from: _ }) if to < FILE_DESCRIPTORS => {
-            event::Warning::DescriptorLimit { limit: to, recommended: FILE_DESCRIPTORS }.emit()
-        }
-        Ok(_) => {}
-        Err(error) => {
-            event::Warning::DescriptorError { error: &error, recommended: FILE_DESCRIPTORS }.emit()
-        }
+    if let Err(error) = fdlimit::raise_fd_limit() {
+        event::Warning::Descriptors { error: &error }.emit();
     }
     Ok(())
 }

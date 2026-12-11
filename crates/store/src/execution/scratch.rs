@@ -704,7 +704,7 @@ impl Scratch {
         read_checkpoint(&path, roots)
             .and_then(|read| recorded(&read))
             .map(|recorded| recorded.number)
-            .map_err(|cause| super::entry_error(&path, cause))
+            .map_err(|cause| super::checkpoint_error(&path, cause))
     }
 
     pub(crate) fn inspect(

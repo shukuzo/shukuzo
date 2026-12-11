@@ -133,15 +133,15 @@ impl Metrics {
     pub fn register(registry: &Registry) -> Result<Self, PrometheusError> {
         let calls = shukuzo_store::metrics::histograms(
             registry,
-            "shukuzo_flight_call_time",
-            "Time [s] of each Flight call served, a DoGet until its stream ends",
+            "shukuzo_flight_call_seconds",
+            "Time of each Flight call served, a DoGet until its stream ends",
             "call",
         )?;
         Ok(Self {
             statement: shukuzo_store::metrics::histogram(
                 registry,
-                "shukuzo_sql_statement_time",
-                "Time [s] of each served SQL statement, from its session until its result stream ends",
+                "shukuzo_sql_statement_seconds",
+                "Time of each served SQL statement, from its session until its result stream ends",
             )?,
             get_flight_info: calls.with_label_values(&["get_flight_info"]),
             get_schema: calls.with_label_values(&["get_schema"]),
