@@ -14,7 +14,7 @@ use sp_state_machine::BackendTransaction;
 
 use crate::error::VersionedArtifact;
 use crate::execution::{CHECKPOINT_DATABASE, Execution, spill, trie};
-use crate::store::{FileBackend, Roots};
+use crate::store::FileBackend;
 use crate::{Store, StoreError};
 
 const NODES: TableDefinition<'_, &[u8], (&[u8], i32)> = TableDefinition::new("nodes");
@@ -698,10 +698,10 @@ impl Scratch {
     }
 
     /// The end of the accepted checkpoint after its persisted format is admitted.
-    pub(crate) fn admit(directory: &Path, roots: Roots) -> Result<u32, StoreError> {
+    pub(crate) fn admit(directory: &Path) -> Result<u32, StoreError> {
         let _ = super::real_directory(&directory.join("spill"))?;
         let path = directory.join(CHECKPOINT_DATABASE);
-        read_checkpoint(&path, roots)
+        read_checkpoint(&path)
             .and_then(|read| recorded(&read))
             .map(|recorded| recorded.number)
             .map_err(|cause| super::checkpoint_error(&path, cause))
@@ -713,7 +713,7 @@ impl Scratch {
         _cache: usize,
     ) -> Result<Stored, StoreError> {
         let _ = super::real_directory(&directory.join("spill"))?;
-        let read = read_checkpoint(&directory.join(CHECKPOINT_DATABASE), Roots::Opening)?;
+        let read = read_checkpoint(&directory.join(CHECKPOINT_DATABASE))?;
         let Recorded { start, number, hash, root } = recorded(&read)?;
         let header = finalized_end(&store, &start, number, &hash, &root)?;
         Ok(Stored {
@@ -727,7 +727,9 @@ impl Scratch {
     }
 }
 
-fn read_checkpoint(path: &Path, roots: Roots) -> Result<redb::ReadTransaction, StoreError> {
+/// The checkpoint at `path` as a writable open would recover it, for its admission and the start
+/// alike; restoring it checks its pages' checksums.
+fn read_checkpoint(path: &Path) -> Result<redb::ReadTransaction, StoreError> {
     let metadata = fs::symlink_metadata(path).map_err(crate::error::access(path))?;
     if !metadata.is_file() {
         return Err(StoreError::MistypedEntry { name: crate::store::named(path) });
@@ -735,9 +737,10 @@ fn read_checkpoint(path: &Path, roots: Roots) -> Result<redb::ReadTransaction, S
     if metadata.len() == 0 {
         return Err(StoreError::DatabaseEmpty);
     }
+    let verify_checksums = false;
     let (db, _) = redb::Builder::new()
         .set_cache_size(PAGE_CACHE_BYTES)
-        .open_read_only_with_recovery(path, roots == Roots::Verified)?;
+        .open_read_only_with_recovery(path, verify_checksums)?;
     Ok(db.begin_read()?)
 }
 

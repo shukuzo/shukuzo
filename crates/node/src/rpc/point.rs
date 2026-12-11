@@ -24,6 +24,7 @@ use sp_core::traits::CallContext;
 use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 use sp_runtime::generic::DigestItem;
+use std::io::Write as _;
 use std::sync::Arc;
 
 /// The entries over the SDK's chain implementation, `client`'s best block and `store`.
@@ -178,11 +179,6 @@ impl Output for Hex<'_> {
     }
 }
 
-/// The lowercase hex digit of a nibble.
-fn hex_digit(nibble: u8) -> u8 {
-    HEX.get(usize::from(nibble)).copied().expect("a nibble is below sixteen")
-}
-
 /// A header as its serde derive prints it (`sp-runtime` `generic/header.rs`): its fields in
 /// order, the hashes as `0x` hex, the number as `U256`'s `0x` hex without leading zeros, and each
 /// digest log as `0x` hex of its SCALE bytes.
@@ -190,12 +186,7 @@ fn header_json(out: &mut Vec<u8>, header: &Header) {
     out.extend_from_slice(br#"{"parentHash":"#);
     bytes(out, header.parent_hash.as_bytes());
     out.extend_from_slice(br#","number":"0x"#);
-    let digits = header.number.bit_width().div_ceil(4).max(1);
-    for digit in (0..digits).rev() {
-        let nibble = u8::try_from(header.number.unbounded_shr(4 * digit) & 0xF)
-            .expect("a masked nibble fits a byte");
-        out.push(hex_digit(nibble));
-    }
+    write!(out, "{:x}", header.number).expect("a Vec accepts every write");
     out.extend_from_slice(br#"","stateRoot":"#);
     bytes(out, header.state_root.as_bytes());
     out.extend_from_slice(br#","extrinsicsRoot":"#);
@@ -225,8 +216,6 @@ fn digest_item(out: &mut Hex<'_>, item: &DigestItem) {
         DigestItem::RuntimeEnvironmentUpdated => 8_u8.encode_to(out),
     }
 }
-
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[cfg(test)]
 pub(crate) mod tests {

@@ -886,7 +886,8 @@ async fn memo_lru_survives_churn() {
 
 /// The memo's gauge reads the payload its eviction counts at each gather: per answer the key's
 /// size and owned bytes, the answer and its shared owner, through
-/// insertion and the eviction of the least recently used answer; a dropped memo reports nothing.
+/// insertion and the eviction of the least recently used answer; a dropped memo whose answers are
+/// all released reports nothing.
 #[tokio::test]
 async fn memo_occupancy_follows_insertion_and_eviction() {
     let registry = Registry::new();

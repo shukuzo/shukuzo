@@ -24,7 +24,7 @@ use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, V
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
-use shukuzo_store::{ErrorKind, Store, StoreError, Unfinalized, genesis};
+use shukuzo_store::{Checked, ErrorKind, Store, StoreError, Unfinalized, genesis};
 use shukuzo_test_utils::allocations::Counting;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -921,8 +921,8 @@ fn check_store_accepts_an_interrupted_supported_store() {
     fs::write(&main, &interrupted).unwrap();
 
     let check = || Store::check(path, 64 << 20, shukuzo_store::sync::testing::observed);
-    assert!(check().unwrap());
-    assert!(check().unwrap());
+    assert!(matches!(check().unwrap(), Checked { intact: true, damaged } if damaged.is_empty()));
+    assert!(matches!(check().unwrap(), Checked { intact: true, damaged } if damaged.is_empty()));
     drop(open(path).unwrap());
 }
 
@@ -952,7 +952,10 @@ fn check_store_is_exclusive_and_never_creates() {
         "another Shukuzo process has this store open; stop it, or query it through its Flight SQL URI"
     );
     drop(store);
-    assert!(Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap());
+    assert!(matches!(
+        Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap(),
+        Checked { intact: true, damaged } if damaged.is_empty()
+    ));
 }
 
 #[test]
@@ -995,10 +998,11 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
             }
             write.commit().unwrap();
         }
-        assert!(
+        assert!(matches!(
             Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
-                .unwrap()
-        );
+                .unwrap(),
+            Checked { intact: true, damaged } if damaged.is_empty()
+        ));
         let path = directory.path().join(damaged);
         let original = fs::read(&path).unwrap();
         let offsets = original
@@ -1024,10 +1028,11 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
             &corrupted[*offset..*offset + value.len()],
         );
         fs::write(&path, original).unwrap();
-        assert!(
+        assert!(matches!(
             Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
-                .unwrap()
-        );
+                .unwrap(),
+            Checked { intact: true, damaged } if damaged.is_empty()
+        ));
         fs::write(&path, []).unwrap();
         let error = Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
             .unwrap_err();

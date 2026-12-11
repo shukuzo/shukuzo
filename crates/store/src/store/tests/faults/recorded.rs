@@ -310,7 +310,10 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
     drop(store);
     restore(restored.path(), image);
     assert!(
-        Store::check(restored.path(), 8 << 20, crate::sync::issue).unwrap(),
+        matches!(
+            Store::check(restored.path(), 8 << 20, crate::sync::issue).unwrap(),
+            crate::Checked { intact: true, damaged } if damaged.is_empty()
+        ),
         "check-store at cut {cut}"
     );
 }

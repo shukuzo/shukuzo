@@ -461,20 +461,14 @@ struct Slot<'instances>(&'instances Instances);
 #[derive(Default)]
 struct Guest {
     /// Present once the instance exists.
-    heap: Option<Heap>,
+    heap: Option<HeapAllocator>,
     panic_message: Option<String>,
-}
-
-struct Heap {
-    allocator: HeapAllocator,
-    /// Set while the allocator runs, so an allocation that unwinds leaves it set.
-    allocating: bool,
 }
 
 /// One host call's context: the memory's bytes and the heap, borrowed from the caller together
 /// once, so no access within the call borrows the store again; no heap exists in a start function.
 struct HostCall<'caller> {
-    heap: Option<(&'caller mut [u8], &'caller mut Heap)>,
+    heap: Option<(&'caller mut [u8], &'caller mut HeapAllocator)>,
     panic_message: &'caller mut Option<String>,
 }
 
@@ -913,7 +907,11 @@ fn invoke(
     let Ok(length) = WordSize::try_from(data.len()) else {
         return Err(CallError::InputTooLarge);
     };
-    let pointer = allocator.allocate(bytes, length).map_err(CallError::Allocate)?;
+    let allocated = allocator.allocate(bytes, length);
+    // reason: the SDK places the input before its host state holds the allocator, so an overflowing
+    // bump panics there as Rust's own overflow (`freeing_bump.rs:561`, `runtime.rs:686`).
+    assert!(!allocator.overflowed(), "attempt to add with overflow");
+    let pointer = allocated.map_err(CallError::Allocate)?;
     let Some(slot) = checked_range(usize::from(pointer), data.len(), bytes.len())
         .and_then(|range| bytes.get_mut(range))
     else {
@@ -924,7 +922,7 @@ fn invoke(
         reason = "slot has data.len() bytes: checked_range cut it to that length"
     )]
     slot.copy_from_slice(data);
-    store.data_mut().heap = Some(Heap { allocator, allocating: false });
+    store.data_mut().heap = Some(allocator);
     let result = call_entry(&mut store, &entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
     let output_bytes = store.memory();
@@ -941,32 +939,20 @@ fn invoke(
     Ok(Box::<[u8]>::from(slice).into_vec())
 }
 
-/// Calls `entry` once and asserts the allocator did not unwind out of an active operation.
+/// Calls `entry` once and asserts the allocator did not overflow during it.
 fn call_entry(
     store: &mut FixedStore<Guest>,
     entry: &wasmtime::TypedFunc<(u32, u32), u64>,
     input: (u32, u32),
 ) -> Result<u64, CallError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an unwinding allocator panics out of the host call and must still trigger the SDK's post-call allocator assertion"
-    )]
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| store.call(entry, input)));
-    // reason: the SDK moves its allocator out of the host state for each host allocation, so one
-    // that unwinds leaves none, and reading its statistics after the call panics with this message
-    // (`host.rs:89-122`, `runtime.rs:697-701`); the version paths map that panic, not an error.
+    let result = store.call(entry, input);
+    // reason: an allocation that overflows the bumper panics inside the SDK's allocator, which it
+    // has moved out of the host state, and reading its statistics after the call panics with this
+    // message (`host.rs:89-122`, `runtime.rs:697-701`); the version paths map that panic, not an error.
     assert!(
-        !store.data().heap.as_ref().is_some_and(|heap| heap.allocating),
+        !store.data().heap.as_ref().is_some_and(HeapAllocator::overflowed),
         "Allocator is always set and only unavailable when doing an allocation/deallocation; qed"
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "rethrows any non-allocator unwind from entry.call unchanged"
-    )]
-    let result = match result {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
-    };
     result.map_err(|trap| trapped(store, &trap))
 }
 
@@ -1323,7 +1309,7 @@ fn dynamic_host_call(
 /// Borrows linear memory and the heap directly from `caller` without touching `panic_message`.
 fn borrow_heap<'caller>(
     caller: &'caller mut Caller<'_, Bound<Guest>>,
-) -> Option<(&'caller mut [u8], &'caller mut Heap)> {
+) -> Option<(&'caller mut [u8], &'caller mut HeapAllocator)> {
     let (bytes, state) = memory_and_data_mut(caller);
     Some((bytes?, state.heap.as_mut()?))
 }
@@ -1366,10 +1352,7 @@ fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u
             let Some((bytes, heap)) = borrow_heap(&mut caller) else {
                 return refused_malloc(Err(HostError::MissingHeap));
             };
-            heap.allocating = true;
-            let pointer = heap.allocator.allocate(bytes, size);
-            heap.allocating = false;
-            match pointer {
+            match heap.allocate(bytes, size) {
                 Ok(pointer) => Ok(u32::from(pointer)),
                 Err(error) => refused_malloc(Err(HostError::Allocate(error))),
             }
@@ -1386,10 +1369,7 @@ fn free(mut caller: Caller<'_, Bound<Guest>>, pointer: u32) -> wasmtime::Result<
             let Some((bytes, heap)) = borrow_heap(&mut caller) else {
                 return refused_free(Err(HostError::MissingHeap));
             };
-            heap.allocating = true;
-            let freed = heap.allocator.deallocate(bytes, Pointer::new(pointer));
-            heap.allocating = false;
-            match freed {
+            match heap.deallocate(bytes, Pointer::new(pointer)) {
                 Ok(()) => Ok(()),
                 Err(error) => refused_free(Err(HostError::Deallocate(error))),
             }
@@ -1711,7 +1691,7 @@ impl<'caller> HostCall<'caller> {
 }
 
 impl HostCall<'_> {
-    fn heap(&mut self) -> Result<(&mut [u8], &mut Heap), HostError> {
+    fn heap(&mut self) -> Result<(&mut [u8], &mut HeapAllocator), HostError> {
         let (bytes, heap) = self.heap.as_mut().ok_or(HostError::MissingHeap)?;
         Ok((bytes, heap))
     }
@@ -1751,19 +1731,13 @@ impl HostCall<'_> {
     #[inline]
     fn allocate(&mut self, size: WordSize) -> Result<Pointer<u8>, HostError> {
         let (bytes, heap) = self.heap()?;
-        heap.allocating = true;
-        let pointer = heap.allocator.allocate(bytes, size);
-        heap.allocating = false;
-        pointer.map_err(HostError::Allocate)
+        heap.allocate(bytes, size).map_err(HostError::Allocate)
     }
 
     #[inline]
     fn deallocate(&mut self, pointer: Pointer<u8>) -> Result<(), HostError> {
         let (bytes, heap) = self.heap()?;
-        heap.allocating = true;
-        let freed = heap.allocator.deallocate(bytes, pointer);
-        heap.allocating = false;
-        freed.map_err(HostError::Deallocate)
+        heap.deallocate(bytes, pointer).map_err(HostError::Deallocate)
     }
 }
 

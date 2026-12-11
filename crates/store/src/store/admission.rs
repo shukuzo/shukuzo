@@ -61,13 +61,18 @@ pub(crate) struct Existing {
     pub read: ReadTransaction,
     pub chain: Persisted,
     pub pruning: Pruning,
+    /// The damaged execution checkpoints, which the execution discards when it starts.
+    pub damaged: Vec<StoreError>,
 }
 
 const _: () = assert!(
     size_of::<Existing>()
-        == (size_of::<ReadTransaction>() + size_of::<Persisted>() + size_of::<Pruning>())
-            .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its read, chain identity and pruning",
+        == (size_of::<ReadTransaction>()
+            + size_of::<Persisted>()
+            + size_of::<Pruning>()
+            + size_of::<Vec<StoreError>>())
+        .next_multiple_of(align_of::<Existing>()),
+    "an admitted store is its read, chain identity, pruning and damaged checkpoints",
 );
 
 /// Which committed roots an inspection reads in a database whose last session did not end
@@ -272,8 +277,8 @@ fn existing(
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
-    crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { read, chain, pruning })
+    let damaged = crate::execution::admit_directory(directory, roots)?;
+    Ok(Existing { read, chain, pruning, damaged })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that

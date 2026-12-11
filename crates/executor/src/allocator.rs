@@ -35,6 +35,7 @@ const EMPTY_HEADER: &str = "the allocation points to an empty header";
 const ALLOCATED_UNDERFLOW: &str = "underflow of the currently allocated bytes count";
 const READ_OUT_OF_BOUNDS: &str = "read out of heap bounds";
 const WRITE_OUT_OF_BOUNDS: &str = "write out of heap bounds";
+const OVERFLOWED: &str = "the bumper overflowed the address space";
 
 /// Freeing-bump allocator operating directly on a fixed-size linear memory slice.
 pub(crate) struct HeapAllocator {
@@ -42,13 +43,21 @@ pub(crate) struct HeapAllocator {
     free_lists: [u32; ORDERS],
     bytes_allocated: u32,
     poisoned: bool,
+    /// An allocation overflowed the bumper, where sc-allocator's `bump` panics (`freeing_bump.rs:561`).
+    overflowed: bool,
 }
 
 impl HeapAllocator {
     /// Creates an empty allocator starting at `heap_base`, aligned up to [`ALIGNMENT`].
     pub(crate) const fn new(heap_base: u32) -> Self {
         let aligned = heap_base.div_ceil(ALIGNMENT) * ALIGNMENT;
-        Self { bumper: aligned, free_lists: [NIL; ORDERS], bytes_allocated: 0, poisoned: false }
+        Self {
+            bumper: aligned,
+            free_lists: [NIL; ORDERS],
+            bytes_allocated: 0,
+            poisoned: false,
+            overflowed: false,
+        }
     }
 
     /// Allocates `size` bytes from `memory`, returning the payload pointer after the 8-byte header.
@@ -90,6 +99,18 @@ impl HeapAllocator {
         Err(error)
     }
 
+    // reason: only an allocation ending exactly at 2^32 overflows the bumper; keep it off the hot path.
+    #[cold]
+    const fn overflow<T>(&mut self) -> Result<T, Error> {
+        self.overflowed = true;
+        Err(Error::Other(OVERFLOWED))
+    }
+
+    /// Whether an allocation overflowed the bumper.
+    pub(crate) const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     #[inline]
     fn allocate_inner(&mut self, memory: &mut [u8], size: WordSize) -> Result<Pointer<u8>, Error> {
         let order = order_of(size)?;
@@ -120,7 +141,8 @@ impl HeapAllocator {
             }
             let pointer = self.bumper;
             *header_mut(memory, pointer, WRITE_OUT_OF_BOUNDS)? = occupied;
-            self.bumper += total;
+            let Some(bumped) = pointer.checked_add(total) else { return self.overflow() };
+            self.bumper = bumped;
             pointer
         };
         self.bytes_allocated += total;

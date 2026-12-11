@@ -2240,7 +2240,8 @@ fn open_database(
 ) -> Result<Opened, StoreError> {
     let staged = matches!(admitted, Admitted::Staged(_));
     let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
-    let admission::Existing { read, chain: identity, pruning: stored } = *admitted;
+    // reason: the execution discards each damaged checkpoint when it starts.
+    let admission::Existing { read, chain: identity, pruning: stored, damaged: _ } = *admitted;
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
     drop(read);
     let pending = directory.join("pending");
@@ -3468,6 +3469,16 @@ struct Opened {
     upgrading: Option<u32>,
 }
 
+/// What [`Store::check`] found.
+#[derive(Debug)]
+pub struct Checked {
+    /// Whether the databases passed unchanged; false where redb repaired damage.
+    pub intact: bool,
+    /// The damaged execution checkpoints, each a [`StoreError::MalformedCheckpoint`], which the
+    /// next start discards and recomputes.
+    pub damaged: Vec<StoreError>,
+}
+
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the store's methods are split by concern into the modules of the store, each with its own impl"
@@ -3475,19 +3486,18 @@ struct Opened {
 impl Store {
     /// Check redb's page checksums offline under the store's exclusive directory lock, with a
     /// repair synchronized through `sync`, then every flat row's encoding, which reads trust.
-    /// Returns false when redb repaired damage, true when the database passed unchanged.
     pub fn check(
         path: &Path,
         cache_bytes: u64,
         effects: crate::sync::Effects,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Checked, StoreError> {
         let (directory, source) =
             Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
         let admission::Source::Existing { lock: _lock, admitted } = source else {
             return Err(StoreError::MissingStore { path: directory });
         };
-        drop(admitted);
-        crate::execution::check_directory(&directory, Roots::Verified)?;
+        let admission::Existing { read: inspected, chain: _, pruning: _, damaged } = *admitted;
+        drop(inspected);
         let mut intact = true;
         for name in ["store.redb", view::FILE] {
             let mut db = existing(
@@ -3506,7 +3516,7 @@ impl Store {
                 }
             }
         }
-        Ok(intact)
+        Ok(Checked { intact, damaged })
     }
 
     /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files;

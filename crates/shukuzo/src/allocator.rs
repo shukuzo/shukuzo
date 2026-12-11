@@ -4,10 +4,10 @@
 //! jemalloc returns freed pages to the system. A background thread purges freed pages even when
 //! their arenas go quiet, and disabling transparent huge pages keeps Linux from refilling them.
 
-use shukuzo_allocator::{Allocator, GLOBAL};
+use shukuzo_allocator::Allocator;
 
 #[global_allocator]
-static ALLOCATOR: Allocator = GLOBAL;
+static ALLOCATOR: Allocator = Allocator {};
 
 #[cfg(target_os = "linux")]
 #[cfg(test)]

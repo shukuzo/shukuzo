@@ -15,14 +15,6 @@ pub type Allocator = tikv_jemallocator::Jemalloc;
 // plainstyle-allow(type-alias): a wrapper would add an unsafe GlobalAlloc implementation just to name System.
 pub type Allocator = std::alloc::System;
 
-/// The allocator to install, directly or inside the benchmark's counting wrapper.
-#[cfg(target_os = "linux")]
-pub const GLOBAL: Allocator = tikv_jemallocator::Jemalloc;
-
-/// The allocator to install, directly or inside the benchmark's counting wrapper.
-#[cfg(not(target_os = "linux"))]
-pub const GLOBAL: Allocator = std::alloc::System;
-
 // Exported on every target so the crate holds unsafe code in every build; only jemalloc, the Linux
 // allocator, reads it.
 #[unsafe(export_name = "malloc_conf")]

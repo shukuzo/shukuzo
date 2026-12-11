@@ -277,6 +277,11 @@ fn every_event_states_its_fields() {
             cause: "database file is empty",
         }
         .emit();
+        event::Warning::Damaged {
+            error: "execution checkpoint /data/store/executions/0-1/state.redb is damaged: \
+                    database file is empty; the next start discards and recomputes it",
+        }
+        .emit();
         event::Warning::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
         event::Ending::Waiting { tasks: "closing", closing: Some((1023, 2047)), seconds: 59 }
             .emit();
@@ -308,6 +313,7 @@ fn every_event_states_its_fields() {
             "DEBUG shukuzo::sync: Execution discarded=1023",
             " WARN shukuzo::node: Descriptors error=setrlimit refused",
             " WARN shukuzo::sync: Checkpoint discarded=\"/data/store/executions/0-1\" cause=\"database file is empty\" recomputing=true",
+            " WARN shukuzo::store: Checkpoint error=\"execution checkpoint /data/store/executions/0-1/state.redb is damaged: database file is empty; the next start discards and recomputes it\"",
             " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
             " INFO shukuzo::node: Waiting tasks=\"closing\" from=1023 to=2047 seconds=59",
             " WARN shukuzo::node: Waiting held=\"closing\"",

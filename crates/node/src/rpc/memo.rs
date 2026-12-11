@@ -313,19 +313,21 @@ impl Drop for Running {
 }
 
 /// The memo's payload bytes, the figure its eviction counts, sampled at each gather without
-/// keeping the memo between gathers.
+/// keeping the count between gathers; a dropped memo whose answers are all released reports
+/// nothing.
 struct Occupancy {
     #[expect(
         clippy::disallowed_types,
-        reason = "the registry keeps the collector for the process's life and must not keep the memo"
+        reason = "the registry keeps the collector for the process's life and must not keep the count alive"
     )]
-    memo: Weak<Memo>,
+    payload: Weak<AtomicUsize>,
     bytes: Gauge<U64>,
 }
 
-pub(crate) fn occupancy(registry: &Registry, memo: &Arc<Memo>) -> Result<(), PrometheusError> {
+pub(crate) fn occupancy(registry: &Registry, memo: &Memo) -> Result<(), PrometheusError> {
+    let payload = Arc::downgrade(&memo.entries.lock().answers.limiter().payload);
     registry.register(Box::new(Occupancy {
-        memo: Arc::downgrade(memo),
+        payload,
         bytes: shukuzo_store::metrics::cache_bytes("call_memo")?,
     }))
 }
@@ -336,10 +338,10 @@ impl Collector for Occupancy {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let Some(memo) = self.memo.upgrade() else { return Vec::new() };
+        let Some(payload) = self.payload.upgrade() else { return Vec::new() };
         // reason: the payload is a statistic of the cache's size; no other memory is published through it.
-        let payload = memo.entries.lock().answers.limiter().payload.load(Ordering::Relaxed);
-        self.bytes.set(u64::try_from(payload).expect("a byte count fits in sixty-four bits"));
+        let bytes = payload.load(Ordering::Relaxed);
+        self.bytes.set(u64::try_from(bytes).expect("a byte count fits in sixty-four bits"));
         self.bytes.collect()
     }
 }

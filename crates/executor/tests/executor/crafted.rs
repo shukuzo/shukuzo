@@ -598,6 +598,30 @@ fn an_unwinding_allocator_answers_as_the_sdk() {
     assert_eq!(ours_read, sdk_read);
 }
 
+/// The input's own allocation ending at 2^32 panics before the SDK's host state holds the allocator.
+#[test]
+fn an_overflowing_input_answers_as_the_sdk() {
+    let pair = Pair::new();
+    let memory = r#"(memory (export "memory") 5536)"#;
+    let heap_base = r#"(global (export "__heap_base") i32 (i32.const -16))"#;
+    let entry = |name: &str| {
+        format!(r#"(func (export "{name}") (param i32 i32) (result i64) (i64.const 0))"#)
+    };
+    assert_answers(
+        pair.onchain(&runtime(&[memory, heap_base, &entry("input")]), "input", &[]),
+        r#"Err(RuntimePanicked("attempt to add with overflow"))"#,
+    );
+    let [sdk, ours, sdk_read, ours_read] =
+        pair.versions(&legacy(&[memory, heap_base, &entry("Core_version")]));
+    assert_eq!(
+        sdk,
+        r#"Err(RuntimeConstruction(Instantiation("panic in call to get runtime version")))"#
+    );
+    assert_eq!(ours, sdk);
+    assert!(sdk_read.contains("attempt to add with overflow"), "{sdk_read}");
+    assert_eq!(ours_read, sdk_read);
+}
+
 /// On chain `:heappages` selects the heap, truncated to `u32` as the SDK casts it; off chain the
 /// executor's own.
 #[test]

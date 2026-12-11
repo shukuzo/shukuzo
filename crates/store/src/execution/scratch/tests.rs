@@ -378,6 +378,56 @@ fn damaged_checkpoint_is_discarded_at_restore() {
     );
 }
 
+/// A cleanly closed checkpoint whose page fails its checksum passes the admission that the open
+/// and `check-store` run, both of which read it as a writable open would, and the start keeps
+/// it; restoring it checks every checksum and discards it.
+#[test]
+fn checksum_damage_passes_admission_and_is_discarded_at_restore() {
+    let (_directory, store, backend) = crate::execution::tests::starting();
+    let state = backend.blockchain.execution.read();
+    let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
+    let path = scratch.directory().to_owned();
+    drop(state);
+    drop((scratch, backend));
+    let database = path.join("state.redb");
+    let value = (0..64_u8).collect::<Vec<_>>();
+    let db = redb::Database::open(&database).unwrap();
+    let write = db.begin_write().unwrap();
+    let _ = write
+        .open_table(NODES)
+        .unwrap()
+        .insert(b"probe".as_slice(), (value.as_slice(), 1))
+        .unwrap();
+    crate::sync::commit(write, &store.core().writes.database("execution")).unwrap();
+    drop(db);
+    let mut bytes = fs::read(&database).unwrap();
+    let offsets = bytes
+        .windows(value.len())
+        .enumerate()
+        .filter_map(|(at, window)| if window == value { Some(at) } else { None })
+        .collect::<Vec<_>>();
+    let [offset] = offsets.as_slice() else { panic!("one copy of the value: {offsets:?}") };
+    bytes[*offset] ^= 1;
+    fs::write(&database, bytes).unwrap();
+
+    let directory = &store.core().directory;
+    for roots in [crate::store::Roots::Opening, crate::store::Roots::Verified] {
+        let checkpoints = crate::execution::admit_directory(directory, roots).unwrap();
+        assert!(checkpoints.is_empty(), "{roots:?}: {checkpoints:?}");
+    }
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
+    let crate::execution::Restored::Discarded(discarded) = saved.restore().unwrap() else {
+        panic!("a checkpoint with checksum damage restored")
+    };
+    assert_eq!(discarded.path, path);
+    assert!(
+        matches!(&*discarded.cause, crate::StoreError::AccessDatabase(source) if source.to_string() == "DB corrupted: Primary is corrupted despite 2-phase commit"),
+        "{:?}",
+        discarded.cause
+    );
+    assert!(!path.exists());
+}
+
 /// A checkpoint of an older format version does not refuse the store: opening admits the
 /// directory, starting the execution discards and removes the checkpoint without resync advice,
 /// and `check-store` reports that the next start discards and recomputes it.
@@ -403,15 +453,15 @@ fn checkpoint_of_an_older_version_is_discarded() {
     );
     let directory = &store.core().directory;
     let roots = crate::store::Roots::Opening;
-    crate::execution::admit_directory(directory, roots).unwrap();
-    let error = crate::execution::check_directory(directory, roots).unwrap_err();
-    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = &error else {
+    let checkpoints = crate::execution::admit_directory(directory, roots).unwrap();
+    let [error] = checkpoints.as_slice() else { panic!("{checkpoints:?}") };
+    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = error else {
         panic!("{error:?}");
     };
     assert_eq!(*damaged, database);
     assert_eq!(format!("{}", core::fmt::from_fn(|out| cause.fmt_fact(out))), fact);
     assert_eq!(error.to_string(), expected);
-    assert_eq!(shukuzo_core::error::report(&error), expected);
+    assert_eq!(shukuzo_core::error::report(error), expected);
     let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
     assert!(kept.stored.is_empty());
     let [discarded] = kept.discarded.as_slice() else { panic!("{:?}", kept.discarded) };
@@ -441,9 +491,9 @@ fn checkpoint_with_wrong_table_layout_is_discarded_without_resync_advice() {
 
     let directory = &store.core().directory;
     let roots = crate::store::Roots::Opening;
-    crate::execution::admit_directory(directory, roots).unwrap();
-    let error = crate::execution::check_directory(directory, roots).unwrap_err();
-    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = &error else {
+    let checkpoints = crate::execution::admit_directory(directory, roots).unwrap();
+    let [error] = checkpoints.as_slice() else { panic!("{checkpoints:?}") };
+    let crate::StoreError::MalformedCheckpoint { path: damaged, cause } = error else {
         panic!("{error:?}");
     };
     assert_eq!(*damaged, database);
@@ -454,7 +504,7 @@ fn checkpoint_with_wrong_table_layout_is_discarded_without_resync_advice() {
         database.display()
     );
     assert_eq!(error.to_string(), expected);
-    let reported = shukuzo_core::error::report(&error);
+    let reported = shukuzo_core::error::report(error);
     assert!(reported.starts_with(&expected), "{reported}");
     assert!(!reported.contains("sync into a new base path"), "{reported}");
     let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
@@ -536,10 +586,10 @@ fn retired_scratch_cleanup_restarts_without_an_operator() {
         fs::create_dir(&path).unwrap();
         let directory = &store.core().directory;
         let roots = crate::store::Roots::Opening;
-        crate::execution::admit_directory(directory, roots).unwrap();
-        let error = crate::execution::check_directory(directory, roots).unwrap_err();
+        let checkpoints = crate::execution::admit_directory(directory, roots).unwrap();
+        let [error] = checkpoints.as_slice() else { panic!("{checkpoints:?}") };
         assert!(
-            matches!(&error, crate::StoreError::MalformedCheckpoint { path: damaged, cause: _ } if *damaged == path.join("state.redb")),
+            matches!(error, crate::StoreError::MalformedCheckpoint { path: damaged, cause: _ } if *damaged == path.join("state.redb")),
             "{error:?}"
         );
         assert!(
@@ -1698,12 +1748,9 @@ fn refuse_future_checkpoint(recovery_required: bool) {
     let before = files.map(|path| fs::read(path).unwrap());
     let expected = "execution checkpoint version 3 is not version 2, the one this binary opens; \
          keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
-    let roots = if recovery_required {
-        crate::store::Roots::Verified
-    } else {
-        crate::store::Roots::Opening
-    };
-    let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
+    let error =
+        crate::execution::admit_directory(&store.core().directory, crate::store::Roots::Opening)
+            .unwrap_err();
     let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
         panic!("{error}");
     };

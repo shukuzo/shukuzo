@@ -496,8 +496,8 @@ fn command_line(
     Ok(Ok(cli))
 }
 
-/// `check-store` over the stopped store at `location`: its integrity line, and the exit status
-/// that says whether redb repaired it.
+/// `check-store` over the stopped store at `location`: a warning for each damaged execution
+/// checkpoint, its integrity line, and the exit status that says whether redb repaired it.
 async fn check_store(
     location: &cli::Location,
     parallelism: NonZeroUsize,
@@ -506,11 +506,14 @@ async fn check_store(
 ) -> Result<ExitCode, CommandError> {
     let (config, _) = located(location, parallelism, handle)?;
     let path = service::store_directory(&config.data_path);
-    let intact = blocking::run(move || {
+    let checked = blocking::run(move || {
         Store::check(&path, service::CACHE_BYTES, shukuzo_store::sync::issue)
     })
     .await??;
-    let integrity = if intact { cli::Integrity::Passed } else { cli::Integrity::Repaired };
+    for damaged in &checked.damaged {
+        event::Warning::Damaged { error: &shukuzo_core::error::report(damaged) }.emit();
+    }
+    let integrity = if checked.intact { cli::Integrity::Passed } else { cli::Integrity::Repaired };
     let (word, status) = integrity.report();
     writeln!(stdout, "Store integrity: {word}")?;
     Ok(status)

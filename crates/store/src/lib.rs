@@ -147,7 +147,7 @@ pub use crate::store::gap::{Ancestry, Settlement, Window};
 // plainstyle-allow(imports): `Candidate` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::store::{
     Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, BlockTimeOrder,
-    BlockTimes, Budgets, Cause, Changed, Closed, End, Holding, ImportHold, Opening, Pools,
+    BlockTimes, Budgets, Cause, Changed, Checked, Closed, End, Holding, ImportHold, Opening, Pools,
     Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
 pub use crate::unfinalized::{UNFINALIZED_BLOCKS, Unfinalized};

@@ -1349,11 +1349,10 @@ fn check_store_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
     execution_format_refusal(ForeignExecution::Checkpoint, true);
 }
 
-/// A damaged execution checkpoint is derived state the node discards: `check-store` reports it
-/// with its path and changes nothing, and the node warns that it discards it, with its path and
-/// cause, and removes it. Standard error is no terminal here, so the warning is the logfmt line.
-#[test]
-fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning() {
+/// A stopped store of a small chain with an empty execution checkpoint, which the next start
+/// discards: the scratch directory holding the chain file and the base path, the chain file, the
+/// base path and the checkpoint's directory.
+fn damaged_checkpoint() -> (shukuzo_test_utils::directory::Scratch, PathBuf, PathBuf, PathBuf) {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = spec::small(&[spec::small_genesis()]);
     let chain = directory.path().join("chain.json");
@@ -1366,20 +1365,36 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
     assert!(closed.wait(wait::START));
     let accepted = path.join("executions").join("0-1");
     fs::create_dir_all(&accepted).unwrap();
+    fs::write(accepted.join("state.redb"), b"").unwrap();
+    (directory, chain, base, accepted)
+}
+
+/// A damaged execution checkpoint is derived state the node discards: `check-store` warns once
+/// that the next start discards and recomputes it, changes nothing, checks the store's databases
+/// and passes, and the node warns that it discards it, with its path and cause, and removes it.
+/// Standard error is no terminal here, so each warning is the logfmt line.
+#[test]
+fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning() {
+    let (_directory, chain, base, accepted) = damaged_checkpoint();
     let database = accepted.join("state.redb");
-    fs::write(&database, b"").unwrap();
 
     let mut check = command(&["check-store"]);
     let _ = check.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
     let output = collected(&mut check, None, wait::START);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(output.stdout, b"Store integrity: ok\n", "{stderr}");
+    let damaged = format!(
+        "execution checkpoint {} is damaged: database file is empty; \
+         the next start discards and recomputes it",
+        database.display()
+    );
+    let [reported] = stderr.lines().filter(|line| line.contains(&damaged)).collect::<Vec<_>>()[..]
+    else {
+        panic!("{stderr}");
+    };
     assert!(
-        stderr.contains(&format!(
-            "execution checkpoint {} is damaged: database file is empty; \
-             the next start discards and recomputes it",
-            database.display()
-        )),
+        reported.ends_with(&format!(" WARN shukuzo::store: Checkpoint error=\"{damaged}\"")),
         "{stderr}"
     );
     assert!(!stderr.contains("sync into a new base path"), "{stderr}");
@@ -1404,6 +1419,35 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
     );
     let _ = running.stop("-INT", wait::START);
     assert!(!accepted.exists(), "the node removes the checkpoint it discards");
+}
+
+/// A damaged request ledger is no state the node recomputes: `check-store` refuses it with its
+/// remedy and status 1, also beside a checkpoint the next start discards.
+#[test]
+fn check_store_refuses_a_damaged_request_ledger_beside_a_damaged_checkpoint() {
+    let (_directory, chain, base, accepted) = damaged_checkpoint();
+    let ledger = accepted.parent().unwrap().join("requests.redb");
+    let db = redb::Database::create(&ledger).unwrap();
+    let write = db.begin_write().unwrap();
+    let version = redb::TableDefinition::<(), u32>::new("version");
+    let _ = write.open_table(version).unwrap().insert((), 0).unwrap();
+    write.commit().unwrap();
+    drop(db);
+
+    let mut check = command(&["check-store"]);
+    let _ = check.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
+    let output = collected(&mut check, None, wait::START);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "execution entry {} is refused: request ledger version 0 is not version 1, \
+             the one this binary opens; keep it and sync into a new base path",
+            ledger.display()
+        )),
+        "{stderr}"
+    );
 }
 
 #[cfg(unix)]

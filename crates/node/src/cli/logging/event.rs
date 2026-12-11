@@ -610,6 +610,10 @@ pub enum Warning<'text> {
         path: &'text str,
         cause: &'text str,
     },
+    /// `check-store` found an execution checkpoint damaged, which the next start discards.
+    Damaged {
+        error: &'text str,
+    },
     /// A peer spent its duplicate block-request budget.
     Spent {
         peer: &'text str,
@@ -654,6 +658,9 @@ impl Warning<'_> {
                     recomputing = true,
                     "Checkpoint"
                 )
+            }
+            Self::Damaged { error } => {
+                tracing::warn!(target: "shukuzo::store", error = *error, "Checkpoint")
             }
             Self::Spent { peer, from, max } => {
                 tracing::warn!(

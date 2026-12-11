@@ -53,35 +53,13 @@ const CHECKPOINT_DATABASE: &str = "state.redb";
 
 /// Admit the kept execution databases without opening them for writing or removing scratch:
 /// the request ledger, and each checkpoint unless it is damaged, which the execution discards
-/// when it starts. A checkpoint a newer binary wrote refuses the store.
-pub(crate) fn admit_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
-    let mut ends = BTreeSet::new();
-    for (path, admitted) in admitted(directory, roots)? {
-        match admitted {
-            Ok(block) => distinct(&mut ends, &path, block)?,
-            Err(StoreError::MalformedCheckpoint { path: _, cause: _ }) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-/// Check every kept execution database as `check-store` reports it: a damaged checkpoint is
-/// reported with its path and failure as discarded and recomputed at the next start.
-pub(crate) fn check_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
-    let mut ends = BTreeSet::new();
-    for (path, admitted) in admitted(directory, roots)? {
-        distinct(&mut ends, &path, admitted?)?;
-    }
-    Ok(())
-}
-
-/// Each accepted checkpoint's directory with its end or the failure of its admission, once the
-/// request ledger is admitted.
-fn admitted(
+/// when it starts. A checkpoint a newer binary wrote refuses the store. `roots` applies to the
+/// request ledger; a checkpoint is read as a writable open would recover it. Returns the damaged
+/// checkpoints, each a [`StoreError::MalformedCheckpoint`], which `check-store` reports.
+pub(crate) fn admit_directory(
     directory: &Path,
     roots: Roots,
-) -> Result<impl Iterator<Item = (PathBuf, Result<u32, StoreError>)>, StoreError> {
+) -> Result<Vec<StoreError>, StoreError> {
     let root = directory.join(DIRECTORY);
     let directories = subdirectories(&root)?;
     let mut builder = redb::Builder::new();
@@ -89,13 +67,18 @@ fn admitted(
     let ledger = root.join(requests::FILE);
     let _ = requests::check_existing(&builder, &ledger, roots)
         .map_err(|cause| entry_error(&ledger, cause))?;
-    Ok(directories.accepted.into_iter().map(move |path| admission(path, roots)))
-}
-
-/// `path` with its checkpoint's end or the failure of its admission.
-fn admission(path: PathBuf, roots: Roots) -> (PathBuf, Result<u32, StoreError>) {
-    let end = scratch::Scratch::admit(&path, roots);
-    (path, end)
+    let mut ends = BTreeSet::new();
+    let mut damaged = Vec::new();
+    for path in directories.accepted {
+        match scratch::Scratch::admit(&path) {
+            Ok(block) => distinct(&mut ends, &path, block)?,
+            Err(error @ StoreError::MalformedCheckpoint { path: _, cause: _ }) => {
+                damaged.push(error)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(damaged)
 }
 
 /// Records the checkpoint at `path` ending at `block`, refusing a second one at the same end.
