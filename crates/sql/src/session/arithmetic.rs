@@ -1,6 +1,6 @@
 use arrow::array::{ArrayRef, Datum, Scalar};
-use arrow::compute::kernels::numeric::{add, mul, sub};
-use arrow::datatypes::{DataType, Field};
+use arrow::compute::kernels::numeric::{add, div, mul, sub};
+use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, Field};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::types::{NativeType, logical_uint64};
@@ -10,12 +10,14 @@ use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
 use datafusion::logical_expr::expr_fn::cast;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, ColumnarValue, Documentation, Expr,
     ExprSchemable as _, GroupsAccumulator, Operator, ReversedUDAF, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
 };
+use datafusion::sql::sqlparser::ast::BinaryOperator;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -83,14 +85,7 @@ pub(crate) fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>
     {
         return Ok(Transformed::yes(Expr::Literal(value, None)));
     }
-    let function = Arc::new(ScalarUDF::new_from_impl(Kernel {
-        op: *op,
-        result,
-        signature: Signature::exact(
-            vec![left_input.clone(), right_input.clone()],
-            Volatility::Immutable,
-        ),
-    }));
+    let function = Kernel::function(*op, [left_input.clone(), right_input.clone()], result);
     let Expr::BinaryExpr(BinaryExpr { left, op: _, right }) = expr else {
         unreachable!("a checked operator has two operands");
     };
@@ -108,29 +103,133 @@ fn operand_type(expression: &Expr, schema: &DFSchema) -> Result<DataType> {
     expression.get_type(schema)
 }
 
+/// Plans a decimal division as a kernel over a widened dividend, giving the quotient
+/// `max(16, s1 + 4, s2)` fraction digits: the static form of Postgres's numeric division scale
+/// (`select_div_scale`: 16 significant digits for a quotient of weight zero, never fewer than either
+/// operand's scale). Arrow types `l / r` with scale `s1 + 4` (`arrow-arith` `numeric.rs:924-931`),
+/// which keeps 4 of the 9 decimals of `free / 1e9`.
+#[derive(Debug)]
+pub(crate) struct Quotient;
+
+impl ExprPlanner for Quotient {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
+        if expr.op != BinaryOperator::Divide {
+            return Ok(PlannerResult::Original(expr));
+        }
+        // An operand whose type does not resolve fails in coercion, and an unbound parameter is
+        // typed `Null` until its value replaces it.
+        let (Ok(left), Ok(right)) = (expr.left.get_type(schema), expr.right.get_type(schema))
+        else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        if left.is_null() || right.is_null() {
+            return Ok(PlannerResult::Original(expr));
+        }
+        let Ok((dividend, divisor)) =
+            BinaryTypeCoercer::new(&left, &Operator::Divide, &right).get_input_types()
+        else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let Some([dividend, divisor]) = widened(&dividend, &divisor) else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        let result =
+            BinaryTypeCoercer::new(&dividend, &Operator::Divide, &divisor).get_result_type()?;
+        let function = Kernel::function(Operator::Divide, [dividend, divisor], result);
+        Ok(PlannerResult::Planned(Expr::ScalarFunction(ScalarFunction::new_udf(
+            function,
+            vec![expr.left, expr.right],
+        ))))
+    }
+}
+
+/// The operand types for `max(16, s1 + 4, s2)` quotient digits: the dividend widened in the
+/// narrowest decimal that holds the kernel's `l * 10^(4 + s2)`, and in 76 digits by as many as
+/// those hold; `None` keeps the operands.
+fn widened(dividend: &DataType, divisor: &DataType) -> Option<[DataType; 2]> {
+    let (DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale)) =
+        *dividend
+    else {
+        return None;
+    };
+    let (DataType::Decimal128(divisor_precision, divisor_scale)
+    | DataType::Decimal256(divisor_precision, divisor_scale)) = *divisor
+    else {
+        return None;
+    };
+    let wanted = i16::from(divisor_scale.max(16)) - i16::from(scale) - 4;
+    let needed = i16::from(precision) + (i16::from(divisor_scale) + 4).max(0);
+    if matches!((dividend, divisor), (DataType::Decimal128(..), DataType::Decimal128(..)))
+        && wanted <= i16::from(DECIMAL128_MAX_PRECISION) - needed
+    {
+        let shift = u8::try_from(wanted).ok().filter(|shift| *shift > 0)?;
+        return Some([
+            DataType::Decimal128(precision.checked_add(shift)?, scale.checked_add_unsigned(shift)?),
+            divisor.clone(),
+        ]);
+    }
+    let shift = u8::try_from(wanted.min(i16::from(DECIMAL256_MAX_PRECISION) - needed))
+        .ok()
+        .filter(|shift| *shift > 0)?;
+    Some([
+        DataType::Decimal256(precision.checked_add(shift)?, scale.checked_add_unsigned(shift)?),
+        DataType::Decimal256(divisor_precision, divisor_scale),
+    ])
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Kernel {
     op: Operator,
+    inputs: [DataType; 2],
     result: DataType,
     signature: Signature,
+}
+
+impl Kernel {
+    /// Coercion casts the operands to `inputs`.
+    fn function(op: Operator, inputs: [DataType; 2], result: DataType) -> Arc<ScalarUDF> {
+        Arc::new(ScalarUDF::new_from_impl(Self {
+            op,
+            inputs,
+            result,
+            signature: Signature::user_defined(Volatility::Immutable),
+        }))
+    }
 }
 
 impl ScalarUDFImpl for Kernel {
     fn name(&self) -> &str {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "only the three checked operators are constructed"
+            reason = "only the four kernel operators are constructed"
         )]
         match self.op {
             Operator::Plus => "checked_add",
             Operator::Minus => "checked_sub",
             Operator::Multiply => "checked_mul",
-            _ => unreachable!("only addition, subtraction and multiplication need these kernels"),
+            Operator::Divide => "checked_div",
+            _ => unreachable!("only the four arithmetic operators need these kernels"),
         }
+    }
+
+    // A kernel names its column as the operator it replaces does.
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        let [left, right] = args else {
+            return Err(DataFusionError::Internal(String::from("an operator has two operands")));
+        };
+        Ok(format!("{} {} {}", left.schema_name(), self.op, right.schema_name()))
     }
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn coerce_types(&self, _: &[DataType]) -> Result<Vec<DataType>> {
+        Ok(Vec::from(self.inputs.clone()))
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
@@ -171,13 +270,14 @@ fn calculate(op: Operator, arguments: &[ColumnarValue]) -> Result<ColumnarValue>
     let right = Operand::read(right)?;
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only the three checked operators reach this function"
+        reason = "only the four kernel operators reach this function"
     )]
     let values = match op {
         Operator::Plus => add(left.datum(), right.datum()),
         Operator::Minus => sub(left.datum(), right.datum()),
         Operator::Multiply => mul(left.datum(), right.datum()),
-        _ => unreachable!("only addition, subtraction and multiplication need these kernels"),
+        Operator::Divide => div(left.datum(), right.datum()),
+        _ => unreachable!("only the four arithmetic operators need these kernels"),
     }?;
     if matches!((&left, &right), (Operand::One(_), Operand::One(_))) {
         return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&values, 0)?));

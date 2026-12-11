@@ -95,7 +95,7 @@ pub fn init(
         reason = "the version the panic report names is the package version, which only the manifest states"
     )]
     let version = env!("CARGO_PKG_VERSION");
-    sp_panic_handler::set("", version);
+    shukuzo_sql::session::control::install_panic_handler(version);
     let mut filter = EnvFilter::default();
     let directives = DIRECTIVES
         .into_iter()

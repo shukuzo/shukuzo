@@ -38,6 +38,7 @@ frame-decode.workspace = true
 sc-client-api.workspace = true
 sc-executor.workspace = true
 serde_json.workspace = true
+sp-panic-handler.workspace = true
 
 [dev-dependencies]
 sp-consensus-grandpa.workspace = true

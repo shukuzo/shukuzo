@@ -205,6 +205,26 @@ fn binary_commands() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
     );
+    // DataFusion 55's simplifier overflows on a negative scale (`casts.rs:268`): the statement
+    // ends with an error, and the node keeps serving.
+    let output = collected(
+        &mut command(&[
+            "query",
+            "--connect",
+            &flight,
+            "--format",
+            "json",
+            "SELECT CAST(value AS DECIMAL(5,-2)) = 100 FROM \"Public\".\"Item\"",
+        ]),
+        None,
+        wait::START,
+    );
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && errors.contains("the statement panicked"), "{errors}");
+    let output =
+        run(&["query", "--connect", &flight, "SELECT value / 1e9 AS tao FROM \"Public\".\"Item\""]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("0.0000000300000000"), "{text}");
     let output = run(&[
         "query",
         "--connect",

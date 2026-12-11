@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::sync::atomic::{self, AtomicUsize};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{DFSchemaRef, DataFusionError, ParamValues, Result};
+use datafusion::common::{DFSchemaRef, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::logical_plan::{Extension, InvariantLevel};
@@ -462,11 +462,8 @@ async fn public_reader_statements_keep_small_shapes() {
         "SELECT number FROM blocks UNION ALL SELECT number FROM blocks",
         "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
     ] {
-        let parameters = if sql.contains("$1") {
-            vec![datafusion::common::ScalarValue::UInt64(Some(1)).into()]
-        } else {
-            Vec::new()
-        };
+        let parameters =
+            if sql.contains("$1") { vec![ScalarValue::UInt64(Some(1)).into()] } else { Vec::new() };
         let plan = state
             .create_logical_plan(sql)
             .await
@@ -828,4 +825,133 @@ fn statement_bytes_are_bounded_before_tokenizing() {
         };
         assert_eq!(message, expected, "length {}", sql.len());
     }
+}
+
+/// A number literal with an exponent reads as the digits it denotes, so no literal has a negative
+/// scale; one past 76 digits is refused with `DataFusion`'s precision text.
+#[test]
+fn number_literals_read_positionally() {
+    let widest = format!("1{:0<75}.", "");
+    for (literal, expected) in [
+        ("1e9", "1000000000."),
+        ("1.5E+10", "15000000000."),
+        ("1E+3", "1000."),
+        (".5e3", "500."),
+        ("1.e9", "1000000000."),
+        ("0e5", "0."),
+        ("1e-3", "1e-3"),
+        ("1.50e1", "1.50e1"),
+        ("1.5", "1.5"),
+        ("123", "123"),
+        ("1e75", widest.as_str()),
+    ] {
+        let mut text = String::from(literal);
+        crate::session::positional(&mut text).unwrap();
+        assert_eq!(text, expected, "{literal}");
+    }
+    for literal in ["1e76", "1e77", "1e99999999999999999999"] {
+        let error = crate::session::positional(&mut String::from(literal)).unwrap_err();
+        assert_eq!(
+            format!("{error}"),
+            format!(
+                "This feature is not implemented: Decimal precision of {literal} exceeds the maximum supported precision: 76"
+            )
+        );
+    }
+}
+
+/// Statements at the token bound plan on a planning worker's stack and run on Tokio's default
+/// 2 MiB worker stack, which the node's runtime keeps: a left-deep sum, a left-deep division,
+/// a disjunction, and parentheses and `CASE` nested to the parser's depth limit. Scalar
+/// subqueries nested to that limit are refused by the planning bound before planning.
+#[test]
+fn token_bound_statements_run_on_the_serving_stacks() {
+    fn tokens(sql: &str) -> usize {
+        Tokenizer::new(&GenericDialect {}, sql)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .count()
+    }
+
+    let bound = crate::session::MAX_STATEMENT_TOKENS;
+    let at_bound = |head: &str, step: &str, tail: &str| {
+        let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
+        format!("{head}{}{tail}", step.repeat(steps))
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(2 << 20)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_directory, store) = crate::history::tests::genesis_store(4);
+    let at = store.authority_set().head().unwrap().clone();
+    let head = Head::new(Arc::clone(&store)).with_planning_worker(planning_worker());
+    runtime.block_on(async {
+        let state = Session::new(&head, at.clone(), 64 << 20).await.unwrap().state;
+        // The quotient keeps 16 fraction digits, then Arrow's 4 more per division up to 38.
+        let mut statements = vec![
+            (at_bound("SELECT 0", "+0", ""), String::from("0")),
+            (at_bound("SELECT 1", "/1e9", ""), format!("0.{:0<38}", "")),
+            (
+                at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", ""),
+                String::from("0"),
+            ),
+        ];
+        for (opening, closing, refusal, answer) in [
+            ("(", ")", "recursion limit exceeded", "0"),
+            // Planning weighs a statement's nodes by 2 to the power of its subquery depth
+            // (`planning.rs:31-36`).
+            (
+                "(SELECT ",
+                ")",
+                "recursion limit exceeded",
+                "Resources exhausted: SQL planning exceeds 8192 weighted node occurrences",
+            ),
+            // sqlparser 0.62 reads a `CASE` past the depth limit as a column named CASE
+            // (`parser/mod.rs:1816-1824`), which leaves one END over.
+            ("CASE WHEN true THEN ", " END", "Expected: end of statement, found: END", "0"),
+        ] {
+            let nested = |depth: usize| {
+                at_bound(
+                    &format!("SELECT {}0", opening.repeat(depth)),
+                    "+0",
+                    &closing.repeat(depth),
+                )
+            };
+            let depth = (1..)
+                .find(|depth| {
+                    let Err(error) = crate::session::statement(&state, &nested(depth + 1)) else {
+                        return false;
+                    };
+                    assert!(
+                        matches!(error.find_root(), DataFusionError::SQL(source, _)
+                            if format!("{source}").contains(refusal)),
+                        "{error}"
+                    );
+                    true
+                })
+                .unwrap();
+            statements.push((nested(depth), String::from(answer)));
+        }
+        for (sql, expected) in statements {
+            assert!(tokens(&sql) <= bound);
+            let session = Session::new(&head, at.clone(), 64 << 20).await.unwrap();
+            let answer = tokio::spawn(async move {
+                let rows = session.stream(&sql, ParamValues::List(Vec::new())).await?;
+                rows.try_collect::<Vec<_>>().await
+            })
+            .await
+            .unwrap();
+            let answered = match answer {
+                Ok(batches) => {
+                    format!("{}", ScalarValue::try_from_array(batches[0].column(0), 0).unwrap())
+                }
+                Err(error) => format!("{error}"),
+            };
+            assert_eq!(answered, expected);
+        }
+    });
 }

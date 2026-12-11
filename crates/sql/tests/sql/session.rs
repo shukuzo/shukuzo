@@ -246,14 +246,47 @@ async fn decimal_division_streams() {
     let (store, [first, _]) = store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    for (sql, expected) in [
-        ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000"),
-        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000"),
-        ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000"),
+    // A quotient keeps max(16, s1 + 4, s2) fraction digits, as Postgres's numeric division does
+    // for a quotient of weight zero, so a balance in rao divided by 1e9 keeps all nine decimals.
+    let tao = "218.4546098130000000";
+    for (statement, expected) in [
+        ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000000000000000"),
+        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000000000000000"),
+        ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000000050000000"),
+        ("SELECT arrow_typeof(1e9) AS value", "Decimal128(10, 0)"),
+        ("SELECT number / 1e2 AS value FROM blocks WHERE number = 100", "1.0000000000000000"),
+        ("SELECT number > 1e1 AS value FROM blocks WHERE number = 100", "true"),
+        ("SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100", tao),
+        (
+            "SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100 AND FREE / 1e9 > 218.454609812",
+            tao,
+        ),
+        (
+            "SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100 ORDER BY FREE DESC LIMIT 20",
+            tao,
+        ),
+        ("SELECT sum(FREE) / 1e9 AS value FROM blocks WHERE number = 100", tao),
+        (
+            "SELECT last_value(FREE ORDER BY number) / 1e9 AS value FROM blocks WHERE number = 100",
+            tao,
+        ),
+        (
+            "SELECT first_value(FREE) OVER (ORDER BY number) / 1e9 AS value FROM blocks WHERE number = 100",
+            tao,
+        ),
+        (
+            "SELECT x / 1e9 AS value FROM (VALUES (CAST(218454609813 AS BIGINT UNSIGNED))) AS t(x)",
+            tao,
+        ),
     ] {
+        let sql = statement.replace("FREE", "(CAST(number AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session =
             Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
-        let reader = session.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let reader = session
+            .execute(&sql, ParamValues::List(Vec::new()))
+            .await
+            .map_err(|error| format!("{sql}: {error}"))
+            .unwrap();
         let schema = reader.schema();
         let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
             .await

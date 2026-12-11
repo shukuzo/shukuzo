@@ -5,7 +5,7 @@ use crate::session::requirements::EnsureRequirements;
 use crate::tables::Tables;
 use crate::{arguments, history, ss58, status, table, tables};
 use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion::catalog::MemoryCatalogProvider;
 use datafusion::common::config::Dialect;
@@ -441,8 +441,9 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode)));
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
-    let mut planners = Vec::with_capacity(existing_planners.len() + 1);
+    let mut planners = Vec::with_capacity(existing_planners.len() + 2);
     planners.push(first);
+    planners.push(Arc::new(arithmetic::Quotient));
     planners.append(&mut existing_planners);
     let state = SessionStateBuilder::new()
         .with_config(config)
@@ -778,7 +779,7 @@ impl Session {
         // reason: every output reservation ends before the session can be returned.
         let rows =
             table::holding(rows, (plan, field_owners, (cancellation, state::Return(Some(self)))));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, control::contained_stream(rows))))
     }
 
     #[expect(
@@ -1077,14 +1078,19 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
         Some(dialect)
     };
     let dialect = alternate.as_deref().unwrap_or(&generic);
-    let tokens =
+    let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
-    if tokens.iter().filter(|token| !matches!(token.token, Token::Whitespace(_))).count()
-        > MAX_STATEMENT_TOKENS
-    {
-        return Err(DataFusionError::ResourcesExhausted(format!(
-            "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
-        )));
+    let significant =
+        tokens.iter_mut().filter(|token| !matches!(token.token, Token::Whitespace(_)));
+    for (counted, token) in significant.enumerate() {
+        if counted == MAX_STATEMENT_TOKENS {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
+            )));
+        }
+        if let Token::Number(text, _) = &mut token.token {
+            positional(text)?;
+        }
     }
     let recursion = options.recursion_limit.get();
     let parsed = DFParserBuilder::new(tokens)
@@ -1104,6 +1110,40 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
         )));
     };
     Ok(statement)
+}
+
+/// Writes a number literal whose exponent exceeds its fraction digits as the digits it denotes:
+/// `1e9` as `1000000000.`, which reads as `Decimal128(10, 0)`. `DataFusion` 55 reads `1e9` as
+/// `Decimal128(1, -9)`, and its simplifier overflows on a negative scale (`casts.rs:268`); the
+/// `DataFusion` upgrade rechecks that and deletes this rewrite once upstream no longer needs it.
+fn positional(text: &mut String) -> Result<(), DataFusionError> {
+    let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else { return Ok(()) };
+    if exponent.starts_with('-') {
+        return Ok(());
+    }
+    // The tokenizer leaves only digits after the sign, so an exponent that does not parse is past
+    // every precision, as `usize::MAX` is.
+    let exponent = exponent.parse::<usize>().unwrap_or(usize::MAX);
+    let fraction = mantissa
+        .split_once('.')
+        .map(|(_, fraction)| fraction.chars().filter(char::is_ascii_digit).count())
+        .unwrap_or(0);
+    let Some(shift) = exponent.checked_sub(fraction).filter(|shift| *shift > 0) else {
+        return Ok(());
+    };
+    let digits: String =
+        mantissa.trim_start_matches(['0', '.', '_']).chars().filter(char::is_ascii_digit).collect();
+    let widest = usize::from(DECIMAL256_MAX_PRECISION);
+    *text = if digits.is_empty() {
+        String::from("0.")
+    } else if digits.len().checked_add(shift).is_some_and(|precision| precision <= widest) {
+        format!("{digits}{:0<shift$}.", "")
+    } else {
+        return Err(DataFusionError::NotImplemented(format!(
+            "Decimal precision of {text} exceeds the maximum supported precision: {widest}"
+        )));
+    };
+    Ok(())
 }
 
 /// Adds the active depth limit to a parser recursion refusal.

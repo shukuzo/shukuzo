@@ -9630,6 +9630,7 @@ dependencies = [
  "sp-consensus-grandpa",
  "sp-core",
  "sp-crypto-hashing",
+ "sp-panic-handler",
  "sp-runtime",
  "sp-storage",
  "sp-trie",

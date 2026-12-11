@@ -1,8 +1,13 @@
-//! Statement cancellation and serving permits.
+//! Statement cancellation, serving permits and the statement's panic boundary.
 
+use arrow::array::RecordBatch;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::Poll;
+use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
+use futures::future::BoxFuture;
+use futures::{Stream, StreamExt as _};
 use std::sync::Arc;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -167,13 +172,7 @@ pub(crate) async fn run<T: Send + 'static>(
     let running = Arc::clone(&control);
     let (sent, received) = tokio::sync::oneshot::channel();
     let job = Box::new(move || {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the planning thread reports a panic of the operation to the awaiting statement instead of dying"
-        )]
-        let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            planned(&running, operation)
-        }));
+        let result = contained(|| planned(&running, operation)).and_then(|planned| planned);
         drop(memory);
         drop(permit);
         drop(work);
@@ -182,9 +181,7 @@ pub(crate) async fn run<T: Send + 'static>(
     });
     match worker {
         Some(worker) => (worker.dispatch)(job),
-        None => {
-            drop(tokio::task::spawn_blocking(job));
-        }
+        None => spawn_blocking(job),
     }
     let Ok(result) = control.wait(received).await? else {
         return Err(DataFusionError::Execution(String::from(
@@ -192,14 +189,7 @@ pub(crate) async fn run<T: Send + 'static>(
         )));
     };
     cancellation.armed = false;
-    match result {
-        Ok(result) => result,
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the panic of the operation continues on the statement that awaited it"
-        )]
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    result
 }
 
 fn planned<T>(control: &StatementControl, operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -209,6 +199,96 @@ fn planned<T>(control: &StatementControl, operation: impl FnOnce() -> Result<T>)
         control.check()?;
         Ok(value)
     })
+}
+
+/// A panic's payload, and the output `DataFusion`'s tracer erases from each task.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a panic's payload and DataFusion's traced task output are `dyn Any`"
+)]
+type Erased = Box<dyn core::any::Any + Send>;
+
+/// Runs `work`, a statement's planning or one poll of its results, so that a panic in it ends the
+/// statement with an error and not the node. The SDK's panic hook exits the process unless the
+/// panicking thread holds an unwind guard (`sp-panic-handler` `lib.rs:152-188`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a statement is one request: a panic in its planning or execution ends that statement with an error, not the node"
+)]
+fn contained<T>(work: impl FnOnce() -> T) -> Result<T> {
+    let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+    std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(panicked)
+}
+
+/// The statement's error for a panic's `payload`, naming its message when it has one.
+fn panicked(payload: Erased) -> DataFusionError {
+    let message = match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => {
+            String::from(payload.downcast_ref::<&str>().copied().unwrap_or("a non-text payload"))
+        }
+    };
+    DataFusionError::Execution(format!("the statement panicked: {message}"))
+}
+
+/// `rows` with each poll `contained`. A panic drops `rows` and ends the stream after its error.
+pub(crate) fn contained_stream(
+    rows: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
+) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
+    let mut rows = Some(Box::pin(rows));
+    futures::stream::poll_fn(move |context| {
+        let Some(polled) = &mut rows else { return Poll::Ready(None) };
+        match contained(|| polled.poll_next_unpin(context)) {
+            Ok(next) => next,
+            Err(error) => {
+                rows = None;
+                Poll::Ready(Some(Err(error)))
+            }
+        }
+    })
+}
+
+/// Holds the unwind guard over each poll of a task `DataFusion` spawns. Tokio keeps the task's
+/// panic in its join handle, and `DataFusion` raises it again in the statement awaiting the task,
+/// inside `contained`.
+struct Unwinding;
+
+impl JoinSetTracer for Unwinding {
+    fn trace_future(&self, mut fut: BoxFuture<'static, Erased>) -> BoxFuture<'static, Erased> {
+        Box::pin(futures::future::poll_fn(move |context| {
+            let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+            fut.as_mut().poll(context)
+        }))
+    }
+
+    fn trace_block(
+        &self,
+        f: Box<dyn FnOnce() -> Erased + Send>,
+    ) -> Box<dyn FnOnce() -> Erased + Send> {
+        Box::new(move || {
+            let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+            f()
+        })
+    }
+}
+
+/// The crate's one use of Tokio's spawn API, holding the guard `Unwinding` holds over the tasks
+/// `DataFusion` spawns.
+pub(crate) fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
+    drop(tokio::task::spawn_blocking(move || {
+        let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
+        job();
+    }));
+}
+
+/// Installs the SDK's panic hook, naming `version` in its report, and the `Unwinding` tracer.
+///
+/// The hook ends the process on a panic; the tracer lets a panic in a task `DataFusion` spawns
+/// unwind into the statement awaiting it, which `contained` ends.
+pub fn install_panic_handler(version: &str) {
+    sp_panic_handler::set("", version);
+    // reason: the tracer is set only here, so an earlier call already set this one.
+    set_join_set_tracer(&Unwinding).unwrap_or(());
 }
 
 #[cfg(test)]

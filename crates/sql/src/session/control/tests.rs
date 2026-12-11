@@ -1,3 +1,5 @@
+mod corpus;
+
 use crate::session::Head;
 use crate::session::control::StatementControl;
 use arrow::array::{ArrayRef, AsArray as _, RecordBatch, UInt32Array};
@@ -11,7 +13,10 @@ use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{LogicalPlan, ScalarUDF, Volatility, create_udf};
+use datafusion::logical_expr::{
+    ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility, create_udf,
+};
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use futures::{StreamExt as _, TryStreamExt as _};
 use parking_lot::Mutex;
@@ -403,4 +408,79 @@ async fn concurrent_statements_respect_capacity_and_keep_their_answers() {
     assert_eq!(running.active, 0);
     assert_eq!(process.available_permits(), CAPACITY);
     assert_eq!(connection.available_permits(), CAPACITY);
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PanicsTyping(Signature);
+
+impl ScalarUDFImpl for PanicsTyping {
+    fn name(&self) -> &str {
+        "panics_typing"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        panic!("typed")
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        panic!("typed")
+    }
+}
+
+/// Registers `panics_typing`, whose typing panics, and `panics`, whose call panics.
+fn panicking(head: &mut Head) {
+    let functions = head.template.scalar_functions().get_or_insert_default();
+    functions.push(Arc::new(ScalarUDF::new_from_impl(PanicsTyping(Signature::any(
+        1,
+        Volatility::Volatile,
+    )))));
+    functions.push(Arc::new(create_udf(
+        "panics",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_: &[ColumnarValue]| -> Result<ColumnarValue> { panic!("invoked") }),
+    )));
+}
+
+/// A panic in a statement's planning or in its rows ends that statement with an error, the rows
+/// end after it, and the statement's serving permits return. `DECIMAL(5,-2)` panics in
+/// `DataFusion` 55's simplifier (`casts.rs:268`).
+#[tokio::test]
+async fn a_panic_ends_its_statement_with_an_error() {
+    let (_scratch, store) = crate::history::tests::genesis_store(0);
+    let mut head = Head::new(store);
+    panicking(&mut head);
+    let process = Arc::new(Semaphore::new(1));
+    let connection = Arc::new(Semaphore::new(1));
+    let serving = || Some((Arc::clone(&process), Arc::clone(&connection)));
+    for (sql, message) in [
+        ("SELECT CAST(number AS DECIMAL(5,-2)) = 100 FROM blocks", "the statement panicked: "),
+        ("SELECT panics_typing(7)", "the statement panicked: typed"),
+    ] {
+        let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let error = session
+            .with_control(StatementControl::new(serving()))
+            .stream(sql, ParamValues::List(Vec::new()))
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error}").contains(message), "{sql}: {error}");
+        assert_eq!((process.available_permits(), connection.available_permits()), (1, 1));
+    }
+    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let mut rows = session
+        .with_control(StatementControl::new(serving()))
+        .stream("SELECT panics(7)", ParamValues::List(Vec::new()))
+        .await
+        .unwrap();
+    let error = rows.next().await.unwrap().unwrap_err();
+    assert!(format!("{error}").contains("the statement panicked: invoked"), "{error}");
+    assert!(rows.next().await.is_none());
+    drop(rows);
+    assert_eq!((process.available_permits(), connection.available_permits()), (1, 1));
 }

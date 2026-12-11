@@ -599,9 +599,9 @@ async fn flight_sql() {
         serde_json::from_str(&result[0].schema().metadata()["shukuzo.status"]).unwrap();
     assert_eq!(status["head"]["number"], 101);
     for (sql, expected) in [
-        ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000"),
-        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000"),
-        ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000"),
+        ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000000000000000"),
+        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000000000000000"),
+        ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000000050000000"),
     ] {
         let info =
             task.wait("the Flight query executes", client.execute(sql.into(), None)).await.unwrap();
