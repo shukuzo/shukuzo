@@ -313,7 +313,7 @@ fn unmerged_segments_preserve_selected_history() {
     let segments = |published: &crate::store::Published| {
         published
             .catalogue
-            .range((merkle.clone(), blocks_per_file)..=(merkle.clone(), u32::MAX))
+            .range(&merkle, blocks_per_file..)
             .filter(|(_, kept)| matches!(kept.record().range, Range::Segment(_)))
             .map(|(_, kept)| kept.record().range.blocks())
             .collect::<Vec<_>>()
@@ -895,9 +895,10 @@ fn index_walk_passes_a_gap_of_ranges_in_one_step() {
     let published = store.core.published.load_full();
     let steps = |gap: u32| {
         let first = gap * blocks_per_file;
-        let indexes = Indexes::new_sync()
-            .insert(0, Index::of(0, blocks_per_file))
-            .insert(first, Index::of(first, blocks_per_file));
+        let indexes = Indexes::from([
+            (0, Index::of(0, blocks_per_file)),
+            (first, Index::of(first, blocks_per_file)),
+        ]);
         let mut reads = Vec::new();
         crate::probe::tests::clear(crate::probe::Site::IndexStepped);
         let absent = crate::import::history::point::select(
@@ -1204,8 +1205,7 @@ fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Ve
     published
         .published
         .catalogue
-        .range((kind.clone(), from)..)
-        .take_while(|((held, _), _)| *held == kind)
+        .range(&kind, from..)
         .map(|(_, kept)| {
             let pin = kept.held(&store.chain().genesis_hash(), &kind);
             let reader = pin.sized().unwrap();
@@ -1420,7 +1420,7 @@ fn range_file_copies_segment_array_pages() {
         published
             .published
             .catalogue
-            .range((kind.clone(), blocks_per_file)..=(kind.clone(), 2 * blocks_per_file - 1))
+            .range(&kind, blocks_per_file..=2 * blocks_per_file - 1)
             .map(|(_, kept)| {
                 let pin = kept.held(&store.chain().genesis_hash(), &kind);
                 let reader = pin.sized().unwrap();

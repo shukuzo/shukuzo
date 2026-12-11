@@ -682,11 +682,8 @@ fn open_chunk_source(directory: &Path, bad: bool, create: bool) -> (Arc<crate::S
     let path = store.core().interpretation.entry(Occurrence::Events, &index).unwrap();
     let kind = Kind::Storage(Storage::Changes(path));
     let mut published = store.core().facts();
-    let old = published
-        .catalogue
-        .range((kind.clone(), 0)..=(kind, 31))
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
+    let old =
+        published.catalogue.range(&kind, ..=31).map(|(key, _)| key.clone()).collect::<Vec<_>>();
     assert_ne!(old, []);
     let write = store.core().db.begin_write().unwrap();
     let mut table = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
@@ -723,7 +720,7 @@ fn ready_chunks(store: &crate::Store, logical: &Entry) -> Vec<(u32, u32)> {
     published
         .published
         .catalogue
-        .range((kind.clone(), 0)..=(kind, u32::MAX))
+        .range(&kind, ..)
         .map(|(_, row)| row.record().range.blocks().into_inner())
         .collect()
 }

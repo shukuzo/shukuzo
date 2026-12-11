@@ -421,7 +421,7 @@ fn native_prepared(
         crate::pin::Kept::new(store.core(), &(file_kind.clone(), 2), record).unwrap()
     };
     index.catalogue = crate::store::Catalogue::new_sync();
-    index.catalogue.insert_mut((file_kind, 2), kept);
+    index.catalogue.insert((file_kind, 2), kept);
     index.kinds[0].open = None;
     index.kinds[0].tail = Vec::new();
     index.blocks = blocks;

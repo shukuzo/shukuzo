@@ -421,14 +421,13 @@ fn catalogue_entries(
 ) -> ControlFlow<(), Vec<Entry>> {
     crate::probe::count(crate::probe::Site::CatalogueWalked, 1);
     let mut entries = Vec::new();
-    let mut kind = published.catalogue.first().map(|((kind, _), _)| kind.clone());
-    while let Some(held) = kind.take() {
+    for held in published.catalogue.kinds() {
         if cancelled() {
             return ControlFlow::Break(());
         }
         if let crate::file::Kind::Storage(crate::file::Storage::Changes(
             entry @ Entry::Main(region),
-        )) = &held
+        )) = held
             && (region.bytes().starts_with(prefix)
                 || match region {
                     shukuzo_core::merkle::Key::Short(_) => false,
@@ -439,11 +438,6 @@ fn catalogue_entries(
         {
             entries.push(entry.clone());
         }
-        kind = published
-            .catalogue
-            .range((Bound::Excluded((held, u32::MAX)), Bound::Unbounded))
-            .next()
-            .map(|((next, _), _)| next.clone());
     }
     ControlFlow::Continue(entries)
 }
@@ -469,10 +463,7 @@ fn recorded_files<'catalogue>(
 ) -> impl Iterator<Item = (&'catalogue crate::file::Kind, &'catalogue crate::pin::Kept)> {
     let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone()));
     catalogue
-        .range(
-            (changes.clone(), *blocks.start() / blocks_per_file * blocks_per_file)
-                ..=(changes, *blocks.end()),
-        )
+        .range(&changes, *blocks.start() / blocks_per_file * blocks_per_file..=*blocks.end())
         .filter(|((kind, _), kept)| {
             crate::file::domain(kind, &kept.record().range).last >= *blocks.start()
         })
@@ -624,7 +615,7 @@ pub(crate) mod tests {
         let open = published
             .published
             .catalogue
-            .range((changes.clone(), 0)..=(changes, u32::MAX))
+            .range(&changes, ..)
             .map(|(_, kept)| kept.record().file.hash())
             .collect::<Vec<_>>();
         assert_eq!(open.len(), sources as usize);

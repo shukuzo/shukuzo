@@ -296,12 +296,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             Some(start) => start.changes(),
             None => changes.iter().map(|change| change.block).min().unwrap().max(1),
         };
-        let first = match published
-            .published
-            .catalogue
-            .range((merkle.clone(), start)..=(merkle, last))
-            .next_back()
-        {
+        let first = match published.published.catalogue.range(&merkle, start..=last).next_back() {
             Some((_, record)) => record.record().range.blocks().end() + 1,
             None => start.max(origin),
         };
@@ -313,7 +308,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             || published
                 .published
                 .catalogue
-                .range((merkle.clone(), 0)..=(merkle, first - 1))
+                .range(&merkle, ..=first - 1)
                 .next_back()
                 .is_some_and(|(_, record)| *record.record().range.blocks().end() >= first - 1);
         // reason: a test store with no recorded inventory at the block before its first
@@ -2463,12 +2458,7 @@ fn unchanged_code_across_pruned_witnesses_is_refused_at_the_prerequisite() {
     let snapshot = Kind::Storage(file::Storage::Snapshot(code.clone()));
     let window = crate::prune::window(&store, &published.published).unwrap();
     assert!(
-        published
-            .published
-            .catalogue
-            .range((snapshot.clone(), 0)..(snapshot, *window.start()))
-            .next()
-            .is_some(),
+        published.published.catalogue.range(&snapshot, ..*window.start()).next().is_some(),
         "the code snapshot stays below the window"
     );
     drop(published);
@@ -2833,7 +2823,7 @@ fn one_state_window_keeps_unchanged_index_members() {
     // A store can reopen without derived regions after a change in derivation; closing writes
     // them again.
     let mut published = reopened.core().facts();
-    let existing = published.catalogue.range((kind.clone(), 0)..=(kind, at)).next_back();
+    let existing = published.catalogue.range(&kind, ..=at).next_back();
     if let Some((key, kept)) = existing
         && kept.record().range.blocks().contains(&at)
     {
@@ -2911,14 +2901,7 @@ fn kept_inputs() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, u32, Ve
 
 fn merkle_segments(store: &Store) -> usize {
     let merkle = Kind::Chain(file::Chain::Merkle);
-    store
-        .core()
-        .published
-        .load()
-        .published
-        .catalogue
-        .range((merkle.clone(), BLOCKS_PER_FILE)..=(merkle, u32::MAX))
-        .count()
+    store.core().published.load().published.catalogue.range(&merkle, BLOCKS_PER_FILE..).count()
 }
 
 #[test]

@@ -14,7 +14,6 @@ use crate::StoreError;
 pub(crate) use crate::availability::Provenance;
 use crate::file::raw::StorageRow;
 use crate::file::{self, Kind, Storage};
-use crate::import::Direction;
 use crate::import::cursor::FileReads;
 use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::{Committed, Core, Published};
@@ -1007,15 +1006,8 @@ fn open_indexed(
     let (entry, block) = (frame.entry, frame.block);
     let (prefix, from) = (frame.prefix, frame.from);
     let (published, boundary) = (frame.published, frame.boundary);
-    let mut upper = Some(block);
-    while let Some(ceiling) = upper {
-        let Some((&first, index)) =
-            published.published.indexes.nearest(&(..=ceiling), Direction::Reverse)
-        else {
-            break;
-        };
-        upper = first.checked_sub(1);
-        if index.last().is_none_or(|last| boundary.is_some_and(|at| last <= at)) {
+    for (&first, index) in published.published.indexes.iter().rev() {
+        if first > block || index.last().is_none_or(|last| boundary.is_some_and(|at| last <= at)) {
             continue;
         }
         let Some(keys) = index.keys(entry) else { continue };
@@ -2073,7 +2065,7 @@ impl<'catalogue> Reading<'_, 'catalogue> {
         let mut below = block;
         // reason: an index is keyed by its file range's first block, so the ranges from the block's
         // down to the first index's are found by number; a block before the first index has none.
-        let lowest = self.indexes.first().map(|(first, _)| *first);
+        let lowest = self.indexes.keys().next().copied();
         let mut next = Some(block / blocks_per_file * blocks_per_file)
             .filter(|first| lowest.is_some_and(|lowest| lowest <= *first));
         while let Some(first) = next {
@@ -2083,8 +2075,7 @@ impl<'catalogue> Reading<'_, 'catalogue> {
                 .filter(|lower| lowest.is_some_and(|lowest| lowest <= *lower));
             let Some(index) = self.indexes.get(&first) else {
                 // reason: a range between two indexes may hold none; the next lower index follows.
-                next =
-                    self.indexes.nearest(&(..first), Direction::Reverse).map(|(first, _)| *first);
+                next = self.indexes.iter().rev().find(|(at, _)| **at < first).map(|(at, _)| *at);
                 continue;
             };
             if boundary.is_some_and(|at| index.blocks().1 <= at) {

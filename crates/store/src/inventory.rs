@@ -50,7 +50,7 @@ pub(crate) fn unwritten(
     let Entry::Main(key) = entry else { return Ok(false) };
     let merkle = Kind::Chain(Chain::Merkle);
     let (mut next, end) = (*blocks.start(), *blocks.end());
-    for ((kind, _), record) in catalogue.range((merkle.clone(), 0)..=(merkle, end)) {
+    for ((kind, _), record) in catalogue.range(&merkle, ..=end) {
         let domain = file::domain(kind, &record.record().range);
         if domain.first == domain.last || domain.last < next {
             continue;
@@ -369,7 +369,7 @@ fn entry_ranges<'inputs>(
     let heads = kinds.map(|kind| {
         kind.map(|kind| {
             catalogue
-                .range((kind.clone(), 0)..=(kind, u32::MAX))
+                .range(&kind, ..)
                 .inspect(move |_| examined())
                 .map_while(move |(row_key, record)| source_head(end, row_key, record))
                 .fuse()

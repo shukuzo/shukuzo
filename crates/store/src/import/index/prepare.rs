@@ -600,7 +600,7 @@ pub(crate) fn covered<'catalogue>(
     from: u32,
 ) -> Option<(&'catalogue (file::Kind, u32), &'catalogue crate::pin::Kept)> {
     catalogue
-        .range((kind.clone(), 0)..=(kind.clone(), from))
+        .range(kind, ..=from)
         .next_back()
         .filter(|(_, held)| held.record().range.blocks().contains(&from))
 }

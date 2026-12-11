@@ -800,7 +800,7 @@ mod tests {
             .load()
             .published
             .catalogue
-            .range((kind.clone(), 0)..=(kind, header.number))
+            .range(&kind, ..=header.number)
             .next_back()
             .unwrap()
             .1
@@ -855,7 +855,7 @@ mod tests {
             .load()
             .published
             .catalogue
-            .range((kind.clone(), 0)..=(kind, number))
+            .range(&kind, ..=number)
             .next_back()
             .unwrap()
             .1

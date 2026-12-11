@@ -170,7 +170,7 @@ pub(crate) fn drained(
     state: &FlatStorage,
 ) -> Result<(Head, MerkleValues), StoreError> {
     let mut written = BTreeMap::<Option<Vec<u8>>, BTreeSet<Vec<u8>>>::new();
-    for (_, index) in indexes.range(..) {
+    for index in indexes.values() {
         for (entry, keys) in index.entries() {
             let trie = match entry {
                 Entry::Main(_) => None,

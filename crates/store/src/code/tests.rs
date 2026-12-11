@@ -766,7 +766,7 @@ fn native_code_history_is_kept_code_history() {
     let open_files = published
         .published
         .catalogue
-        .range((merkle.clone(), open)..=(merkle, u32::MAX))
+        .range(&merkle, open..)
         .map(|((_, from), record)| (*from, record.record().range.blocks()))
         .collect::<Vec<_>>();
     assert_eq!(
@@ -891,7 +891,7 @@ fn unchanged_code_crosses_adjacent_segments() {
     let open = published
         .published
         .catalogue
-        .range((merkle.clone(), 0)..=(merkle, u32::MAX))
+        .range(&merkle, ..)
         .filter(|((kind, from), _)| crate::close::tests::segment(&store, kind, *from))
         .map(|((_, from), record)| (*from, record.record().range.blocks()))
         .collect::<Vec<_>>();

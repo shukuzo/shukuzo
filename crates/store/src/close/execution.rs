@@ -485,7 +485,7 @@ fn can_join_derived(
     let from = *blocks.start();
     let kind = &file.kind;
     if index::prepare::covered(catalogue, kind, from).is_some()
-        || catalogue.range((kind.clone(), from)..=(kind.clone(), *blocks.end())).next().is_some()
+        || catalogue.range(kind, from..=*blocks.end()).next().is_some()
     {
         return false;
     }

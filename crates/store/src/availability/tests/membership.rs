@@ -30,8 +30,7 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
     let chain = store.chain().genesis_hash();
     for block in [39, 40, 69, 70] {
         let kind = Kind::Chain(Chain::Merkle);
-        let Some((_, record)) =
-            published.published.catalogue.range((kind.clone(), 0)..=(kind, block)).next_back()
+        let Some((_, record)) = published.published.catalogue.range(&kind, ..=block).next_back()
         else {
             continue;
         };

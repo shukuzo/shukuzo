@@ -1,6 +1,6 @@
 //! Availability boundaries derived from the files and writes one read captured.
 
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -48,17 +48,12 @@ fn all_files(
     firsts: &mut Files,
     charge: &mut Charge,
 ) -> Result<u32, StoreError> {
-    let mut after = Bound::Unbounded;
     let mut start = from;
-    while let Some(((kind, first), _)) = catalogue.first_visible((after.as_ref(), Bound::Unbounded))
-    {
+    for kind in catalogue.candidates().kinds() {
         let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind else {
             break;
         };
-        after = Bound::Excluded((kind.clone(), u32::MAX));
-        if *first > through {
-            continue;
-        }
+        let Some(((_, first), _)) = catalogue.first_visible(kind, ..=through) else { continue };
         note(firsts, entry, *first, charge)?;
         if matches!(kind, Kind::Storage(Storage::Snapshot(_)))
             && let Some(snap) = catalogue.latest(entry, from)
@@ -81,7 +76,7 @@ fn first_file(
     let mut first = None::<u32>;
     for kind in [Storage::Changes(entry.clone()), Storage::Snapshot(entry.clone())] {
         let kind = Kind::Storage(kind);
-        if let Some(((_, at), _)) = catalogue.first_visible((kind.clone(), 0)..=(kind, through)) {
+        if let Some(((_, at), _)) = catalogue.first_visible(&kind, ..=through) {
             first = Some(first.unwrap_or(*at).min(*at));
         }
     }
@@ -435,9 +430,7 @@ fn native_for(
     native_empty(chain, catalogue, entry, end, empty, working)?;
     if matches!(entry, Entry::Child(_)) {
         let merkle = Kind::Chain(crate::file::Chain::Merkle);
-        if let Some(((kind, _), record)) =
-            catalogue.range((merkle.clone(), 0)..=(merkle, end)).next()
-        {
+        if let Some(((kind, _), record)) = catalogue.range(&merkle, ..=end).next() {
             let first = crate::file::domain(kind, &record.record().range).first;
             let roots = Entry::Main(Key::ChildRoots);
             if !child_roots_cover(catalogue, &roots, first..=end) {

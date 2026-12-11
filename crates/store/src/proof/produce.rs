@@ -181,8 +181,7 @@ fn chosen(
     let snapshot = file::Storage::Snapshot(entry.clone());
     if body {
         let kind = Kind::Storage(snapshot.clone());
-        for (key, row) in catalogue.candidates().range((kind.clone(), start)..=(kind, *span.end()))
-        {
+        for (key, row) in catalogue.candidates().range(&kind, start..=*span.end()) {
             if catalogue.permits(key, row) {
                 selected.push((snapshot.clone(), row.record().clone()));
             }
@@ -199,7 +198,7 @@ fn chosen(
     }
     let delta = file::Storage::Changes(entry.clone());
     let kind = Kind::Storage(delta.clone());
-    for (key, row) in catalogue.candidates().range((kind.clone(), 0)..=(kind, *span.end())) {
+    for (key, row) in catalogue.candidates().range(&kind, ..=*span.end()) {
         let end = *row.record().range.blocks().end();
         let covers = end > start || body && end == start;
         if covers && catalogue.permits(key, row) {

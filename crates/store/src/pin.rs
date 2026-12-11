@@ -1876,7 +1876,7 @@ pub(crate) mod tests {
             published
                 .published
                 .catalogue
-                .range((kind.clone(), first_block)..=(kind.clone(), 2 * first_block - 1))
+                .range(&kind, first_block..=2 * first_block - 1)
                 .collect::<Vec<_>>(),
         )
         .unwrap();

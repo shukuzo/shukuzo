@@ -18,7 +18,7 @@ fn drained(published: &crate::store::Published) -> impl Iterator<Item = RangeInc
     let merkle = Kind::Chain(file::Chain::Merkle);
     published
         .catalogue
-        .range((merkle.clone(), 0)..=(merkle, u32::MAX))
+        .range(&merkle, ..)
         .filter_map(|(_, record)| segment_blocks(&record.record().range))
 }
 
@@ -42,7 +42,7 @@ fn covered(
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut changed = published
         .catalogue
-        .range((kind.clone(), 0)..=(kind, u32::MAX))
+        .range(&kind, ..)
         .map(|(_, record)| record.record().range.blocks())
         .peekable();
     let mut intervals = drained(published).peekable();
@@ -107,7 +107,7 @@ fn gap(
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut changed = published
         .catalogue
-        .range((kind.clone(), 0)..=(kind, u32::MAX))
+        .range(&kind, ..)
         .map(|(_, record)| record.record().range.blocks())
         .peekable();
     let mut intervals = drained(published).peekable();
@@ -428,15 +428,14 @@ impl VersionCursor {
                 .and_then(|next| row.history().next(next))
                 .filter(|range| *range <= last);
         }
-        let indexed = self.indexes.find_in(
-            first * self.blocks_per_file..=*self.blocks.end(),
-            |first, index| {
+        let range = first * self.blocks_per_file..=*self.blocks.end();
+        let indexed =
+            self.indexes.iter().filter(|(key, _)| range.contains(key)).find_map(|(key, index)| {
                 index
                     .keys(&self.entry)
                     .and_then(|keys| keys.get(self.key.as_slice()))
-                    .map(|_| first / self.blocks_per_file)
-            },
-        );
+                    .map(|_| key / self.blocks_per_file)
+            });
         [flat, indexed].into_iter().flatten().min()
     }
 

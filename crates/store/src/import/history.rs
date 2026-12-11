@@ -1280,7 +1280,7 @@ impl History {
             base
         };
         let changes = Kind::Storage(Storage::Changes(entry.clone()));
-        for ((kind, _), record) in catalogue.range((changes.clone(), 0)..=(changes, served)) {
+        for ((kind, _), record) in catalogue.range(&changes, ..=served) {
             let held = *record.record().range.blocks().start()
                 ..=served.min(*record.record().range.blocks().end());
             if first.is_none_or(|first| *held.end() >= first) {
@@ -1833,7 +1833,7 @@ fn first_held(
     to: u32,
 ) -> Option<u32> {
     let mut earliest: Option<u32> = None;
-    for (_, record) in catalogue.range((changes.clone(), 0)..=(changes.clone(), to)) {
+    for (_, record) in catalogue.range(changes, ..=to) {
         let range = record.record().range.blocks();
         let begin = (*range.start()).max(from);
         if begin <= (*range.end()).min(to) {

@@ -139,12 +139,9 @@ fn rows_after(
         clippy::disallowed_methods,
         reason = "without an earlier file, every relevant file begins after the snapshot"
     )]
-    let first = files
-        .range((kind.clone(), 0)..=(kind.clone(), since))
-        .next_back()
-        .map_or(since, |(key, _)| key.1);
+    let first = files.range(kind, ..=since).next_back().map_or(since, |(key, _)| key.1);
     let (mut rows, mut count) = (0, 0);
-    for (_, kept) in files.range((kind.clone(), first)..=(kind.clone(), end)) {
+    for (_, kept) in files.range(kind, first..=end) {
         let record = kept.record();
         // reason: a range merge's outputs count through `current`, and its segments count nowhere.
         if matches!(record.range, file::Range::Segment(_)) {
@@ -235,7 +232,7 @@ fn merged_inputs(
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
     let blocks = since + 1..=boundary;
     let mut records = Vec::new();
-    for ((_, from), kept) in files.range((changes.clone(), 0)..=(changes.clone(), boundary)) {
+    for ((_, from), kept) in files.range(&changes, ..=boundary) {
         let (from, record) = (*from, kept.record());
         let domain = record.range.blocks();
         if *domain.end() > since

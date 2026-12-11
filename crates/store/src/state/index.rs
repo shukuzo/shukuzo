@@ -2,7 +2,7 @@
 //! segments, so a read names the one segment holding its version.
 
 use core::ops::{Bound, RangeInclusive};
-use std::collections::btree_map;
+use std::collections::{BTreeMap, btree_map};
 
 use rpds::{RedBlackTreeMapSync, VectorSync};
 use shukuzo_core::merkle::Entry;
@@ -11,7 +11,6 @@ use sp_core::H256;
 use crate::StoreError;
 use crate::file::raw::paged;
 use crate::file::{Kind, Range, Storage};
-use crate::import::Direction;
 
 /// One key's versions in one kept changes file: a segment's array, or the key's entry, whose
 /// inline run and arrays walks read through.
@@ -42,7 +41,7 @@ pub(crate) struct Index {
 }
 
 /// The indexes of the unapplied file ranges, by first block.
-pub(crate) type Indexes = crate::store::tree::Map<u32, Index>;
+pub(crate) type Indexes = BTreeMap<u32, Index>;
 
 impl Index {
     /// The empty index of the file range holding `block`.
@@ -149,17 +148,11 @@ fn each_place(
 /// Whether a range of `indexes` holds a version of `key` in `entry` at or before `block`: a
 /// version the flat rows, which hold the state after the ranges before them, do not.
 pub(crate) fn holds(indexes: &Indexes, entry: &Entry, key: &[u8], block: u32) -> bool {
-    let mut upper = Some(block);
-    while let Some(ceiling) = upper {
-        let Some((&first, index)) = indexes.nearest(&(..=ceiling), Direction::Reverse) else {
-            return false;
-        };
-        if index.place(entry, key, block).is_some() {
-            return true;
-        }
-        upper = first.checked_sub(1);
-    }
-    false
+    indexes
+        .iter()
+        .rev()
+        .filter(|(first, _)| **first <= block)
+        .any(|(_, index)| index.place(entry, key, block).is_some())
 }
 
 /// Adds `place` to `held` in first-block order, which `latest` searches: an execution's range
@@ -199,21 +192,22 @@ pub(crate) fn extend(
     keys: &mut paged::Pages<'_>,
     blocks_per_file: u32,
 ) -> Result<(), StoreError> {
-    let mut index = Index::of(*blocks.start(), blocks_per_file);
-    if let Some(held) = indexes.get(&index.blocks.0) {
-        index = held.clone();
-    }
-    // reason: taken out of `indexes`, the index is owned alone unless a publication shares it.
-    let _ = indexes.remove_mut(&index.blocks.0);
+    let first = *blocks.start() / blocks_per_file * blocks_per_file;
+    let mut index = match indexes.remove(&first) {
+        Some(held) => held,
+        None => Index::of(*blocks.start(), blocks_per_file),
+    };
     index.extend(entry, blocks, keys)?;
-    indexes.insert_mut(index.blocks.0, index);
+    let _ = indexes.insert(index.blocks.0, index);
     Ok(())
 }
 
 /// The index of the file range holding `block`, if that range's segments are indexed.
 pub(crate) fn covering(indexes: &Indexes, block: u32) -> Option<&Index> {
     indexes
-        .nearest(&(..=block), Direction::Reverse)
+        .iter()
+        .rev()
+        .find(|(first, _)| **first <= block)
         .map(|(_, index)| index)
         .filter(|index| index.blocks.1 >= block)
 }
@@ -245,9 +239,9 @@ pub(crate) fn forget(indexes: &mut Indexes, entry: &Entry, position: u32) {
         index.entries.insert_mut(entry.clone(), kept);
     }
     if index.entries.is_empty() {
-        let _ = indexes.remove_mut(&index.blocks.0);
+        let _ = indexes.remove(&index.blocks.0);
     } else {
-        indexes.insert_mut(index.blocks.0, index);
+        let _ = indexes.insert(index.blocks.0, index);
     }
 }
 
@@ -272,9 +266,8 @@ pub(crate) fn rebuild(
     blocks_per_file: u32,
     applied: u32,
 ) -> Result<Indexes, StoreError> {
-    let mut gathered =
-        std::collections::BTreeMap::<(u32, &Entry), Vec<(Box<[u8]>, KeyLocation)>>::new();
-    let mut ranges = std::collections::BTreeMap::<u32, Index>::new();
+    let mut gathered = BTreeMap::<(u32, &Entry), Vec<(Box<[u8]>, KeyLocation)>>::new();
+    let mut ranges = BTreeMap::<u32, Index>::new();
     for ((kind, _), kept) in catalogue.iter() {
         let Kind::Storage(Storage::Changes(entry)) = kind else { continue };
         if !matches!(entry, Entry::Main(_) | Entry::Child(_)) {
@@ -320,7 +313,7 @@ pub(crate) fn rebuild(
         let index = ranges.get_mut(&first).expect("a gathered range's index");
         index.entries.insert_mut(entry.clone(), map);
     }
-    Ok(ranges.into_iter().collect())
+    Ok(ranges)
 }
 
 #[cfg(test)]

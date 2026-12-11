@@ -3649,7 +3649,7 @@ pub(crate) mod tests {
             .load()
             .published
             .catalogue
-            .range((kind.clone(), 0)..=(kind, 4094))
+            .range(&kind, ..=4094)
             .filter(|(_, kept)| *kept.record().range.blocks().end() >= 1)
             .count();
         assert!(selected > 0);
@@ -3680,7 +3680,7 @@ pub(crate) mod tests {
             .load()
             .published
             .catalogue
-            .range((merkle.clone(), 0)..=(merkle, 4094))
+            .range(&merkle, ..=4094)
             .filter(|(_, kept)| *kept.record().range.blocks().end() >= 1)
             .count();
         let timestamp_files =
@@ -3749,14 +3749,7 @@ pub(crate) mod tests {
         store.core().install(store.core().opened(published).unwrap());
         let merkle = Kind::Chain(file::Chain::Merkle);
         assert_eq!(
-            store
-                .core()
-                .published
-                .load()
-                .published
-                .catalogue
-                .range((merkle.clone(), blocks)..=(merkle, u32::MAX))
-                .count(),
+            store.core().published.load().published.catalogue.range(&merkle, blocks..).count(),
             sources as usize
         );
         store

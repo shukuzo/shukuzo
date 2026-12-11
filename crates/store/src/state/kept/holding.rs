@@ -168,7 +168,7 @@ pub(crate) fn latest<'catalogue>(
     crate::probe::count(crate::probe::Site::SnapshotLookup, 1);
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     catalogue
-        .nearest(&((kind.clone(), 0)..=(kind, block)), Direction::Reverse)
+        .nearest(&kind, ..=block, Direction::Reverse)
         .map(|(key, held)| Catalogued { key, held })
 }
 
@@ -207,7 +207,7 @@ pub(crate) fn merkle_source(published: &Published, at: u32) -> Option<MerkleSour
     // reason: a merkle file answers only its own blocks, as for single values.
     published
         .catalogue
-        .nearest(&((kind.clone(), 0)..=(kind, at)), Direction::Reverse)
+        .nearest(&kind, ..=at, Direction::Reverse)
         .filter(|(_, record)| *record.record().range.blocks().end() >= at)
         .map(|(_, record)| MerkleSource::File(record))
 }
@@ -247,7 +247,5 @@ pub(crate) fn warp(published: &Published) -> Option<u32> {
 pub(crate) fn history(catalogue: &crate::store::Catalogue, block: u32) -> Option<u32> {
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let start = Kind::Storage(file::Storage::Snapshot(code));
-    catalogue
-        .nearest(&((start.clone(), 0)..=(start, block)), Direction::Forward)
-        .map(|((_, at), _)| *at)
+    catalogue.nearest(&start, ..=block, Direction::Forward).map(|((_, at), _)| *at)
 }

@@ -378,10 +378,8 @@ fn replay_drops_an_absent_child_at_the_parent_boundary() {
         record.file
     });
     let active_kind = Kind::Storage(Storage::Snapshot(live));
-    let (active_key, active_row) = catalogue
-        .range((active_kind.clone(), 0)..=(active_kind, parent.number))
-        .next_back()
-        .unwrap();
+    let (active_key, active_row) =
+        catalogue.range(&active_kind, ..=parent.number).next_back().unwrap();
     let active_key = active_key.clone();
     let active_file = active_row.record().file;
     drop(catalogue);

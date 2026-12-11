@@ -192,12 +192,12 @@ pub(crate) fn prune<'removed, F: Family>(
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
     let snapshot = Kind::Storage(Storage::Snapshot(entry));
     let mut written = Vec::new();
-    for (_, kept_file) in kept.range((changes.clone(), 0)..=(changes.clone(), u32::MAX)) {
+    for (_, kept_file) in kept.range(&changes, ..) {
         let file::Domain { first, last } = file::domain(&changes, &kept_file.record().range);
         written.push(first..=last);
     }
     let mut snapshots = Vec::new();
-    for ((_, from), _) in kept.range((snapshot.clone(), 0)..=(snapshot.clone(), u32::MAX)) {
+    for ((_, from), _) in kept.range(&snapshot, ..) {
         snapshots.push(*from);
     }
     for (kind, range) in pending {

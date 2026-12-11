@@ -2,7 +2,6 @@ mod admission;
 mod block_times;
 mod catalogue;
 mod read_view;
-pub(crate) mod tree;
 pub(crate) mod unsupported;
 pub use admission::Admission;
 pub(crate) use admission::Roots;
@@ -367,14 +366,15 @@ impl<'published> FileCatalogue<'published> {
     }
 
     /// The latest visible snapshot at or below the requested point.
-    pub(crate) fn first_visible<R: core::ops::RangeBounds<(Kind, u32)> + Clone>(
+    pub(crate) fn first_visible<R: core::ops::RangeBounds<u32>>(
         &self,
-        bounds: R,
+        kind: &Kind,
+        from: R,
     ) -> Option<(&(Kind, u32), &pin::Kept)> {
         if self.public {
-            self.rows.first_public(bounds)
+            self.rows.first_public(kind, from)
         } else {
-            self.rows.nearest(&bounds, import::Direction::Forward)
+            self.rows.nearest(kind, from, import::Direction::Forward)
         }
     }
 
@@ -384,11 +384,10 @@ impl<'published> FileCatalogue<'published> {
         point: u32,
     ) -> Option<import::history::point::Catalogued<'published>> {
         let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-        let keys = (kind.clone(), 0)..=(kind, point);
         let latest = if self.public {
-            self.rows.last_public(keys)
+            self.rows.last_public(&kind, ..=point)
         } else {
-            self.rows.nearest(&keys, import::Direction::Reverse)
+            self.rows.nearest(&kind, ..=point, import::Direction::Reverse)
         };
         latest.map(|(key, held)| import::history::point::Catalogued { key, held })
     }
@@ -566,7 +565,7 @@ impl Published {
             revision,
             appended,
             catalogue: Catalogue::new_sync(),
-            indexes: crate::state::index::Indexes::new_sync(),
+            indexes: crate::state::index::Indexes::new(),
             view,
             validated: None,
             unvalidated: None,
@@ -663,7 +662,7 @@ impl Published {
         record: &Record,
     ) -> Result<(), StoreError> {
         let kept = pin::Kept::new(core, key, record.clone())?;
-        self.catalogue.insert_mut(key.clone(), kept);
+        self.catalogue.insert(key.clone(), kept);
         Ok(())
     }
 
@@ -824,8 +823,20 @@ impl Committed {
         facts.catalogue = self.published.catalogue.history(entries, blocks);
         charge.grow(facts.catalogue.slice_bytes()?)?;
         let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
-        facts.indexes = self.published.indexes.select(first_range..=*blocks.end(), None);
-        charge.grow(facts.indexes.slice_bytes()?)?;
+        let range = first_range..=*blocks.end();
+        facts.indexes = self
+            .published
+            .indexes
+            .iter()
+            .filter(|(first, _)| range.contains(first))
+            .map(|(first, index)| (*first, index.clone()))
+            .collect();
+        let index_bytes = facts
+            .indexes
+            .len()
+            .checked_mul(size_of::<(u32, crate::state::index::Index)>())
+            .ok_or(StoreError::SizeOverflow)?;
+        charge.grow(index_bytes)?;
         self.history_scope(facts, *blocks.end(), charge)
     }
 
@@ -3804,6 +3815,15 @@ impl Store {
     }
 
     fn catalogued(self: &Arc<Self>, read: &ReadTransaction) -> Result<Published, StoreError> {
+        let mut replays = BTreeMap::new();
+        if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? != 0 {
+            let retirements = read.open_table(REPLAY_FILES)?;
+            let retired_rows = retirements.iter()?;
+            for retired in retired_rows {
+                let (key, hash) = retired?;
+                let _ = replays.insert(key.value(), hash.value());
+            }
+        }
         let files = read.open_table(STORED_FILES)?;
         let mut published = self.core.facts();
         // reason: no other owner of the core exists yet, so the files lock this minting requires
@@ -3834,28 +3854,18 @@ impl Store {
                 rows.keys.push((kind, from));
                 rows.writes.extend(file::LogicalWrites::decode_all(&mut counts)?.into_rows());
             }
-            for (
-                FileRole { tag: _, hash: _, range: _, crc },
-                FileRows { file, range, keys, mut writes },
-            ) in shared
-            {
+            let mut rows = Vec::new();
+            for (role, group) in shared {
+                let FileRows { file, range, keys, mut writes } = group;
                 writes.sort_unstable();
                 let writes = file::LogicalWrites::new(writes)?;
-                let record = Arc::new(Record { file, range, crc, writes });
+                let record = Arc::new(Record { file, range, crc: role.crc, writes });
                 for key in keys {
                     let kept = pin::Kept::new(&self.core, &key, Arc::clone(&record))?;
-                    published.catalogue.insert_mut(key, kept);
+                    rows.push((key, kept));
                 }
             }
-        }
-        drop(files);
-        if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? != 0 {
-            let retirements = read.open_table(REPLAY_FILES)?;
-            let rows = retirements.iter()?;
-            for retired in rows {
-                let (key, hash) = retired?;
-                published.catalogue.retire(&key.value(), &hash.value());
-            }
+            published.catalogue = Catalogue::build(rows, &replays);
         }
         Ok(published)
     }

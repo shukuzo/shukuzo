@@ -664,9 +664,7 @@ pub(crate) fn prerequisite(
             // validation has not reached, as the timeline's first rule does.
             let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
             let mut snapshots = BTreeSet::new();
-            for (key @ (_, from), row) in
-                catalogue.candidates().range((snapshot.clone(), start)..=(snapshot, end))
-            {
+            for (key @ (_, from), row) in catalogue.candidates().range(&snapshot, start..=end) {
                 if published
                     .published
                     .unvalidated
@@ -733,14 +731,14 @@ fn filed(
     let end = *blocks.end();
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let mut snapshots = BTreeSet::new();
-    for (key, row) in catalogue.candidates().range((snapshot.clone(), 0)..=(snapshot, end)) {
+    for (key, row) in catalogue.candidates().range(&snapshot, ..=end) {
         if catalogue.permits(key, row) {
             let _ = snapshots.insert(*row.record().range.blocks().start());
         }
     }
     let delta = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut changes = Vec::new();
-    for (key, row) in catalogue.candidates().range((delta.clone(), 0)..=(delta, end)) {
+    for (key, row) in catalogue.candidates().range(&delta, ..=end) {
         if catalogue.permits(key, row) {
             changes.push(row.record().range.blocks());
         }
@@ -778,9 +776,7 @@ fn filed_ranges_from(
     end: u32,
 ) -> impl Iterator<Item = RangeInclusive<u32>> {
     let kind = Kind::Storage(storage);
-    catalogue
-        .range((kind.clone(), 0)..=(kind, end))
-        .map(|(_, record)| record.record().range.blocks())
+    catalogue.range(&kind, ..=end).map(|(_, record)| record.record().range.blocks())
 }
 
 /// The last block the closed files of `published` hold: the open rows' first history point.
@@ -851,18 +847,14 @@ pub(crate) fn code(
     let mut kept = Vec::new();
     let changes = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut written = Vec::new();
-    for (_, record) in
-        published.published.catalogue.range((changes.clone(), 0)..=(changes.clone(), u32::MAX))
-    {
+    for (_, record) in published.published.catalogue.range(&changes, ..) {
         let file::Domain { first, last } = file::domain(&changes, &record.record().range);
         written.push(first..=last);
     }
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry));
     let identities = published.identities()?;
     let mut held = Vec::new();
-    for ((_, from), _) in
-        published.published.catalogue.range((snapshot.clone(), 0)..=(snapshot, *states.end()))
-    {
+    for ((_, from), _) in published.published.catalogue.range(&snapshot, ..=*states.end()) {
         let to = match from.checked_add(1) {
             Some(after) => unwritten_before(identities, &written, after)?.unwrap_or(u32::MAX),
             None => u32::MAX,

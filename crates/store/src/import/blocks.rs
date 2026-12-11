@@ -275,10 +275,9 @@ impl Blocks {
         while next <= last {
             // reason: `last` is a u32 block number.
             let number = u32::try_from(next).expect("a requested block fits its number type");
-            let bounds = (kind.clone(), 0)..=(kind.clone(), number);
             let closed = at
                 .files
-                .nearest(&bounds, Direction::Reverse)
+                .nearest(&kind, ..=number, Direction::Reverse)
                 .map(|(_, record)| *record.record().range.blocks().end())
                 .filter(|end| *end >= number);
             next = match closed {
@@ -383,7 +382,7 @@ impl Blocks {
         let kind = Kind::Chain(file::Chain::Block);
         let kept = headers
             .files
-            .nearest(&((kind.clone(), 0)..=(kind.clone(), number)), Direction::Reverse)
+            .nearest(&kind, ..=number, Direction::Reverse)
             .filter(|(_, record)| record.record().range.blocks().contains(&number));
         let source = match kept {
             Some((_, record)) => {
@@ -426,8 +425,7 @@ impl Blocks {
         let Some(bodies) = &self.bodies else { return Ok(()) };
         let catalogue = &bodies.catalogue;
         let changes = Kind::Storage(Storage::Changes(Entry::Extrinsics));
-        for ((kind, _), record) in catalogue.range((changes.clone(), 0)..=(changes.clone(), served))
-        {
+        for ((kind, _), record) in catalogue.range(&changes, ..=served) {
             let held = *record.record().range.blocks().start()
                 ..=served.min(*record.record().range.blocks().end());
             if *held.end() < *blocks.start() {
@@ -438,12 +436,12 @@ impl Blocks {
         }
         let snapshot = Kind::Storage(Storage::Snapshot(Entry::Extrinsics));
         for ((kind, from), record) in catalogue
-            .range((snapshot.clone(), *blocks.start())..=(snapshot, *blocks.end()))
+            .range(&snapshot, *blocks.start()..=*blocks.end())
             .take_while(|((_, from), _)| *from <= served)
         {
             // A body snapshot supplies only its own block, unless a changes file has it.
             if catalogue
-                .range((changes.clone(), 0)..=(changes.clone(), *from))
+                .range(&changes, ..=*from)
                 .any(|(_, candidate)| candidate.record().range.blocks().contains(from))
             {
                 continue;
@@ -956,7 +954,7 @@ fn closed_from(
 ) -> Option<u32> {
     let kind = Kind::Chain(file::Chain::Block);
     let below = files
-        .nearest(&((kind.clone(), 0)..=(kind.clone(), from)), Direction::Reverse)
+        .nearest(&kind, ..=from, Direction::Reverse)
         .map(|(_, record)| record.record().range.blocks());
     if direction == Direction::Reverse {
         return below.map(|blocks| from.min(*blocks.end()));
@@ -965,9 +963,7 @@ fn closed_from(
         return Some(from);
     }
     let after = from.checked_add(1)?;
-    files
-        .nearest(&((kind.clone(), after)..=(kind, end)), Direction::Forward)
-        .map(|((_, first), _)| *first)
+    files.nearest(&kind, after..=end, Direction::Forward).map(|((_, first), _)| *first)
 }
 
 fn bodies_batch(

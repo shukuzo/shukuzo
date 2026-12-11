@@ -181,7 +181,7 @@ pub(crate) fn missing_indices<'index>(
                 next = held.record().range.blocks().end().checked_add(1);
                 continue;
             }
-            let to = match catalogue.range((kind.clone(), from)..=(kind.clone(), last)).next() {
+            let to = match catalogue.range(&kind, from..=last).next() {
                 Some(((_, after), _)) => after - 1,
                 None => last,
             };
@@ -584,7 +584,7 @@ fn merkle_entries(
         let records = published
             .published
             .catalogue
-            .range((merkle.clone(), origin.changes())..=(merkle, end))
+            .range(&merkle, origin.changes()..=end)
             .map(|(_, record)| record)
             .filter(|record| matches!(record.record().range, file::Range::Segment(_)));
         for record in records {
@@ -1712,7 +1712,7 @@ pub(crate) fn record(
     let mut next = store.core().facts();
     let leaving = match applied {
         Some((range, view, leaving)) => {
-            let _ = next.indexes.remove_mut(&range);
+            let _ = next.indexes.remove(&range);
             next.view = view;
             leaving
         }
@@ -2399,7 +2399,7 @@ pub(crate) fn pins<'catalogue>(
     let segments = selection == Selection::Segments;
     published
         .catalogue
-        .range((expected.clone(), 0)..=(expected.clone(), u32::MAX))
+        .overlapping(expected, blocks)
         .filter(move |(_, record)| {
             record.record().range.blocks().start() <= blocks.end()
                 && record.record().range.blocks().end() >= blocks.start()

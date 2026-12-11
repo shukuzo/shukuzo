@@ -405,7 +405,7 @@ fn block_file(
 ) -> Option<(&(Kind, u32), &crate::pin::Kept)> {
     let kind = Kind::Chain(file::Chain::Block);
     catalogue
-        .range((kind.clone(), 0)..=(kind.clone(), number))
+        .range(&kind, ..=number)
         .next_back()
         .filter(|(_, record)| record.record().range.blocks().contains(&number))
 }

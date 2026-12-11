@@ -283,12 +283,7 @@ fn later_proof()
 fn block_file(store: &Store, number: u32) -> (RangeInclusive<u32>, file::File) {
     let published = store.core().published.load();
     let kind = Kind::Chain(file::Chain::Block);
-    let (_, record) = published
-        .published
-        .catalogue
-        .range((kind.clone(), 0)..=(kind, number))
-        .next_back()
-        .unwrap();
+    let (_, record) = published.published.catalogue.range(&kind, ..=number).next_back().unwrap();
     let blocks = record.record().range.blocks();
     assert!(blocks.contains(&number));
     (blocks, record.record().file)
@@ -470,7 +465,7 @@ fn body_refresh_preserves_a_broader_header_file() {
     let ranges: Vec<_> = published
         .published
         .catalogue
-        .range((kind.clone(), 0)..=(kind, u32::MAX))
+        .range(&kind, ..)
         .map(|(_, record)| record.record().range.blocks())
         .collect();
     assert_eq!(ranges.as_slice(), core::slice::from_ref(&blocks));

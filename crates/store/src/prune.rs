@@ -368,25 +368,10 @@ fn floor(first: u32, closing: Option<u32>) -> u32 {
     }
 }
 
-/// Each kind of file the catalogue holds, in order.
-fn kinds(files: &crate::store::Catalogue) -> impl Iterator<Item = Kind> {
-    let mut upcoming = files.first().map(|(key, _)| key.0.clone());
-    core::iter::from_fn(move || {
-        let kind = upcoming.take()?;
-        upcoming = files
-            .range((Bound::Excluded((kind.clone(), u32::MAX)), Bound::Unbounded))
-            .next()
-            .map(|(key, _)| key.0.clone());
-        Some(kind)
-    })
-}
-
 /// Widens `range` down to the first block of `entry`'s latest snapshot at or below its start.
 fn from_snapshot(files: &crate::store::Catalogue, entry: &Entry, range: &mut RangeInclusive<u32>) {
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-    if let Some(((_, from), _)) =
-        files.range((kind.clone(), 0)..=(kind, *range.start())).next_back()
-    {
+    if let Some(((_, from), _)) = files.range(&kind, ..=*range.start()).next_back() {
         *range = *from..=*range.end();
     }
 }
@@ -405,15 +390,14 @@ fn snapshot_floors(
     let files = &published.published.catalogue;
     let mut roots = None;
     let mut floors = BTreeMap::new();
-    for kind in kinds(files) {
-        let Kind::Storage(file::Storage::Snapshot(entry)) = &kind else { continue };
+    for kind in files.kinds() {
+        let Kind::Storage(file::Storage::Snapshot(entry)) = kind else { continue };
         let last = match entry {
             Entry::Extrinsics if bodies.0 < head => bodies.1,
             Entry::Extrinsics => continue,
             Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => states,
         };
-        if let Some(((_, at), _)) =
-            files.range((kind.clone(), 0)..=(kind.clone(), last)).next_back()
+        if let Some(((_, at), _)) = files.range(kind, ..=last).next_back()
             && !absent_child(store, published, entry, last, &mut roots)?
         {
             let _ = floors.insert(entry.clone(), *at);
@@ -459,9 +443,9 @@ fn replay_floors(
     let files = &published.published.catalogue;
     let mut roots = None;
     let mut floors = BTreeMap::new();
-    for kind in kinds(files) {
+    for kind in files.kinds() {
         let Kind::Storage(file::Storage::Snapshot(entry @ (Entry::Main(_) | Entry::Child(_)))) =
-            &kind
+            kind
         else {
             continue;
         };
@@ -472,10 +456,7 @@ fn replay_floors(
         } else {
             last
         };
-        let Some(((_, at), _)) = files.range((kind.clone(), 0)..=(kind.clone(), at)).next_back()
-        else {
-            continue;
-        };
+        let Some(((_, at), _)) = files.range(kind, ..=at).next_back() else { continue };
         let anchor = if absent_child(store, published, entry, parent, &mut roots)? {
             ReplayAnchor::Absent
         } else {
@@ -499,27 +480,23 @@ fn removals(
 ) -> (Vec<Removal>, BTreeMap<Entry, Vec<RangeInclusive<u32>>>) {
     let mut remove = Vec::new();
     let mut indices: BTreeMap<Entry, Vec<RangeInclusive<u32>>> = BTreeMap::new();
-    for kind in kinds(files) {
+    for kind in files.kinds() {
         if matches!(kind, Kind::Chain(file::Chain::Block)) {
             continue;
         }
         let index = matches!(
-            &kind,
+            kind,
             Kind::Storage(
                 file::Storage::Changes(Entry::Index(_)) | file::Storage::Snapshot(Entry::Index(_))
             )
         );
-        let start = if holds_bodies(&kind) { bodies } else { start };
-        let upper = if index {
-            Bound::Included((kind.clone(), u32::MAX))
-        } else {
-            Bound::Excluded((kind.clone(), start))
-        };
-        for ((_, from), record) in files.range((Bound::Included((kind.clone(), 0)), upper)) {
+        let start = if holds_bodies(kind) { bodies } else { start };
+        let upper = if index { Bound::Included(u32::MAX) } else { Bound::Excluded(start) };
+        for ((_, from), record) in files.range(kind, (Bound::Included(0), upper)) {
             let file::Record { file, range, crc: _, writes: _ } = record.record();
             crate::probe::count(crate::probe::Site::PruneCandidate, 1);
-            let file::Domain { first: _, last: to } = file::domain(&kind, range);
-            if !retains(&kind, *from, range, start, floors, runtime_code, closing) {
+            let file::Domain { first: _, last: to } = file::domain(kind, range);
+            if !retains(kind, *from, range, start, floors, runtime_code, closing) {
                 remove.push(Removal {
                     kind: kind.clone(),
                     from: *from,
@@ -530,7 +507,7 @@ fn removals(
                 continue;
             }
             if let Kind::Storage(file::Storage::Snapshot(entry) | file::Storage::Changes(entry)) =
-                &kind
+                kind
                 && index
             {
                 indices.entry(entry.clone()).or_insert(Vec::new()).push(

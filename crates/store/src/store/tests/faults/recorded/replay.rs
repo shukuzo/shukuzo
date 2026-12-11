@@ -459,11 +459,8 @@ fn a_replay_acquired_before_the_removal_claim_keeps_its_state() {
     let kind =
         Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(b"boundary main").into_owned())));
     let publication = store.core().facts();
-    let (key, source) = publication
-        .catalogue
-        .range((kind.clone(), 0)..=(kind, boundary.parent.number))
-        .next_back()
-        .unwrap();
+    let (key, source) =
+        publication.catalogue.range(&kind, ..=boundary.parent.number).next_back().unwrap();
     let key = key.clone();
     let file = source.record().file;
     drop(publication);

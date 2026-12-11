@@ -588,7 +588,7 @@ async fn runtime_code_inventory_streams_more_wasm_than_the_query_can_hold() {
         let allocated = calls.bytes;
         assert!(allocated < PAYLOAD as u64, "pass {pass} opening allocated {allocated} bytes");
         if pass == 1 {
-            assert_eq!(calls.allocations, 102, "capture and iterator pass {pass}");
+            assert_eq!(calls.allocations, 101, "capture and iterator pass {pass}");
         }
         drop(reader);
         drop(captured);

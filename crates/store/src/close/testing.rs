@@ -196,7 +196,7 @@ fn released_index(next: &mut crate::store::Published, range: &file::Range, block
     if let file::Range::Changes(blocks) = range
         && next.view.applied >= *blocks.end()
     {
-        let _ = next.indexes.remove_mut(&(*blocks.start() / blocks_per_file * blocks_per_file));
+        let _ = next.indexes.remove(&(*blocks.start() / blocks_per_file * blocks_per_file));
     }
 }
 
