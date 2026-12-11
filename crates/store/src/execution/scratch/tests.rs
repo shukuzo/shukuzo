@@ -378,6 +378,43 @@ fn damaged_checkpoint_is_discarded_at_restore() {
     );
 }
 
+/// A checkpoint of an older format version does not refuse the store: opening admits the
+/// directory, starting the execution discards and removes the checkpoint, and `check-store`
+/// still refuses with its path.
+#[test]
+fn checkpoint_of_an_older_version_is_discarded() {
+    let (_directory, store, backend) = crate::execution::tests::starting();
+    let state = backend.blockchain.execution.read();
+    let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
+    let path = scratch.directory().to_owned();
+    drop(state);
+    drop((scratch, backend));
+    let database = path.join("state.redb");
+    let db = redb::Database::open(&database).unwrap();
+    let write = db.begin_write().unwrap();
+    let _ = write.open_table(METADATA).unwrap().insert((), [0, 0, 0, 0, 255].as_slice()).unwrap();
+    write.commit().unwrap();
+    drop(db);
+
+    let expected = "execution checkpoint version 0 is not version 1, the one this binary opens; \
+         keep it and sync into a new base path";
+    let directory = &store.core().directory;
+    let roots = crate::store::Roots::Opening;
+    crate::execution::admit_directory(directory, roots).unwrap();
+    let error = crate::execution::check_directory(directory, roots).unwrap_err();
+    let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(refused, database);
+    assert_eq!(cause.to_string(), expected);
+    let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+    assert!(kept.stored.is_empty());
+    let [discarded] = kept.discarded.as_slice() else { panic!("{:?}", kept.discarded) };
+    assert_eq!(discarded.path, path);
+    assert_eq!(discarded.cause.to_string(), expected);
+    assert!(!path.exists());
+}
+
 /// An interrupted recursive deletion is swept only after retirement's atomic rename.
 #[test]
 fn retired_scratch_cleanup_restarts_without_an_operator() {

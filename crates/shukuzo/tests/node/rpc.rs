@@ -1123,6 +1123,51 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_memory_answers_every_listed_method() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let node = start(
+        directory.path(),
+        genesis(),
+        &["--sync=full", "--state-pruning=archive-canonical"],
+        None,
+    );
+    let (listed, _) = node
+        .wait(
+            "in-memory rpc_methods answers",
+            node.rpc.rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"rpc_methods","params":[]}"#),
+        )
+        .await
+        .unwrap();
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let methods: Vec<&str> = listed["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_ne!(methods, Vec::<&str>::new());
+    let unique: BTreeSet<&str> = methods.iter().copied().collect();
+    assert_eq!(unique.len(), methods.len());
+
+    let mut missing = Vec::new();
+    for &method in &methods {
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}).to_string();
+        let (answer, _events) = node
+            .wait(&format!("in-memory {method} answers"), node.rpc.rpc_query(&request))
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let code = answer.get("error").and_then(|error| error.get("code")).and_then(Value::as_i64);
+        if code == Some(i64::from(ErrorCode::MethodNotFound.code())) {
+            missing.push(method);
+        }
+    }
+    node.shutdown().await;
+    assert_eq!(missing, Vec::<&str>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documented_rpc_read_proof_checks_a_trusted_root() {
     let document = include_str!("../../../../docs/QUERYING.md");
     let section = document.split("\n## Verify an RPC read proof\n").nth(1).unwrap();

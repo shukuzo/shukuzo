@@ -437,7 +437,7 @@ pub(crate) fn start(
         None => None,
     };
     let ids: Arc<dyn IdProvider> = match id_provider {
-        Some(provider) => Arc::new(Provided(provider)),
+        Some(provider) => Arc::<dyn SubscriptionIdProvider>::from(provider),
         None => Arc::new(EthereumIds),
     };
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
@@ -606,16 +606,6 @@ impl IdProvider for EthereumIds {
             u128::from_be_bytes(bytes),
             width = 2 * ID_LENGTH,
         ))
-    }
-}
-
-/// The SDK's boxed provider as the `IdProvider` subscriptions take.
-#[derive(Debug)]
-struct Provided(Box<dyn SubscriptionIdProvider>);
-
-impl IdProvider for Provided {
-    fn next_id(&self) -> jsonrpsee::types::SubscriptionId<'static> {
-        self.0.next_id()
     }
 }
 

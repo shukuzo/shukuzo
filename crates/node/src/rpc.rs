@@ -476,17 +476,18 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         Arc::clone(&backend),
     );
     entries.extend(keys::Keys::new(Arc::clone(&client)).entries());
+    discovery(&mut module, entries.iter().map(|(name, _)| *name), consensus.clone())
+        .map_err(application)?;
+    let mut in_memory = module.clone();
     for (name, _) in &entries {
         let _ = module.remove_method(name);
     }
-    discovery(&mut module, entries.iter().map(|(name, _)| *name), consensus.clone())
-        .map_err(application)?;
     let (server, methods) = server::start(
         &Arc::downgrade(&backend),
         listeners.rpc,
         config.prometheus_registry(),
         &config.tokio_handle,
-        module.clone(),
+        module,
         entries,
         id_provider,
         serving,
@@ -496,9 +497,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     )
     .map_err(sc_service::Error::Application)?;
     let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();
-    // reason: the in-memory module shares the served one's method table; only its unsafe
-    // policy differs.
-    let mut in_memory = module;
     let _ = in_memory.extensions_mut().remove::<answer::Memoized>();
     let _ = in_memory.extensions_mut().insert(internal_filters);
     let _ = in_memory.extensions_mut().insert(DenyUnsafe::No);
@@ -530,6 +528,7 @@ fn discovery(
     let mut names: Vec<_> = module.method_names().chain(entries).collect();
     names.push("rpc_methods");
     names.sort_unstable();
+    names.dedup();
     let _ = module.register_method("rpc_methods", move |_, _, _| {
         let selected = Arc::clone(&*consensus.borrow());
         let babe = matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_));

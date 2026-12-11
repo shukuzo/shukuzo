@@ -46,14 +46,14 @@ use sp_state_machine::{
 use sp_storage::{StateVersion, Storage};
 
 use crate::store::Roots;
-use crate::{Store, StoreError};
+use crate::{ErrorKind, Store, StoreError};
 
 const DIRECTORY: &str = "executions";
 const CHECKPOINT_DATABASE: &str = "state.redb";
 
 /// Admit the kept execution databases without opening them for writing or removing scratch:
 /// the request ledger, and each checkpoint unless it is damaged, which the execution discards
-/// when it starts. A checkpoint in a format this binary does not read refuses the store.
+/// when it starts. A checkpoint a newer binary wrote refuses the store.
 pub(crate) fn admit_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
     let mut ends = BTreeSet::new();
     for (path, admitted) in admitted(directory, roots)? {
@@ -113,15 +113,13 @@ fn distinct(ends: &mut BTreeSet<u32>, path: &Path, block: u32) -> Result<(), Sto
 /// other than its absence. Any other failure of a checkpoint's checks is damage to derived state,
 /// which the execution discards and computes again.
 fn refuses(cause: &StoreError) -> bool {
-    matches!(
-        cause.innermost(),
-        StoreError::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
-            | StoreError::MistypedEntry { name: _ }
-    ) || matches!(
-        cause.innermost(),
-        StoreError::AccessPath { path: _, source }
-            if source.kind() != std::io::ErrorKind::NotFound
-    )
+    cause.kind() == ErrorKind::Newer
+        || matches!(cause.innermost(), StoreError::MistypedEntry { name: _ })
+        || matches!(
+            cause.innermost(),
+            StoreError::AccessPath { path: _, source }
+                if source.kind() != std::io::ErrorKind::NotFound
+        )
 }
 
 /// A checkpoint the execution discarded for failing a check: its directory, renamed under
@@ -396,8 +394,8 @@ impl Backend {
     ///
     /// # Errors
     ///
-    /// Returns a checkpoint's format this binary does not read, two checkpoints at one end, or
-    /// the failure to remove a directory.
+    /// Returns a checkpoint a newer binary wrote, two checkpoints at one end, or the failure to
+    /// remove a directory.
     pub fn stored(store: &Arc<Store>, cache: usize) -> Result<Kept, StoreError> {
         let directory = store.core().directory.join(DIRECTORY);
         let directories = subdirectories(&directory)?;

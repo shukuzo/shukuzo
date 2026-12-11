@@ -3,10 +3,10 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
-use sc_rpc_server::RpcMethods;
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use serde_json::json;
 
+use crate::rpc::server::tests::configuration;
 use crate::rpc::server::tests::wire::{
     Answer, Fin, PAUSE, UPGRADE, call, closed, exchange, frame, hosted, post,
 };
@@ -15,20 +15,12 @@ use crate::rpc::server::{bind, start};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changes_no_answer() {
     let config = RpcConfiguration {
-        addr: None,
         max_connections: 100,
         cors: Some(vec![String::from("http://allowed.test")]),
-        methods: RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
         max_subs_per_conn: 2,
-        port: 0,
         message_buffer_capacity: 64,
         batch_config: RpcBatchRequestConfig::Limit(4),
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        ..configuration()
     };
     let mut module = RpcModule::new(());
     let hashes = [sp_core::H256::zero(), sp_core::H256::repeat_byte(1)];

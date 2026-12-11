@@ -719,11 +719,7 @@ impl Response {
         id: &Id<'_>,
         work: Option<&Permits>,
     ) -> Result<Serialization, RpcError> {
-        let refusal_bytes = length(&jsonrpsee::types::Response::new(
-            ResponsePayload::<()>::error(RpcError::Exceeded { maximum: self.maximum }),
-            Id::Null,
-        ))? - b"null".len()
-            + length(id)?;
+        let refusal_bytes = exceeded_response_length(self.maximum) - b"null".len() + length(id)?;
         let product = self.maximum.max(refusal_bytes).checked_mul(SDK);
         let Some(bytes) = product else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
         self.budget

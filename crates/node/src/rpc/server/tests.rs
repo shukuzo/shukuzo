@@ -391,20 +391,10 @@ async fn upgrade_wait_fails_when_the_peer_closes() {
 async fn sockets_hold_the_connection_limit_from_accept() {
     let serve = async |first_request, queued: &[&[u8]]| {
         let config = RpcConfiguration {
-            addr: None,
             max_connections: 2,
-            cors: None,
-            methods: sc_rpc_server::RpcMethods::Safe,
-            max_request_size: 1,
-            max_response_size: 1,
-            id_provider: None,
-            max_subs_per_conn: 1,
-            port: 0,
             message_buffer_capacity: 1,
             batch_config: RpcBatchRequestConfig::Disabled,
-            rate_limit: None,
-            rate_limit_whitelisted_ips: Vec::new(),
-            rate_limit_trust_proxy_headers: false,
+            ..configuration()
         };
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
@@ -535,20 +525,10 @@ async fn sockets_hold_the_connection_limit_from_accept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_upgrades_follow_the_origin_list() {
     let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
         cors: Some(vec!["http://allowed.test".into()]),
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
         message_buffer_capacity: 1,
         batch_config: RpcBatchRequestConfig::Disabled,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        ..configuration()
     };
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
@@ -602,22 +582,8 @@ async fn websocket_upgrades_follow_the_origin_list() {
 /// within it is delivered, and one beyond it ends the session unsent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notifications_beyond_the_response_size_end_the_session() {
-    let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
-        message_buffer_capacity: 4,
-        batch_config: RpcBatchRequestConfig::Disabled,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
-    };
+    let config =
+        RpcConfiguration { batch_config: RpcBatchRequestConfig::Disabled, ..configuration() };
     let mut module = RpcModule::new(());
     let _ = module
         .register_subscription("sub", "item", "unsub", async |_, pending, _, _| {
@@ -668,20 +634,9 @@ async fn notifications_beyond_the_response_size_end_the_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_names_share_one_metric_label() {
     let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
         message_buffer_capacity: 1,
         batch_config: RpcBatchRequestConfig::Disabled,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        ..configuration()
     };
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
@@ -733,20 +688,11 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_address = occupied.local_addr().unwrap();
     let mut config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
         cors: Some(vec!["http://allowed.test".into()]),
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
         port: occupied_address.port(),
         message_buffer_capacity: 2,
         batch_config: RpcBatchRequestConfig::Disabled,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        ..configuration()
     };
     let module = || {
         let mut module = RpcModule::new(());
@@ -997,20 +943,10 @@ fn shutdown_drops_methods_before_listeners_start() {
     let mut module = RpcModule::new(());
     let _ = module.register_method("held", move |_, _, _| Arc::strong_count(&client)).unwrap();
     let config = RpcConfiguration {
-        addr: None,
         max_connections: 1,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
         message_buffer_capacity: 1,
         batch_config: RpcBatchRequestConfig::Disabled,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        ..configuration()
     };
     // reason: Handle::block_on binds the socket but does not run this runtime's queued tasks.
     let owned = start(
@@ -1040,22 +976,7 @@ fn shutdown_drops_methods_before_listeners_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
     const SLOTS: usize = 3;
-    let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
-        message_buffer_capacity: SLOTS as u32,
-        batch_config: RpcBatchRequestConfig::Unlimited,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
-    };
+    let config = RpcConfiguration { message_buffer_capacity: SLOTS as u32, ..configuration() };
     let (started, mut ready) = mpsc::channel(SLOTS);
     let release = Arc::new(Semaphore::new(0));
     let held = Arc::clone(&release);
@@ -1141,22 +1062,7 @@ async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
 /// A disconnected HTTP caller cannot refund a started SDK blocking method's pool permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocking_permit_survives_http_disconnect() {
-    let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
-        message_buffer_capacity: 4,
-        batch_config: RpcBatchRequestConfig::Unlimited,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
-    };
+    let config = configuration();
     let (started, mut ready) = mpsc::channel(1);
     let (release, held) = std::sync::mpsc::sync_channel(1);
     let held = Arc::new(parking_lot::Mutex::new(held));
@@ -1225,22 +1131,7 @@ async fn blocking_permit_survives_http_disconnect() {
 async fn executions_holding_every_permit_delay_no_point_read() {
     const PARALLELISM: usize = 2;
     const CHEAP: usize = 20;
-    let config = RpcConfiguration {
-        addr: None,
-        max_connections: 64,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
-        message_buffer_capacity: 4,
-        batch_config: RpcBatchRequestConfig::Unlimited,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
-    };
+    let config = RpcConfiguration { max_connections: 64, ..configuration() };
     let (started, mut ready) = mpsc::channel(PARALLELISM);
     let (release, held) = std::sync::mpsc::sync_channel(PARALLELISM);
     let held = Arc::new(parking_lot::Mutex::new(held));
@@ -1367,22 +1258,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_waiting_at_the_request_bound_pauses_reading() {
     const CALLS: usize = 4;
-    let config = RpcConfiguration {
-        addr: None,
-        max_connections: 4,
-        cors: None,
-        methods: sc_rpc_server::RpcMethods::Safe,
-        max_request_size: 1,
-        max_response_size: 1,
-        id_provider: None,
-        max_subs_per_conn: 1,
-        port: 0,
-        message_buffer_capacity: 4,
-        batch_config: RpcBatchRequestConfig::Unlimited,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
-    };
+    let config = configuration();
     let entered = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
     let mut module = RpcModule::new(());
