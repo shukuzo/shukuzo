@@ -2247,3 +2247,18 @@ async fn discovery_filters_names_before_building_fields() {
         assert_eq!(actual, names, "{schema}.{table}");
     }
 }
+
+#[test]
+fn flight_parameter_error_names_field_plainly() {
+    let schema = Schema::new(vec![Field::new(
+        "x",
+        DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+        true,
+    )]);
+    let data =
+        FlightData::from(arrow_flight::SchemaAsIpc::new(&schema, &IpcWriteOptions::default()));
+    let refused = crate::flight::parameter_data(&data, &mut 0, &mut None).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().starts_with(r#"parameter "x" has type "#), "{refused}");
+    assert!(!refused.message().contains("Some("), "{refused}");
+}

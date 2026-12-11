@@ -76,6 +76,7 @@ sp-state-machine = { workspace = true }
 sp-storage = { workspace = true }
 url.workspace = true
 hex.workspace = true
+rustc-hex = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
 either.workspace = true
 shukuzo-core = { path = "../core" }

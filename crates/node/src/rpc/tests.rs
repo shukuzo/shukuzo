@@ -22,6 +22,7 @@ use shukuzo_test_support::spec;
 use shukuzo_test_utils::{allocations, wait};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, U256};
+use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
@@ -1633,7 +1634,8 @@ async fn runtime_version_answers_without_compiling() {
             panic!("{method} is a point entry")
         };
         let mut out = Vec::new();
-        entry(Params::new(Some(params)), &mut out).map(|()| String::from_utf8(out).unwrap())
+        entry(Params::new(Some(params)), &mut out, usize::MAX)
+            .map(|()| String::from_utf8(out).unwrap())
     };
     let blocks = [store.chain().genesis().hash(), first.hash(), second.hash()];
     let prepared = (files(stored.path()), files(compiled.path()));
@@ -1766,7 +1768,7 @@ async fn runtime_version_answers_the_declared_version() {
         panic!("the runtime version is a point entry")
     };
     let mut out = Vec::new();
-    entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut out).unwrap();
+    entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut out, usize::MAX).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), serde_json::to_string(&declared).unwrap());
     let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
         Arc::clone(&client),
@@ -2646,4 +2648,473 @@ fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
     };
     assert_eq!(error.to_string(), "task `json-rpc` panicked");
     drop(server);
+}
+
+#[test]
+fn storage_diff_with_many_items_is_not_quadratic() {
+    let mut items = Vec::with_capacity(200_000);
+    for index in 0..199_996_u32 {
+        items.push(crate::rpc::ArchiveStorageDiffItem {
+            key: format!("0x7a010203{index:08x}"),
+            return_type: crate::rpc::ArchiveStorageDiffType::Value,
+            child_trie_key: None,
+        });
+    }
+    for prefix in ["0x7a010203", "0x7a0102", "0x7a01", "0x7a"] {
+        items.push(crate::rpc::ArchiveStorageDiffItem {
+            key: String::from(prefix),
+            return_type: crate::rpc::ArchiveStorageDiffType::Value,
+            child_trie_key: None,
+        });
+    }
+    let (sent, received) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let tries = crate::rpc::queries(items).unwrap();
+        let _ = sent.send(tries);
+    });
+    let tries = received
+        .recv_timeout(Duration::from_secs(2))
+        .expect("200,000 storageDiff items sharing a prefix chain must finish within 2 s");
+    handle.join().unwrap();
+    assert_eq!(tries.len(), 1);
+    assert_eq!(tries[0].values, vec![vec![0x7A]]);
+    assert_eq!(tries[0].hashes, Vec::<Vec<u8>>::new());
+}
+
+fn xorshift_next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn xorshift_bytes(state: &mut u64, max_len: usize) -> Vec<u8> {
+    let len = usize::try_from(xorshift_next(state)).unwrap() % (max_len + 1);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push((xorshift_next(state) % 4) as u8);
+    }
+    out
+}
+
+#[test]
+fn query_prefixes_match_brute_force() {
+    let mut seed = 0x517C_C1B7_2722_0A95_u64;
+    let mut sets: Vec<Vec<Vec<u8>>> = vec![
+        Vec::new(),
+        vec![Vec::new()],
+        vec![vec![0x7A, 0x01], vec![0x7A, 0x02], vec![0x7A], vec![0x7A, 0x01, 0x03]],
+        vec![vec![0x01], Vec::new(), vec![0x01, 0x02]],
+    ];
+    for _ in 0..200 {
+        let count = usize::try_from(xorshift_next(&mut seed)).unwrap() % 24;
+        let mut set = Vec::with_capacity(count);
+        for _ in 0..count {
+            set.push(xorshift_bytes(&mut seed, 5));
+        }
+        sets.push(set);
+    }
+
+    for prefixes in sets {
+        let minimized = crate::rpc::minimal(prefixes.clone());
+        for pair in minimized.windows(2) {
+            assert!(pair[0] < pair[1], "minimal prefixes must be strictly sorted");
+            assert!(
+                !pair[1].starts_with(&pair[0]),
+                "minimal prefixes must not shadow each other: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let mut probes: Vec<Vec<u8>> = vec![Vec::new(), vec![0], vec![3], vec![0x7A], vec![0xFF]];
+        for prefix in &prefixes {
+            probes.push(prefix.clone());
+            let mut extended = prefix.clone();
+            extended.push(0);
+            probes.push(extended);
+            if let Some((&last, head)) = prefix.split_last() {
+                probes.push(head.to_vec());
+                if last > 0 {
+                    let mut before = head.to_vec();
+                    before.push(last - 1);
+                    probes.push(before);
+                }
+                if last < u8::MAX {
+                    let mut after = head.to_vec();
+                    after.push(last + 1);
+                    probes.push(after);
+                }
+            }
+        }
+        for _ in 0..64 {
+            probes.push(xorshift_bytes(&mut seed, 6));
+        }
+        for key in probes {
+            let brute = prefixes.iter().any(|prefix| key.starts_with(prefix));
+            assert_eq!(
+                crate::rpc::covers(&minimized, &key),
+                brute,
+                "covers mismatch for key={key:?}, prefixes={prefixes:?}, minimal={minimized:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_diff_matches_sdk_for_overlapping_items() {
+    for finalized in [false, true] {
+        let (_directory, store, client, fork) = runtime_client_at_fork();
+        let genesis = store.chain().genesis().clone();
+        let base = if finalized {
+            crate::tests::closing_commit(&store, &fork).unwrap();
+            fork.header().clone()
+        } else {
+            genesis.clone()
+        };
+        let child_id = b"c1".to_vec();
+        let commit = |parent: &shukuzo_core::block::Header,
+                      changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+                      child_changes: Vec<(Vec<u8>, Option<Vec<u8>>)>| {
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+            let info = sp_storage::ChildInfo::new_default(&child_id);
+            let (root, transaction) = operation.state().unwrap().unwrap().full_storage_root(
+                changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                core::iter::once((
+                    &info,
+                    child_changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                )),
+                sp_storage::StateVersion::V1,
+            );
+            let header = shukuzo_core::block::Header {
+                number: parent.number + 1,
+                parent_hash: parent.hash(),
+                state_root: root,
+                extrinsics_root: sp_runtime::traits::BlakeTwo256::ordered_trie_root(
+                    Vec::new(),
+                    sp_storage::StateVersion::V0,
+                ),
+                digest: Default::default(),
+            };
+            operation.update_db_storage(transaction).unwrap();
+            operation.update_storage(changes, vec![(child_id.clone(), child_changes)]).unwrap();
+            let state = if finalized { NewBlockState::Final } else { NewBlockState::Best };
+            operation.set_block_data(header.clone(), Some(Vec::new()), None, None, state).unwrap();
+            store.commit_operation(operation).unwrap();
+            header
+        };
+
+        let first = commit(
+            &base,
+            vec![
+                (vec![0x7A, 0x01, 0xAA], Some(vec![1, 1])),
+                (vec![0x7A, 0x02, 0x03, 0xBB], Some(vec![2, 2])),
+                (vec![0x7A, 0x02, 0x04], Some(vec![3, 3])),
+                (vec![0x7A, 0x05], Some(vec![4, 4])),
+                (vec![0x80, 0x01], Some(vec![5, 5])),
+                (vec![0x80, 0x02], Some(vec![6, 6])),
+            ],
+            vec![
+                (vec![0x10, 0x01], Some(vec![0xAA])),
+                (vec![0x10, 0x02], Some(vec![0xBB])),
+                (vec![0x20, 0x01], Some(vec![0xCC])),
+            ],
+        );
+        let second = commit(
+            &first,
+            vec![
+                (vec![0x7A, 0x01, 0xAA], Some(vec![1, 9])),
+                (vec![0x7A, 0x01, 0xBB], Some(vec![7, 7])),
+                (vec![0x7A, 0x02, 0x03, 0xBB], Some(vec![2, 2])),
+                (vec![0x7A, 0x02, 0x03, 0xCC], Some(vec![8, 8])),
+                (vec![0x7A, 0x02, 0x04], None),
+                (vec![0x7A, 0x05], Some(vec![4, 4])),
+                (vec![0x80, 0x01], Some(vec![5, 9])),
+                (vec![0x80, 0x02], Some(vec![6, 6])),
+                (vec![0x80, 0x03], Some(vec![9, 9])),
+            ],
+            vec![
+                (vec![0x10, 0x01], Some(vec![0xDD])),
+                (vec![0x10, 0x02], Some(vec![0xBB])),
+                (vec![0x10, 0x03], Some(vec![0xEE])),
+                (vec![0x20, 0x01], None),
+            ],
+        );
+
+        let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+        let mut served = crate::rpc::storage_diff_module(crate::rpc::StorageDiff {
+            client: Arc::clone(&client),
+            executor: tasks.spawn_handle(),
+        })
+        .unwrap();
+        let _ = served.extensions_mut().insert(DenyUnsafe::No);
+        let mut sdk = sc_rpc_spec_v2::archive::Archive::<
+            shukuzo_store::Store,
+            shukuzo_core::block::Block,
+            _,
+        >::new(
+            Arc::clone(&client),
+            Arc::clone(&store),
+            genesis.hash(),
+            Arc::new(tasks.spawn_handle()),
+        )
+        .into_rpc();
+        let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+
+        let query = serde_json::json!([
+            {"key": "0x7a01", "returnType": "value"},
+            {"key": "0x7a02", "returnType": "value"},
+            {"key": "0x7a", "returnType": "value"},
+            {"key": "0x7a", "returnType": "hash"},
+            {"key": "0x7a0203", "returnType": "hash"},
+            {"key": "", "returnType": "hash"},
+            {"key": "0x10", "returnType": "value", "childTrieKey": "0x6331"},
+            {"key": "0x1001", "returnType": "value", "childTrieKey": "0x6331"},
+            {"key": "0x10", "returnType": "hash", "childTrieKey": "0x6331"},
+            {"key": "0x20", "returnType": "hash", "childTrieKey": "0x6331"}
+        ]);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "archive_v1_storageDiff",
+            "params": [second.hash(), query, first.hash()]
+        })
+        .to_string();
+
+        let (_, mut actual_rx) = served.raw_json_request(&request, 64).await.unwrap();
+        let (_, mut expected_rx) = sdk.raw_json_request(&request, 64).await.unwrap();
+
+        let mut actual_events = Vec::new();
+        while let Some(raw) =
+            tokio::time::timeout(Duration::from_secs(3), actual_rx.recv()).await.unwrap()
+        {
+            let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let done = value["params"]["result"]["event"] == "storageDiffDone";
+            actual_events.push(value["params"]["result"].clone());
+            if done {
+                break;
+            }
+        }
+        let mut expected_events = Vec::new();
+        while let Some(raw) =
+            tokio::time::timeout(Duration::from_secs(3), expected_rx.recv()).await.unwrap()
+        {
+            let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let done = value["params"]["result"]["event"] == "storageDiffDone";
+            expected_events.push(value["params"]["result"].clone());
+            if done {
+                break;
+            }
+        }
+        assert_eq!(actual_events, expected_events, "finalized={finalized}");
+        assert!(actual_events.len() > 10, "expected multiple diff events");
+    }
+}
+
+#[test]
+fn common_ancestor_answers_finalized_displaced_and_unfinalized() {
+    let (_directory, store, client, fork) = runtime_client_at_fork();
+    crate::tests::closing_commit(&store, &fork).unwrap();
+    let commit =
+        |parent: &shukuzo_core::block::Header, tag: Option<&[u8]>, state: NewBlockState| {
+            let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
+            if let Some(tag) = tag {
+                header.digest.push(sp_runtime::DigestItem::Other(tag.to_vec()));
+            }
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+            operation.update_storage(Vec::new(), Vec::new()).unwrap();
+            operation.set_block_data(header.clone(), Some(Vec::new()), None, None, state).unwrap();
+            store.commit_operation(operation).unwrap();
+            header
+        };
+
+    let mut canonical = vec![store.chain().genesis().clone(), fork.header().clone()];
+    for _ in 2..=10 {
+        let next = commit(canonical.last().unwrap(), None, NewBlockState::Final);
+        canonical.push(next);
+    }
+    let displaced_11 = commit(&canonical[10], Some(b"displaced"), NewBlockState::Normal);
+    let displaced_12 = commit(&displaced_11, Some(b"displaced"), NewBlockState::Normal);
+    for _ in 11..=15 {
+        let next = commit(canonical.last().unwrap(), None, NewBlockState::Final);
+        canonical.push(next);
+    }
+    let unfin_16a = commit(&canonical[15], Some(b"fork-a"), NewBlockState::Best);
+    let unfin_17a = commit(&unfin_16a, Some(b"fork-a"), NewBlockState::Best);
+    let unfin_16b = commit(&canonical[15], Some(b"fork-b"), NewBlockState::Normal);
+    let unfin_17b = commit(&unfin_16b, Some(b"fork-b"), NewBlockState::Normal);
+    let unfin_17c = commit(&unfin_16a, Some(b"fork-c"), NewBlockState::Normal);
+
+    let ancestor = |left: sp_core::H256, right: sp_core::H256| {
+        let core::ops::ControlFlow::Continue(found) =
+            crate::rpc::common_ancestor(&client, &left, &right, &|| false).unwrap()
+        else {
+            panic!("not cancelled")
+        };
+        found
+    };
+
+    assert_eq!(ancestor(canonical[15].hash(), canonical[1].hash()), Some(1));
+    assert_eq!(ancestor(canonical[1].hash(), canonical[15].hash()), Some(1));
+    assert_eq!(ancestor(canonical[15].hash(), displaced_12.hash()), Some(10));
+    assert_eq!(ancestor(displaced_12.hash(), canonical[15].hash()), Some(10));
+    assert_eq!(ancestor(displaced_12.hash(), displaced_11.hash()), Some(11));
+    assert_eq!(ancestor(unfin_17a.hash(), unfin_17b.hash()), Some(15));
+    assert_eq!(ancestor(unfin_17a.hash(), unfin_17c.hash()), Some(16));
+    assert_eq!(ancestor(unfin_17a.hash(), canonical[1].hash()), Some(1));
+    assert_eq!(ancestor(canonical[15].hash(), sp_core::H256::repeat_byte(0xFF)), None);
+}
+
+#[tokio::test]
+async fn code_errors_match_sdk_without_replay() {
+    let (_directory, store, client) = runtime_client();
+    let parent = store.chain().genesis().clone();
+    let (root, _) = client.state_at(parent.hash()).unwrap().storage_root(
+        core::iter::once((sp_core::storage::well_known_keys::CODE, None)),
+        sp_storage::StateVersion::V1,
+    );
+    let header = shukuzo_test_support::history::child(&parent, root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+    operation
+        .update_storage(vec![(sp_core::storage::well_known_keys::CODE.to_vec(), None)], Vec::new())
+        .unwrap();
+    operation
+        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    let missing = header.hash();
+
+    let sdk_state = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0;
+    let mut sdk = sdk_state.into_rpc().remove_context();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+
+    let mut served = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
+        client: Arc::clone(&client),
+        memo: memo(1 << 20),
+        store: Arc::clone(&store),
+    })
+    .unwrap();
+    let _ = served.extensions_mut().insert(DenyUnsafe::No);
+
+    for request in [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "state_getMetadata",
+            "params": [missing]
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "state_call",
+            "params": ["Core_version", "0x", missing]
+        })
+        .to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "state_call",
+            "params": ["Core_version", "0x00", missing]
+        })
+        .to_string(),
+    ] {
+        let expected =
+            wait::completed("SDK request", sdk.raw_json_request(&request, 1)).await.unwrap().0;
+        let actual = wait::completed("served request", served.raw_json_request(&request, 1))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
+        assert!(actual.contains("`:code` hash not found"), "{actual}");
+    }
+
+    let entries = crate::rpc::point::entries(
+        Arc::new(sc_rpc::chain::new_full(
+            Arc::clone(&client),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        )),
+        Arc::clone(&client),
+        Arc::clone(&store),
+    );
+    let Some((_, crate::rpc::server::Entry::Point(version_point))) =
+        entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion")
+    else {
+        panic!("state_getRuntimeVersion is a point entry");
+    };
+    let mut out = Vec::new();
+    let point_err =
+        version_point(Params::new(Some(&format!("[\"{missing:?}\"]"))), &mut out, usize::MAX)
+            .unwrap_err();
+    let point_reply =
+        MethodResponse::response(Id::Number(1), ResponsePayload::<()>::error(point_err), 1 << 20);
+    let version_req = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "state_getRuntimeVersion",
+        "params": [missing]
+    })
+    .to_string();
+    let sdk_version =
+        wait::completed("SDK version", sdk.raw_json_request(&version_req, 1)).await.unwrap().0;
+    assert_eq!(point_reply.as_result().as_bytes(), sdk_version.as_bytes());
+}
+
+#[tokio::test]
+async fn archive_body_matches_sdk() {
+    let (_directory, store, client, fork) = runtime_client_at_fork();
+    crate::tests::closing_commit(&store, &fork).unwrap();
+    let genesis = store.chain().genesis().clone();
+    let extrinsics = vec![
+        sp_runtime::OpaqueExtrinsic::from_bytes(&vec![1_u8, 2, 3, 4].encode()).unwrap(),
+        sp_runtime::OpaqueExtrinsic::from_bytes(&vec![0xAA_u8, 0xBB].encode()).unwrap(),
+    ];
+    let mut header = shukuzo_test_support::history::child(fork.header(), fork.header().state_root);
+    header.extrinsics_root = sp_runtime::traits::BlakeTwo256::ordered_trie_root(
+        extrinsics.iter().map(|extrinsic| extrinsic.encode()).collect(),
+        sp_storage::StateVersion::V0,
+    );
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(header.clone(), Some(extrinsics), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let mut served = crate::rpc::archive_body_module(crate::rpc::BlockReads {
+        client: Arc::clone(&client),
+        store: Arc::clone(&store),
+    })
+    .unwrap();
+    let _ = served.extensions_mut().insert(DenyUnsafe::No);
+    let mut sdk = sc_rpc_spec_v2::archive::Archive::<
+        shukuzo_store::Store,
+        shukuzo_core::block::Block,
+        _,
+    >::new(
+        Arc::clone(&client),
+        Arc::clone(&store),
+        genesis.hash(),
+        Arc::new(tasks.spawn_handle()),
+    )
+    .into_rpc();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+
+    for hash in [header.hash(), sp_core::H256::repeat_byte(0xAA), genesis.hash()] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "archive_v1_body",
+            "params": [hash]
+        })
+        .to_string();
+        let expected = wait::completed("SDK archive_v1_body", sdk.raw_json_request(&request, 1))
+            .await
+            .unwrap()
+            .0;
+        let actual =
+            wait::completed("served archive_v1_body", served.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(actual.as_bytes(), expected.as_bytes(), "hash={hash:?}");
+    }
 }

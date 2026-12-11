@@ -19,11 +19,7 @@ impl<'de> Deserialize<'de> for Bytes {
                 "Invalid bytes format. Expected a 0x-prefixed hex string with even length",
             ));
         };
-        let digits: String = digits
-            .chars()
-            .filter(|character| !matches!(character, ' ' | '\t' | '\r' | '\n'))
-            .collect();
-        hex::decode(digits)
+        rustc_hex::FromHex::from_hex(digits)
             .map(Self)
             .map_err(|error| D::Error::custom(format!("Invalid hex: {error}")))
     }
@@ -244,4 +240,28 @@ pub(crate) struct AuthorizationListItem {
     signature_r: H256,
     #[serde(rename = "s")]
     signature_s: H256,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bytes;
+
+    #[test]
+    fn bytes_errors_match_frontier() {
+        let odd = serde_json::from_value::<Bytes>(serde_json::Value::String(String::from("0x0 ")))
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(odd, "Invalid hex: Invalid input length");
+        let invalid =
+            serde_json::from_value::<Bytes>(serde_json::Value::String(String::from("0x 0g ")))
+                .err()
+                .unwrap()
+                .to_string();
+        assert_eq!(invalid, "Invalid hex: Invalid character 'g' at position 2");
+        let spaced =
+            serde_json::from_value::<Bytes>(serde_json::Value::String(String::from("0x0 1 ")))
+                .unwrap();
+        assert_eq!(spaced.into_vec(), vec![0x01]);
+    }
 }

@@ -27,7 +27,7 @@ use jsonrpsee::core::server::{DisconnectError, MethodCallback};
 use jsonrpsee::core::{BoxError, RegisterMethodError};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
-use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
+use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_rpc::utils::Subscription;
 use sc_rpc_api::{DenyUnsafe, chain, state::Error};
@@ -46,10 +46,9 @@ use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
-use sp_runtime::traits::BlakeTwo256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -754,11 +753,15 @@ fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMet
                 Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
             })?
             .hash;
-            // reason: the SDK's archive reads the whole block, justifications included, and
-            // answers null for an absent block and for any failed read alike
-            // (`substrate/client/rpc-spec-v2/src/archive/archive.rs:120-131`).
-            let Ok(Some(block)) = bodies.read(&hash) else { return Ok(None) };
-            Ok(Some(block.block.extrinsics))
+            // reason: the SDK's archive answers null for an absent block and for any failed
+            // read alike (`substrate/client/rpc-spec-v2/src/archive/archive.rs:120-131`), and
+            // the store writes a body only with its header.
+            let Ok(extrinsics) =
+                bodies.store.extrinsics(&hash, |extrinsic| Hex(Vec::from(extrinsic)))
+            else {
+                return Ok(None);
+            };
+            Ok(extrinsics)
         },
     )?;
     Ok(module.remove_context())
@@ -955,8 +958,8 @@ impl RuntimeCalls {
                 .await
                 .map(Answered::Bytes);
         };
-        let (client, block, state) = (Arc::clone(&self.client), *at, state());
-        let fact = tokio::task::spawn_blocking(move || fact(&client, state.borrow(), &block, call))
+        let state = state();
+        let fact = tokio::task::spawn_blocking(move || fact(state.borrow(), call))
             .await
             .map_err(|error| memo::Failure::Join(Arc::new(error)))?
             .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
@@ -984,7 +987,7 @@ impl RuntimeCalls {
                 let state = state();
                 let client = Arc::clone(&self.client);
                 let executor = self.store.chain().executor().clone();
-                move |key: &memo::Key| answer(&client, &executor, state.borrow(), &block, key)
+                move |key: &memo::Key| answer(&client, &executor, state.borrow(), key)
             })
             .await
     }
@@ -999,34 +1002,27 @@ impl RuntimeCalls {
             None => self.client.info().best_hash,
         };
         let state = self.client.state_at(block).map_err(client_error)?;
-        let selected = state
+        state
             .execution_code(CallContext::Offchain)
-            .and_then(|selection| selection.code().serialized_metadata());
-        match selected {
-            Ok(serialized) => Ok(serialized),
-            Err(fault) => {
-                if let shukuzo_store::StoreError::CallRuntime(error) = &fault {
-                    return Err(client_error(sp_blockchain::Error::VersionInvalid(format!(
-                        "{error}"
-                    ))));
-                }
-                // reason: the SDK's call executor reads the `:code` hash first and answers a
-                // state without one with this error.
-                let code_hash = state
-                    .storage_hash(CODE)
-                    .map_err(|error| state_error(Error::Client(Box::new(error))))?;
-                Err(match code_hash {
-                    None => {
-                        client_error(sp_blockchain::Error::RuntimeCode("`:code` hash not found"))
-                    }
-                    Some(_) => state_error(Error::Client(Box::<
-                        dyn core::error::Error + Send + Sync,
-                    >::from(
-                        shukuzo_core::error::report(&fault)
-                    ))),
-                })
-            }
-        }
+            .and_then(|selection| selection.code().serialized_metadata())
+            .map_err(|fault| client_error(code_error(fault)))
+    }
+}
+
+/// The SDK's error for a code the store refused: its runtime-code and version errors
+/// (`backend.rs:426-433`, `code_provider.rs:153-163`), any other fault as the store's.
+pub(crate) fn code_error(fault: shukuzo_store::StoreError) -> sp_blockchain::Error {
+    if matches!(fault, shukuzo_store::StoreError::MissingCodeEntry { block: _ }) {
+        sp_blockchain::Error::RuntimeCode("`:code` hash not found")
+    } else if let shukuzo_store::StoreError::CallRuntime(error) = fault {
+        sp_blockchain::Error::VersionInvalid(format!("{error}"))
+    } else if let shukuzo_store::StoreError::Unpreparable(code) = fault {
+        sp_blockchain::Error::VersionInvalid(format!(
+            "{}",
+            shukuzo_executor::Failure::Unpreparable(code).sdk()
+        ))
+    } else {
+        sp_blockchain::Error::from(fault)
     }
 }
 
@@ -1037,45 +1033,25 @@ struct CallParams {
     hash: Option<H256>,
 }
 
-/// The code-only fact `call` of the code the store selects at block `block` over `state`, which
-/// that code keeps.
+/// The code-only fact `call` of the code the store selects over `state`, which that code keeps.
 fn fact(
-    client: &Client,
     state: &BlockTrie,
-    block: &H256,
     call: shukuzo_store::runtime::Call,
 ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
-    let selection = match state.execution_code(CallContext::Offchain) {
-        Ok(selection) => selection,
-        Err(fault) => {
-            // reason: the SDK's successful selection cannot replace a failed store preparation.
-            let _ = client.code_at(*block)?;
-            return Err(Box::new(sp_blockchain::Error::from(fault)));
-        }
-    };
-    selection
-        .code()
-        .serialized_call(call)
-        .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
+    let selection =
+        state.execution_code(CallContext::Offchain).map_err(|fault| Box::new(code_error(fault)))?;
+    selection.code().serialized_call(call).map_err(|error| Box::new(code_error(error)))
 }
 
-/// `key`'s call at block `block`, executed over `state` with the code the store selects there.
+/// `key`'s call executed over `state` with the code the store selects there.
 fn answer(
     client: &Client,
     executor: &Executor<HostFunctions>,
     state: &BlockTrie,
-    block: &H256,
     key: &memo::Key,
 ) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> {
-    // reason: the SDK's code provider owns missing-code and invalid-version errors, so a call
-    // the store does not answer is the SDK's own call.
-    let Ok(selection) = state.execution_code(CallContext::Offchain) else {
-        return client
-            .executor()
-            .call(*block, &key.method, &key.arguments, CallContext::Offchain)
-            .map(|bytes| bytes::Bytes::from(bytes.into_boxed_slice()))
-            .map_err(Box::new);
-    };
+    let selection =
+        state.execution_code(CallContext::Offchain).map_err(|fault| Box::new(code_error(fault)))?;
     call_at(
         client,
         executor,
@@ -1629,16 +1605,13 @@ fn storage_diff(
         None => (None, None),
     };
     let mut events = Events { tx, connection, permits };
-    let mut tries = match deduplicate_storage_diff_items(items) {
+    let tries = match queries(items) {
         Ok(tries) => tries,
         Err(error) => {
             let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
             return;
         }
     };
-    if tries.is_empty() {
-        tries.push(Vec::new());
-    }
     let state = match client.state_at(*hash) {
         Ok(state) => state,
         Err(error) => {
@@ -1674,8 +1647,8 @@ fn storage_diff(
         },
         None => None,
     };
-    for trie in tries {
-        match trie_diff(&state, &previous, candidates.as_ref(), &trie, &mut events) {
+    for query in &tries {
+        match trie_diff(&state, &previous, candidates.as_ref(), query, &mut events) {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
@@ -1721,6 +1694,23 @@ impl Events<'_> {
     }
 }
 
+/// Whether `header` is on the canonical chain at its own height, cached in `known`.
+fn canonical(
+    client: &Client,
+    header: &CachedHeaderMetadata<Block>,
+    known: &mut Option<bool>,
+) -> Result<bool, DiffError> {
+    if let Some(known) = *known {
+        return Ok(known);
+    }
+    let on_chain = client
+        .hash(header.number)
+        .map(|found| found == Some(header.hash))
+        .map_err(|error| DiffError::State(Box::new(error)))?;
+    *known = Some(on_chain);
+    Ok(on_chain)
+}
+
 /// Finds the common parent through the client's public headers without keeping path history.
 fn common_ancestor(
     client: &Client,
@@ -1744,11 +1734,30 @@ fn common_ancestor(
         Err(sp_blockchain::Error::UnknownBlock(_)) => return Ok(ControlFlow::Continue(None)),
         Err(error) => return Err(DiffError::State(Box::new(error))),
     };
+    let finalized = client.info().finalized_number;
+    let (mut current_ok, mut earlier_ok) = (None, None);
     while current.hash != earlier.hash {
         if cancelled() {
             return Ok(ControlFlow::Break(()));
         }
-        let header = if current.number >= earlier.number { &mut current } else { &mut earlier };
+        let (header, known) = if current.number.max(earlier.number) <= finalized {
+            // reason: finality only grows, so two canonical headers at or below it share
+            // the lower height directly; a displaced branch walks only itself until canonical.
+            let current_canonical = canonical(client, &current, &mut current_ok)?;
+            let earlier_canonical = canonical(client, &earlier, &mut earlier_ok)?;
+            if current_canonical && earlier_canonical {
+                return Ok(ControlFlow::Continue(Some(current.number.min(earlier.number))));
+            }
+            if !current_canonical && (earlier_canonical || current.number >= earlier.number) {
+                (&mut current, &mut current_ok)
+            } else {
+                (&mut earlier, &mut earlier_ok)
+            }
+        } else if current.number >= earlier.number {
+            (&mut current, &mut current_ok)
+        } else {
+            (&mut earlier, &mut earlier_ok)
+        };
         *header = match client.header_metadata(header.parent) {
             Ok(parent) => parent,
             Err(sp_blockchain::Error::UnknownBlock(_)) => {
@@ -1756,60 +1765,55 @@ fn common_ancestor(
             }
             Err(error) => return Err(DiffError::State(Box::new(error))),
         };
+        *known = None;
     }
     Ok(ControlFlow::Continue(Some(current.number)))
 }
 
-struct PrefixSelection<'items> {
-    items: &'items [DiffDetails],
-    next: Option<&'items [u8]>,
+/// One trie's query: for each return type, its prefixes sorted, none a prefix of another.
+struct Query {
+    child: Option<ChildInfo>,
+    /// The child trie key as the first item naming this trie spelled it, echoed in events.
+    child_string: Option<String>,
+    values: Vec<Vec<u8>>,
+    hashes: Vec<Vec<u8>>,
 }
 
-impl<'items> PrefixSelection<'items> {
-    fn new(items: &'items [DiffDetails]) -> Self {
-        let next = if items.is_empty() {
-            Some(&[][..])
-        } else {
-            items.iter().map(|item| item.key.0.as_slice()).min()
-        };
-        Self { items, next }
-    }
+/// Sorts `prefixes` and drops each one a kept prefix covers; sorted order puts a prefix
+/// before every key it covers.
+fn minimal<Prefix: AsRef<[u8]> + Ord>(mut prefixes: Vec<Prefix>) -> Vec<Prefix> {
+    prefixes.sort_unstable();
+    prefixes.dedup_by(|later, kept| later.as_ref().starts_with(kept.as_ref()));
+    prefixes
 }
 
-impl<'items> Iterator for PrefixSelection<'items> {
-    type Item = &'items [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next?;
-        self.next = self
-            .items
-            .iter()
-            .map(|item| item.key.0.as_slice())
-            .filter(|key| *key > current && !key.starts_with(current))
-            .min();
-        Some(current)
-    }
+/// Whether a prefix in `prefixes` covers `key`: only the greatest prefix not above `key` can.
+fn covers(prefixes: &[Vec<u8>], key: &[u8]) -> bool {
+    let index = prefixes.partition_point(|prefix| prefix.as_slice() <= key);
+    index
+        .checked_sub(1)
+        .and_then(|at| prefixes.get(at))
+        .is_some_and(|prefix| key.starts_with(prefix))
 }
 
-/// The SDK's `handle_trie_queries_inner` (`archive_storage.rs:202-288`) for one trie's `items`;
+/// The SDK's `handle_trie_queries_inner` (`archive_storage.rs:202-288`) for one trie's `query`;
 /// `false` once the call is stopped or a send fails.
 fn trie_diff(
     state: &BlockTrie,
     previous: &BlockTrie,
     candidates: Option<&shukuzo_store::TransitionKeys<'_>>,
-    items: &[DiffDetails],
+    query: &Query,
     events: &mut Events<'_>,
 ) -> Result<bool, DiffError> {
-    let mut diff = TrieDiff {
-        state,
-        previous,
-        items,
-        tx: events.tx,
-        events,
-        child: items.first().and_then(|item| item.child_trie_key.clone()),
-        child_string: items.first().and_then(|item| item.child_trie_key_string.clone()),
-    };
-    for prefix in PrefixSelection::new(items) {
+    let mut scan = Vec::with_capacity(query.values.len() + query.hashes.len());
+    for prefix in &query.values {
+        scan.push(prefix.as_slice());
+    }
+    for prefix in &query.hashes {
+        scan.push(prefix.as_slice());
+    }
+    let mut diff = TrieDiff { state, previous, query, tx: events.tx, events };
+    for prefix in minimal(scan) {
         let completed = match candidates {
             Some(candidates) => diff.walk_candidates(candidates, prefix)?,
             None => diff.merged(prefix)?,
@@ -1844,16 +1848,25 @@ fn failed(error: shukuzo_store::StoreError) -> DiffError {
     DiffError::State(Box::new(sp_blockchain::Error::from_state(Box::new(error))))
 }
 
+/// Which states may hold the key being diffed.
+#[derive(Clone, Copy)]
+enum Sides {
+    /// Listed only in the target state by the merged scan.
+    Current,
+    /// Listed only in the previous state by the merged scan.
+    Earlier,
+    /// May exist in either state: a transition candidate or listed in both states.
+    Both,
+}
+
 /// One trie's two states and the query that selects its keys.
 struct TrieDiff<'diff, 'events> {
     state: &'diff BlockTrie,
     previous: &'diff BlockTrie,
-    items: &'diff [DiffDetails],
+    query: &'diff Query,
     /// The diff's channel, whose closing stops the scan.
     tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
     events: &'diff mut Events<'events>,
-    child: Option<ChildInfo>,
-    child_string: Option<String>,
 }
 
 impl TrieDiff<'_, '_> {
@@ -1866,67 +1879,107 @@ impl TrieDiff<'_, '_> {
         let mut after = None;
         loop {
             let next = candidates
-                .next(self.child.as_ref(), prefix, after.as_deref(), &|| self.tx.is_closed())
+                .next(self.query.child.as_ref(), prefix, after.as_deref(), &|| self.tx.is_closed())
                 .map_err(DiffError::Candidates)?;
             let key = match next {
                 ControlFlow::Break(()) => return Ok(false),
                 ControlFlow::Continue(Some(key)) => key,
                 ControlFlow::Continue(None) => return Ok(true),
             };
-            if let Some(fetch) = belongs_to_query(&key, self.items)
-                && !self.candidate(&key, fetch)?
-            {
+            if !self.emit(&key, Sides::Both)? {
                 return Ok(false);
             }
             after = Some(key);
         }
     }
 
-    /// Sends the change of one candidate key; `false` once the channel closes or a send fails.
-    fn candidate(&mut self, key: &[u8], fetch: FetchStorageType) -> Result<bool, DiffError> {
-        let value = fetch_storage(self.state, key, self.child.as_ref(), fetch)?;
-        if self.tx.is_closed() {
-            return Ok(false);
+    /// Sends the change of `key`, reading only `sides`; `false` once the channel closes or a send
+    /// fails.
+    fn emit(&mut self, key: &[u8], sides: Sides) -> Result<bool, DiffError> {
+        let (want_value, want_hash) =
+            (covers(&self.query.values, key), covers(&self.query.hashes, key));
+        if !want_value && !want_hash {
+            return Ok(true);
         }
-        let earlier = fetch_storage(self.previous, key, self.child.as_ref(), fetch)?;
-        let (operation, results) = match (value, earlier) {
-            (Some(value), None) => (ArchiveStorageDiffOperationType::Added, Some(value)),
-            (None, Some(earlier)) => (ArchiveStorageDiffOperationType::Deleted, Some(earlier)),
-            (Some(value), Some(earlier)) => (
-                ArchiveStorageDiffOperationType::Modified,
-                if value != earlier { Some(value) } else { None },
-            ),
-            (None, None) => (ArchiveStorageDiffOperationType::Modified, None),
-        };
-        for result in results.into_iter().flatten() {
-            let event = self.event(key, operation, result);
-            if self.tx.is_closed() || !self.events.send(event) {
+        let child = self.query.child.as_ref();
+        if want_value {
+            let ControlFlow::Continue(changed) =
+                self.compare(sides, |trie| raw_value(trie, key, child))?
+            else {
                 return Ok(false);
-            }
+            };
+            let Some((operation, value)) = changed else { return Ok(true) };
+            let result = StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value));
+            return Ok(self.send_result(key, operation, result)
+                && (!want_hash
+                    || self.send_result(
+                        key,
+                        operation,
+                        StorageResultType::Hash(sc_rpc_spec_v2::hex_string(
+                            &BlakeTwo256::hash(&value).as_ref(),
+                        )),
+                    )));
         }
-        Ok(true)
+        let ControlFlow::Continue(changed) =
+            self.compare(sides, |trie| raw_hash(trie, key, child))?
+        else {
+            return Ok(false);
+        };
+        let Some((operation, hash)) = changed else { return Ok(true) };
+        let result = StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()));
+        Ok(self.send_result(key, operation, result))
     }
 
-    fn event(
+    /// Compares one raw field across `sides`; `Break(())` on close, `Continue(None)` when
+    /// unchanged, or the operation and value to send.
+    fn compare<Value: PartialEq>(
         &self,
+        sides: Sides,
+        read: impl Fn(&BlockTrie) -> Result<Option<Value>, DiffError>,
+    ) -> Result<ControlFlow<(), Option<(ArchiveStorageDiffOperationType, Value)>>, DiffError> {
+        let (current, earlier) = match sides {
+            Sides::Current => (read(self.state)?, None),
+            Sides::Earlier => (None, read(self.previous)?),
+            Sides::Both => {
+                let current = read(self.state)?;
+                if self.tx.is_closed() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                (current, read(self.previous)?)
+            }
+        };
+        let changed = match (current, earlier) {
+            (Some(value), None) => Some((ArchiveStorageDiffOperationType::Added, value)),
+            (None, Some(earlier)) => Some((ArchiveStorageDiffOperationType::Deleted, earlier)),
+            (Some(value), Some(earlier)) if value != earlier => {
+                Some((ArchiveStorageDiffOperationType::Modified, value))
+            }
+            (Some(_), Some(_)) | (None, None) => None,
+        };
+        Ok(ControlFlow::Continue(changed))
+    }
+
+    fn send_result(
+        &mut self,
         key: &[u8],
         operation: ArchiveStorageDiffOperationType,
         result: StorageResultType,
-    ) -> ArchiveStorageDiffEvent {
-        ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
+    ) -> bool {
+        let event = ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
             key: sc_rpc_spec_v2::hex_string(&key),
             result,
             operation_type: operation,
-            child_trie_key: self.child_string.clone(),
-        })
+            child_trie_key: self.query.child_string.clone(),
+        });
+        !self.tx.is_closed() && self.events.send(event)
     }
 
     /// The keys under `prefix` merged from both states; `false` once the channel closes or a send
     /// fails.
     fn merged(&mut self, prefix: &[u8]) -> Result<bool, DiffError> {
         let (mut current, mut earlier) = (
-            keys(self.state, prefix, self.child.clone()).map_err(failed)?,
-            keys(self.previous, prefix, self.child.clone()).map_err(failed)?,
+            keys(self.state, prefix, self.query.child.clone()).map_err(failed)?,
+            keys(self.previous, prefix, self.query.child.clone()).map_err(failed)?,
         );
         let (mut current_key, mut earlier_key) = (
             current.next().transpose().map_err(failed)?,
@@ -1936,62 +1989,34 @@ impl TrieDiff<'_, '_> {
             if self.tx.is_closed() {
                 return Ok(false);
             }
-            let (operation, key) = match (current_key.take(), earlier_key.take()) {
+            let (sides, key) = match (current_key.take(), earlier_key.take()) {
                 (Some(added), Some(deleted)) if added < deleted => {
                     earlier_key = Some(deleted);
                     current_key = current.next().transpose().map_err(failed)?;
-                    (ArchiveStorageDiffOperationType::Added, added)
+                    (Sides::Current, added)
                 }
                 (Some(added), Some(deleted)) if added > deleted => {
                     current_key = Some(added);
                     earlier_key = earlier.next().transpose().map_err(failed)?;
-                    (ArchiveStorageDiffOperationType::Deleted, deleted)
+                    (Sides::Earlier, deleted)
                 }
                 (Some(key), Some(_)) => {
                     current_key = current.next().transpose().map_err(failed)?;
                     earlier_key = earlier.next().transpose().map_err(failed)?;
-                    (ArchiveStorageDiffOperationType::Modified, key)
+                    (Sides::Both, key)
                 }
                 (Some(added), None) => {
                     current_key = current.next().transpose().map_err(failed)?;
-                    (ArchiveStorageDiffOperationType::Added, added)
+                    (Sides::Current, added)
                 }
                 (None, Some(deleted)) => {
                     earlier_key = earlier.next().transpose().map_err(failed)?;
-                    (ArchiveStorageDiffOperationType::Deleted, deleted)
+                    (Sides::Earlier, deleted)
                 }
                 (None, None) => return Ok(true),
             };
-            let Some(fetch) = belongs_to_query(&key, self.items) else { continue };
-            let results = self.results(&key, operation, fetch)?;
-            for result in results.into_iter().flatten() {
-                let event = self.event(&key, operation, result);
-                if !self.events.send(event) {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-
-    /// What a merged key sends for `operation`; `None` where the key did not change.
-    fn results(
-        &self,
-        key: &[u8],
-        operation: ArchiveStorageDiffOperationType,
-        fetch: FetchStorageType,
-    ) -> Result<Option<Vec<StorageResultType>>, DiffError> {
-        let child = self.child.as_ref();
-        match operation {
-            ArchiveStorageDiffOperationType::Added => fetch_storage(self.state, key, child, fetch),
-            ArchiveStorageDiffOperationType::Deleted => {
-                fetch_storage(self.previous, key, child, fetch)
-            }
-            ArchiveStorageDiffOperationType::Modified => {
-                let stored = fetch_storage(self.state, key, child, fetch)?;
-                let Some(value) = stored else { return Ok(None) };
-                let stored_earlier = fetch_storage(self.previous, key, child, fetch)?;
-                let Some(earlier) = stored_earlier else { return Ok(None) };
-                Ok(if value != earlier { Some(value) } else { None })
+            if !self.emit(&key, sides)? {
+                return Ok(false);
             }
         }
     }
@@ -2012,149 +2037,78 @@ fn keys(
     state.keys(args)
 }
 
-/// The SDK's `FetchStorageType` (`archive_storage.rs:48-56`).
-#[derive(Clone, Copy)]
-enum FetchStorageType {
-    Value,
-    Hash,
-    Both,
-}
-
-/// The SDK's `belongs_to_query` (`archive_storage.rs:117-147`).
-fn belongs_to_query(key: &[u8], items: &[DiffDetails]) -> Option<FetchStorageType> {
-    if items.is_empty() {
-        return Some(FetchStorageType::Value);
-    }
-    let (mut value, mut hash) = (false, false);
-    for item in items {
-        if key.starts_with(&item.key.0) {
-            match item.return_type {
-                ArchiveStorageDiffType::Value => value = true,
-                ArchiveStorageDiffType::Hash => hash = true,
-            }
-        }
-    }
-    match (value, hash) {
-        (true, true) => Some(FetchStorageType::Both),
-        (true, false) => Some(FetchStorageType::Value),
-        (false, true) => Some(FetchStorageType::Hash),
-        (false, false) => None,
-    }
-}
-
-/// The SDK's `fetch_storage` (`archive_storage.rs:76-113`) at `state`: the value, its hash or both,
-/// in that order, or `None` where the key holds none.
-fn fetch_storage(
+/// The raw value of `key` at `state`, or `None` where the key holds none.
+fn raw_value(
     state: &BlockTrie,
     key: &[u8],
     child: Option<&ChildInfo>,
-    fetch: FetchStorageType,
-) -> Result<Option<Vec<StorageResultType>>, DiffError> {
-    Ok(match fetch {
-        FetchStorageType::Value => stored_value(state, key, child)?.map(|value| vec![value]),
-        FetchStorageType::Hash => stored_hash(state, key, child)?.map(|hash| vec![hash]),
-        FetchStorageType::Both => {
-            let Some(value) = stored_value(state, key, child)? else { return Ok(None) };
-            let Some(hash) = stored_hash(state, key, child)? else { return Ok(None) };
-            Some(vec![value, hash])
-        }
-    })
-}
-
-/// The value of `key` at `state`, as the SDK renders it, or `None` where the key holds none.
-fn stored_value(
-    state: &BlockTrie,
-    key: &[u8],
-    child: Option<&ChildInfo>,
-) -> Result<Option<StorageResultType>, DiffError> {
+) -> Result<Option<Vec<u8>>, DiffError> {
     let read = match child {
         Some(child) => state.child_storage(child, key),
         None => state.storage(key),
     };
-    Ok(read
-        .map_err(failed)?
-        .map(|value| StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value))))
+    read.map_err(failed)
 }
 
-/// The hash of the value of `key` at `state`, as the SDK renders it, or `None` where the key holds
-/// none.
-fn stored_hash(
+/// The raw hash of the value of `key` at `state`, or `None` where the key holds none.
+fn raw_hash(
     state: &BlockTrie,
     key: &[u8],
     child: Option<&ChildInfo>,
-) -> Result<Option<StorageResultType>, DiffError> {
+) -> Result<Option<H256>, DiffError> {
     let read = match child {
         Some(child) => state.child_storage_hash(child, key),
         None => state.storage_hash(key),
     };
-    Ok(read
-        .map_err(failed)?
-        .map(|hash| StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()))))
-}
-
-/// The SDK's `DiffDetails` (`archive_storage.rs:39-46`).
-#[derive(Clone, PartialEq)]
-struct DiffDetails {
-    key: StorageKey,
-    return_type: ArchiveStorageDiffType,
-    child_trie_key: Option<ChildInfo>,
-    child_trie_key_string: Option<String>,
+    read.map_err(failed)
 }
 
 /// The SDK's `parse_hex_param` (`archive_storage.rs:30-37`).
-fn parse_hex_param(param: String) -> Result<Vec<u8>, archive::error::Error> {
+fn parse_hex_param(param: &str) -> Result<Vec<u8>, archive::error::Error> {
     if param.is_empty() {
         return Ok(Vec::new());
     }
-    let Ok(bytes) = array_bytes::hex2bytes(&param) else {
-        return Err(archive::error::Error::InvalidParam(param));
+    let Ok(bytes) = array_bytes::hex2bytes(param) else {
+        return Err(archive::error::Error::InvalidParam(String::from(param)));
     };
     Ok(bytes)
 }
 
-/// The SDK's `deduplicate_storage_diff_items` (`archive_storage.rs:398-466`): each trie's items,
-/// the main trie first and then the child tries in `ChildInfo` order.
-fn deduplicate_storage_diff_items(
-    items: Vec<ArchiveStorageDiffItem>,
-) -> Result<Vec<Vec<DiffDetails>>, archive::error::Error> {
-    let mut deduplicated: BTreeMap<Option<ChildInfo>, Vec<DiffDetails>> = BTreeMap::new();
+/// Parses `items` in order into one canonical [`Query`] per trie: the main trie first, then child
+/// tries in `ChildInfo` order. An empty request covers the main trie as values.
+fn queries(items: Vec<ArchiveStorageDiffItem>) -> Result<Vec<Query>, archive::error::Error> {
+    if items.is_empty() {
+        return Ok(vec![Query {
+            child: None,
+            child_string: None,
+            values: vec![Vec::new()],
+            hashes: Vec::new(),
+        }]);
+    }
+    let mut by_trie = BTreeMap::new();
     for item in items {
-        let key = StorageKey(parse_hex_param(item.key)?);
-        let child_trie_key_string = item.child_trie_key.clone();
-        let child_trie_key = item
-            .child_trie_key
-            .map(parse_hex_param)
-            .transpose()?
-            .map(ChildInfo::new_default_from_vec);
-        let item = DiffDetails {
-            key,
-            return_type: item.return_type,
-            child_trie_key: child_trie_key.clone(),
-            child_trie_key_string,
+        let key = parse_hex_param(&item.key)?;
+        let child = match item.child_trie_key.as_deref() {
+            Some(raw) => Some(ChildInfo::new_default_from_vec(parse_hex_param(raw)?)),
+            None => None,
         };
-        let trie = deduplicated.entry(child_trie_key).or_insert(Vec::new());
-        let (mut insert, mut removed) = (true, None);
-        for existing in trie.iter() {
-            if existing.return_type != item.return_type {
-                continue;
-            }
-            if existing.key == item.key || item.key.0.starts_with(&existing.key.0) {
-                insert = false;
-                break;
-            }
-            if existing.key.0.starts_with(&item.key.0) {
-                removed = Some(existing.clone());
-                break;
-            }
-        }
-        if let Some(removed) = removed {
-            trie.retain(|kept| *kept != removed);
-        }
-        if insert {
-            trie.push(item);
+        let (_, values, hashes) =
+            by_trie.entry(child).or_insert((item.child_trie_key, Vec::new(), Vec::new()));
+        match item.return_type {
+            ArchiveStorageDiffType::Value => values.push(key),
+            ArchiveStorageDiffType::Hash => hashes.push(key),
         }
     }
-    Ok(deduplicated.into_values().collect())
+    let mut ordered = Vec::with_capacity(by_trie.len());
+    for (child, (child_string, values, hashes)) in by_trie {
+        ordered.push(Query {
+            child,
+            child_string,
+            values: minimal(values),
+            hashes: minimal(hashes),
+        });
+    }
+    Ok(ordered)
 }
 
 /// The SDK's `ArchiveStorageDiffItem<String>`

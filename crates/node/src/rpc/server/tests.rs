@@ -1262,7 +1262,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         .unwrap();
     let points = Arc::new(AtomicUsize::new(0));
     let read = Arc::clone(&points);
-    let point = Entry::Point(Arc::new(move |_, out: &mut Vec<u8>| {
+    let point = Entry::Point(Arc::new(move |_, out: &mut Vec<u8>, _| {
         let _ = read.fetch_add(1, Ordering::Relaxed);
         out.extend_from_slice(br#""point""#);
         Ok(())

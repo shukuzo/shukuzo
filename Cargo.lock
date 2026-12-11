@@ -9466,6 +9466,7 @@ dependencies = [
  "rayon",
  "redb",
  "rlp",
+ "rustc-hex",
  "rustix 1.1.6",
  "sc-chain-spec",
  "sc-client-api",

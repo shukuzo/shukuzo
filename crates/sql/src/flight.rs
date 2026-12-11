@@ -1196,7 +1196,7 @@ fn parameter_schema(
     if let Some(field) = fields.iter().find(|field| !flat(field)) {
         return Err(Status::invalid_argument(format!(
             "parameter {:?} has type {:?}; parameters bind flat scalar types",
-            field.name(),
+            field.name().unwrap_or(""),
             field.type_type()
         )));
     }

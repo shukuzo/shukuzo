@@ -164,6 +164,7 @@ serde = { version = "=1.0.228", default-features = false }
 serde_json = { version = "=1.0.145", default-features = false }
 tikv-jemallocator = { version = "=0.5.4", features = ["unprefixed_malloc_on_supported_platforms"] }
 hex = { version = "=0.4.3", default-features = false }
+rustc-hex = { version = "=2.1.0", default-features = false }
 array-bytes = { version = "=6.2.3", default-features = false }
 url = { version = "=2.5.9", default-features = false }
 futures = { version = "=0.3.31", default-features = false }

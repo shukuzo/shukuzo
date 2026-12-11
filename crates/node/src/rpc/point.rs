@@ -7,7 +7,7 @@
 //! the SDK's serde prints it.
 
 use crate::rpc::server::{Entries, Entry, Point};
-use crate::rpc::{HashParams, RpcError, client_error, parameters, state_error};
+use crate::rpc::{HashParams, RpcError, client_error, code_error, parameters, state_error};
 use crate::service::Client;
 use jsonrpsee::types::Params;
 use parity_scale_codec::{Encode as _, Output};
@@ -47,7 +47,7 @@ pub(crate) fn entries(
 }
 
 fn runtime_version(client: Arc<Client>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
         let selection = code(&client, hash(&params)?.as_ref())?;
         serde_json::to_writer(&mut *out, selection.code().version()).map_err(|error| {
             client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
@@ -65,20 +65,12 @@ pub(crate) fn code(client: &Client, hash: Option<&H256>) -> Result<Selection, Rp
     };
     // reason: the SDK renders its runtime API's unknown-block error (`client.rs:1678-1680`).
     let state = client.state_at(hash).map_err(client_error)?;
-    match state.code(CallContext::Offchain) {
-        Ok(selection) => Ok(selection),
-        Err(fault) => {
-            // reason: the SDK's code provider owns missing-code and invalid-version errors.
-            let _ = sp_api::CallApiAt::runtime_version_at(client, hash)
-                .map_err(|error| state_error(Error::Client(Box::new(error))))?;
-            Err(client_error(sp_blockchain::Error::from(fault)))
-        }
-    }
+    state.code(CallContext::Offchain).map_err(|fault| client_error(code_error(fault)))
 }
 
 /// `chain_getHeader` over `chain`.
 fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
         match ChainApiServer::header(&*chain, hash(&params)?)? {
             Some(found) => header_json(out, &found),
             None => out.extend_from_slice(b"null"),
@@ -110,23 +102,26 @@ struct StorageParams {
 /// by the request size, so the server runs such a call on the blocking pool
 /// (`server::call::listed`), as the SDK's blocking registration runs every call.
 fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, limit: usize| -> Result<(), RpcError> {
         let number = parameters(&params, |sequence| {
             Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
         })?
         .hash;
         match ChainApiServer::block_hash(&*chain, number)? {
             ListOrValue::Value(hash) => block(out, hash.as_ref()),
-            ListOrValue::List(hashes) => block_list(out, hashes),
+            ListOrValue::List(hashes) => block_list(out, hashes, limit),
         }
         Ok(())
     })
 }
 
-/// Block hashes as a JSON array.
-fn block_list(out: &mut Vec<u8>, hashes: Vec<Option<H256>>) {
+/// Block hashes as a JSON array, stopping once `out` reaches `limit`.
+fn block_list(out: &mut Vec<u8>, hashes: Vec<Option<H256>>, limit: usize) {
     out.push(b'[');
     for (index, hash) in hashes.into_iter().enumerate() {
+        if out.len() >= limit {
+            return;
+        }
         if index > 0 {
             out.push(b',');
         }
@@ -138,7 +133,7 @@ fn block_list(out: &mut Vec<u8>, hashes: Vec<Option<H256>>) {
 /// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
 /// the value at the block named, or at `client`'s best, read from `store`.
 fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
         let StorageParams { key, hash } = parameters(&params, |sequence| {
             Ok(StorageParams {
                 key: sequence.next().map_err(Box::new)?,

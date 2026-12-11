@@ -1125,8 +1125,9 @@ fn written(
     out.extend_from_slice(br#","result":"#);
     // reason: an error answer is bounded as the generated wrapper bounds it, through
     // `MethodResponse::response` (`rpc_module.rs` `register_method`).
-    let refusal = match point(Params::new(params), out) {
-        Ok(()) if out.len() < at + maximum => {
+    let limit = at.saturating_add(maximum);
+    let refusal = match point(Params::new(params), out, limit) {
+        Ok(()) if out.len() < limit => {
             out.push(b'}');
             return None;
         }
@@ -1144,6 +1145,7 @@ fn written(
     };
     out.truncate(at);
     out.extend_from_slice(refusal.as_result().as_bytes());
+    out.shrink_to_fit();
     refusal.as_error_code()
 }
 
@@ -1517,7 +1519,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn waiting_point_reads_move_only_lists_to_the_blocking_pool() {
         let (sent, received) = std::sync::mpsc::channel();
-        let point = Entry::Point(Arc::new(move |_, out: &mut Vec<u8>| {
+        let point = Entry::Point(Arc::new(move |_, out: &mut Vec<u8>, _| {
             sent.send(std::thread::current().id()).unwrap();
             out.push(b'1');
             Ok(())
@@ -2405,5 +2407,87 @@ pub(crate) mod tests {
             queued >= capacity,
             "queued output retained {capacity} allocated bytes but charged {queued} bytes"
         );
+    }
+
+    #[test]
+    fn block_hash_list_stops_at_the_response_limit() {
+        let (_directory, store, client, _finalized) = crate::rpc::tests::runtime_client_at_fork();
+        let chain = Arc::new(sc_rpc::chain::new_full(
+            Arc::clone(&client),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        ));
+        let entries = crate::rpc::point::entries(chain, client, store);
+        let Some((_, Entry::Point(point))) =
+            entries.iter().find(|(name, _)| *name == "chain_getBlockHash")
+        else {
+            panic!("chain_getBlockHash is a point entry");
+        };
+        let mut params = String::from("[[");
+        for index in 0..10_000_usize {
+            if index > 0 {
+                params.push(',');
+            }
+            params.push('0');
+        }
+        params.push_str("]]");
+        let mut raw = Vec::new();
+        point(Params::new(Some(&params)), &mut raw, 1024).unwrap();
+        assert!(
+            raw.capacity() < 2 * 1024 + 128,
+            "response buffer grew to {} bytes before refusing",
+            raw.capacity()
+        );
+        let mut out = Vec::new();
+        let code = written(1024, &Id::Number(1), Some(&params), point, &mut out);
+        assert_eq!(code, Some(OVERSIZED_RESPONSE_CODE));
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["error"]["code"], OVERSIZED_RESPONSE_CODE);
+        assert!(
+            out.capacity() <= crate::rpc::answer::SMALL_BYTES,
+            "oversized refusal retained {} bytes of buffer capacity",
+            out.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_block_hash_list_reaches_the_client_as_oversized() {
+        const MAXIMUM: usize = 4096;
+        let (_directory, store, client, _finalized) = crate::rpc::tests::runtime_client_at_fork();
+        let chain = Arc::new(sc_rpc::chain::new_full(
+            Arc::clone(&client),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        ));
+        let entries = crate::rpc::point::entries(chain, client, store);
+        let mut calls = calls(jsonrpsee::RpcModule::new(()), entries, MAXIMUM);
+        calls.answers = Arc::new(Budget::new(crate::rpc::answer::SMALL_BYTES + MAXIMUM).unwrap());
+        let mut request =
+            String::from(r#"{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[["#);
+        for index in 0..100_usize {
+            if index > 0 {
+                request.push(',');
+            }
+            request.push('0');
+        }
+        request.push_str("]]}");
+        assert!(matches!(
+            calls.inline(Shape::Single, request.as_bytes(), None, &mut Vec::new()),
+            Inline::Deferred
+        ));
+        let reply = calls
+            .answer(Shape::Single, request.as_bytes(), None, None)
+            .await
+            .expect("the oversized call answers");
+        assert!(!reply.is_success());
+        let bytes = reply.into_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["code"], OVERSIZED_RESPONSE_CODE);
+        assert_eq!(value["error"]["data"], format!("Exceeded max limit of {MAXIMUM}"));
+        let retained = calls.answers.limit() - calls.answers.remaining();
+        assert!(
+            retained <= crate::rpc::answer::SMALL_BYTES,
+            "oversized refusal retained {retained} bytes in the answer budget"
+        );
+        drop(bytes);
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 }

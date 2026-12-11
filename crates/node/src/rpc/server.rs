@@ -121,10 +121,10 @@ fn observe_subscription(calls: &call::Calls) {
     }
 }
 
-/// A point read: it parses its params and writes its JSON result to the output, or refuses the
-/// call with an error.
+/// A point read: it parses its params and writes its JSON result to the output up to the
+/// buffer length limit, or refuses the call with an error.
 pub(crate) type Point = Arc<
-    dyn Fn(jsonrpsee::types::Params<'_>, &mut Vec<u8>) -> Result<(), crate::rpc::RpcError>
+    dyn Fn(jsonrpsee::types::Params<'_>, &mut Vec<u8>, usize) -> Result<(), crate::rpc::RpcError>
         + Send
         + Sync,
 >;

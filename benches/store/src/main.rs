@@ -7,7 +7,6 @@ mod backend;
 mod block;
 mod body;
 mod bootstrap;
-mod close;
 mod close_execution;
 mod closing;
 #[path = "../../counts.rs"]
@@ -20,7 +19,6 @@ mod flushing;
 mod generated;
 mod history;
 mod host;
-mod import;
 mod index;
 mod ingestion;
 #[path = "../../../crates/store/tests/store/persisted.rs"]
@@ -33,7 +31,6 @@ mod runtime;
 mod runtime_closed;
 mod slice;
 mod snapshot;
-mod startup;
 mod state_proof;
 mod storage_diff;
 mod value;
@@ -60,9 +57,7 @@ fn main() -> std::process::ExitCode {
             ("read", read::run),
             ("walk", walk::run),
             ("body", body::run),
-            ("import", import::run),
             ("drain", drain::run),
-            ("close", close::run),
             ("close_execution", close_execution::run),
             ("storage_diff", storage_diff::run),
             ("warp", warp::run),
@@ -77,7 +72,6 @@ fn main() -> std::process::ExitCode {
             ("diffs", diffs::run),
             ("proofs", proofs::run),
             ("index", index::run),
-            ("startup", startup::run),
             ("finalization", finalization::run),
             ("ingestion", ingestion::run),
             ("flushing", flushing::run),
