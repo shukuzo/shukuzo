@@ -329,11 +329,9 @@ pub(crate) fn live_members(snapshot: &crate::import::index::Snapshot) -> Result<
     )
 }
 
-/// The live members of the snapshot `derived`, as the index trigger counts them.
-pub(crate) fn exact(
-    derived: Result<crate::import::index::Snapshot, StoreError>,
-) -> Result<u128, StoreError> {
-    let Ok(members) = u128::try_from(live_members(&derived?)?) else {
+/// The live members of `snapshot`, as the index trigger counts them.
+fn members(snapshot: &crate::import::index::Snapshot) -> Result<u128, StoreError> {
+    let Ok(members) = u128::try_from(live_members(snapshot)?) else {
         return Err(StoreError::CountOverflow);
     };
     Ok(members)
@@ -387,7 +385,7 @@ fn live_count(live: &Live<'_>, entry: &Entry) -> Result<u64, StoreError> {
     let encoded = entry.encode();
     #[expect(
         clippy::disallowed_methods,
-        reason = "counts::changed removes zero counts, so an entry without one holds no live key."
+        reason = "counts::add removes zero counts, so an entry without one holds no live key."
     )]
     let count = match live {
         Live::Counted(counts) => counts.get(entry).copied().unwrap_or(0),
@@ -497,12 +495,12 @@ pub(crate) fn select_storage<'entries>(
 
 /// The snapshot of the index `entry` closing writes at `closing`'s end, when its rule selects one,
 /// as [`select_storage`] decides for a storage entry but against the index's members. `decide`
-/// selects the declaration mode from the latest snapshot, `exact` counts the members the mode's
-/// snapshot keeps and `snapshot` derives the rows written, only where the floor requires them or
-/// the trigger can fire.
+/// selects the declaration mode from the latest snapshot and `snapshot` derives its rows, only
+/// where the floor requires them or the trigger can fire; the trigger counts the members of the
+/// derived snapshot, which is written when it fires.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Closing supplies its entry, starts, newly written files and independent decision, count and derivation operations."
+    reason = "Closing supplies its entry, starts, newly written files and independent decision and derivation operations."
 )]
 pub(crate) fn select_index<'published, D>(
     settings: &Selecting,
@@ -512,7 +510,6 @@ pub(crate) fn select_index<'published, D>(
     current: &BTreeMap<(Kind, u32), Current>,
     closing: &file::Range,
     mut decide: impl FnMut(Option<Previous<'published>>) -> Result<Option<D>, StoreError>,
-    mut exact: impl FnMut(&D) -> Result<u128, StoreError>,
     mut snapshot: impl FnMut(D) -> Result<crate::import::index::Snapshot, StoreError>,
 ) -> Result<Option<crate::import::index::Snapshot>, StoreError> {
     let first = matches!(closing, file::Range::Snapshot(_));
@@ -533,9 +530,9 @@ pub(crate) fn select_index<'published, D>(
         return Ok(None);
     }
     let Some(decision) = decide(latest)? else { return Ok(None) };
-    let members = exact(&decision)?;
-    if many_files || written > u128::from(SNAPSHOT_MULTIPLE) * members {
-        return snapshot(decision).map(Some);
+    let built = snapshot(decision)?;
+    if many_files || written > u128::from(SNAPSHOT_MULTIPLE) * members(&built)? {
+        return Ok(Some(built));
     }
     Ok(None)
 }
@@ -567,7 +564,6 @@ mod tests {
         current: &BTreeMap<(Kind, u32), Current>,
         closing: &Range,
         mut decide: impl FnMut(&Entry, Option<Previous<'published>>) -> Result<Option<D>, StoreError>,
-        mut exact: impl FnMut(&Entry, &D) -> Result<u128, StoreError>,
         mut snapshot: impl FnMut(&Entry, D) -> Result<crate::import::index::Snapshot, StoreError>,
         mut emit: impl FnMut(&Entry, crate::import::index::Snapshot) -> Result<(), StoreError>,
     ) -> Result<Vec<Entry>, StoreError> {
@@ -596,7 +592,6 @@ mod tests {
                 current,
                 closing,
                 |previous| decide(entry, previous),
-                |decision| exact(entry, decision),
                 |decision| snapshot(entry, decision),
             )?;
             if let Some(derived) = derived {
@@ -799,7 +794,6 @@ mod tests {
                 &current(&store, &entry, 4096, &[4096]),
                 &Range::Changes(4096..=8191),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| -> Result<_, StoreError> { panic!("derived an untriggerable snapshot") },
                 |_, _| panic!("wrote an untriggerable snapshot"),
             )
@@ -822,7 +816,6 @@ mod tests {
                 &current(&store, &entry, 4096, &rows),
                 &Range::Changes(4096..=8191),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| {
                     constructed += 1;
                     crate::import::index::Snapshot::from_rows(
@@ -852,7 +845,7 @@ mod tests {
             .unwrap();
             assert_eq!(selected.contains(&entry), expected);
             assert_eq!(written == [(entry.clone(), point.clone())], expected);
-            assert_eq!(constructed, usize::from(expected));
+            assert_eq!(constructed, 1);
         }
         assert_eq!(
             select(
@@ -867,7 +860,6 @@ mod tests {
                 &current(&store, &entry, 4096, &(4096..4117).collect::<Vec<_>>()),
                 &Range::Changes(4096..=8191),
                 |_, _| Ok(None::<()>),
-                |_, _| Ok(5),
                 |_, _| panic!("unexpected snapshot"),
                 |_, _| Ok(()),
             )
@@ -920,7 +912,6 @@ mod tests {
                 &current(&store, &entry, 8192, rows),
                 &Range::Changes(8192..=12287),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| panic!("unexpected snapshot"),
                 |_, _| Ok(()),
             )
@@ -941,7 +932,6 @@ mod tests {
                 &BTreeMap::new(),
                 &Range::Changes(u32::MAX..=u32::MAX),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| panic!("unexpected snapshot"),
                 |_, _| Ok(()),
             )
@@ -972,7 +962,6 @@ mod tests {
                 &current(&store, &entry, 4096, &(4096..=last).collect::<Vec<_>>()),
                 &Range::Changes(4097..=8191),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| panic!("unexpected snapshot"),
                 |_, _| Ok(()),
             )
@@ -1010,7 +999,6 @@ mod tests {
                 &BTreeMap::new(),
                 &Range::Changes(end..=end),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(0),
                 |_, _| -> Result<_, StoreError> { panic!("derived below file threshold") },
                 |_, _| panic!("wrote below file threshold"),
             )
@@ -1032,7 +1020,6 @@ mod tests {
             &current,
             &Range::Changes(end..=end),
             |_, _| Ok(Some(())),
-            |_, _| Ok(0),
             |entry, _| {
                 assert_eq!(entry, &index);
                 crate::import::index::Snapshot::from_rows(
@@ -1139,7 +1126,6 @@ mod tests {
                 &current(&store, &entry, 4096, &[4096, 4097, 4098, 4099, 4100]),
                 &Range::Changes(4096..=8191),
                 |_, _| Ok(Some(())),
-                |_, _| Ok(5),
                 |_, _| panic!("unexpected snapshot"),
                 |_, _| Ok(()),
             )
@@ -1187,7 +1173,6 @@ mod tests {
                     &current,
                     &Range::Changes(4096..=8191),
                     |_, _| Ok(None::<()>),
-                    |_, _| Ok(0),
                     |_, _| panic!("unchanged storage needs no snapshot"),
                     |_, _| Ok(()),
                 )

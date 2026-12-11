@@ -79,7 +79,7 @@ impl Pending {
         publish_identity::<crate::code::history::CodeHash>(&transaction, &pin)?;
         publish_identity::<crate::code::history::HeapPages>(&transaction, &pin)?;
         let current = store.core().published.load_full();
-        let installed = crate::close::record(
+        crate::close::record(
             &store,
             transaction,
             vec![output],
@@ -101,9 +101,6 @@ impl Pending {
                 Ok(Vec::new())
             },
         )?;
-        if !installed {
-            return Err(StoreError::CatalogueMismatch);
-        }
         opened(pin, &kind)
     }
 }

@@ -393,18 +393,15 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
         let _files = store.core().files.write();
         let _writing = store.core().writing.lock();
         let write = store.core().db.begin_write()?;
-        assert!(
-            close::record(store, write, written, removed, None, |write, _, _, _| {
-                let mut table = write.open_table(crate::code::history::IDENTITIES)?;
-                for (block, hash) in identities {
-                    crate::code::history::record::<crate::code::history::CodeHash>(
-                        &mut table, block, hash,
-                    )?;
-                }
-                Ok(Vec::new())
-            })?,
-            "the test store's catalogue changed under its segment"
-        );
+        close::record(store, write, written, removed, None, |write, _, _, _| {
+            let mut table = write.open_table(crate::code::history::IDENTITIES)?;
+            for (block, hash) in identities {
+                crate::code::history::record::<crate::code::history::CodeHash>(
+                    &mut table, block, hash,
+                )?;
+            }
+            Ok(Vec::new())
+        })?;
     }
     Ok(())
 }

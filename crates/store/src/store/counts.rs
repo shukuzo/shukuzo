@@ -6,42 +6,58 @@ use shukuzo_core::merkle::Entry;
 pub(crate) const LIVE: TableDefinition<'_, &'static [u8], u64> =
     TableDefinition::new("live_counts");
 
-/// Whether a key holds a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Presence {
-    /// The key holds no value.
-    Absent,
-    /// The key holds a value.
-    Present,
-}
-
-impl From<bool> for Presence {
-    fn from(present: bool) -> Self {
-        if present { Self::Present } else { Self::Absent }
-    }
-}
-
-pub(crate) fn changed(
+/// Adds `delta` to `entry`'s live count, removing a count that reaches zero.
+pub(crate) fn add(
     table: &mut Table<'_, &'static [u8], u64>,
     entry: &Entry,
-    before: Presence,
-    after: Presence,
+    delta: i64,
 ) -> Result<(), StoreError> {
-    if before == after {
+    if delta == 0 {
         return Ok(());
     }
-    let after = after == Presence::Present;
     let entry = entry.encode();
     let count = match table.get(entry.as_slice())? {
         Some(count) => count.value(),
         None => 0,
     };
-    let count = if after { count.checked_add(1) } else { count.checked_sub(1) };
-    let Some(count) = count else { return Err(StoreError::RecordMismatch) };
+    let Some(count) = count.checked_add_signed(delta) else {
+        return Err(StoreError::RecordMismatch);
+    };
     if count == 0 {
         let _ = table.remove(entry.as_slice())?;
     } else {
         let _ = table.insert(entry.as_slice(), count)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use redb::ReadableTable as _;
+    use shukuzo_core::merkle::Entry;
+
+    use super::{LIVE, add};
+    use crate::StoreError;
+
+    /// An entry's count moves by the net change of its keys, and leaves the table at zero.
+    #[test]
+    fn live_count_adds_a_net_delta() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let database = redb::Database::create(directory.path().join("live.redb")).unwrap();
+        let write = database.begin_write().unwrap();
+        let mut live = write.open_table(LIVE).unwrap();
+        let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
+        let other = Entry::Main(Entry::of(&[8; 32]).into_owned());
+        let rows = |live: &redb::Table<'_, &'static [u8], u64>| {
+            live.iter().unwrap().map(|row| row.unwrap().1.value()).collect::<Vec<_>>()
+        };
+
+        add(&mut live, &entry, 3).unwrap();
+        assert_eq!(rows(&live), [3]);
+        add(&mut live, &entry, -3).unwrap();
+        assert_eq!(rows(&live), [0_u64; 0], "a count that reaches zero leaves the table");
+        assert!(matches!(add(&mut live, &other, -1), Err(StoreError::RecordMismatch)));
+        add(&mut live, &other, 0).unwrap();
+        assert_eq!(rows(&live), [0_u64; 0], "a zero delta writes no row");
+    }
 }

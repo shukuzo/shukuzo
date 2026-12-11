@@ -7,9 +7,9 @@ use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
 
 use crate::StoreError;
-use crate::close::{self, Filed, Written, changes, index, snapshot};
+use crate::close::{self, Written, changes, index, snapshot};
 use crate::execution::Run;
-use crate::file::{self, Chain, Kind, Storage};
+use crate::file::{self, Kind, Storage};
 use crate::store::METADATA;
 
 /// The code identities and the `:heappages` values an execution's recording adds to the history.
@@ -22,17 +22,6 @@ struct Identities {
 
 /// The keys of the files a closing names, each a kind and the first block of its range.
 type FileKeys = Vec<(Kind, u32)>;
-
-/// The files of a range the catalogue already holds, which its closing does not write again.
-#[derive(Clone, Copy)]
-struct CatalogueHolds {
-    /// Whether the catalogue holds the bodies of the range.
-    bodies: Filed,
-    /// Whether the catalogue holds the block file of the range.
-    blocks: Filed,
-    /// Whether the catalogue holds the Merkle file of the range.
-    merkle: Filed,
-}
 
 /// What the closing of a run's range writes.
 struct Selected {
@@ -69,9 +58,8 @@ pub(crate) fn execution(run: &Run) -> Result<(), StoreError> {
     } else {
         file::Range::Changes(next_block(run)?..=end)
     };
-    let held = catalogue_holds(&run.store, &range)?;
     let selected = selection(run)?;
-    let written = write_files(run, state, &range, held, selected)?;
+    let written = write_files(run, state, &range, selected)?;
     record_range(run, written, range)
 }
 
@@ -91,26 +79,6 @@ fn recorded(run: &Run) -> Result<bool, StoreError> {
         }
     }
     Ok(false)
-}
-
-/// Whether the catalogue already holds the bodies, the blocks and the Merkle file of `range`.
-fn catalogue_holds(
-    store: &crate::Store,
-    range: &file::Range,
-) -> Result<CatalogueHolds, StoreError> {
-    let starting = matches!(range, file::Range::Snapshot(_));
-    let read = store.core().db.begin_read()?;
-    crate::probe::count(crate::probe::Site::CatalogueRead, 1);
-    let files = read.open_table(crate::store::FILES)?;
-    let bodies = !starting
-        && close::holds(&files, &Kind::Storage(Storage::Changes(Entry::Extrinsics)), range)?;
-    let blocks = !starting && close::holds(&files, &Kind::Chain(Chain::Block), range)?;
-    let merkle = close::holds(&files, &Kind::Chain(Chain::Merkle), range)?;
-    Ok(CatalogueHolds {
-        bodies: if bodies { Filed::Held } else { Filed::Missing },
-        blocks: if blocks { Filed::Held } else { Filed::Missing },
-        merkle: if merkle { Filed::Held } else { Filed::Missing },
-    })
 }
 
 /// The entries the closing of the run's range writes, the declarations prepared for them and the
@@ -155,32 +123,6 @@ fn selection(run: &Run) -> Result<Selected, StoreError> {
     Ok(Selected { entries, prepared, indices })
 }
 
-/// The index files the closing derives over the blocks the run adds after its parent.
-fn wanted_files<'indices>(
-    run: &Run,
-    indices: &'indices changes::Indices,
-    history: u32,
-) -> Result<Vec<index::Wanted<'indices>>, StoreError> {
-    let end = run.number();
-    let mut wanted = Vec::new();
-    for occurrence in index::identity::Occurrence::ALL {
-        let Some(from) = close::index_start(occurrence, run.parent + 1, history) else { continue };
-        for (entry, sources) in indices {
-            let applicable = index::ranges(sources);
-            close::wanted_ranges(
-                &mut wanted,
-                entry,
-                sources,
-                &applicable,
-                from..=end,
-                occurrence,
-                run.store.chain().extension(),
-            )?;
-        }
-    }
-    Ok(wanted)
-}
-
 /// The files of the run's closing, from its starting snapshot or its changes, in the order they
 /// were written.
 fn write_files<
@@ -191,7 +133,6 @@ fn write_files<
     run: &Run,
     state: B,
     range: &file::Range,
-    held: CatalogueHolds,
     selected: Selected,
 ) -> Result<Vec<Written>, StoreError> {
     let store = &run.store;
@@ -201,12 +142,13 @@ fn write_files<
     // other, against it; its files are the same whether or not validation has joined it.
     let history =
         index::first_point(&store.core().db.begin_read()?.open_table(METADATA)?)?.min(run.starting);
-    let wanted = wanted_files(run, &indices, history)?;
     let published = own(store, run, run.number())?;
-    let wanted = close::missing_indices(
-        wanted,
-        &store.core().interpretation,
+    let wanted = close::wanted(
+        store,
         &published.published.catalogue,
+        &indices,
+        run.parent + 1..=run.number(),
+        history,
     )?;
 
     let writing = close::Writing::new(store)?;
@@ -216,11 +158,15 @@ fn write_files<
     });
     let builders = close::run_builders(&writing, &wanted, &lease)?;
     let points = index::closing::Points { base: run.parent, history };
-    let mut index = prepare_index(store, &wanted, &prepared, points, &published)?;
+    let mut index = close::preparation(store, &wanted, &prepared, points, &published)?;
     if !starting {
         close::sources(&mut entries, index.as_ref());
     }
     let groups = close::partitions(&entries, &mut index, range)?;
+    let (headers, bodies) =
+        if starting { (Vec::new(), None) } else { (vec![range.clone()], Some(range.clone())) };
+    let (tasks, held_bodies) =
+        close::planned(&published, Some(range.clone()), headers, bodies, groups)?;
     let starts = if starting {
         BTreeMap::new()
     } else {
@@ -242,51 +188,17 @@ fn write_files<
         live: snapshot::Live::Counted(&run.live),
     };
     let pool = store.closing_pool();
-    let outputs = close::workers(pool, groups.into_iter().collect(), |group| {
-        context.entries_file(&builders, group, held.bodies, range)
-    });
+    let outputs = context.write_tasks(pool, tasks, &builders, held_bodies, range);
     let mut written = Vec::new();
     let unpartitioned = index.map(index::closing::Preparation::prepared);
     close::finish_tasks(outputs, unpartitioned, &builders, &mut written)?;
     if !starting {
         context.derived_files(pool, &entries, &wanted, builders, range.clone(), &mut written)?;
     }
-    if !starting && held.blocks == Filed::Missing {
-        written.extend(context.file(Kind::Chain(Chain::Block), range.clone())?);
-    }
-    if held.merkle == Filed::Missing {
-        written.extend(context.file(Kind::Chain(Chain::Merkle), range.clone())?);
-    }
     // The recording reads only the installed publication.
     drop((state, wanted, published));
     drop((lease, writing));
     Ok(written)
-}
-
-/// Prepares the execution's index observer only when the range derives an index.
-fn prepare_index<'wanted>(
-    store: &'wanted crate::Store,
-    wanted: &'wanted [index::Wanted<'wanted>],
-    schemas: &'wanted changes::Schemas,
-    points: index::closing::Points,
-    published: &Arc<crate::store::Committed>,
-) -> Result<Option<index::closing::Preparation<'wanted>>, StoreError> {
-    if wanted.is_empty() {
-        return Ok(None);
-    }
-    let declarations = match schemas.get(&Entry::Extrinsics) {
-        Some(declarations) => declarations.as_slice(),
-        None => &[],
-    };
-    index::closing::Preparation::new(
-        store,
-        wanted,
-        declarations,
-        points,
-        Arc::clone(published),
-        None,
-    )
-    .map(Some)
 }
 
 /// Records the files of the run's range: syncs them, joins the ranges the validated prefix now
@@ -431,7 +343,7 @@ pub(crate) fn validate(
     if let Some(identities) = identities {
         record_identities(&transaction, identities)?;
     }
-    if !close::record(
+    close::record(
         store,
         transaction,
         accepted,
@@ -456,9 +368,7 @@ pub(crate) fn validate(
             snapshots.record(metadata)?;
             Ok(Vec::new())
         },
-    )? {
-        return Err(StoreError::CatalogueMismatch);
-    }
+    )?;
     drop(waiting);
     drop(writing_guard);
     // reason: the commit dropped the waiting records the accepted execution's own files stand
@@ -1040,7 +950,7 @@ pub(crate) mod tests {
         let spilled = |merkle: bool| {
             run.records
                 .iter()
-                .filter(|((kind, _), _)| (*kind == Kind::Chain(Chain::Merkle)) == merkle)
+                .filter(|((kind, _), _)| (*kind == Kind::Chain(file::Chain::Merkle)) == merkle)
                 .map(|(_, record)| record.file.hash())
                 .collect::<BTreeSet<_>>()
                 .len()
@@ -1356,7 +1266,7 @@ pub(crate) mod tests {
             "historical recording changes no head closing progress"
         );
         {
-            let merkle = Kind::Chain(Chain::Merkle);
+            let merkle = Kind::Chain(file::Chain::Merkle);
             let published = historical.core().published.load_full();
             let record = published.published.catalogue.get(&(merkle.clone(), from)).unwrap();
             let bytes =

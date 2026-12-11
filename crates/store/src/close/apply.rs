@@ -3,7 +3,6 @@
 //! its segment.
 
 use crate::file::{Kind, Storage};
-use crate::store::counts::Presence;
 use crate::store::view::{APPLIED, View};
 use crate::{Store, StoreError};
 use shukuzo_core::merkle::Entry;
@@ -60,76 +59,57 @@ fn fill(
     let chain = store.chain().genesis_hash();
     let mut flat = crate::state::flat::Tables::open(write)?;
     let mut live = write.open_table(crate::store::counts::LIVE)?;
-    if let Some(index) = published.published.indexes.get(&first) {
-        for (entry, keys) in index.entries() {
-            let child = match entry {
-                Entry::Main(_) => None,
-                Entry::Child(child) => Some(ChildInfo::new_default(child).prefixed_storage_key()),
-                // reason: only main and child segments derive the keys an index holds
-                // (`point::derive`).
-                Entry::Extrinsics | Entry::Index(_) => {
-                    unreachable!("a key index holds main and child entries")
-                }
-            };
-            let kind = Kind::Storage(Storage::Changes(entry.clone()));
-            let mut readers = BTreeMap::new();
-            for (key, places) in keys.iter() {
-                // reason: an index holds a key only with a place.
-                let place = places.last().expect("an indexed key's place");
-                let pages = reader(&mut readers, published, &chain, &kind, place.segment)?;
-                let selected = match place.array {
-                    Some(array) => pages.select_array(array, place.last)?,
-                    None => pages.select_at(place.at, place.last)?,
-                };
-                let selected = selected.ok_or(StoreError::MissingVersion { block: place.first })?;
-                let row: crate::file::Row =
-                    pages.row(key, &selected, key.len() + selected.payload())?;
-                let value = crate::file::storage(row.payload())?;
-                let child = child.as_ref().map(|child| child.as_slice());
-                let block = selected.block();
-                let before = match child {
-                    None => crate::state::flat::write(
-                        &mut flat.main,
-                        &&**key,
-                        value.as_ref(),
-                        block,
-                        range,
-                    )?,
-                    Some(child) => crate::state::flat::write(
-                        &mut flat.children,
-                        &(child, &**key),
-                        value.as_ref(),
-                        block,
-                        range,
-                    )?,
-                };
-                crate::store::counts::changed(
-                    &mut live,
-                    entry,
-                    Presence::from(before),
-                    Presence::from(value.is_some()),
-                )?;
+    let Some(index) = published.published.indexes.get(&first) else { return Ok(()) };
+    for (entry, keys) in index.entries() {
+        let child = match entry {
+            Entry::Main(_) => None,
+            Entry::Child(child) => Some(ChildInfo::new_default(child).prefixed_storage_key()),
+            // reason: only main and child segments derive the keys an index holds
+            // (`point::derive`).
+            Entry::Extrinsics | Entry::Index(_) => {
+                unreachable!("a key index holds main and child entries")
             }
+        };
+        let kind = Kind::Storage(Storage::Changes(entry.clone()));
+        let mut readers = BTreeMap::new();
+        let mut delta = 0_i64;
+        for (key, places) in keys.iter() {
+            // reason: an index holds a key only with a place.
+            let place = places.last().expect("an indexed key's place");
+            let pages = crate::close::merge::reader(&mut readers, place.segment, || {
+                pages(published, &chain, &kind, place.segment)
+            })?;
+            let selected = match place.array {
+                Some(array) => pages.select_array(array, place.last)?,
+                None => pages.select_at(place.at, place.last)?,
+            };
+            let selected = selected.ok_or(StoreError::MissingVersion { block: place.first })?;
+            let row: crate::file::Row =
+                pages.row(key, &selected, key.len() + selected.payload())?;
+            let value = crate::file::storage(row.payload())?;
+            let child = child.as_ref().map(|child| child.as_slice());
+            let block = selected.block();
+            let before = match child {
+                None => crate::state::flat::write(
+                    &mut flat.main,
+                    &&**key,
+                    value.as_ref(),
+                    block,
+                    range,
+                )?,
+                Some(child) => crate::state::flat::write(
+                    &mut flat.children,
+                    &(child, &**key),
+                    value.as_ref(),
+                    block,
+                    range,
+                )?,
+            };
+            delta += i64::from(value.is_some()) - i64::from(before);
         }
+        crate::store::counts::add(&mut live, entry, delta)?;
     }
     Ok(())
-}
-
-/// The reader of the segment starting at block `segment` that `readers` holds, opened first when
-/// it holds none.
-fn reader<'readers, 'published>(
-    readers: &'readers mut BTreeMap<u32, crate::file::raw::Pages<'published>>,
-    published: &'published crate::store::Committed,
-    chain: &H256,
-    kind: &Kind,
-    segment: u32,
-) -> Result<&'readers mut crate::file::raw::Pages<'published>, StoreError> {
-    match readers.entry(segment) {
-        std::collections::btree_map::Entry::Occupied(held) => Ok(held.into_mut()),
-        std::collections::btree_map::Entry::Vacant(vacant) => {
-            Ok(vacant.insert(pages(published, chain, kind, segment)?))
-        }
-    }
 }
 
 /// A reader of the segment of `kind` starting at block `segment`, from the file the catalogue

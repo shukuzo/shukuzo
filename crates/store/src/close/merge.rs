@@ -1,5 +1,5 @@
 use crate::StoreError;
-use crate::file::raw::{KeyRow, PayloadKind, key_order};
+use crate::file::raw::{KeyRow, PayloadKind};
 use crate::file::{self, Kind, Range, raw};
 use crate::pin::Pin;
 use crate::state::held::{Branch, Cursor, Place, Trie};
@@ -9,7 +9,7 @@ use core::ops::{Bound, RangeInclusive};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, btree_map};
 use std::sync::Arc;
 
 /// Whether an input holds a derivation's parent state or its changes. A base row orders before a
@@ -39,8 +39,8 @@ impl PartialOrd for Head {
 }
 impl Ord for Head {
     fn cmp(&self, other: &Self) -> Ordering {
-        // reason: push validated every key under its input's kind, which all inputs share, and
-        // validated keys order by their bytes.
+        // reason: every input shares one kind, whose keys order by their bytes; the writer
+        // refuses a Merkle key that is not a canonical entry.
         self.row
             .key()
             .cmp(other.row.key())
@@ -370,39 +370,38 @@ impl Segments<'_> {
 pub(crate) type Observe<'observer> = dyn FnMut(&file::Row) -> Result<(), StoreError> + 'observer;
 
 /// One entry's region of a file range, merged from its kept segments through their key index.
-/// Each key's places are read in segment order, one segment at a time: an array place names its
-/// array, and an inline place's versions stream from its segment's Keys entry, a page at a time.
-/// Rows are built only for observers.
+/// Each key's places are read in segment order, each segment through its own reader: an array
+/// place names its array, and an inline place's versions stream from its segment's Keys entry, a
+/// page at a time. Rows are built only for observers.
 pub(crate) struct Merged<'segments, 'observer, 'callback> {
     pub segments: &'segments Segments<'segments>,
     pub entry: &'segments Entry,
     /// The region's first block.
     pub from: u32,
-    /// What one segment reader and one built row may hold.
+    /// What each segment reader and one built row may hold.
     pub allowance: usize,
     pub observe: Option<&'observer mut Observe<'callback>>,
 }
 
-impl<'segments> Merged<'segments, '_, '_> {
-    fn reader<'opened>(
-        opened: &'opened mut Option<(u32, raw::Pages<'segments>)>,
-        segment: u32,
-        pin: &'segments Pin<'segments>,
-        allowance: usize,
-    ) -> Result<&'opened mut raw::Pages<'segments>, StoreError> {
-        if opened.as_ref().is_none_or(|(held, _)| *held != segment) {
-            // The old reader ends before its replacement takes the one-reader allowance.
-            *opened = None;
-            *opened = Some((segment, pin.raw(allowance)?));
-        }
-        Ok(&mut opened.as_mut().expect("the segment reader was just opened").1)
+/// The reader of the segment starting at `segment` that `readers` holds, opened by `open` first
+/// when it holds none.
+pub(crate) fn reader<'readers, 'pin>(
+    readers: &'readers mut BTreeMap<u32, raw::Pages<'pin>>,
+    segment: u32,
+    open: impl FnOnce() -> Result<raw::Pages<'pin>, StoreError>,
+) -> Result<&'readers mut raw::Pages<'pin>, StoreError> {
+    match readers.entry(segment) {
+        btree_map::Entry::Occupied(held) => Ok(held.into_mut()),
+        btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(open()?)),
     }
+}
 
+impl<'segments> Merged<'segments, '_, '_> {
     /// One key's array in a kept segment: its present blocks go to `merging`, and each version to
     /// the observer.
     fn array_place(
         &mut self,
-        opened: &mut Option<(u32, raw::Pages<'segments>)>,
+        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
         pin: &'segments Pin<'segments>,
         key: &[u8],
         place: &crate::state::index::KeyLocation,
@@ -414,10 +413,10 @@ impl<'segments> Merged<'segments, '_, '_> {
         let present = match (&mut self.observe, array.full) {
             (None, true) => u32::MAX,
             (None, false) => {
-                Self::reader(opened, place.segment, pin, self.allowance)?.array_blocks(array)?
+                reader(readers, place.segment, || pin.raw(self.allowance))?.array_blocks(array)?
             }
             (Some(observe), _) => {
-                let pages = Self::reader(opened, place.segment, pin, self.allowance)?;
+                let pages = reader(readers, place.segment, || pin.raw(self.allowance))?;
                 let present = pages.array_blocks(array)?;
                 for bit in (0..segment).filter(|bit| (present & 1_u32.unbounded_shl(*bit)) != 0) {
                     let selected = pages
@@ -435,12 +434,12 @@ impl<'segments> Merged<'segments, '_, '_> {
     /// One key's inline versions in a kept segment, streamed to `merging` a page at a time.
     fn inline_place(
         &mut self,
-        opened: &mut Option<(u32, raw::Pages<'segments>)>,
+        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
         pin: &'segments Pin<'segments>,
         place: &crate::state::index::KeyLocation,
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
-        let pages = Self::reader(opened, place.segment, pin, self.allowance)?;
+        let pages = reader(readers, place.segment, || pin.raw(self.allowance))?;
         let mut run = pages.run_at(place.at)?;
         for version in 0..run.inline() {
             if let Some(observe) = &mut self.observe {
@@ -463,7 +462,7 @@ impl<'segments> Merged<'segments, '_, '_> {
 
     fn place(
         &mut self,
-        opened: &mut Option<(u32, raw::Pages<'segments>)>,
+        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
         key: &[u8],
         place: &crate::state::index::KeyLocation,
         merging: &mut raw::paged::Merging<'_, '_>,
@@ -472,8 +471,8 @@ impl<'segments> Merged<'segments, '_, '_> {
             return Err(StoreError::MissingSegment { block: place.segment });
         };
         match place.array {
-            Some(array) => self.array_place(opened, pin, key, place, array, merging),
-            None => self.inline_place(opened, pin, place, merging),
+            Some(array) => self.array_place(readers, pin, key, place, array, merging),
+            None => self.inline_place(readers, pin, place, merging),
         }
     }
 }
@@ -484,14 +483,14 @@ impl Merged<'_, '_, '_> {
         &mut self,
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
-        let mut opened = None;
+        let mut readers = BTreeMap::new();
         match &self.segments.index {
             SegmentIndex::Kept(index) => {
                 let Some(keys) = index.keys(self.entry) else { return Ok(()) };
                 for (key, places) in keys.iter() {
                     merging.key(key)?;
                     for place in places.iter() {
-                        self.place(&mut opened, key, place, merging)?;
+                        self.place(&mut readers, key, place, merging)?;
                     }
                 }
             }
@@ -507,7 +506,7 @@ impl Merged<'_, '_, '_> {
                         previous.clear();
                         previous.extend_from_slice(key);
                     }
-                    self.place(&mut opened, key, place, merging)?;
+                    self.place(&mut readers, key, place, merging)?;
                     Ok(true)
                 })?;
             }
@@ -566,8 +565,8 @@ fn keep_segment<'pin>(
     pin: Pin<'pin>,
 ) {
     let (segments, covered) = match indexed.entry(index.blocks().0) {
-        std::collections::btree_map::Entry::Occupied(held) => held.into_mut(),
-        std::collections::btree_map::Entry::Vacant(vacant) => vacant.insert((
+        btree_map::Entry::Occupied(held) => held.into_mut(),
+        btree_map::Entry::Vacant(vacant) => vacant.insert((
             Segments { index: SegmentIndex::Kept(index.clone()), pins: BTreeMap::new() },
             blocks.clone(),
         )),
@@ -850,8 +849,6 @@ impl<'pin> Merge<'pin> {
         let source = self.inputs.get_mut(input).expect("the input index is below the input count");
         loop {
             if let Some(row) = source.page.next() {
-                // reason: the one validation of the row's key, under its input's kind.
-                let _ = key_order(source.kind, row.key(), row.key())?;
                 if matches!(source.rows, Rows::File { rows: _, allowance: _ })
                     && !wanted(keys, row.key())?
                 {
@@ -1037,6 +1034,101 @@ mod tests {
             opened.push(opens);
         }
         assert_eq!(opened, [1, 1], "one segment reader serves every key in its pass");
+    }
+
+    /// A range merge opens each segment once per pass, however many keys have a place in it:
+    /// three one-block segments hold the same keys, so every key has a place in each. The
+    /// region written from them reads back as the reference merge of the same segments.
+    #[test]
+    fn merging_opens_each_segment_once() {
+        let mut opened = Vec::new();
+        for keys in [64, 1024] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[shukuzo_test_support::spec::small_genesis()],
+            );
+            let pins = (32..=34)
+                .map(|block| {
+                    pinned(&store, block, block..=block, &rows(0..keys, block..=block, b"v"))
+                })
+                .collect::<Vec<_>>();
+            let expected = merged(&pins);
+            let Kind::Storage(file::Storage::Changes(entry)) = kind() else {
+                unreachable!("storage segment")
+            };
+            let allowance = file::READ_BYTES;
+            let mut index = crate::state::index::Index::of(32, 32);
+            for (blocks, pin) in &pins {
+                index.extend(&entry, blocks, &mut pin.raw(allowance).unwrap()).unwrap();
+            }
+            let hashes = pins.iter().map(|(_, pin)| pin.file().hash()).collect::<Vec<_>>();
+            let segments = super::Segments {
+                index: super::SegmentIndex::Kept(index),
+                pins: pins.into_iter().map(|(blocks, pin)| (*blocks.start(), pin)).collect(),
+            };
+            let merging = || {
+                raw::paged::Source::Merged(super::Merged {
+                    segments: &segments,
+                    entry: &entry,
+                    from: 32,
+                    allowance,
+                    observe: None,
+                })
+            };
+            let range = Range::Changes(32..=63);
+            let binding = file::packed::Binding {
+                chain: store.chain().genesis_hash(),
+                kind: file::packed::Kind::Changes,
+                range: range.clone(),
+            };
+            let bytes = binding.bytes(32);
+            let mut output = tempfile::NamedTempFile::new().unwrap();
+            let packed = file::packed::Packed::new(
+                output.as_file_mut(),
+                directory.path(),
+                &bytes,
+                binding.domain(),
+                0,
+            )
+            .unwrap();
+            let counts = raw::tests::reads::Sink::new(hashes.len());
+            counts.count();
+            let packed = packed
+                .train_keys(|sampling| {
+                    sampling.region(
+                        file::payload_kind(&kind()),
+                        file::domain(&kind(), &range),
+                        merging(),
+                    )
+                })
+                .unwrap();
+            let opens = hashes.iter().map(|hash| counts.of(*hash).opens).collect::<Vec<_>>();
+            println!("merge keys={keys} segment_reader_opens={opens:?}");
+            opened.push(opens);
+            let (packed, facts) = packed
+                .append(
+                    file::packed::RegionKey::of(&kind(), &range),
+                    file::domain(&kind(), &range),
+                    file::packed::Arrays::Absent,
+                    merging(),
+                )
+                .unwrap();
+            let (_, _, finished) = packed.finish().unwrap();
+            let mut written = raw::paged::rows::KeyRows::new(
+                finished.reader(&facts.region).unwrap(),
+                32..=63,
+                None,
+            );
+            let mut actual = Vec::new();
+            while let Some(page) =
+                crate::tests::RowReader::next_page(&mut written, file::READ_BYTES).unwrap()
+            {
+                actual.extend(page);
+            }
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(opened, [[1; 3], [1; 3]], "each segment's reader serves every key's place");
     }
 
     /// Eight disjoint one-block segments merge into their rows in key and block order.

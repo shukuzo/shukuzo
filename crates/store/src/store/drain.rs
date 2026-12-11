@@ -52,34 +52,20 @@ impl Store {
         let files = self.core.files.read();
         let writing = self.core.writing.lock();
         let transaction = self.core.db.begin_write()?;
-        let recorded = crate::close::record(
-            self,
-            transaction,
-            written,
-            removed,
-            None,
-            |write, next, _, _| {
-                if next.drained().checked_add(1) != Some(first) {
-                    return Err(StoreError::CatalogueMismatch);
-                }
-                let head = next.committed.expect("a frozen generation holds only finalized blocks");
-                let head = crate::block::Key { number: head.number(), hash: head.hash().0 };
-                next.held = next.held.drain(&head, *blocks.end());
-                next.generations = Arc::new(
-                    next.generations
-                        .iter()
-                        .filter(|live| live.ordinal != ordinal)
-                        .cloned()
-                        .collect(),
-                );
-                next.drained_merkle = drained.clone();
-                record_drained(write, ordinal, *blocks.end())?;
-                Ok(Vec::new())
-            },
-        )?;
-        if !recorded {
-            return Err(StoreError::CatalogueMismatch);
-        }
+        crate::close::record(self, transaction, written, removed, None, |write, next, _, _| {
+            if next.drained().checked_add(1) != Some(first) {
+                return Err(StoreError::CatalogueMismatch);
+            }
+            let head = next.committed.expect("a frozen generation holds only finalized blocks");
+            let head = crate::block::Key { number: head.number(), hash: head.hash().0 };
+            next.held = next.held.drain(&head, *blocks.end());
+            next.generations = Arc::new(
+                next.generations.iter().filter(|live| live.ordinal != ordinal).cloned().collect(),
+            );
+            next.drained_merkle = drained.clone();
+            record_drained(write, ordinal, *blocks.end())?;
+            Ok(Vec::new())
+        })?;
         drop(payloads);
         self.overlay.write().drained(ordinal);
         drop(writing);

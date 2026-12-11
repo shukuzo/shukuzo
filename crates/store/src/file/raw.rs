@@ -292,22 +292,6 @@ pub(crate) enum PayloadKind {
     Extrinsic,
 }
 
-/// The order of two keys of `kind`; a Merkle key is a canonical merkle entry.
-pub(crate) fn key_order(
-    kind: PayloadKind,
-    left: &[u8],
-    right: &[u8],
-) -> Result<core::cmp::Ordering, StoreError> {
-    if matches!(kind, PayloadKind::Merkle) {
-        let left_owned = Entry::of(left).into_owned();
-        let right_owned = Entry::of(right).into_owned();
-        if left_owned.bytes() != left || right_owned.bytes() != right {
-            return Err(StoreError::MalformedPage);
-        }
-    }
-    Ok(left.cmp(right))
-}
-
 /// One raw row, owned by the source iterator and accepted against its allocation budget.
 #[derive(Debug, Clone, Eq)]
 #[expect(

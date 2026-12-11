@@ -2968,6 +2968,7 @@ fn import_rows(
     flat: &mut crate::state::flat::Tables<'_>,
     live: &mut Table<'_, &'static [u8], u64>,
 ) -> Result<(), StoreError> {
+    let mut pending = None;
     // reason: the imported state supplies each value at its own block; no kept file
     // holds an earlier version.
     for row in rows {
@@ -2977,7 +2978,7 @@ fn import_rows(
         if value.hashed && !crate::state::hashed(StateVersion::V1, value.bytes.len()) {
             return Err(StoreError::NonCanonicalValue);
         }
-        match child {
+        let (entry, before) = match child {
             Some(child) => {
                 let child_key = child.prefixed_storage_key();
                 let before = crate::state::flat::import(
@@ -2986,12 +2987,7 @@ fn import_rows(
                     &value.as_slice(),
                     imported,
                 )?;
-                counts::changed(
-                    live,
-                    &Entry::Child(Box::from(child.storage_key())),
-                    counts::Presence::from(before),
-                    counts::Presence::from(true),
-                )?;
+                (Entry::Child(Box::from(child.storage_key())), before)
             }
             None => {
                 let before = crate::state::flat::import(
@@ -3000,16 +2996,22 @@ fn import_rows(
                     &value.as_slice(),
                     imported,
                 )?;
-                counts::changed(
-                    live,
-                    &Entry::Main(Entry::of(&key).into_owned()),
-                    counts::Presence::from(before),
-                    counts::Presence::from(true),
-                )?;
+                (Entry::Main(Entry::of(&key).into_owned()), before)
             }
+        };
+        let delta = i64::from(!before);
+        if let Some((held, count)) = &mut pending
+            && *held == entry
+        {
+            *count += delta;
+        } else if let Some((held, count)) = pending.replace((entry, delta)) {
+            counts::add(live, &held, count)?;
         }
     }
-    Ok(())
+    match pending {
+        Some((entry, count)) => counts::add(live, &entry, count),
+        None => Ok(()),
+    }
 }
 
 /// The refusal of a read at `at`, block `number`, whose header the store does not hold.

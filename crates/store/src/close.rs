@@ -654,20 +654,15 @@ fn typed_schemas(
     )
 }
 
-/// The index entries a closing derives, the first block of each entry's last range inside the
-/// closing, and the ranges to build.
-fn wanted_files<'index>(
-    indices: &'index changes::Indices,
+/// Adds each index entry with an applicable range to `entries`, and returns the first block of
+/// each one's last range inside a changes `closing`.
+fn index_starts(
+    indices: &changes::Indices,
     entries: &mut BTreeSet<Entry>,
-    origin: HistoryStart,
     closing: &file::Range,
-    history: u32,
-    extension: &crate::chain::extension::Extension,
-) -> Result<(BTreeMap<Entry, u32>, Vec<index::Wanted<'index>>), StoreError> {
+) -> BTreeMap<Entry, u32> {
     let blocks = closing.blocks();
-    let end = *blocks.end();
     let mut starts = BTreeMap::new();
-    let mut wanted = Vec::new();
     for (entry, sources) in indices {
         let applicable = index::ranges(sources);
         if applicable.is_empty() {
@@ -682,11 +677,20 @@ fn wanted_files<'index>(
             let _ = starts.insert(entry.clone(), *last.start());
         }
     }
-    if !matches!(closing, file::Range::Changes(_)) {
-        return Ok((starts, wanted));
-    }
+    starts
+}
+
+/// The index files a closing of `blocks` derives that `catalogue` does not hold.
+fn wanted<'index>(
+    store: &Store,
+    catalogue: &crate::store::Catalogue,
+    indices: &'index changes::Indices,
+    blocks: RangeInclusive<u32>,
+    history: u32,
+) -> Result<Vec<index::Wanted<'index>>, StoreError> {
+    let mut wanted = Vec::new();
     for occurrence in Occurrence::ALL {
-        let Some(from) = index_start(occurrence, origin.changes(), history) else { continue };
+        let Some(from) = index_start(occurrence, *blocks.start(), history) else { continue };
         for (entry, sources) in indices {
             let applicable = index::ranges(sources);
             wanted_ranges(
@@ -694,13 +698,13 @@ fn wanted_files<'index>(
                 entry,
                 sources,
                 &applicable,
-                from..=end,
+                from..=*blocks.end(),
                 occurrence,
-                extension,
+                store.chain().extension(),
             )?;
         }
     }
-    Ok((starts, wanted))
+    missing_indices(wanted, &store.core().interpretation, catalogue)
 }
 
 /// A key transition starts only where both declarations can be known.
@@ -741,32 +745,19 @@ fn written_files(
         let first = index::first_point(captured.metadata()?)?;
         if origin.bootstrap { first.max(origin.history) } else { first }
     };
-    let (starts, wanted) =
-        wanted_files(&indices, &mut entries, origin, closing, history, store.chain().extension())?;
-    let wanted =
-        missing_indices(wanted, &store.core().interpretation, &captured.published.catalogue)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Runtime metadata may declare no extrinsic table; then no body declaration contributes to the index inputs."
-    )]
-    let declarations = prepared.get(&Entry::Extrinsics).map_or(&[][..], Vec::as_slice);
+    let starts = index_starts(&indices, &mut entries, closing);
+    let wanted = if matches!(closing, file::Range::Changes(_)) {
+        wanted(store, &captured.published.catalogue, &indices, origin.changes()..=end, history)?
+    } else {
+        Vec::new()
+    };
     let writing = Writing::new(store)?;
     let lease = Arc::new({
         let _files_guard = store.core().files.read();
         store.core().lease(origin.flat)
     });
-    let mut index = if wanted.is_empty() {
-        None
-    } else {
-        Some(index::closing::Preparation::new(
-            store,
-            &wanted,
-            declarations,
-            index::closing::Points { base: origin.flat, history },
-            Arc::clone(&captured),
-            None,
-        )?)
-    };
+    let points = index::closing::Points { base: origin.flat, history };
+    let mut index = preparation(store, &wanted, &prepared, points, &captured)?;
     if let Some(index) = &mut index {
         sources(&mut entries, Some(index));
     }
@@ -799,6 +790,34 @@ fn written_files(
     Ok(written)
 }
 
+/// The index observer of a closing that derives `wanted`, or `None` when it derives none.
+fn preparation<'wanted>(
+    store: &'wanted Store,
+    wanted: &'wanted [index::Wanted<'wanted>],
+    schemas: &'wanted changes::Schemas,
+    points: index::closing::Points,
+    published: &Arc<crate::store::Committed>,
+) -> Result<Option<index::closing::Preparation<'wanted>>, StoreError> {
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    // reason: runtime metadata may declare no extrinsic table; then no body declaration
+    // contributes to the index inputs.
+    let declarations = match schemas.get(&Entry::Extrinsics) {
+        Some(declarations) => declarations.as_slice(),
+        None => &[],
+    };
+    index::closing::Preparation::new(
+        store,
+        wanted,
+        declarations,
+        points,
+        Arc::clone(published),
+        None,
+    )
+    .map(Some)
+}
+
 /// Writes the files unique to head closing before the shared snapshot and index phase.
 fn head_files(
     context: &Closing<'_, BlockTrie>,
@@ -809,26 +828,33 @@ fn head_files(
     builders: &[parking_lot::Mutex<index::RunBuilder>],
     written: &mut Vec<Written>,
 ) -> Result<file::Range, StoreError> {
-    let (tasks, held_bodies) =
-        planned(context.published, origin, context.range, groups, context.writing.blocks_per_file)?;
-    let range = file::Range::Changes(origin.changes()..=*context.range.blocks().end());
-    let results = workers(pool, tasks, |task| match task {
-        Task::Merkle(merkle) => context
-            .file(Kind::Chain(file::Chain::Merkle), merkle)
-            .map(|file| file.into_iter().collect()),
-        Task::Headers(headers) => context
-            .file(Kind::Chain(file::Chain::Block), headers)
-            .map(|file| file.into_iter().collect()),
-        Task::Entries { physical, entries } => {
-            context.entries_file(builders, (physical, entries), held_bodies, &range)
+    let closing = context.range;
+    let end = *closing.blocks().end();
+    let range = file::Range::Changes(origin.changes()..=end);
+    let merkle = match closing {
+        file::Range::Snapshot(point) if *point == origin.flat => Some(closing.clone()),
+        file::Range::Changes(_) | file::Range::Segment(_) => Some(range.clone()),
+        file::Range::Snapshot(_) => None,
+    };
+    let (headers, bodies) = if matches!(closing, file::Range::Changes(_)) {
+        let blocks_per_file = context.writing.blocks_per_file;
+        let mut headers = Vec::new();
+        for domain in origin.headers() / blocks_per_file..=end / blocks_per_file {
+            let first = origin.headers().max(domain * blocks_per_file);
+            let last = u32::try_from(
+                ((u64::from(domain) + 1) * u64::from(blocks_per_file) - 1).min(u64::from(end)),
+            )
+            .expect("a block number below the end fits in 32 bits");
+            headers.push(file::Range::Changes(first..=last));
         }
-    });
-    finish_tasks(results, index, builders, written)?;
-    Ok(if matches!(context.range, file::Range::Snapshot(_)) {
-        context.range.clone()
+        (headers, Some(range.clone()))
     } else {
-        range
-    })
+        (Vec::new(), None)
+    };
+    let (tasks, held_bodies) = planned(context.published, merkle, headers, bodies, groups)?;
+    let results = context.write_tasks(pool, tasks, builders, held_bodies, &range);
+    finish_tasks(results, index, builders, written)?;
+    Ok(if matches!(closing, file::Range::Snapshot(_)) { closing.clone() } else { range })
 }
 
 /// Finishes the unpartitioned Index observer and appends each task's files in task order.
@@ -987,7 +1013,7 @@ fn recorded(
     let blocks_per_file = store.chain().blocks_per_file();
     let end = *closing.blocks().end();
     let range = matches!(closing, file::Range::Changes(_));
-    if !record(
+    record(
         store,
         transaction,
         written,
@@ -1026,10 +1052,7 @@ fn recorded(
             )?;
             Ok(Vec::new())
         },
-    )? {
-        return Err(StoreError::CatalogueMismatch);
-    }
-    Ok(())
+    )
 }
 
 type Members<'entries> = Vec<(&'entries Entry, Option<Box<index::closing::Prepared<'entries>>>)>;
@@ -1076,62 +1099,36 @@ fn run_builders(
     Ok(builders)
 }
 
-/// The tasks of a closing's outputs, and whether its body file already holds the closing's bodies.
+/// The tasks of a closing's outputs: its Merkle file over `merkle`, a block file over each of
+/// `headers` and the files of `groups`, less the files the catalogue holds; and whether it holds
+/// the body file over `bodies`.
 fn planned<'entries>(
     published: &crate::store::Committed,
-    origin: HistoryStart,
-    closing: &file::Range,
+    merkle: Option<file::Range>,
+    headers: Vec<file::Range>,
+    bodies: Option<file::Range>,
     groups: Groups<'entries>,
-    blocks_per_file: u32,
 ) -> Result<(Vec<Task<'entries>>, Filed), StoreError> {
-    let end = *closing.blocks().end();
     let file_rows = published.read.open_table(FILES)?;
-    let held_bodies = if matches!(closing, file::Range::Changes(_))
-        && holds(
-            &file_rows,
-            &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
-            &file::Range::Changes(origin.changes()..=end),
-        )? {
-        Filed::Held
-    } else {
-        Filed::Missing
+    crate::probe::count(crate::probe::Site::CatalogueRead, 1);
+    let body_kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
+    let held_bodies = match bodies {
+        Some(range) if holds(&file_rows, &body_kind, &range)? => Filed::Held,
+        Some(_) | None => Filed::Missing,
     };
-    let merkle_range = match closing {
-        file::Range::Snapshot(point) if *point == origin.flat => Some(closing.clone()),
-        file::Range::Changes(_) | file::Range::Segment(_) => {
-            Some(file::Range::Changes(origin.changes()..=end))
-        }
-        file::Range::Snapshot(_) => None,
-    };
-    let merkle_range = match merkle_range {
-        Some(range) if !holds(&file_rows, &Kind::Chain(file::Chain::Merkle), &range)? => {
-            Some(range)
-        }
-        Some(_) | None => None,
-    };
-    let mut header_ranges = Vec::new();
-    if matches!(closing, file::Range::Changes(_)) {
-        for domain in origin.headers() / blocks_per_file..=end / blocks_per_file {
-            let first = origin.headers().max(domain * blocks_per_file);
-            let last = u32::try_from(
-                ((u64::from(domain) + 1) * u64::from(blocks_per_file) - 1).min(u64::from(end)),
-            )
-            .expect("a block number below the end fits in 32 bits");
-            let headers = file::Range::Changes(first..=last);
-            if !holds(&file_rows, &Kind::Chain(file::Chain::Block), &headers)? {
-                header_ranges.push(headers);
-            }
+    let mut tasks = Vec::new();
+    if let Some(range) = merkle
+        && !holds(&file_rows, &Kind::Chain(file::Chain::Merkle), &range)?
+    {
+        tasks.push(Task::Merkle(range));
+    }
+    for range in headers {
+        if !holds(&file_rows, &Kind::Chain(file::Chain::Block), &range)? {
+            tasks.push(Task::Headers(range));
         }
     }
     drop(file_rows);
-    let tasks: Vec<_> = merkle_range
-        .map(Task::Merkle)
-        .into_iter()
-        .chain(header_ranges.into_iter().map(Task::Headers))
-        .chain(
-            groups.into_iter().map(|(physical, group)| Task::Entries { physical, entries: group }),
-        )
-        .collect();
+    tasks.extend(groups.into_iter().map(|(physical, entries)| Task::Entries { physical, entries }));
     Ok((tasks, held_bodies))
 }
 
@@ -1416,15 +1413,6 @@ impl<
             closing,
             |previous| index::SnapshotMode::new(indices.get(entry), previous, files, end),
             |mode| {
-                snapshot::exact(mode.snapshot(
-                    index::Writer { writing, lease },
-                    state,
-                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical },
-                    end,
-                    current,
-                ))
-            },
-            |mode| {
                 let selected =
                     if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical };
                 mode.snapshot(index::Writer { writing, lease }, state, selected, end, current)
@@ -1439,6 +1427,29 @@ impl<
         + Sync,
 > Closing<'_, B>
 {
+    /// Runs a closing's `tasks` on `pool`: its Merkle and block files, and each physical file of
+    /// its entries over `range`.
+    fn write_tasks(
+        &self,
+        pool: &rayon::ThreadPool,
+        tasks: Vec<Task<'_>>,
+        builders: &[parking_lot::Mutex<index::RunBuilder>],
+        held_bodies: Filed,
+        range: &file::Range,
+    ) -> Vec<Result<Vec<Written>, StoreError>> {
+        workers(pool, tasks, |task| match task {
+            Task::Merkle(merkle) => self
+                .file(Kind::Chain(file::Chain::Merkle), merkle)
+                .map(|file| file.into_iter().collect()),
+            Task::Headers(headers) => self
+                .file(Kind::Chain(file::Chain::Block), headers)
+                .map(|file| file.into_iter().collect()),
+            Task::Entries { physical, entries } => {
+                self.entries_file(builders, (physical, entries), held_bodies, range)
+            }
+        })
+    }
+
     /// Writes the snapshots and indices once the changes files' run indexes are known.
     fn derived_files(
         &self,
@@ -1678,7 +1689,9 @@ impl Replacement {
 /// The shared recording transaction; callers add only their own progress inside it. A range's
 /// close passes the range's first block, the view its apply committed, which the publication
 /// takes before the range's files are recorded, and its leaving entries: the range leaves the
-/// key indexes, and its files index nothing.
+/// key indexes, and its files index nothing. [`Removed::forget`] checks each capture in turn,
+/// as the earlier replacements leave the catalogue, and refuses a stale one with
+/// [`StoreError::CatalogueMismatch`], aborting the transaction.
 pub(crate) fn record(
     store: &Store,
     transaction: redb::WriteTransaction,
@@ -1691,17 +1704,8 @@ pub(crate) fn record(
         &mut Files<'_>,
         &mut redb::Table<'_, u8, u32>,
     ) -> Result<Vec<Arc<crate::pin::Identity>>, StoreError>,
-) -> Result<bool, StoreError> {
+) -> Result<(), StoreError> {
     let mut files = transaction.open_table(FILES)?;
-    // reason: a later capture of a kind is taken as the earlier replacements of that kind leave
-    // the catalogue, so its replacement checks it once they are applied.
-    for (index, old) in removed.iter().enumerate() {
-        if !removed.iter().take(index).any(|earlier| earlier.kind == old.kind)
-            && !old.matches(&files)?
-        {
-            return Ok(false);
-        }
-    }
     let mut metadata = transaction.open_table(crate::store::METADATA)?;
     let mut revisions = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
     crate::store::files_changed(&mut metadata, &mut revisions)?;
@@ -1762,7 +1766,7 @@ pub(crate) fn record(
     for identity in obsolete {
         identity.retire();
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The kind and first block of each written file.

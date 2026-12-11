@@ -2268,6 +2268,27 @@ fn every_payload_kind_round_trips_through_pages() {
     }
 }
 
+/// A Merkle region refuses a row whose key is not a canonical main-trie entry, the one check of
+/// the keys a range merge's Merkle rows carry.
+#[test]
+fn merkle_writer_refuses_a_noncanonical_key() {
+    let domain = Domain { first: 4_096, last: 4_096 + 63 };
+    let written = |key: &[u8]| {
+        let row = storage(key, domain.first, Some(StorageBytes::inline(&[1_u8][..])), BUDGET)?;
+        let scratch = shukuzo_test_utils::directory::scratch();
+        write(
+            &mut tempfile::tempfile().unwrap(),
+            scratch.path(),
+            &mut Compression::new(&[]).unwrap(),
+            &Writing { kind: PayloadKind::Merkle, domain, arrays: false },
+            Source::Rows(&mut |sink| sink(row.clone())),
+        )
+    };
+    let canonical = written(&[7; 32]);
+    assert!(canonical.is_ok(), "{:?}", canonical.err());
+    refuses(written(&[7; 33]), StoreError::MalformedPage);
+}
+
 /// Opening a region charges its PageIndex before reading it: a budget one byte below the
 /// index's share is refused as Exhausted without allocating its payload or reaching an EOF.
 #[test]
