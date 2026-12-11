@@ -40,7 +40,7 @@ use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Stderr, Stdout, Write as _};
+use std::io::{self, IsTerminal as _, Stderr, Stdout, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -74,7 +74,12 @@ enum CommandError {
     /// The chain or the node's configuration was not made.
     Configuration(ConfigurationError),
     /// The Flight SQL server was not reached.
-    Connect(tonic::transport::Error),
+    Connect {
+        /// The Flight SQL URI.
+        uri: Box<str>,
+        /// Why the connection failed.
+        source: tonic::transport::Error,
+    },
     /// The shell's line editor failed.
     Edit(ReadlineError),
     /// The query was not planned or run.
@@ -129,9 +134,10 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(source) => fmt::Display::fmt(source, f),
-            Self::Connect(source) => fmt::Display::fmt(source, f),
+            Self::Connect { uri, source: _ } => write!(f, "connect to Flight SQL at {uri}"),
             Self::Edit(source) => fmt::Display::fmt(source, f),
             Self::Execute(source) => fmt::Display::fmt(source, f),
+            Self::Flight(FlightError::Tonic(status)) => f.write_str(status.message()),
             Self::Flight(source) => fmt::Display::fmt(source, f),
             Self::InvalidUri(source) => fmt::Display::fmt(source, f),
             Self::Io(source) => fmt::Display::fmt(source, f),
@@ -164,9 +170,10 @@ impl error::Error for CommandError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Configuration(source) => error::Error::source(source),
-            Self::Connect(source) => error::Error::source(source),
+            Self::Connect { uri: _, source } => error::Error::source(source),
             Self::Edit(source) => error::Error::source(source),
             Self::Execute(source) => error::Error::source(&**source),
+            Self::Flight(FlightError::Tonic(status)) => error::Error::source(&**status),
             Self::Flight(source) => error::Error::source(source),
             Self::InvalidUri(source) => error::Error::source(source),
             Self::Io(source) => error::Error::source(source),
@@ -316,14 +323,15 @@ fn main() -> ExitCode {
         (std::env::args_os().collect::<Vec<_>>(), io::stdout(), io::stderr());
     #[expect(
         clippy::disallowed_methods,
-        reason = "main reads the logging environment once and passes it down"
+        reason = "main reads the process environment once and passes it down"
     )]
-    let (rust_log, no_color) = (std::env::var_os("RUST_LOG"), std::env::var_os("NO_COLOR"));
+    let (rust_log, no_color, terminal) =
+        (std::env::var_os("RUST_LOG"), std::env::var_os("NO_COLOR"), io::stdin().is_terminal());
     let report = match run(
         &started,
         clock,
         &arguments,
-        &Environment { rust_log: rust_log.as_deref(), no_color: no_color.as_deref() },
+        &Environment { rust_log: rust_log.as_deref(), no_color: no_color.as_deref(), terminal },
         &mut stdout,
         &mut stderr,
         || sc_network::config::ed25519::SecretKey::generate().to_bytes(),
@@ -383,13 +391,15 @@ fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> Randomness {
     Randomness { identity: BlakeTwo256::hash(entropy).0 }
 }
 
-/// The environment variables that configure logging, read once by `main`.
+/// What `main` reads once from the process environment.
 #[derive(Clone, Copy)]
 struct Environment<'value> {
     /// `RUST_LOG`, the directives added to the log filter.
     rust_log: Option<&'value OsStr>,
     /// `NO_COLOR`, which turns colour off on a terminal when set and not empty.
     no_color: Option<&'value OsStr>,
+    /// Whether standard input is a terminal.
+    terminal: bool,
 }
 
 /// Runs the command line: the service command on the process's runtime, which stops it at SIGINT
@@ -406,7 +416,7 @@ fn run(
     stderr: &mut Stderr,
     draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
 ) -> Result<ExitCode, CommandError> {
-    let Environment { rust_log, no_color } = *environment;
+    let Environment { rust_log, no_color, terminal } = *environment;
     let cli = match command_line(arguments, stdout, stderr)? {
         Ok(cli) => cli,
         Err(status) => return Ok(status),
@@ -431,9 +441,10 @@ fn run(
         }
         Command::Query(query) => output(async |handle| {
             let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
+            let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
             match &query.sql {
                 Some(sql) => Box::pin(query_run(query, sql, &mut connection, None, stdout)).await,
-                None => Box::pin(shell_run(query, connection, stdout, stderr)).await,
+                None => Box::pin(shell_run(query, connection, prompt, stdout, stderr)).await,
             }
         })?,
         Command::Prove(prove) => output(async |handle| {
@@ -940,10 +951,9 @@ async fn connect(
             Ok(Either::Left(Head::new(store).with_planning_worker(service::planning_worker()?)))
         }
         query::Source::Node(uri) => Ok(Either::Right(
-            Channel::from_shared(String::from(uri.as_str()))?
-                .connect()
-                .await
-                .map_err(CommandError::Connect)?,
+            Channel::from_shared(String::from(uri.as_str()))?.connect().await.map_err(|error| {
+                CommandError::Connect { uri: Box::from(uri.as_str()), source: error }
+            })?,
         )),
     }
 }
@@ -992,9 +1002,11 @@ async fn read(
                 };
                 streams.push(client.do_get(ticket).await?);
             }
-            let batches = futures::stream::iter(streams)
-                .flatten()
-                .map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
+            let batches = futures::stream::iter(streams).flatten().map(|batch| {
+                batch.map_err(|error| {
+                    ArrowError::ExternalError(Box::new(CommandError::Flight(error)))
+                })
+            });
             Ok(Box::new(RecordBatchIterator::new(
                 futures::executor::block_on_stream(batches),
                 schema,
@@ -1082,25 +1094,27 @@ async fn shell_statement(
     } else {
         String::from(line)
     };
-    match Box::pin(query_run(query, &sql, connection, at.as_ref(), stdout)).await {
-        Ok(()) => {
-            // reason: stdout has no further destination if the completion line cannot be written.
-            writeln!(stdout, "Success.").unwrap_or(());
-        }
-        Err(error) => {
-            // reason: the shell reports the statement error even if stdout has already failed.
-            writeln!(stdout, "Incomplete.").unwrap_or(());
-            // reason: standard error is the last channel; a failed write has nowhere to be reported.
-            writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
-        }
+    if let Err(error) = Box::pin(query_run(query, &sql, connection, at.as_ref(), stdout)).await {
+        // reason: standard error is the last channel; a failed write has nowhere to be reported.
+        writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
     }
     false
+}
+
+/// Whether the SQL shell shows a prompt on standard output.
+#[derive(Clone, Copy)]
+enum Prompt {
+    /// Non-interactive input writes no prompt.
+    Hidden,
+    /// Interactive terminal input prompts for each line.
+    Shown,
 }
 
 /// The prompt of a query without SQL: each statement runs as a query of its own, as a table.
 async fn shell_run(
     arguments: &Query,
     mut connection: Connection,
+    prompt: Prompt,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
@@ -1110,9 +1124,13 @@ async fn shell_run(
         Query { source: arguments.source.clone(), sql: None, format: Format::Table, output: None };
     let mut pending = String::new();
     loop {
-        let prompt = if pending.is_empty() { "shukuzo> " } else { "     ...> " };
+        let line_prompt = match prompt {
+            Prompt::Hidden => "",
+            Prompt::Shown if pending.is_empty() => "shukuzo> ",
+            Prompt::Shown => "     ...> ",
+        };
         let (returned, line) = blocking::run(move || {
-            let line = input.readline(prompt);
+            let line = input.readline(line_prompt);
             (input, line)
         })
         .await?;
@@ -1619,5 +1637,27 @@ mod tests {
         );
         assert_eq!(shukuzo_core::error::report(&errors[6]), "cannot open proof /p: missing");
         assert_eq!(shukuzo_core::error::report(&errors[7]), "file read failed: disk");
+    }
+
+    #[test]
+    fn flight_refusal_reports_its_message_without_tonic_wrapper() {
+        let refusal = super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(
+            tonic::Status::invalid_argument("Error during planning: table not found"),
+        )));
+        assert_eq!(shukuzo_core::error::report(&refusal), "Error during planning: table not found");
+        let mut status = tonic::Status::unknown("transport error");
+        let _ = status.set_source(std::sync::Arc::new(std::io::Error::other("connection reset")));
+        let transport =
+            super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(status)));
+        assert_eq!(shukuzo_core::error::report(&transport), "transport error: connection reset");
+        let stream = arrow::error::ArrowError::ExternalError(Box::new(
+            super::CommandError::Flight(arrow_flight::error::FlightError::Tonic(Box::new(
+                tonic::Status::invalid_argument("Error during planning: table not found"),
+            ))),
+        ));
+        assert_eq!(
+            shukuzo_core::error::report(&stream),
+            "External error: Error during planning: table not found"
+        );
     }
 }

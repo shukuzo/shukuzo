@@ -428,7 +428,7 @@ fn query_reads_the_running_node_unless_a_store_is_named() {
     );
     assert_eq!(
         misuse(&["query", "--format", "json"]),
-        Misuse::Requires { option: "--format and --output", required: "SQL" }
+        Misuse::Requires { option: "--format or --output", required: "SQL" }
     );
 }
 

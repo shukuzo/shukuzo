@@ -763,7 +763,7 @@ impl Ending<'_> {
                 )
             }
             Self::Query { status: query } => {
-                tracing::info!(target: "shukuzo::query", status = *query, "Query")
+                tracing::debug!(target: "shukuzo::query", status = *query, "Query")
             }
         }
     }

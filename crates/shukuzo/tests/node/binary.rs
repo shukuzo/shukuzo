@@ -23,7 +23,7 @@ use std::{fs, thread};
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shukuzo"));
-    let _ = command.args(args);
+    let _ = command.env_remove("RUST_LOG").args(args);
     command
 }
 
@@ -74,13 +74,25 @@ fn values(text: &str) -> Vec<&str> {
     values
 }
 
-fn endings(text: &str) -> Vec<&str> {
-    text.lines().filter(|line| matches!(*line, "Success." | "Incomplete.")).collect()
+fn footers(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            line.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && line.contains(" row")
+                && line.contains(" in ")
+        })
+        .collect()
 }
 
 fn shell(args: &[&str], input: &str) -> Output {
-    let output = collected(command(&["query"]).args(args), Some(input.as_bytes()), wait::START);
+    let output = collected(
+        command(&["query"]).env("TERM", "dumb").args(args),
+        Some(input.as_bytes()),
+        wait::START,
+    );
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = core::str::from_utf8(&output.stdout).unwrap();
+    assert!(!text.contains("shukuzo>") && !text.contains("...>"), "{text}");
     output
 }
 
@@ -135,7 +147,7 @@ fn binary_commands() {
         );
         assert!(shukuzo_store::testing::close_gap_blocks(&store, 29..=31).unwrap());
     }
-    let output = run(&[
+    let query_args = [
         "query",
         "--chain",
         chain.to_str().unwrap(),
@@ -144,7 +156,8 @@ fn binary_commands() {
         "--format",
         "json",
         "SELECT value FROM \"Public\".\"Item\"",
-    ]);
+    ];
+    let output = run(&[&["query", "--log=shukuzo::query=debug"][..], &query_args[1..]].concat());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
@@ -153,12 +166,15 @@ fn binary_commands() {
     let [query] = &errors.lines().collect::<Vec<_>>()[..] else {
         panic!("one event: {errors}");
     };
-    assert!(query.contains(" INFO shukuzo::query: Query status=\""), "{query}");
+    assert!(query.contains(" DEBUG shukuzo::query: Query status=\""), "{query}");
     assert!(
         query
             .contains(&format!(r#"\"head\":{{\"number\":31,\"hash\":\"{:x}\""#, headers[2].hash())),
         "{query}"
     );
+    let plain = run(&query_args);
+    assert_eq!(plain.stdout, output.stdout);
+    assert!(plain.stderr.is_empty(), "{}", String::from_utf8_lossy(&plain.stderr));
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
         headers[1].hash()
@@ -170,7 +186,9 @@ fn binary_commands() {
     // it and so offers no typed relation.
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}");
-    assert_eq!(endings(&text), ["Incomplete.", "Success.", "Success."], "{text}");
+    assert_eq!(footers(&text).len(), 2, "{text}");
+    assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
+    assert_eq!(errors.lines().count(), 1, "{errors}");
     assert!(errors.contains("table 'datafusion.Public.Item' not found"), "{errors}");
     let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
     let [_, flight] = announced(&lines);
@@ -182,6 +200,7 @@ fn binary_commands() {
         "json",
         "SELECT value FROM \"Public\".\"Item\"",
     ]);
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
@@ -194,6 +213,7 @@ fn binary_commands() {
         "json",
         "SELECT string_agg('x', '') AS value FROM generate_series(1, 5242880)",
     ]);
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
@@ -202,9 +222,25 @@ fn binary_commands() {
     let text = String::from_utf8(output.stdout).unwrap();
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}; {errors}");
-    assert_eq!(endings(&text), ["Incomplete.", "Success.", "Success."], "{text}");
+    assert_eq!(footers(&text).len(), 2, "{text}");
+    assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
+    assert_eq!(errors.lines().count(), 1, "{errors}");
     assert!(errors.contains("Public.Item"), "{errors}");
+    assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
+}
+
+#[test]
+fn unreachable_flight_query_names_its_uri() {
+    let output = collected(
+        &mut command(&["query", "--connect", "http://127.0.0.1:1", "SELECT 1"]),
+        None,
+        wait::START,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("connect to Flight SQL at http://127.0.0.1:1/"), "{stderr}");
 }
 
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
@@ -300,6 +336,7 @@ fn accept_errors_do_not_end_service() {
         || descriptors(id) <= idle,
     );
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])

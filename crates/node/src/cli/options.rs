@@ -1239,8 +1239,9 @@ impl Subcommand {
                 .misuse(Misuse::Requires { option: "--format parquet", required: "--output" }));
         }
         if sql.is_none() && (self.format.is_some() || self.output.is_some()) {
-            return Err(reader
-                .misuse(Misuse::Requires { option: "--format and --output", required: "SQL" }));
+            return Err(
+                reader.misuse(Misuse::Requires { option: "--format or --output", required: "SQL" })
+            );
         }
         let source = match (self.connect, self.store.given()) {
             (Some(_), true) => {

@@ -178,9 +178,23 @@ fn typed_events_keep_native_target_and_level_filtering() {
     let bytes = buffer.0.lock();
     let written = core::str::from_utf8(&bytes).unwrap();
     let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines.len(), 2, "{written}");
-    assert!(lines[0].contains(" INFO shukuzo::query: Query "), "{written}");
-    assert!(lines[1].contains("ERROR shukuzo::node: Failed "), "{written}");
+    assert_eq!(lines.len(), 1, "{written}");
+    assert!(lines[0].contains("ERROR shukuzo::node: Failed "), "{written}");
+    drop(bytes);
+
+    let debug_buffer = Buffer::default();
+    let debug_subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("off,shukuzo::query=debug"))
+        .with(output(debug_buffer.clone()));
+    shukuzo_test_support::capture::scope(debug_subscriber, || {
+        event::Ending::Query { status: "ready" }.emit();
+        event::Ending::Failed { error: "disk full", status: 1 }.emit();
+    });
+    let bytes = debug_buffer.0.lock();
+    let written = core::str::from_utf8(&bytes).unwrap();
+    let lines: Vec<&str> = written.lines().collect();
+    assert_eq!(lines.len(), 1, "{written}");
+    assert!(lines[0].contains("DEBUG shukuzo::query: Query "), "{written}");
 }
 
 /// The public listeners' warning states that they have no authentication and no encryption and
