@@ -558,7 +558,8 @@ pub(crate) fn prepare(
 
 /// Derives the files of each closed unit of `blocks` at or above the fill's mark where `coverage`
 /// lacks one, as the fill derives the unit, one unit per hold of the closing slot. A file below
-/// the mark, or one whose sources or derivation refuse, is left for the caller to refuse.
+/// the mark, or one whose sources or derivation refuse, is left for the caller to refuse. A
+/// reader, which writes nothing, refuses a unit the fill has yet to derive.
 fn ensure(
     store: &Arc<Store>,
     coverage: &Coverage,
@@ -574,6 +575,8 @@ fn ensure(
             next = held.record().range.blocks().end().checked_add(1);
         } else if from < mark || derived.replace(from) == Some(from) {
             return Ok(());
+        } else if store.core().db.reads_only() {
+            return Err(StoreError::FillingIndex { mark, block: from });
         } else {
             let _closing_guard = producer(store, active)?;
             fill::lookup(store, from)?;

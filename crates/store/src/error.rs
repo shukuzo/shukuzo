@@ -291,6 +291,14 @@ pub enum StoreError {
         /// The kept file.
         file: File,
     },
+    /// A reader's lookup reads `block`, at or above `mark`, the first block the node's fill of
+    /// index files after an upgrade has not reached.
+    FillingIndex {
+        /// The first block the fill has not reached.
+        mark: u32,
+        /// The block the lookup reads.
+        block: u32,
+    },
     /// The genesis is `found`, another than the chain's.
     GenesisMismatch {
         /// The genesis hash found.
@@ -529,6 +537,9 @@ pub enum StoreError {
     Read(io::Error),
     /// The runtime metadata does not describe its storage.
     ReadMetadata(Box<frame_decode::storage::StorageInfoError<'static>>),
+    /// A read needs a record the store lacks, which only the node writes: a reader opened the
+    /// store read-only.
+    ReadOnly,
     /// The SDK's state backend refused a read; it renders its cause as text, which is not kept.
     ReadState,
     /// The tries rebuilt at open from the head state's rows at `block` have another root than
@@ -609,6 +620,14 @@ pub enum StoreError {
     UnexpectedKey,
     /// The store already holds a state, or the import supplies one it must not.
     UnexpectedState,
+    /// The node stopped inside the close of blocks `first` to `last`, which only the node
+    /// finishes.
+    UnfinishedClose {
+        /// The first block of the range.
+        first: u32,
+        /// The last block of the range.
+        last: u32,
+    },
     /// The store holds no block with hash `hash`.
     UnknownBlock {
         /// The block's hash.
@@ -700,6 +719,11 @@ pub enum StoreError {
         found: Option<u32>,
         /// The version this release keeps in that database.
         opens: u32,
+    },
+    /// The store's format predates this binary's, and only the node's open upgrades it.
+    UpgradePending {
+        /// The store's version, below this binary's, which only the node's open upgrades.
+        found: u32,
     },
     /// The operating system refused a write.
     Write(io::Error),
@@ -808,7 +832,9 @@ impl StoreError {
             | Self::UnsupportedJustification
             | Self::UnsupportedRequest
             | Self::Unpreparable(_)
-            | Self::Unsupported(_) => ErrorKind::Request,
+            | Self::Unsupported(_)
+            | Self::UnfinishedClose { first: _, last: _ }
+            | Self::UpgradePending { found: _ } => ErrorKind::Request,
             Self::FileLengthMismatch { file: _ }
             | Self::MalformedFile { file: _ }
             | Self::MissingEntry { name: _ }
@@ -823,7 +849,8 @@ impl StoreError {
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
             | Self::UnsupportedPruning
-            | Self::UnsupportedVersion { found: _, opens: _ } => ErrorKind::Damaged,
+            | Self::UnsupportedVersion { found: _, opens: _ }
+            | Self::ReadOnly => ErrorKind::Damaged,
             Self::AuthoritySetMismatch { block: _ }
             | Self::AuthoritySetOverflow
             | Self::BindingMismatch
@@ -900,7 +927,8 @@ impl StoreError {
             | Self::UnclosedHistory { last: _ }
             | Self::UnknownBlock { hash: _ }
             | Self::UnknownCode { hash: _ }
-            | Self::UnknownJustification { block: _ } => ErrorKind::Unavailable,
+            | Self::UnknownJustification { block: _ }
+            | Self::FillingIndex { mark: _, block: _ } => ErrorKind::Unavailable,
             Self::BuildBatch(source) => {
                 if matches!(
                     source,
@@ -1071,6 +1099,10 @@ impl StoreError {
                 write!(out, "extrinsics root at block {block} is {found:#x}, another than its header's")
             }
             Self::FileLengthMismatch { file } => write!(out, "kept file {} has another length than catalogued", file.name()),
+            Self::FillingIndex { mark, block } => write!(
+                out,
+                "the node is still filling index files from block {mark} and this lookup reads block {block}; run the node until its fill passes that block, then read again"
+            ),
             Self::GenesisMismatch { found } => {
                 write!(out, "genesis {found:#x} differs from the chain's")
             }
@@ -1216,6 +1248,7 @@ impl StoreError {
             Self::QueryClosed => out.write_str("query was cancelled"),
             Self::Read(_) => out.write_str("file read failed"),
             Self::ReadMetadata(_) => out.write_str("runtime metadata does not describe its storage"),
+            Self::ReadOnly => out.write_str("the store lacks a record this read needs, which only the node writes"),
             Self::ReadState => out.write_str("state read failed"),
             Self::RebuiltRootMismatch { block, roots } => write!(
                 out,
@@ -1268,6 +1301,10 @@ impl StoreError {
             }
             Self::UnexpectedKey => out.write_str("key lies outside its entry"),
             Self::UnexpectedState => out.write_str("state is unexpected"),
+            Self::UnfinishedClose { first, last } => write!(
+                out,
+                "the node stopped while closing blocks {first} to {last}; start this binary's node once and it finishes the close"
+            ),
             Self::UnknownBlock { hash } => write!(out, "block {hash:#x} is unknown"),
             Self::UnknownCode { hash } => write!(out, "runtime code {hash:#x} is not kept"),
             Self::UnknownEntry { block } => {
@@ -1320,6 +1357,11 @@ impl StoreError {
             Self::UnsupportedVersion { found: Some(version), opens } => {
                 write!(out, "store version {version} is not one this binary opens, up to version {opens}")
             }
+            Self::UpgradePending { found } => write!(
+                out,
+                "store version {found} predates this binary's {}; start this binary's node once and it upgrades the store in place",
+                crate::format::STORE
+            ),
             Self::Write(_) => out.write_str("file write failed"),
         }
     }
@@ -1519,7 +1561,11 @@ impl error::Error for StoreError {
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
-            | Self::UnsupportedVersion { found: _, opens: _ } => None,
+            | Self::UnsupportedVersion { found: _, opens: _ }
+            | Self::FillingIndex { mark: _, block: _ }
+            | Self::ReadOnly
+            | Self::UnfinishedClose { first: _, last: _ }
+            | Self::UpgradePending { found: _ } => None,
         }
     }
 }

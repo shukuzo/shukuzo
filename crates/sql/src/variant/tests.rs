@@ -679,7 +679,10 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
         panic!("variant decoder error lacks its operation");
     };
     assert_eq!(operation, "variant");
-    let DataFusionError::ResourcesExhausted(message) = *error else {
+    let DataFusionError::External(error) = *error else {
+        panic!("variant decoder error lost its pool refusal");
+    };
+    let Some(DataFusionError::ResourcesExhausted(message)) = error.downcast_ref() else {
         panic!("variant decoder error lost its pool refusal");
     };
     assert!(message.contains("variant"), "{message}");

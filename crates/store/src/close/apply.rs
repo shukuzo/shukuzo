@@ -416,10 +416,11 @@ mod tests {
         history.verify(&keys, &[]);
     }
 
-    /// An open after a close that applied its range and stopped before recording it states the
-    /// close it finishes, after recovery and before the store serves.
-    #[test]
-    fn an_open_states_the_close_it_finishes() {
+    /// A store whose close applied the range `N + 1..=2 * N - 1` and stopped before recording it,
+    /// closed, with its directory, the chain it follows and the scratch that keeps it.
+    fn stopped_close()
+    -> (std::path::PathBuf, crate::store::tests::Signed, shukuzo_test_utils::directory::Scratch)
+    {
         let mut history =
             History::kept(N, vec![(None, vec![(b"early".to_vec(), Some(vec![0; 40]))])], Some(N));
         let store = Arc::clone(&history.store);
@@ -448,9 +449,16 @@ mod tests {
         std::fs::remove_file(&pending).unwrap();
         assert_eq!(View::new(&store.core().state).unwrap().applied, 2 * N - 1);
         let path = store.core().directory.clone();
-        let History { store: held, states: _, chain, sdk: _, authorities: _, _directory: _kept } =
-            history;
+        let History { store: held, states: _, chain, sdk: _, authorities: _, _directory } = history;
         drop((store, held));
+        (path, chain, _directory)
+    }
+
+    /// An open after a close that applied its range and stopped before recording it states the
+    /// close it finishes, after recovery and before the store serves.
+    #[test]
+    fn an_open_states_the_close_it_finishes() {
+        let (path, chain, _kept) = stopped_close();
         let pruning = crate::pruning::Pruning {
             states: core::num::NonZeroU32::new(N),
             blocks: core::num::NonZeroU32::new(N),
@@ -466,6 +474,21 @@ mod tests {
             "{stated:?}"
         );
         assert_eq!(reopened.core().published.load().published.view.applied, 2 * N - 1);
+    }
+
+    /// A reader of a store whose close stopped between applying its range and recording it
+    /// refuses, naming the range the node's next open finishes, and leaves the store as it was.
+    #[test]
+    fn a_reader_refuses_an_unfinished_close() {
+        let (path, chain, _kept) = stopped_close();
+        let before = crate::store::tests::tree(&path);
+        let refused = crate::store::tests::reader(&path, chain.chain()).map(drop);
+        assert!(
+            matches!(refused, Err(crate::StoreError::UnfinishedClose { first, last })
+                if (first, last) == (N + 1, 2 * N - 1)),
+            "{refused:?}"
+        );
+        assert!(crate::store::tests::tree(&path) == before, "the refusal changed the store");
     }
 
     /// The writes of three file ranges whose blocks each rewrite 16 of 4096 keys with hashed

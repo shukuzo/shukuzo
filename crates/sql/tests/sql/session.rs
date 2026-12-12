@@ -223,8 +223,8 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
             "the output has the column blocks.number and another column named number; give one \
              of them another name with AS",
         ),
-        ("SELECT 1 +", "sql parser error: Expected: an expression, found: EOF"),
-        ("SELECT 1 / 0", "Divide by zero error"),
+        ("SELECT 1 +", "Expected: an expression, found: EOF"),
+        ("SELECT 1 / 0", "division by zero"),
         (
             "SELECT count(*) FROM blocks WHERE number >= 100 \
              AND CAST(number AS BIGINT UNSIGNED) / 1000000000. > 0.0000000999",
@@ -248,7 +248,7 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
                         format!("{worded}")
                     })
             }
-            Err(error) => Err(shukuzo_sql::wording(&error)),
+            Err(error) => Err(shukuzo_sql::wording(&error).to_string()),
         };
         answers.push(match read {
             Ok(batches) => {

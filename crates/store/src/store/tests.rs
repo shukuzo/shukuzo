@@ -190,7 +190,7 @@ pub(crate) fn with_backend(
     let Ok(mut store) = Arc::try_unwrap(store) else { panic!("one store owner") };
     drop(store.runtimes);
     let core = Arc::get_mut(&mut store.core).unwrap();
-    core.db = Arc::new(db);
+    core.db = Arc::new(Db::Writer(db));
     let published = core.facts();
     core.install(core.opened(published).unwrap());
     let chain = Arc::clone(&store.chain);
@@ -4167,6 +4167,103 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     assert_eq!(store.revision(), revision + 1);
 }
 
+/// A reader leaves an earlier version's Index records in the files table and out of the catalogue
+/// it serves, and the node's next open retires them.
+#[test]
+fn a_reader_skips_old_index_records_the_node_retires() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let forks = [spec::small_genesis()];
+    let store = open(directory.path(), &forks);
+    let (chain, revision, catalogue) =
+        (Arc::clone(store.chain()), store.revision(), served(&store));
+    drop(store);
+    let legacy = legacy_index_records(directory.path());
+    let held = |store: &Store| {
+        let read = store.core().db.begin_read().unwrap();
+        let files = read.open_table(RAW_FILES).unwrap();
+        let held = legacy
+            .iter()
+            .filter(|(kind, from)| files.get((kind.as_slice(), *from)).unwrap().is_some());
+        held.count()
+    };
+    let before = tree(directory.path());
+    let read = reader(directory.path(), chain).unwrap();
+    assert_eq!((read.revision(), served(&read)), (revision, catalogue));
+    assert_eq!(held(&read), legacy.len());
+    drop(read);
+    assert!(tree(directory.path()) == before, "the reader changed the store");
+    let store = open(directory.path(), &forks);
+    assert_eq!((store.revision(), held(&store)), (revision + 1, 0));
+}
+
+/// Catalogues the revision 1 Index records of `tests/index-v1.json` with their files in the
+/// closed store at `directory`, as an earlier version left them, and returns their keys.
+pub(crate) fn legacy_index_records(directory: &Path) -> Vec<(Vec<u8>, u32)> {
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
+    let db = Database::open(directory.join("store.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let mut keys = Vec::new();
+    for fixture in &fixtures {
+        let key = hex::decode(fixture["key"].as_str().unwrap()).unwrap();
+        let record = hex::decode(fixture["record"].as_str().unwrap()).unwrap();
+        let file = hex::decode(fixture["file"].as_str().unwrap()).unwrap();
+        fs::write(directory.join(catalogue_record(&record).unwrap().file.name()), file).unwrap();
+        let key = <(Stored<Kind>, u32) as redb::Value>::from_bytes(&key);
+        let _ = write.open_table(RAW_FILES).unwrap().insert(key, record.as_slice()).unwrap();
+        keys.push((key.0.to_vec(), key.1));
+    }
+    write.commit().unwrap();
+    keys
+}
+
+/// The catalogue `store` serves, each key with the file and range of its record.
+fn served(store: &Store) -> Vec<((Kind, u32), File, Range)> {
+    let catalogue = store.core().facts().catalogue;
+    let served = catalogue.iter().map(|(key, kept)| (key, kept.record()));
+    served.map(|(key, record)| (key.clone(), record.file, record.range.clone())).collect()
+}
+
+/// A reader refuses a store whose format the node's next open upgrades, and leaves it as it found
+/// it.
+#[test]
+fn a_reader_refuses_a_store_the_node_upgrades() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &[spec::small_genesis()]);
+    let chain = Arc::clone(store.chain());
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::DECLARED).unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
+    drop(store);
+    let before = tree(directory.path());
+    let refused = reader(directory.path(), chain).map(drop);
+    assert!(
+        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::DECLARED })),
+        "{refused:?}"
+    );
+    assert!(tree(directory.path()) == before, "the refusal changed the store");
+}
+
+/// A reader of a store whose execution left records waiting serves the validated prefix alone,
+/// as the node did before the reader opened it, and leaves the records waiting.
+#[test]
+fn a_reader_serves_the_joined_prefix_alone() {
+    let (directory, store, execution, _headers, _storage) =
+        crate::execution::tests::warped_window_with(None, None);
+    let upper = crate::execution::tests::unjoined(&store, &execution);
+    let read = store.core().db.begin_read().unwrap();
+    assert_ne!(read.open_table(PENDING).unwrap().len().unwrap(), 0);
+    drop(read);
+    let (chain, validated, catalogue) =
+        (Arc::clone(store.chain()), store.validated().unwrap(), served(&store));
+    drop((upper, execution, store));
+    let before = tree(directory.path());
+    let read = reader(directory.path(), chain).unwrap();
+    assert_eq!((read.validated().unwrap(), served(&read)), (validated, catalogue));
+    drop(read);
+    assert!(tree(directory.path()) == before, "the reader changed the store");
+}
+
 /// Admission reads no file an old index record names, since the writable open retires the record
 /// before anything reads it: a missing or a damaged file of one stops nothing, and leaves with it.
 #[test]
@@ -4526,26 +4623,25 @@ fn admission_refuses_an_owned_name_that_is_not_a_directory() {
     }
 }
 
-/// Every name under `directory` with its bytes, or a link's target, in name order; links are not
-/// followed.
-fn tree(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+/// `directory` and every name under it with its modification time and its bytes, or a link's
+/// target, in name order; links are not followed.
+pub(crate) fn tree(directory: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+    let modified = fs::symlink_metadata(directory).unwrap().modified().unwrap();
+    let mut held = vec![(directory.to_path_buf(), modified, Vec::new())];
     let mut names: Vec<_> =
         fs::read_dir(directory).unwrap().map(|entry| entry.unwrap().path()).collect();
     names.sort_unstable();
-    let mut held = Vec::new();
     for name in names {
-        let kind = fs::symlink_metadata(&name).unwrap().file_type();
-        if kind.is_dir() {
-            held.push((name.clone(), Vec::new()));
+        let metadata = fs::symlink_metadata(&name).unwrap();
+        let modified = metadata.modified().unwrap();
+        if metadata.is_dir() {
             held.extend(tree(&name));
-        } else if kind.is_symlink() {
-            held.push((
-                name.clone(),
-                fs::read_link(&name).unwrap().into_os_string().into_encoded_bytes(),
-            ));
+        } else if metadata.is_symlink() {
+            let target = fs::read_link(&name).unwrap().into_os_string().into_encoded_bytes();
+            held.push((name, modified, target));
         } else {
             let bytes = fs::read(&name).unwrap();
-            held.push((name, bytes));
+            held.push((name, modified, bytes));
         }
     }
     held
@@ -4906,7 +5002,8 @@ fn a_linked_name_in_scratch_is_removed_with_it() {
     fs::create_dir_all(&pending).unwrap();
     let intent = pending.join(admission::CREATING);
     std::os::unix::fs::symlink(&intent, &intent).unwrap();
-    drop(open_existing_of(directory.path(), &chain).unwrap());
+    let kept = core::num::NonZeroU32::new(100);
+    drop(chain.reopen_pruned(directory.path(), Pruning { states: kept, blocks: kept }));
     assert!(!pending.exists());
 }
 
@@ -5220,9 +5317,17 @@ pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
 
 /// Opens the existing store at `directory` over the chain of `signed`.
 fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, StoreError> {
+    reader(directory, signed.chain())
+}
+
+/// Opens the existing store at `directory` over `chain` for reading only.
+pub(crate) fn reader(
+    directory: &Path,
+    chain: impl Into<crate::chain::Request>,
+) -> Result<Arc<Store>, StoreError> {
     Store::open_existing(
         directory,
-        signed.chain(),
+        chain,
         Resources {
             effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },

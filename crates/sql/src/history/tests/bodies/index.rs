@@ -413,7 +413,7 @@ async fn needs_its_sources() {
         ParamValues::List(Vec::new()), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     assert_eq!(
-        crate::error::wording(&error),
+        crate::error::wording(&error).to_string(),
         "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
     );
 }
@@ -1246,7 +1246,7 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 .await
                 .unwrap_err();
             assert_eq!(
-                crate::error::wording(&error),
+                crate::error::wording(&error).to_string(),
                 "history: extrinsic does not decode: the signed address does not name an account"
             );
             let positions = tests::rows(

@@ -54,13 +54,13 @@ pub(crate) struct View {
     pub child_values: OnceLock<ValueTable<crate::state::flat::ChildKey>>,
     pub child_graves: OnceLock<GraveTable<crate::state::flat::ChildKey>>,
     /// After `read` and its tables: redb's database drop closes the memory they use.
-    pub _db: Arc<Database>,
+    pub _db: Arc<super::Db>,
 }
 
 impl View {
     /// The current snapshot of `db` with the applied block it records: an open's, a state
     /// import's, or the one a range's close takes before its record publishes it.
-    pub(crate) fn new(db: &Arc<Database>) -> Result<Self, StoreError> {
+    pub(crate) fn new(db: &Arc<super::Db>) -> Result<Self, StoreError> {
         let read = db.begin_read()?;
         #[expect(
             clippy::disallowed_methods,
@@ -74,7 +74,7 @@ impl View {
     /// forget apply no range, so they publish the range the installed view names:
     /// a range whose close applied it and then failed before its record stays open, with its key
     /// index, until that close records it.
-    pub(crate) fn again(&self, db: &Arc<Database>) -> Result<Self, StoreError> {
+    pub(crate) fn again(&self, db: &Arc<super::Db>) -> Result<Self, StoreError> {
         Ok(Self::at(db.begin_read()?, self.applied, db))
     }
 
@@ -82,7 +82,7 @@ impl View {
         clippy::disallowed_types,
         reason = "each table opens on the first read that needs it and stays open for the view's life"
     )]
-    fn at(read: ReadTransaction, applied: u32, db: &Arc<Database>) -> Self {
+    fn at(read: ReadTransaction, applied: u32, db: &Arc<super::Db>) -> Self {
         Self {
             applied,
             read,

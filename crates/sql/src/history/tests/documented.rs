@@ -338,7 +338,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         .map(|_| ())
         .unwrap_err();
     assert_eq!(
-        crate::error::wording(&error),
+        crate::error::wording(&error).to_string(),
         format!(
             "extrinsics: no history is kept at block {missing}; `shukuzo status` names the history this store keeps"
         )
@@ -574,7 +574,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         match session.prepare(sql, ParamValues::List(Vec::new()), false).await {
             Ok(_) => failures.push(format!("{sql}: unexpectedly planned")),
             Err(error) => {
-                let message = crate::error::wording(&error);
+                let message = crate::error::wording(&error).to_string();
                 if message != expected {
                     failures.push(format!("{sql}: {message}"));
                 }

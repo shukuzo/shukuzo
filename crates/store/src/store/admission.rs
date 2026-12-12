@@ -13,7 +13,8 @@ use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 
 use redb::{
-    ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _,
+    ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableDefinition,
+    TableHandle as _,
 };
 
 use crate::StoreError;
@@ -22,6 +23,7 @@ use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity;
 use crate::pruning::Pruning;
 use crate::state::flat;
+use crate::store::blockchain::HASH_LEN;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
     RAW_REPLAY_FILES, STORE_ID, Stored, builder, catalogue_record, database, lock, named,
@@ -30,7 +32,7 @@ use crate::store::{
 
 pub(crate) const CREATING: &str = "creating-v3";
 
-/// The published Index revision whose records a writable open retires.
+/// The published Index revision whose records every open skips and the node's open retires.
 const LEGACY_INDEX_VERSION: u8 = 1;
 
 /// A store inspected before opening it for writing.
@@ -58,21 +60,53 @@ pub(crate) enum Source {
 }
 
 pub(crate) struct Existing {
+    /// The chain database, opened read-only, which a reader's store keeps as its own.
+    pub db: ReadOnlyDatabase,
+    /// The state database, opened read-only, which a reader's store keeps as its own.
+    pub state: ReadOnlyDatabase,
     pub read: ReadTransaction,
     pub chain: Persisted,
     pub pruning: Pruning,
+    pub files: Files,
     /// The damaged execution checkpoints, which the execution discards when it starts.
     pub damaged: Vec<StoreError>,
 }
 
 const _: () = assert!(
     size_of::<Existing>()
-        == (size_of::<ReadTransaction>()
+        == (2 * size_of::<ReadOnlyDatabase>()
+            + size_of::<ReadTransaction>()
             + size_of::<Persisted>()
             + size_of::<Pruning>()
+            + size_of::<Files>()
             + size_of::<Vec<StoreError>>())
         .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its read, chain identity, pruning and damaged checkpoints",
+    "an admitted store is its two databases, read, chain identity, pruning, files and damaged checkpoints",
+);
+
+/// The file catalogue as the one pass of admission over the file tables read it.
+#[derive(Default)]
+pub(crate) struct Files {
+    /// The rows of the kept files' table.
+    pub kept: Vec<Filed>,
+    /// The retired identities, by their catalogue key.
+    pub replays: BTreeMap<(Kind, u32), [u8; HASH_LEN]>,
+    /// Whether a table holds a record of the legacy Index revision.
+    pub legacy: bool,
+}
+
+/// A row of the kept files' table: its key, the tag its stored kind begins with, and its record.
+pub(crate) struct Filed {
+    pub key: (Kind, u32),
+    pub tag: Option<u8>,
+    pub record: file::Record,
+}
+
+const _: () = assert!(
+    size_of::<Filed>()
+        == (size_of::<(Kind, u32)>() + size_of::<Option<u8>>() + size_of::<file::Record>())
+            .next_multiple_of(align_of::<Filed>()),
+    "a kept file's row is its key, tag and record",
 );
 
 /// Which committed roots an inspection reads in a database whose last session did not end
@@ -126,8 +160,8 @@ impl Admission {
         }
     }
 
-    /// Opens the admitted store, which already exists; readers never create one. Opening still
-    /// recovers an interrupted close, so the database is writable.
+    /// Opens the admitted store, which already exists, for reading only: the open writes neither
+    /// database nor any other file, and refuses a store only the node's open can serve.
     ///
     /// # Errors
     ///
@@ -287,22 +321,25 @@ fn existing(
     roots: Roots,
 ) -> Result<Existing, StoreError> {
     owned_directories(directory)?;
-    let read = read(main, cache_bytes, roots)?;
+    let db = read_only(main, cache_bytes, roots)?;
+    let read = db.begin_read()?;
     require_tables(&read)?;
     crate::finality::check_consensus_versions(&read)?;
     let chain = kept_chain(&read)?;
     let pruning = kept_pruning(&read)?;
-    let state = self::read(&directory.join(view::FILE), cache_bytes, roots)?;
-    open_state_tables(&state)?;
-    state_identity(&read, &state)?;
+    let state = read_only(&directory.join(view::FILE), cache_bytes, roots)?;
+    let state_read = state.begin_read()?;
+    open_state_tables(&state_read)?;
+    state_identity(&read, &state_read)?;
     flat_revision(&read)?;
-    let applied = check_applied(&read, &state)?;
-    kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
+    let applied = check_applied(&read, &state_read)?;
+    drop(state_read);
+    let files = kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     let damaged = crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { read, chain, pruning, damaged })
+    Ok(Existing { db, state, read, chain, pruning, files, damaged })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
@@ -400,12 +437,14 @@ fn check_close_frontier(
     Err(StoreError::RecordMismatch)
 }
 
+/// Admits every record of the file tables, returning the catalogue they hold.
 fn kept_files(
     directory: &Path,
     read: &ReadTransaction,
     chain: &Persisted,
     applied: u32,
-) -> Result<(), StoreError> {
+) -> Result<Files, StoreError> {
+    let mut files = Files::default();
     let mut packed = BTreeMap::new();
     let mut journals = BTreeMap::new();
     let drained = match read.open_table(DRAINED)?.get(())? {
@@ -413,18 +452,18 @@ fn kept_files(
         None => 0,
     };
     for table in [RAW_FILES, RAW_PENDING] {
-        let files = read.open_table(table)?;
-        for row in files.iter()? {
+        let kept = table.name() == RAW_FILES.name();
+        for row in read.open_table(table)?.iter()? {
             let (key, record) = row?;
             let (encoded, first) = key.value();
             let (kind, revision) = catalogue_kind(encoded)?;
-            // reason: a writable open retires an earlier revision's records before anything
-            // reads them, so admission reads none of them.
+            // reason: no read names an earlier revision's records, which the node's open retires.
             if revision == Some(LEGACY_INDEX_VERSION) {
+                files.legacy = true;
                 continue;
             }
-            let file::RecordOf { file, range, crc, mut writes } = catalogue_record(record.value())?;
-            let _ = file::LogicalWrites::decode_all(&mut writes)?;
+            let file::RecordOf { file, range, crc, writes } = catalogue_record(record.value())?;
+            let writes = file::LogicalWrites::decode_all(&mut &*writes)?;
             if range.blocks().is_empty() {
                 return Err(StoreError::InvalidExtent);
             }
@@ -447,23 +486,35 @@ fn kept_files(
             {
                 return Err(StoreError::MalformedFile { file });
             }
-            let journal =
-                table.name() == RAW_FILES.name() && kind == Kind::Chain(file::Chain::Merkle);
+            let journal = kept && kind == Kind::Chain(file::Chain::Merkle);
             let unapplied = applied < first && first <= drained;
             if journal
                 && unapplied
-                && let Range::Segment(blocks) = range
+                && let Range::Segment(blocks) = &range
             {
                 let _ = journals.insert(first, *blocks.end());
+            }
+            if kept {
+                files.kept.push(Filed {
+                    key: (kind, first),
+                    tag: encoded.first().copied(),
+                    record: file::Record { file, range, crc, writes },
+                });
             }
         }
     }
     for row in read.open_table(RAW_REPLAY_FILES)?.iter()? {
-        let (key, _) = row?;
-        let (encoded, _) = key.value();
-        let _ = catalogue_kind(encoded)?;
+        let (key, hash) = row?;
+        let (encoded, first) = key.value();
+        let (kind, revision) = catalogue_kind(encoded)?;
+        if revision == Some(LEGACY_INDEX_VERSION) {
+            files.legacy = true;
+            continue;
+        }
+        let _ = files.replays.insert((kind, first), hash.value());
     }
-    drained_segments(journals, applied, drained)
+    drained_segments(journals, applied, drained)?;
+    Ok(files)
 }
 
 struct AdmittedBinding {
@@ -568,7 +619,7 @@ fn catalogue_kind(encoded: &[u8]) -> Result<(Kind, Option<u8>), StoreError> {
     Ok((Kind::decode_all(&mut &*encoded)?, None))
 }
 
-/// Retires the derived Index records of the legacy revision.
+/// Retires the derived Index records of the legacy revision, which admission found.
 pub(crate) fn retire_derived_records(
     db: &redb::Database,
     writes: &crate::metrics::Writes,
@@ -610,7 +661,7 @@ fn retire_from<V: redb::Value + 'static>(
     }
 }
 
-fn read(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadTransaction, StoreError> {
+fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyDatabase, StoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -626,7 +677,7 @@ fn read(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadTransaction, 
     }
     let (database, _) =
         builder(cache_bytes).open_read_only_with_recovery(path, roots == Roots::Verified)?;
-    Ok(database.begin_read()?)
+    Ok(database)
 }
 
 fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), StoreError> {

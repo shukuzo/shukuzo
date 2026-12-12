@@ -6,9 +6,7 @@ use crate::session::{Head, Session, discovery};
 use arrow::array::{Array as _, AsArray as _};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, MemTable};
 use datafusion::common::ParamValues;
-use datafusion::common::config::Dialect;
 use datafusion::execution::SessionState;
-use datafusion::execution::context::SessionConfig;
 use datafusion::prelude::SessionContext;
 use futures::{StreamExt as _, TryStreamExt as _};
 use std::collections::BTreeSet;
@@ -114,9 +112,7 @@ async fn runtime_services_preserve_query_pools_and_answers() {
     let owner = Head::new(Arc::clone(&store));
     let mut session = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
     let full = rows(&mut session, "SELECT number FROM blocks").await;
-    let mut config = SessionConfig::new();
-    config.options_mut().sql_parser.dialect = Dialect::DuckDB;
-    let reference = SessionContext::new_with_config(config);
+    let reference = SessionContext::new();
     let _ = reference
         .register_table(
             "blocks",
@@ -126,11 +122,9 @@ async fn runtime_services_preserve_query_pools_and_answers() {
     for bytes in [1 << 20, 64 << 20] {
         for sql in [
             "SELECT number, abs(CAST(number AS BIGINT)-4094) AS distance, sum(number) OVER () AS total, row_number() OVER (ORDER BY number DESC) AS position FROM blocks ORDER BY number",
-            "SELECT number, array_transform(make_array(number), value -> value+1) AS incremented FROM blocks ORDER BY number",
             "SELECT count(*) AS count, sum(number) AS total FROM blocks",
         ] {
-            let mut session = Session::new(&owner, finalized.clone(), bytes).await.unwrap();
-            session.state_mut().config_mut().options_mut().sql_parser.dialect = Dialect::DuckDB;
+            let session = Session::new(&owner, finalized.clone(), bytes).await.unwrap();
             let pool = Arc::clone(&session.state().runtime_env().memory_pool);
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();

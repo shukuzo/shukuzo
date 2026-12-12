@@ -444,10 +444,10 @@ impl ast::Visitor for ColumnNames {
     }
 }
 
-fn invalid_time_version(name: &ObjectName) -> DataFusionError {
-    DataFusionError::Plan(format!(
-        "TIMESTAMP AS OF on {name} requires an RFC 3339 literal with an offset, a date, a timestamp literal, or a bound parameter of one of these"
-    ))
+fn invalid_time_version(expression: &ast::Expr) -> DataFusionError {
+    DataFusionError::External(Box::new(crate::error::SqlError::MalformedTime {
+        written: format!("{expression}"),
+    }))
 }
 
 pub(crate) fn column_path(expression: &ast::Expr, depth: Depth) -> Option<Vec<String>> {
@@ -580,7 +580,7 @@ impl<'call> Arguments<'call> {
         )]
         let block = match version {
             TableVersion::VersionAsOf(expression) => self.block_version(name, expression)?,
-            TableVersion::TimestampAsOf(expression) => self.time_version(name, expression)?,
+            TableVersion::TimestampAsOf(expression) => self.time_version(expression)?,
             _ => {
                 return Err(DataFusionError::Plan(format!(
                     "unsupported table version on {name}: {version}"
@@ -614,7 +614,7 @@ impl<'call> Arguments<'call> {
         Ok(Version::Number(block_number(&value)?))
     }
 
-    fn time_version(&self, name: &ObjectName, expression: &ast::Expr) -> Result<Version> {
+    fn time_version(&self, expression: &ast::Expr) -> Result<Version> {
         let allowed = matches!(
             expression,
             ast::Expr::Value(ValueWithSpan {
@@ -626,7 +626,7 @@ impl<'call> Arguments<'call> {
             ast::Expr::TypedString(typed) if matches!(typed.data_type, ast::DataType::Timestamp(_, _))
         );
         if !allowed {
-            return Err(invalid_time_version(name));
+            return Err(invalid_time_version(expression));
         }
         #[expect(
             clippy::wildcard_enum_match_arm,
@@ -638,9 +638,12 @@ impl<'call> Arguments<'call> {
             | ScalarValue::Utf8View(Some(text)) => Some(match text.parse::<chrono::NaiveDate>() {
                 // reason: a date is its first instant in UTC.
                 Ok(date) => date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis(),
-                Err(_) => chrono::DateTime::parse_from_rfc3339(&text)
-                    .map_err(|error| invalid_time_version(name).context(format!("{error}")))?
-                    .timestamp_millis(),
+                Err(_) => {
+                    let Ok(time) = chrono::DateTime::parse_from_rfc3339(&text) else {
+                        return Err(invalid_time_version(expression));
+                    };
+                    time.timestamp_millis()
+                }
             }),
             ScalarValue::TimestampSecond(Some(value), _) => value.checked_mul(1_000),
             ScalarValue::TimestampMillisecond(Some(value), _) => Some(value),
@@ -648,7 +651,9 @@ impl<'call> Arguments<'call> {
             ScalarValue::TimestampNanosecond(Some(value), _) => value.checked_div_euclid(1_000_000),
             _ => None,
         };
-        let Some(milliseconds) = milliseconds else { return Err(invalid_time_version(name)) };
+        let Some(milliseconds) = milliseconds else {
+            return Err(invalid_time_version(expression));
+        };
         Ok(Version::Milliseconds(milliseconds))
     }
 

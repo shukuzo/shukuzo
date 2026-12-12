@@ -410,14 +410,17 @@ async fn check_cell(
     let (parent, target, following) = (&history.parent, &history.target, &history.following);
     let version = history.version;
     let config = history.config(path);
-    let store = Store::open_existing(
+    let store = Store::open(
         &service::store_directory(&config.data_path),
         Arc::clone(&history.chain),
+        None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes },
         },
+        None,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     assert!(store.chain().is_file_range_end(following.number));

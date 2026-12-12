@@ -800,6 +800,23 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
     }
 }
 
+#[tokio::test]
+async fn a_value_past_its_type_is_the_statements_refusal() {
+    let (_directory, store, _, _) = crate::history::tests::store(1, None);
+    let head = store.authority_set().head().unwrap().clone();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let error = async {
+        let rows = session
+            .stream("SELECT CAST(1000 AS DECIMAL(3,0))", ParamValues::List(Vec::new()))
+            .await?;
+        rows.try_collect::<Vec<_>>().await
+    }
+    .await
+    .unwrap_err();
+    let refused = tonic::Status::from(crate::error::wording(&error));
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{error}");
+}
+
 #[test]
 fn statement_bytes_are_bounded_before_tokenizing() {
     let state = SessionStateBuilder::new().build();
@@ -807,13 +824,17 @@ fn statement_bytes_are_bounded_before_tokenizing() {
     let exact = format!("SELECT 1{}", " ".repeat(limit - "SELECT 1".len()));
     assert_eq!(exact.len(), limit);
     let _ = crate::session::statement(&state, &exact).unwrap();
-    let expected = format!("statement is too long: more than {limit} bytes");
     for sql in [format!("{exact} "), "1+".repeat(2 << 20)] {
         let error = crate::session::statement(&state, &sql).unwrap_err();
-        let DataFusionError::ResourcesExhausted(message) = error else {
-            panic!("expected ResourcesExhausted, got {error:?}");
-        };
-        assert_eq!(message, expected, "length {}", sql.len());
+        let refused = tonic::Status::from(crate::error::wording(&error));
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "length {}", sql.len());
+        assert_eq!(
+            refused.message(),
+            format!(
+                "the statement is {} bytes; a statement has at most {limit}. Pass long values as parameters.",
+                sql.len()
+            )
+        );
     }
 }
 
@@ -941,7 +962,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
                 Ok(batches) => {
                     format!("{}", ScalarValue::try_from_array(batches[0].column(0), 0).unwrap())
                 }
-                Err(error) => crate::error::wording(&error),
+                Err(error) => crate::error::wording(&error).to_string(),
             };
             assert_eq!(answered, expected);
         }
@@ -959,10 +980,10 @@ fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
     output.try_grow(20 << 20).unwrap();
     let refusal = output.try_grow(4 << 20).unwrap_err();
     assert_eq!(
-        crate::error::wording(&refusal),
-        "a statement may hold 64.0 MB and this one holds 62.0 MB, the largest share, 42.0 MB, \
-         in history input; state output asked for 4.0 MB more; nothing spills to disk. Bound \
-         its blocks, give every key part a value, or select fewer columns"
+        crate::error::wording(&refusal).to_string(),
+        "the statement held 65011712 of the 67108864 bytes a statement holds, 44040192 of them in \
+         history input, when state output asked for 4194304 more. Read fewer blocks or fewer \
+         columns."
     );
     assert_eq!(pool.reserved(), 62 << 20);
 }

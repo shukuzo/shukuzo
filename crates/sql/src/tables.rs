@@ -736,8 +736,12 @@ impl Statement {
         let last = self.tables.head.header().number;
         let block = block.unwrap_or(last);
         if block > last {
-            return Err(DataFusionError::Plan(format!(
-                "{name} requested block {block} above session block {last}"
+            return Err(DataFusionError::External(Box::new(
+                crate::error::SqlError::VersionTooLarge {
+                    relation: format!("{name}"),
+                    block,
+                    head: last,
+                },
             )));
         }
         let declared = storage::Declared::read(&self.view, &self.tables.store, name, last)?;

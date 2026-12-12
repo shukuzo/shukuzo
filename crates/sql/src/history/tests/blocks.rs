@@ -1868,8 +1868,14 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
     for (time, expected) in [
         ("'1970-01-01T00:00:00.019Z'", "at or after block 1"),
         ("'1970-01-01T00:00:00.030Z'", "before the session block 2"),
-        ("'1970-01-01T00:00:00.020'", "RFC 3339 literal with an offset"),
-        ("now()", "RFC 3339 literal with an offset"),
+        (
+            "'1970-01-01T00:00:00.020'",
+            "TIMESTAMP AS OF '1970-01-01T00:00:00.020': not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
+        ),
+        (
+            "now()",
+            "TIMESTAMP AS OF now(): not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
+        ),
     ] {
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
         let error =

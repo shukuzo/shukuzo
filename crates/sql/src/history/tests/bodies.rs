@@ -295,7 +295,7 @@ async fn events_and_extrinsics_preserve_values() {
         .await
     {
         Ok(_) => panic!("the partial history has no body at block 1"),
-        Err(error) => crate::error::wording(&error),
+        Err(error) => crate::error::wording(&error).to_string(),
     };
     assert_eq!(
         refused,
@@ -1317,7 +1317,7 @@ async fn selected_signed_account_refuses_an_index_address() {
         Err(error) => error,
     };
     assert_eq!(
-        crate::error::wording(&error),
+        crate::error::wording(&error).to_string(),
         "history: extrinsic does not decode: the signed address does not name an account"
     );
 }

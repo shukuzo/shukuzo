@@ -562,14 +562,17 @@ impl History {
         let Self { store, states, chain, sdk, authorities, _directory } = self;
         drop(store);
         closed(_directory.path());
-        let store = crate::Store::open_existing(
+        let store = crate::Store::open(
             _directory.path(),
             chain.chain(),
+            None,
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
+            None,
+            &crate::testing::RANDOMNESS,
         )
         .unwrap();
         Self { store, states, chain, sdk, authorities, _directory }

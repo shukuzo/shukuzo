@@ -81,7 +81,7 @@ pub use block::time::record_finalized_order;
 mod call;
 mod error;
 /// A statement's failure in the words its author reads.
-pub use error::wording;
+pub use error::{Refusal, wording};
 mod events;
 /// `DataFusion`'s error, for clients that report what a statement's planning or run refused, and the
 /// values that clients bind to the parameters of a statement.

@@ -287,6 +287,7 @@ mod tests {
     use super::functions;
     use arrow::array::AsArray as _;
     use arrow::datatypes::Int64Type;
+    use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
@@ -308,7 +309,10 @@ mod tests {
         ] {
             let frame = context.sql(sql).await.unwrap();
             let error = frame.collect().await.unwrap_err();
-            assert!(error.to_string().contains("Resources exhausted"), "{sql}: {error}");
+            assert!(
+                matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+                "{sql}: {error}"
+            );
             assert_eq!(pool.reserved(), 0);
         }
         let rows = context

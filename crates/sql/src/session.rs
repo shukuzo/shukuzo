@@ -1,4 +1,5 @@
 use crate::call::Executor;
+use crate::error::SqlError;
 use crate::session::control::{PlanningWorker, StatementControl};
 use crate::session::dialect::SqlDialect;
 use crate::session::pool::Pool;
@@ -9,7 +10,6 @@ use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion::catalog::MemoryCatalogProvider;
-use datafusion::common::config::Dialect;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::context::{SQLOptions, SessionConfig};
@@ -30,7 +30,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::ast::{self, DescribeAlias};
-use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::StreamExt as _;
@@ -1066,35 +1065,22 @@ impl Depth {
 /// more than [`MAX_STATEMENT_TOKENS`] is refused before any of its tree exists.
 pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
     if sql.len() > MAX_STATEMENT_BYTES {
-        return Err(DataFusionError::ResourcesExhausted(format!(
-            "statement is too long: more than {MAX_STATEMENT_BYTES} bytes"
-        )));
+        return Err(DataFusionError::External(Box::new(SqlError::StatementTooLong {
+            bytes: sql.len(),
+        })));
     }
     let options = &state.config_options().sql_parser;
-    let generic = SqlDialect;
-    let alternate = if options.dialect == Dialect::Generic {
-        None
-    } else {
-        let Some(dialect) = dialect_from_str(options.dialect) else {
-            return Err(DataFusionError::Plan(format!(
-                "Unsupported SQL dialect: {}. Available dialects: {}.",
-                options.dialect,
-                Dialect::available()
-            )));
-        };
-        Some(dialect)
-    };
-    let dialect = alternate.as_deref().unwrap_or(&generic);
+    let dialect = &SqlDialect;
     let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
-    let significant =
-        tokens.iter_mut().filter(|token| !matches!(token.token, Token::Whitespace(_)));
-    for (counted, token) in significant.enumerate() {
-        if counted == MAX_STATEMENT_TOKENS {
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens; branches that read one entry at different blocks are one join, as in `blocks b JOIN table_versions('Pallet.Entry') v ON v.version = b.number`"
-            )));
-        }
+    let counted =
+        tokens.iter().filter(|token| !matches!(token.token, Token::Whitespace(_))).count();
+    if counted > MAX_STATEMENT_TOKENS {
+        return Err(DataFusionError::External(Box::new(SqlError::TooManyTokens {
+            tokens: counted,
+        })));
+    }
+    for token in &mut tokens {
         if let Token::Number(text, _) = &mut token.token {
             positional(text)?;
         }

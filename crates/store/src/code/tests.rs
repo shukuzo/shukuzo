@@ -223,7 +223,7 @@ fn code_read_failure_is_not_absence() {
             .unwrap();
         let mut store = Arc::into_inner(store).expect("one store handle");
         Arc::get_mut(crate::store::tests::core_mut(&mut store)).expect("one core handle").state =
-            Arc::new(db);
+            Arc::new(crate::store::Db::Writer(db));
         let mut published = store.core().facts();
         published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
         store.core().install(store.core().opened(published).unwrap());

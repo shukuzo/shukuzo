@@ -1075,7 +1075,7 @@ fn closing_frontier_handles_the_last_block_and_refuses_overflow() {
 
 #[test]
 fn reopen_refuses_drained_above_the_finalized_head() {
-    let records = |database: &redb::Database| {
+    let records = |database: &dyn redb::ReadableDatabase| {
         let read = database.begin_read().unwrap();
         macro_rules! rows {
             ($table:expr) => {
@@ -1130,7 +1130,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         let write = store.core().db.begin_write().unwrap();
         let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (drained, 0)).unwrap();
         store.commit_flushed(write, store.core().facts()).unwrap();
-        let before = records(&store.core().db);
+        let before = records(store.core().db.as_ref());
         let chain = store.chain().clone();
         drop(store);
         let reopened = Store::open_existing(
@@ -1155,7 +1155,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
                     .map(|head| (head.number(), head.hash())),
                 head
             );
-            assert_eq!(records(&store.core().db), before);
+            assert_eq!(records(store.core().db.as_ref()), before);
             drop(store);
         } else {
             let Err(error) = reopened else { panic!("an inconsistent frontier reopened") };

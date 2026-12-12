@@ -1257,6 +1257,51 @@ fn a_lookup_derives_a_missing_file_from_the_mark_and_finds_one_below_it_damaged(
     assert_eq!(unfilled(&store), Some(32));
 }
 
+/// A reader of a store with closed files, blocks above its last close and an earlier version's
+/// Index records derives runtime metadata, checks block times and runs a lookup without changing
+/// a byte or a modification time under the store.
+#[test]
+fn a_reader_leaves_the_store_byte_identical() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = open_chunk_source(directory.path(), None, true);
+    let chain = Arc::clone(store.chain());
+    drop(store);
+    let _ = crate::store::tests::legacy_index_records(directory.path());
+    let before = crate::store::tests::tree(directory.path());
+    let store = crate::store::tests::reader(directory.path(), chain).unwrap();
+    let _ = store.block_time_order().unwrap();
+    let history = chunk_history(&store, &index);
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
+    assert_eq!(all_rows(&pinned), 5);
+    drop((pinned, history, store));
+    assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
+}
+
+/// While the fill has not reached block 32, a reader's lookup lacking an index file at or above it
+/// refuses, naming the fill, and one lacking a file below it finds damage, and neither writes.
+#[test]
+fn a_reader_refuses_a_lookup_the_fill_has_not_reached() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = paired_store(directory.path(), 98);
+    let index = Entry::Index(path(AccountId32::type_info()));
+    let events = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&index).unwrap()));
+    let keys: Vec<_> =
+        store.core().facts().catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
+    forget(&store, &keys);
+    record_metadata(&store, crate::store::UNFILLED, 32);
+    let chain = Arc::clone(store.chain());
+    drop(store);
+    let before = crate::store::tests::tree(directory.path());
+    let store = crate::store::tests::reader(directory.path(), chain).unwrap();
+    let error = events_at(&store, 40..=44).unwrap_err();
+    assert!(matches!(error, StoreError::FillingIndex { mark: 32, block: 40 }), "{error}");
+    let error = events_at(&store, 10..=12).unwrap_err();
+    assert!(matches!(error, StoreError::MissingRecord), "{error}");
+    drop(store);
+    assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
+}
+
 #[test]
 fn process_stop_between_index_file_sync_and_catalogue_commit() {
     const TEST: &str = "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";

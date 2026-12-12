@@ -135,7 +135,7 @@ impl fmt::Display for CommandError {
             Self::Configuration(source) => fmt::Display::fmt(source, f),
             Self::Connect { uri, source: _ } => write!(f, "connect to Flight SQL at {uri}"),
             Self::Edit(source) => fmt::Display::fmt(source, f),
-            Self::Execute(source) => f.write_str(&shukuzo_sql::wording(source)),
+            Self::Execute(source) => fmt::Display::fmt(&shukuzo_sql::wording(source), f),
             Self::Flight(FlightError::Tonic(status)) => f.write_str(status.message()),
             Self::Flight(source) => fmt::Display::fmt(source, f),
             Self::InvalidUri(source) => fmt::Display::fmt(source, f),

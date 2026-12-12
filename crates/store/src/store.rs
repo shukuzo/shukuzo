@@ -729,7 +729,7 @@ pub(crate) struct Committed {
     /// The store's live publications, which count this one until it drops.
     pub publications: Arc<AtomicU64>,
     /// After `read` and its tables: redb's database drop closes the memory they use.
-    pub db: Arc<Database>,
+    pub db: Arc<Db>,
 }
 
 impl Drop for Committed {
@@ -750,7 +750,7 @@ impl Committed {
         published: Published,
         read: ReadTransaction,
         commit: u64,
-        db: &Arc<Database>,
+        db: &Arc<Db>,
         publications: &Arc<AtomicU64>,
     ) -> Result<Self, StoreError> {
         let code = match published.committed {
@@ -771,7 +771,7 @@ impl Committed {
         read: Arc<ReadTransaction>,
         code: &HeadCode,
         commit: u64,
-        db: &Arc<Database>,
+        db: &Arc<Db>,
         publications: &Arc<AtomicU64>,
     ) -> Self {
         // reason: the count is a statistic; no other memory is published through it.
@@ -1242,6 +1242,48 @@ fn written_code(write: &WriteTransaction, published: &Published) -> Result<HeadC
     head_code(&write.open_table(code::history::IDENTITIES)?, head.number())
 }
 
+/// One of a store's databases: the node's, which it writes, or a reader's, which the reader opened
+/// read-only and so leaves as it found it.
+pub(crate) enum Db {
+    Writer(Database),
+    Reader(redb::ReadOnlyDatabase),
+}
+
+impl redb::ReadableDatabase for Db {
+    fn begin_read(&self) -> Result<ReadTransaction, redb::TransactionError> {
+        match self {
+            Self::Writer(db) => db.begin_read(),
+            Self::Reader(db) => db.begin_read(),
+        }
+    }
+
+    fn cache_stats(&self) -> redb::CacheStats {
+        match self {
+            Self::Writer(db) => db.cache_stats(),
+            Self::Reader(db) => db.cache_stats(),
+        }
+    }
+}
+
+impl Db {
+    /// The database a write changes, which a reader's open does not have.
+    pub(crate) fn writer(&self) -> Result<&Database, StoreError> {
+        match self {
+            Self::Writer(db) => Ok(db),
+            Self::Reader(_) => Err(StoreError::ReadOnly),
+        }
+    }
+
+    pub(crate) fn begin_write(&self) -> Result<WriteTransaction, StoreError> {
+        Ok(self.writer()?.begin_write()?)
+    }
+
+    /// Whether a reader opened this database.
+    pub(crate) const fn reads_only(&self) -> bool {
+        matches!(self, Self::Reader(_))
+    }
+}
+
 /// Store and Core field comments own the lock order. Acquire a named predecessor first only
 /// when both guards are needed; independent branches have no relative order. A leaf guard takes
 /// no further Store/Core lock; internal resource-account locks are outside this classification.
@@ -1251,10 +1293,10 @@ pub(crate) struct Core {
     pub chain: Arc<Chain>,
     /// After files when nested. Serializes the first computation of an availability slot's
     /// timeline, which a reader waiting for it can cancel.
-    pub db: Arc<Database>,
+    pub db: Arc<Db>,
     /// The state database, whose snapshots publications hold as their views; under the closing
     /// slot, which every writer of it but the state import and open takes.
-    pub state: Arc<Database>,
+    pub state: Arc<Db>,
     /// The counts of the state database's writes, labelled by its name.
     pub state_writes: crate::metrics::Writes,
     /// The live publications, each counted from its construction to its drop.
@@ -1422,7 +1464,7 @@ impl Core {
     /// Return allocator-free blocks of the chain and state databases to the filesystem.
     fn release_unused(&self) -> Result<(), StoreError> {
         for (name, db) in [("state", &self.state), ("chain", &self.db)] {
-            match db.release_unused_space()? {
+            match db.writer()?.release_unused_space()? {
                 redb::StorageRelease::Inactive | redb::StorageRelease::Released => {}
                 redb::StorageRelease::Unsupported => {
                     log::warn!("{name} database filesystem cannot release unused blocks");
@@ -2159,9 +2201,6 @@ impl<T: redb::Key + 'static> redb::Key for Stored<T> {
 /// A files-table record whose logical writes stay undecoded.
 type StoredRecord = file::RecordOf<Stored<file::LogicalWrites>>;
 
-const STORED_FILES: TableDefinition<'_, (Stored<Kind>, u32), StoredRecord> =
-    TableDefinition::new("files");
-
 /// The catalogue tuple with its variable SCALE fields still in their stored representation.
 type RawRecord = Stored<StoredRecord>;
 type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
@@ -2302,9 +2341,17 @@ fn open_database(
     let staged = matches!(admitted, Admitted::Staged(_));
     let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
     // reason: the execution discards each damaged checkpoint when it starts.
-    let admission::Existing { read, chain: identity, pruning: stored, damaged: _ } = *admitted;
+    let admission::Existing {
+        db: inspected,
+        state: inspected_state,
+        read,
+        chain: identity,
+        pruning: stored,
+        files,
+        damaged: _,
+    } = *admitted;
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
-    drop(read);
+    drop((read, inspected, inspected_state));
     let pending = directory.join("pending");
     // reason: a creation that published its state is finished only once the pair and the request
     // are known good, and its state's name is durable before the main is named beside it.
@@ -2325,6 +2372,9 @@ fn open_database(
         writes.directory_syncs.inc();
     }
     let db = existing(self::database(directory), database, writes.clone())?;
+    if files.legacy {
+        admission::retire_derived_records(&db, writes)?;
+    }
     let version = stored_version(&db.begin_read()?, METADATA)?;
     let upgrading = match version {
         Some(from @ crate::format::STORE_UPGRADED..crate::format::STORE) => Some(from),
@@ -2340,7 +2390,35 @@ fn open_database(
         let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, first_kept)?;
         crate::sync::commit(write, writes)?;
     }
-    Ok(Opened { db, state, chain, pruning, upgrading })
+    Ok(Opened { db: Db::Writer(db), state: Db::Writer(state), chain, pruning, upgrading, files })
+}
+
+/// The store `admitted` for an open that only reads it, over the read-only databases admission
+/// opened. A store whose format the node's next open upgrades is refused, since a reader writes
+/// nothing.
+fn reading(
+    admitted: admission::Existing,
+    request: crate::chain::Request,
+) -> Result<Opened, StoreError> {
+    // reason: a reader runs no execution; the node's discards each damaged checkpoint.
+    let admission::Existing {
+        db,
+        state,
+        read,
+        chain: identity,
+        pruning: stored,
+        files,
+        damaged: _,
+    } = admitted;
+    let version = stored_version(&read, METADATA)?;
+    if let Some(found @ ..crate::format::STORE) = version {
+        return Err(StoreError::UpgradePending { found });
+    }
+    // reason: a reader requests no pruning, which keeps the stored one, so no window changes.
+    let (chain, pruning, _) =
+        open_chain(&read, request, pruning::Request::default(), stored, identity)?;
+    let (db, state) = (Db::Reader(db), Db::Reader(state));
+    Ok(Opened { db, state, chain, pruning, upgrading: None, files })
 }
 
 /// The name a refusal gives the entry at `path`, a text only shown to the operator.
@@ -2370,16 +2448,18 @@ fn open_source(
     let &Databases { builder, state_cache, writes } = databases;
     match source {
         admission::Source::Existing { lock, admitted } => {
-            let admitted = Admitted::Published(admitted);
-            let opened = open_database(
-                directory,
-                admitted,
-                builder,
-                state_cache,
-                request,
-                requested,
-                writes,
-            )?;
+            let opened = match randomness {
+                Some(_) => open_database(
+                    directory,
+                    Admitted::Published(admitted),
+                    builder,
+                    state_cache,
+                    request,
+                    requested,
+                    writes,
+                )?,
+                None => reading(*admitted, request)?,
+            };
             Ok((lock, opened))
         }
         admission::Source::Fresh(lock) => {
@@ -2480,7 +2560,8 @@ fn create_database(
     fs::hard_link(&creating, &store_file).map_err(crate::error::access(&store_file))?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
-    Ok(Opened { db, state, chain, pruning, upgrading: None })
+    let (db, state) = (Db::Writer(db), Db::Writer(state));
+    Ok(Opened { db, state, chain, pruning, upgrading: None, files: admission::Files::default() })
 }
 
 /// Removes the file at `path`, reporting whether there was one.
@@ -3359,11 +3440,10 @@ impl<'open> Accepted<'open> {
             state_cache: cache.redb - cache.redb / 2,
             writes: &writes,
         };
-        let fresh = matches!(&source, admission::Source::Fresh(_));
         let importing = randomness.is_some();
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
-        let Opened { db, state, chain, pruning, upgrading } = opened;
+        let Opened { db, state, chain, pruning, upgrading, files } = opened;
         // reason: building the head's tries admits each head row, after any upgrade of an
         // earlier flat layout.
         let resumed = resume(&db.begin_read()?)?;
@@ -3371,11 +3451,9 @@ impl<'open> Accepted<'open> {
             Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
             None => None,
         };
-        // A new pair has just created empty catalogues.
-        if !fresh {
-            admission::retire_derived_records(&db, &writes)?;
+        if importing {
+            remove_leftovers(&directory)?;
         }
-        remove_leftovers(&directory)?;
         let store = Store::load(
             CoreParts {
                 hasher,
@@ -3389,16 +3467,19 @@ impl<'open> Accepted<'open> {
                 scratch_fan_in,
             },
             dense,
+            files,
             chain,
             registry,
         )?;
+        // reason: a reader's open writes nothing and runs no code, so only the importer finishes
+        // the work the last run left.
+        if !importing {
+            return store.reading();
+        }
         if let Some(from) = upgrading {
             store.upgrade(from)?;
         }
-        // reason: only the importer runs the head's code; a reader's open compiles nothing.
-        if importing {
-            store.prepare_head()?;
-        }
+        store.prepare_head()?;
         store.finishing(registry)
     }
 }
@@ -3439,9 +3520,9 @@ struct CoreParts {
     /// The exclusive lock on `directory`.
     lock: Lock,
     /// The chain database.
-    db: Database,
+    db: Db,
     /// The state database.
-    state: Database,
+    state: Db,
     /// The counts of both databases' writes.
     writes: crate::metrics::Writes,
     /// The pruning the open settled on.
@@ -3462,14 +3543,15 @@ struct OpenedCore {
     progress: Arc<progress::Progress>,
 }
 
-/// The databases and the chain and pruning an open settled on, and the earlier version of the
-/// chain database the open upgrades.
+/// The databases and the chain and pruning an open settled on, the earlier version of the chain
+/// database the open upgrades, and the file catalogue admission read.
 struct Opened {
-    db: Database,
-    state: Database,
+    db: Db,
+    state: Db,
     chain: Arc<Chain>,
     pruning: Pruning,
     upgrading: Option<u32>,
+    files: admission::Files,
 }
 
 /// What [`Store::check`] found.
@@ -3499,8 +3581,16 @@ impl Store {
         let admission::Source::Existing { lock: _lock, admitted } = source else {
             return Err(StoreError::MissingStore { path: directory });
         };
-        let admission::Existing { read: inspected, chain: _, pruning: _, damaged } = *admitted;
-        drop(inspected);
+        let admission::Existing {
+            db: inspected_db,
+            state: inspected_state,
+            read: inspected,
+            chain: _,
+            pruning: _,
+            files: _,
+            damaged,
+        } = *admitted;
+        drop((inspected, inspected_db, inspected_state));
         let mut intact = true;
         for name in ["store.redb", view::FILE] {
             let mut db = existing(
@@ -3647,12 +3737,16 @@ impl Store {
     fn load(
         parts: CoreParts,
         dense: Option<crate::nodes::head::Head>,
+        files: admission::Files,
         chain: Arc<Chain>,
         registry: Option<&Registry>,
     ) -> Result<Arc<Self>, StoreError> {
-        if cfg!(target_os = "linux") {
-            parts.db.track_storage_releases();
-            parts.state.track_storage_releases();
+        // reason: a reader frees no pages.
+        if cfg!(target_os = "linux")
+            && let (Db::Writer(db), Db::Writer(state)) = (&parts.db, &parts.state)
+        {
+            db.track_storage_releases();
+            state.track_storage_releases();
         }
         let histograms = match registry {
             Some(_) => Some(Metrics::build()?),
@@ -3663,7 +3757,7 @@ impl Store {
         let read = parts.db.begin_read()?;
         let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
         let store = Self::assemble(core, nodes, progress, chain, histograms);
-        let published = store.catalogued(&read)?;
+        let published = store.catalogued(&read, files)?;
         descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, dense)?;
         drop(recovery);
@@ -3780,17 +3874,16 @@ impl Store {
         })
     }
 
-    fn catalogued(self: &Arc<Self>, read: &ReadTransaction) -> Result<Published, StoreError> {
-        let mut replays = BTreeMap::new();
-        if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? != 0 {
-            let retirements = read.open_table(REPLAY_FILES)?;
-            let retired_rows = retirements.iter()?;
-            for retired in retired_rows {
-                let (key, hash) = retired?;
-                let _ = replays.insert(key.value(), hash.value());
-            }
+    /// The publication of the catalogue admission read in `files`, with the facts `read` holds.
+    fn catalogued(
+        self: &Arc<Self>,
+        read: &ReadTransaction,
+        files: admission::Files,
+    ) -> Result<Published, StoreError> {
+        let admission::Files { kept: filed, mut replays, legacy: _ } = files;
+        if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? == 0 {
+            replays.clear();
         }
-        let files = read.open_table(STORED_FILES)?;
         let mut published = self.core.facts();
         // reason: no other owner of the core exists yet, so the files lock this minting requires
         // is uncontended.
@@ -3799,26 +3892,17 @@ impl Store {
             // reason: the rows of one kind naming one file share one record, which holds every
             // row's logical writes, as the file keeps them.
             let mut shared = BTreeMap::new();
-            let recorded_rows = files.iter()?;
-            for row in recorded_rows {
-                let (key, record) = row?;
-                let (mut encoded, from) = key.value();
-                let file::RecordOf { file, range, crc, writes: mut counts } = record.value();
-                let role = FileRole {
-                    tag: encoded.first().copied(),
-                    hash: file.hash(),
-                    range: range.encode(),
-                    crc,
-                };
-                let kind = Kind::decode_all(&mut encoded)?;
+            for admission::Filed { key, tag, record } in filed {
+                let file::RecordOf { file, range, crc, writes } = record;
+                let role = FileRole { tag, hash: file.hash(), range: range.encode(), crc };
                 let rows = shared.entry(role).or_insert(FileRows {
                     file,
                     range,
                     keys: Vec::new(),
                     writes: Vec::new(),
                 });
-                rows.keys.push((kind, from));
-                rows.writes.extend(file::LogicalWrites::decode_all(&mut counts)?.into_rows());
+                rows.keys.push(key);
+                rows.writes.extend(writes.into_rows());
             }
             let mut rows = Vec::new();
             for (role, group) in shared {
@@ -3977,18 +4061,35 @@ impl Store {
         self: &Arc<Self>,
         registry: Option<&'open Registry>,
     ) -> Result<Opening<'open>, StoreError> {
-        // reason: a close interrupted after the state database applied its range leaves the
-        // range open in the chain database; it finishes before the store serves, so no view a
-        // reader holds names a range still open. Recovery writes neither the range nor the
-        // applied block, so the range is known here.
-        let unclosed =
-            close::unclosed(&self.core.db.begin_read()?, self.chain().blocks_per_file())?
-                .filter(|range| *range.end() <= self.core.published.load().published.view.applied);
-        match unclosed {
+        let unfinished = self.unfinished()?;
+        match unfinished {
             Some(range) => {
                 Ok(Opening::Work(Work(Piece::Closing { store: Arc::clone(self), range, registry })))
             }
             None => self.validating(registry),
+        }
+    }
+
+    /// The range a close stopped inside: one the state database applied that the chain database
+    /// still holds open. It finishes before the store serves, so no view a reader holds names a
+    /// range still open. Recovery writes neither the range nor the applied block, so the range is
+    /// known after it.
+    fn unfinished(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        let applied = self.core.published.load().published.view.applied;
+        Ok(close::unclosed(&self.core.db.begin_read()?, self.chain().blocks_per_file())?
+            .filter(|range| *range.end() <= applied))
+    }
+
+    /// The store a reader opened, serving the state the last run left: the reader refuses a close
+    /// that run stopped inside, which only the node finishes, and leaves executed ranges waiting
+    /// to join, since the view names only the validated prefix.
+    fn reading<'open>(self: &Arc<Self>) -> Result<Opening<'open>, StoreError> {
+        let unfinished = self.unfinished()?;
+        match unfinished {
+            Some(range) => {
+                Err(StoreError::UnfinishedClose { first: *range.start(), last: *range.end() })
+            }
+            None => Ok(Opening::Ready(Arc::clone(self))),
         }
     }
 
@@ -5535,7 +5636,7 @@ impl Store {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
         let mut next = self.core.facts();
-        let write = upgraded(&self.core.db)?;
+        let write = upgraded(self.core.db.writer()?)?;
         forget_index_files(&write, &mut next)?;
         if from < crate::format::DECLARED {
             code::declared::fold(&write, self)?;

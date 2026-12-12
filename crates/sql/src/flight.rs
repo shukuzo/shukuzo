@@ -1,4 +1,3 @@
-use crate::error::SqlError;
 use crate::session::control::owned_permit;
 use crate::session::pool::Pool;
 use crate::session::{Declaration, Depth, Head, Session};
@@ -47,7 +46,6 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use prost::bytes::Bytes;
 use shukuzo_core::block::Block;
-use shukuzo_store::ErrorKind;
 use sp_runtime::generic::BlockId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1270,50 +1268,9 @@ fn parameter_error(error: FlightError) -> Status {
     }
 }
 
-/// The status of a statement's failure: the code by the class of its root, the message its
-/// wording.
+/// The status of a statement's failure.
 fn sql_error(error: &DataFusionError) -> Status {
-    let message = crate::error::wording(error);
-    {
-        #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-        match error.find_root() {
-            DataFusionError::ResourcesExhausted(_) => Status::resource_exhausted(message),
-            DataFusionError::NotImplemented(_) => Status::unimplemented(message),
-            DataFusionError::SQL(_, _)
-            | DataFusionError::SchemaError(_, _)
-            | DataFusionError::Plan(_)
-            | DataFusionError::Configuration(_) => Status::invalid_argument(message),
-            DataFusionError::External(source) => external_status(source.as_ref(), message),
-            _ => Status::internal(message),
-        }
-    }
-}
-
-/// The status of an external error by its kind; one that is neither the store's nor the crate's
-/// carries no kind, so it is internal.
-fn external_status(
-    source: &(dyn core::error::Error + Send + Sync + 'static),
-    message: String,
-) -> Status {
-    if let Some(status) = source.downcast_ref::<Status>() {
-        status.clone()
-    } else if let Some(failure) = source.downcast_ref::<shukuzo_store::StoreError>() {
-        kind_status(failure.kind(), message)
-    } else if let Some(failure) = source.downcast_ref::<SqlError>() {
-        kind_status(failure.kind(), message)
-    } else {
-        Status::internal(message)
-    }
-}
-
-fn kind_status(kind: ErrorKind, message: String) -> Status {
-    match kind {
-        ErrorKind::Unavailable => Status::not_found(message),
-        ErrorKind::Request | ErrorKind::Source => Status::invalid_argument(message),
-        ErrorKind::Exhausted => Status::resource_exhausted(message),
-        ErrorKind::Backend | ErrorKind::Damaged | ErrorKind::Newer => Status::internal(message),
-        ErrorKind::Ended => Status::unavailable(message),
-    }
+    Status::from(crate::error::wording(error))
 }
 
 /// Copy only view payloads smaller than their backing buffers. The result keeps its query's

@@ -3,7 +3,7 @@ use core::num::NonZeroUsize;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-    TrackConsumersPool, human_readable_size,
+    TrackConsumersPool,
 };
 
 /// What one statement may hold. A refusal says it of the statement, of the reader that holds the
@@ -68,12 +68,10 @@ impl MemoryPool for Pool {
         }
         let (largest, share) = self.largest();
         Err(DataFusionError::ResourcesExhausted(format!(
-            "a statement may hold {limit} and this one holds {held}, the largest share, {share}, in {largest}; {reader} asked for {more} more; nothing spills to disk. Bound its blocks, give every key part a value, or select fewer columns",
-            limit = human_readable_size(self.limit),
-            held = human_readable_size(self.held.reserved()),
-            share = human_readable_size(share),
+            "the statement held {held} of the {limit} bytes a statement holds, {share} of them in {largest}, when {reader} asked for {additional} more. Read fewer blocks or fewer columns.",
+            limit = self.limit,
+            held = self.held.reserved(),
             reader = reservation.consumer().name(),
-            more = human_readable_size(additional),
         )))
     }
 

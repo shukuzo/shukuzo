@@ -285,7 +285,7 @@ async fn closed_history_admits_a_large_row_only_within_the_pool() {
     let (_, mut second) = tests::executed(&refused, sql).await;
     let error = second.next().await.unwrap().unwrap_err();
     let message = shukuzo_core::error::report(&error);
-    assert!(message.contains("a statement may hold 2.0 MB and this one holds "), "{message}");
+    assert!(message.contains(" of the 2097152 bytes a statement holds, "), "{message}");
 }
 
 /// A pass holds at least its largest row, which with the reader does not fit this pool.

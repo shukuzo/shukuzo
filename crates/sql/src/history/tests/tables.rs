@@ -1596,7 +1596,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
     for (sql, message) in [
         (
             "SELECT * FROM \"Visible\".\"Value\" VERSION AS OF 4096".to_owned(),
-            "requested block 4096 above session block 4095",
+            "Visible.Value VERSION AS OF 4096: this session reads up to block 4095.",
         ),
         ("SELECT * FROM table_changes('Visible.Value', 4096, 4096)".to_owned(), "4096"),
     ] {
@@ -1828,6 +1828,52 @@ async fn table_arguments_are_bound_before_source_resolution() {
     }
 }
 
+/// Each refusal says what was written, the fact with its numbers, and what to write instead.
+#[tokio::test]
+async fn refusals_say_what_was_written_and_what_to_write() {
+    let (_directory, store) = super::point_read::stored(2);
+    let session = tests::session(&store, 64 << 20).await;
+    let head = session.head().header().number;
+    for (sql, expected) in [
+        (
+            String::from("SELECT value FROM Measure.Map AS OF 5"),
+            String::from("line 1, column 37: Expected: end of statement, found: 5"),
+        ),
+        (
+            String::from(
+                "SELECT value FROM Measure.Map TIMESTAMP AS OF '2024-03-01 12:00' WHERE key_0 = 1",
+            ),
+            String::from(
+                "TIMESTAMP AS OF '2024-03-01 12:00': not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
+            ),
+        ),
+        (
+            format!("SELECT value FROM Measure.Map VERSION AS OF {} WHERE key_0 = 1", head + 1),
+            format!(
+                "Measure.Map VERSION AS OF {}: this session reads up to block {head}.",
+                head + 1
+            ),
+        ),
+        (
+            format!("SELECT 1{}", "+1".repeat(599)),
+            String::from("the statement has 1200 tokens; a statement has at most 1024."),
+        ),
+        (
+            format!("SELECT length('{}')", "x".repeat(70_000)),
+            String::from(
+                "the statement is 70017 bytes; a statement has at most 65536. Pass long values as parameters.",
+            ),
+        ),
+    ] {
+        let error = session
+            .prepare(&sql, ParamValues::List(Vec::new()), false)
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap_err();
+        assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql:.80}");
+    }
+}
+
 #[tokio::test]
 async fn unsupported_versions_fail_before_table_resolution() {
     let (_directory, store) = super::point_read::stored(2);
@@ -1846,11 +1892,13 @@ async fn unsupported_versions_fail_before_table_resolution() {
             .map(|(plan, _)| plan)
             .unwrap_err();
         let expected = if version.starts_with("TIMESTAMP AS OF") {
-            "TIMESTAMP AS OF on Measure.Map requires an RFC 3339 literal"
+            format!(
+                "{version}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
+            )
         } else {
-            "unsupported table version on Measure.Map"
+            String::from("unsupported table version on Measure.Map")
         };
-        assert!(shukuzo_core::error::report(&error).contains(expected), "{sql}: {error}");
+        assert!(shukuzo_core::error::report(&error).contains(&expected), "{sql}: {error}");
     }
 }
 
@@ -1990,7 +2038,7 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
             .await;
         let report = match result {
             Ok(_) => panic!("bootstrap leaves the preceding bodies unheld"),
-            Err(error) => crate::error::wording(&error),
+            Err(error) => crate::error::wording(&error).to_string(),
         };
         assert_eq!(
             report,
@@ -2308,7 +2356,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
             panic!("{sql} planned below the first kept state");
         };
         assert_eq!(
-            crate::error::wording(&error),
+            crate::error::wording(&error).to_string(),
             format!(
                 "{refused}: no history is kept at block 1; `shukuzo status` names the history this store keeps"
             ),

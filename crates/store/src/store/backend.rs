@@ -4269,14 +4269,17 @@ pub(crate) mod tests {
         directory: &shukuzo_test_utils::directory::Scratch,
         cache_bytes: u64,
     ) -> Arc<Store> {
-        Store::open_existing(
+        Store::open(
             directory.path(),
             chain.chain(),
+            None,
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
                 hasher: crate::SeedableRandomState::fixed(),
             },
+            None,
+            &crate::testing::RANDOMNESS,
         )
         .unwrap()
     }

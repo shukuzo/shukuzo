@@ -1894,19 +1894,22 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     assert_eq!(unparsable.code(), tonic::Code::InvalidArgument);
     let addition = "0+".repeat(1_000) + "0";
     let predicate = "number=0 OR ".repeat(1_000) + "number=1";
-    let past = deepest(MAX_STATEMENT_TOKENS).into_iter().map(|sql| sql + " FROM").chain([
-        "FROM ".repeat(MAX_STATEMENT_TOKENS + 1),
-        format!("SELECT * FROM storage_diff({addition},0)"),
-        format!("SELECT {addition} AS value"),
-        format!("SELECT number FROM blocks WHERE {predicate}"),
-    ]);
-    for sql in past {
+    let past = deepest(MAX_STATEMENT_TOKENS)
+        .into_iter()
+        .map(|sql| (sql + " FROM", MAX_STATEMENT_TOKENS + 1))
+        .chain([
+            ("FROM ".repeat(MAX_STATEMENT_TOKENS + 1), MAX_STATEMENT_TOKENS + 1),
+            (format!("SELECT * FROM storage_diff({addition},0)"), 2009),
+            (format!("SELECT {addition} AS value"), 2004),
+            (format!("SELECT number FROM blocks WHERE {predicate}"), 4008),
+        ]);
+    for (sql, tokens) in past {
         let refused = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{sql:.80}");
         assert_eq!(
             refused.message(),
             format!(
-                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens; branches that read one entry at different blocks are one join, as in `blocks b JOIN table_versions('Pallet.Entry') v ON v.version = b.number`"
+                "the statement has {tokens} tokens; a statement has at most {MAX_STATEMENT_TOKENS}."
             )
         );
     }
@@ -1915,7 +1918,10 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     assert_eq!(oversized.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
         oversized.message(),
-        format!("statement is too long: more than {MAX_STATEMENT_BYTES} bytes")
+        format!(
+            "the statement is {} bytes; a statement has at most {MAX_STATEMENT_BYTES}. Pass long values as parameters.",
+            4 << 20
+        )
     );
 }
 
