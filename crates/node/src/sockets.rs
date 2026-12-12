@@ -1,7 +1,9 @@
 //! What an accepted JSON-RPC, Flight or Prometheus socket holds for its life.
 //!
 //! A socket holds one of its listener's connections and a place in its address's share, both taken
-//! at accept, and its input deadline. An unadmitted socket is never read or served.
+//! at accept, and its input deadline. A socket refused beyond its address's whole share holds a
+//! place in its listener's refusal pool instead, which bounds how many are open. Any other
+//! unadmitted socket is never read or served.
 //! HTTP starts a new input wait after each response's output;
 //! Flight's first complete message or completed response ends its input deadline.
 
@@ -78,12 +80,28 @@ impl Sockets {
             }
             Share { address, peers: Arc::clone(&self.peers) }
         };
-        Some(Socket {
+        Some(self.socket(Some(share), permit))
+    }
+
+    /// A socket accepted from `address` while the address holds its whole share, holding one of
+    /// `places` instead of a listener place or a place in the share, unless every one is taken; its
+    /// first-request deadline runs from now.
+    pub(crate) fn refusal(&self, address: &IpAddr, places: &Arc<Semaphore>) -> Option<Socket> {
+        if self.peers.lock().get(&address.to_canonical()) != Some(&self.share) {
+            return None;
+        }
+        // reason: `places` is never closed, so a refusal is every place, taken.
+        let permit = Arc::clone(places).try_acquire_owned().ok()?;
+        Some(self.socket(None, permit))
+    }
+
+    fn socket(&self, share: Option<Share>, permit: OwnedSemaphorePermit) -> Socket {
+        Socket {
             deadline: Some(Box::pin(tokio::time::sleep(self.timeout))),
             timeout: self.timeout,
             _share: share,
             _permit: permit,
-        })
+        }
     }
 
     /// Ready once the listener has a free place.
@@ -98,8 +116,10 @@ pub(crate) struct Socket {
     /// Cleared by a complete request, armed when HTTP starts waiting for another one.
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     timeout: Duration,
-    /// Dropped before `_permit`, so a returned place finds its address's count settled.
-    _share: Share,
+    /// Dropped before `_permit`, so a returned place finds its address's count settled; none for
+    /// a refusal.
+    _share: Option<Share>,
+    /// A listener place, or a refusal place.
     _permit: OwnedSemaphorePermit,
 }
 

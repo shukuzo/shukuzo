@@ -284,16 +284,6 @@ async fn prepare(
 /// pipe or a cancelled request.
 const TRANSPORT: &str = "tonic::transport::Error(Transport";
 
-/// What a refusal reads as when the server closed the socket at accept and the client saw no error.
-const CLOSED_AT_ACCEPT: &str = "the server closed the socket at accept";
-
-/// Whether the server admits a new socket to `address`: an admitted socket stays open until its
-/// first-request deadline, ten seconds on, and one beyond the address's share is closed at accept.
-async fn admits(address: core::net::SocketAddr) -> bool {
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0_u8; 1])).await.is_err()
-}
-
 /// A new connection to `uri` and its first query.
 async fn attempt(
     uri: &str,
@@ -1220,8 +1210,8 @@ async fn flight_kept_queries_leave_capacity_for_other_connections() {
     task.abort();
 }
 
-/// One address takes connections and tickets until it is refused; it holds at most its share, and
-/// another address is served beside it.
+/// One address takes connections and tickets until a connection beyond its share is refused in
+/// words; it holds its share, and another address is served beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_peers_cannot_exhaust_the_process() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1254,6 +1244,7 @@ async fn flight_peers_cannot_exhaust_the_process() {
     let mut held = Vec::new();
     let mut tickets = Vec::new();
     let issued = core::cell::Cell::new(0_usize);
+    let share = format!("this address has {PEER_CONNECTIONS} Flight connections open");
     let refused = wait::value(
         "the peer reaches its connection or ticket share",
         shukuzo_test_utils::process::PROGRESS,
@@ -1262,53 +1253,19 @@ async fn flight_peers_cannot_exhaust_the_process() {
         async {
             loop {
                 assert!(held.len() < MAX_CONNECTIONS, "one address held every connection");
-                let opened = tokio::time::timeout(wait::ANSWER, async {
-                    let channel =
-                        match Channel::from_shared(holder.clone()).unwrap().connect().await {
-                            Ok(channel) => channel,
-                            // reason: a refusal at connect states the transport error in its debug form, as a
-                            // refused request's status does.
-                            Err(error) => return Err(format!("{error:?}")),
-                        };
-                    let mut connection = FlightSqlServiceClient::new(channel);
-                    let ended = loop {
-                        match connection.execute("SELECT 1".into(), None).await {
-                            Ok(info) => {
-                                tickets.push(info);
-                                issued.set(tickets.len());
-                            }
-                            Err(error) => break error.to_string(),
+                let channel =
+                    Channel::from_shared(holder.clone()).unwrap().connect().await.unwrap();
+                let mut connection = FlightSqlServiceClient::new(channel);
+                let ended = loop {
+                    match connection.execute("SELECT 1".into(), None).await {
+                        Ok(info) => {
+                            tickets.push(info);
+                            issued.set(tickets.len());
                         }
-                    };
-                    Ok((connection, ended))
-                })
-                .await;
-                let (connection, ended) = match opened {
-                    Ok(Ok(opened)) => opened,
-                    Ok(Err(refused)) => break refused,
-                    // reason: a client whose connection closes before its request leaves reconnects, and
-                    // each new connection is refused again, so a refused client can wait without an error;
-                    // the server's own close of a new socket shows the refusal.
-                    Err(_) => {
-                        assert!(
-                            !admits(holder_address).await,
-                            "an unanswered connection was admitted"
-                        );
-                        // reason: the refusal is the address's share, not a closing server, when
-                        // releasing one of its held connections makes the same address admissible.
-                        drop(held.pop().expect("the address's share is held by its connections"));
-                        wait::eventually(
-                            "a released connection's place admits a new socket",
-                            wait::ANSWER,
-                            || "the address's share stayed full".to_owned(),
-                            task.died(),
-                            async || admits(holder_address).await,
-                        )
-                        .await;
-                        break CLOSED_AT_ACCEPT.to_owned();
+                        Err(error) => break error.to_string(),
                     }
                 };
-                if ended.contains(TRANSPORT) {
+                if ended.contains(TRANSPORT) || ended.contains(&share) {
                     break ended;
                 }
                 held.push(connection);
@@ -1316,8 +1273,8 @@ async fn flight_peers_cannot_exhaust_the_process() {
         },
     )
     .await;
-    assert!(refused.contains(TRANSPORT) || refused == CLOSED_AT_ACCEPT, "{refused}");
-    assert!(held.len() <= PEER_CONNECTIONS, "one address held {} connections", held.len());
+    assert!(refused.contains(&share), "{refused}");
+    assert_eq!(held.len(), PEER_CONNECTIONS);
     assert!(
         tickets.len() <= MAX_TICKETS / 2,
         "one address held {} of {MAX_TICKETS} tickets",
@@ -1336,7 +1293,8 @@ async fn flight_peers_cannot_exhaust_the_process() {
         7
     );
     drop((tickets, held));
-    // reason: the server returns a closed connection's place to its address's share.
+    // reason: the server returns a closed connection's place once it reads the close, so a
+    // connection that arrives first is refused in words.
     let mut returned = None;
     wait::eventually(
         "the closed connections' share returned",
@@ -1346,7 +1304,7 @@ async fn flight_peers_cannot_exhaust_the_process() {
         async || {
             match attempt(&holder, "SELECT 8 AS value", &task).await {
                 Ok(attempted) => returned = Some(attempted),
-                Err(error) => assert!(error.contains(TRANSPORT), "{error}"),
+                Err(error) => assert!(error.contains(&share), "{error}"),
             }
             returned.is_some()
         },
