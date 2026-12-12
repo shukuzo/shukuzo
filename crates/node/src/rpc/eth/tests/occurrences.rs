@@ -4,9 +4,8 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::Finalizer as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
-use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::import::{Direction, History};
+use shukuzo_store::import::{Direction, HeaderProof, History};
 use shukuzo_test_support::history;
 use sp_core::H256;
 use sp_runtime::DigestItem;
@@ -23,15 +22,13 @@ fn scan(
     target: H256,
     limit: u32,
 ) -> Result<Scanned, u32> {
-    let budget = std::sync::Arc::new(Budget::new(8 << 20).unwrap());
-    let mut charge = budget.charge(0).unwrap();
     let blocks = captured.blocks();
-    let headers = blocks.headers(range.clone(), Direction::Forward, &mut charge, None);
+    let headers = blocks.headers(range.clone(), Direction::Forward, HeaderProof::Held, None);
     let mut occurrences = Vec::new();
     let mut header_count = 0;
     let mut hash_count = 0;
     for row in headers.take(limit as usize) {
-        let header = row.unwrap().header;
+        let header = row.unwrap().0.header;
         assert_eq!(header.number, range.start() + header_count);
         header_count += 1;
         let [DigestItem::Consensus(engine, encoded)] = header.digest.logs.as_slice() else {

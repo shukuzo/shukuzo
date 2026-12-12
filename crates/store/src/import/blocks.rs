@@ -37,7 +37,7 @@ pub struct Blocks {
     _charge: shukuzo_core::memory::Charge,
 }
 
-/// Which justification, if any, an exact header read returns.
+/// Which justification, if any, a header read returns.
 #[derive(Debug, Clone, Copy)]
 pub enum HeaderProof {
     /// The proof held in the captured read.
@@ -291,13 +291,14 @@ impl Blocks {
         Ok(())
     }
 
+    /// Each step yields its row with the bytes the row holds, which the caller admits.
     /// `reads` accumulates this iterator's native header reads, including failed point reads.
     /// Genesis and headers kept in the flat tables contribute no native reads.
     pub fn headers<'call>(
         &'call self,
         blocks: RangeInclusive<u32>,
         direction: Direction,
-        admit: &'call mut shukuzo_core::memory::Charge,
+        proof: HeaderProof,
         reads: Option<&'call mut file::Reads>,
     ) -> HeaderSteps<'call> {
         let range =
@@ -307,8 +308,12 @@ impl Blocks {
         } else {
             None
         };
-        let walk = self.walk(Some(self.appended));
-        HeaderSteps { captured: self, next, range, direction, admit, reads, walk }
+        let appended = match proof {
+            HeaderProof::Held => Some(self.appended),
+            HeaderProof::Omit => None,
+        };
+        let walk = self.walk(appended);
+        HeaderSteps { captured: self, next, range, direction, reads, walk }
     }
 
     /// A walk over this capture's headers whose proofs are those of appended count `appended`.
@@ -325,6 +330,7 @@ impl Blocks {
     }
 
     /// The first captured header from `from` through `range` in reading order, with its number.
+    /// A Block file covering `from` holds its row, so within the held file `from` is that header.
     fn step(
         &self,
         from: u32,
@@ -334,6 +340,9 @@ impl Blocks {
         reads: Option<&mut file::Reads>,
         walk: &mut finality::HeaderWalk<'_>,
     ) -> Result<Option<(u32, finality::Row)>, StoreError> {
+        if walk.holds(from) {
+            return Ok(Some((from, self.header_row(from, admit, reads, walk)?)));
+        }
         let reverse = direction == Direction::Reverse;
         let block_rows = &self.headers.rows;
         let open = if reverse {
@@ -341,12 +350,12 @@ impl Blocks {
         } else {
             crate::block::rows_in(block_rows, from..=*range.end(), self.at.0)?.next()
         }
-        .transpose()?
-        .map(|(key, _)| key.value().number);
+        .transpose()?;
         let closed = closed_from(&self.headers.files, from, *range.end(), direction);
         let genesis = if range.contains(&0) && (reverse || from == 0) { Some(0) } else { None };
         let mut nearest: Option<u32> = None;
-        for candidate in [open, closed, genesis].into_iter().flatten() {
+        let open_number = open.as_ref().map(|(key, _)| key.value().number);
+        for candidate in [open_number, closed, genesis].into_iter().flatten() {
             nearest = Some(match nearest {
                 Some(best) if reverse => best.max(candidate),
                 Some(best) => best.min(candidate),
@@ -356,26 +365,19 @@ impl Blocks {
         let Some(number) = nearest.filter(|number| range.contains(number)) else {
             return Ok(None);
         };
-        let row = self.header_row(number, admit, reads, walk)?;
-        Ok(Some((number, row)))
-    }
-
-    /// Reads exactly this block's header and any requested proof in the captured range.
-    pub fn header_at(
-        &self,
-        number: u32,
-        proof: HeaderProof,
-        admit: &mut shukuzo_core::memory::Charge,
-        reads: Option<&mut file::Reads>,
-    ) -> Result<finality::Row, StoreError> {
-        if !self.blocks.contains(&number) {
-            return Err(StoreError::MissingHeader { block: number });
-        }
-        let appended = match proof {
-            HeaderProof::Held => Some(self.appended),
-            HeaderProof::Omit => None,
+        let row = match open {
+            // reason: the open row found is read where neither a Block file nor the chain holds
+            // its block, which a read takes first.
+            Some((_, row))
+                if open_number == Some(number)
+                    && closed != Some(number)
+                    && genesis != Some(number) =>
+            {
+                self.header_identity(number, walk.open(number, row, admit)?, admit)?
+            }
+            Some(_) | None => self.header_row(number, admit, reads, walk)?,
         };
-        self.header_row(number, admit, reads, &mut self.walk(appended))
+        Ok(Some((number, row)))
     }
 
     /// Reads a captured header and the proofs its captured revision holds through `walk`.
@@ -878,7 +880,6 @@ pub struct HeaderSteps<'capture> {
     next: Option<u32>,
     range: RangeInclusive<u32>,
     direction: Direction,
-    admit: &'capture mut shukuzo_core::memory::Charge,
     reads: Option<&'capture mut file::Reads>,
     walk: finality::HeaderWalk<'capture>,
 }
@@ -894,17 +895,18 @@ impl fmt::Debug for HeaderSteps<'_> {
 }
 
 impl Iterator for HeaderSteps<'_> {
-    type Item = Result<finality::Row, StoreError>;
+    type Item = Result<(finality::Row, shukuzo_core::memory::Charge), StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let from = self.next?;
+        let mut admit = shukuzo_core::memory::Charge::default();
         let step = self
             .captured
             .step(
                 from,
                 &self.range,
                 self.direction,
-                self.admit,
+                &mut admit,
                 self.reads.as_deref_mut(),
                 &mut self.walk,
             )
@@ -918,7 +920,7 @@ impl Iterator for HeaderSteps<'_> {
             .filter(|number| self.range.contains(number)),
             Err(_) => None,
         };
-        Some(step.map(|(_, row)| row))
+        Some(step.map(|(_, row)| (row, admit)))
     }
 }
 

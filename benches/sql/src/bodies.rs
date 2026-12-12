@@ -15,7 +15,7 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::Encode;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{BATCH_BYTES, Direction};
+use shukuzo_store::import::{BATCH_BYTES, Direction, HeaderProof};
 use shukuzo_test_utils::bench::bench;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -65,10 +65,13 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
     let captured =
         store.blocks(head, 0..=head.header().number, Some(&memory::budget(&pool))).unwrap();
     let mut admit = memory::admission("body reading", &pool);
-    let headers = captured
-        .headers(range.clone(), Direction::Forward, &mut admit, None)
+    let (headers, held): (Vec<_>, Vec<_>) = captured
+        .headers(range.clone(), Direction::Forward, HeaderProof::Held, None)
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .unzip();
+    admit.grow(held.iter().map(shukuzo_core::memory::Charge::bytes).sum()).unwrap();
     let mut bodies = BTreeMap::new();
     let mut from = *range.start();
     while from <= *range.end() {

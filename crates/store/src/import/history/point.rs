@@ -125,10 +125,16 @@ struct Lent {
     admitted: usize,
 }
 
+/// A flat walk's head rows and, from its first long value on, its `values` rows, stepped beside
+/// them, for either trie namespace; a child trie's walk holds the trie's name.
 type FlatRows = Either<
-    redb::Range<'static, &'static [u8], crate::state::flat::Row<'static>>,
-    redb::Range<'static, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
+    (FlatRange<crate::state::flat::Row<'static>>, Option<Box<FlatRange<&'static [u8]>>>),
+    (Vec<u8>, ChildRange<crate::state::flat::Row<'static>>, Option<Box<ChildRange<&'static [u8]>>>),
 >;
+
+type FlatRange<V> = redb::Range<'static, crate::state::flat::MainKey, V>;
+
+type ChildRange<V> = redb::Range<'static, crate::state::flat::ChildKey, V>;
 
 /// A flat row's key and value guards, for either trie namespace.
 type FlatHead = Either<
@@ -241,7 +247,6 @@ enum Source<'file> {
 
 /// The entry's head rows, where the flat state serves the block.
 pub(crate) struct Flat {
-    child: Option<Vec<u8>>,
     capacity: usize,
     native: FlatRows,
     /// The view the rows are read through, whose `values` a long value is read from.
@@ -1102,18 +1107,30 @@ fn flat_rows(
         Bound::Unbounded => Bound::Included(prefix),
         bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound,
     };
-    let sum = flat_bound_bytes(child.as_ref(), &lower)?
-        .checked_add(flat_bound_bytes(child.as_ref(), &to)?)
-        .and_then(|bytes| bytes.checked_mul(2));
-    reserve(sum.ok_or(StoreError::SizeOverflow)?)?;
-    let native = match child.as_ref() {
-        None => Either::Left(tables.head()?.range::<&[u8]>((lower, to))?),
-        Some(child) => Either::Right(tables.child_head()?.range((
-            lower.map(|key| (child.as_slice(), key)),
-            to.map(|key| (child.as_slice(), key)),
-        ))?),
+    reserve(flat_range_bytes(child.as_ref(), &lower, &to)?)?;
+    let native = match child {
+        None => Either::Left((tables.head()?.range::<&[u8]>((lower, to))?, None)),
+        Some(child) => {
+            let rows = tables.child_head()?.range((
+                lower.map(|key| (child.as_slice(), key)),
+                to.map(|key| (child.as_slice(), key)),
+            ))?;
+            Either::Right((child, rows, None))
+        }
     };
-    Ok(Flat { child, capacity: 0, native, view: Arc::clone(tables), head: None })
+    Ok(Flat { capacity: 0, native, view: Arc::clone(tables), head: None })
+}
+
+/// The bytes a flat range from `lower` to `upper` holds: each bound's, serialized and copied.
+fn flat_range_bytes(
+    child: Option<&Vec<u8>>,
+    lower: &Bound<&[u8]>,
+    upper: &Bound<&[u8]>,
+) -> Result<usize, StoreError> {
+    flat_bound_bytes(child, lower)?
+        .checked_add(flat_bound_bytes(child, upper)?)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .ok_or(StoreError::SizeOverflow)
 }
 
 /// The bytes redb holds for `bound` of a flat range: it serializes each variable tuple component
@@ -1327,11 +1344,12 @@ impl Flat {
         provenance: Provenance,
         applied: u32,
     ) -> Result<(), StoreError> {
-        let child = self.child.as_deref();
         let row = match &mut self.native {
-            Either::Left(rows) => rows.next().transpose()?.map(Either::Left),
-            Either::Right(rows) => match rows.next().transpose()? {
-                Some((key, row)) if Some(key.value().0) == child => Some(Either::Right((key, row))),
+            Either::Left((rows, _)) => rows.next().transpose()?.map(Either::Left),
+            Either::Right((child, rows, _)) => match rows.next().transpose()? {
+                Some((key, row)) if key.value().0 == child.as_slice() => {
+                    Some(Either::Right((key, row)))
+                }
                 Some(_) | None => None,
             },
         };
@@ -1378,7 +1396,7 @@ impl Flat {
             crate::probe::count(crate::probe::Site::MergeValueRead, 1);
             return R::storage(key, written, Some(StorageBytes::default()), required);
         }
-        let value = flat_bytes(&self.view, &row)?;
+        let value = crate::state::flat::held(&flat_value(&row), || self.out(key, reserve))?;
         let value = value.get();
         // reason: the head's length counted a long value's hash; its value is admitted here.
         let required =
@@ -1386,6 +1404,43 @@ impl Flat {
         grow(&mut self.capacity, required, reserve)?;
         crate::probe::count(crate::probe::Site::MergeValueRead, 1);
         R::storage(key, written, Some(value), required)
+    }
+
+    /// The `values` row of `key`, whose head row holds a long value: the walk's next row at or
+    /// after `key`. Rows it steps over are of keys that lost the merge or were filtered; a later
+    /// row, another child's, or none leaves `key` without its row.
+    fn out(
+        &mut self,
+        key: &[u8],
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<Option<redb::AccessGuard<'static, &'static [u8]>>, StoreError> {
+        match &mut self.native {
+            Either::Left((_, values)) => {
+                let values = match values {
+                    Some(values) => values,
+                    None => {
+                        let bounds =
+                            flat_range_bytes(None, &Bound::Included(key), &Bound::Unbounded)?;
+                        reserve(size_of::<FlatRange<&[u8]>>() + bounds)?;
+                        values.insert(Box::new(self.view.values()?.range::<&[u8]>(key..)?))
+                    }
+                };
+                next_out(values.as_mut(), |at| at.value().cmp(key))
+            }
+            Either::Right((child, _, values)) => {
+                let values = match values {
+                    Some(values) => values,
+                    None => {
+                        let lower = Bound::Included(key);
+                        let bounds = flat_range_bytes(Some(&*child), &lower, &Bound::Unbounded)?;
+                        reserve(size_of::<ChildRange<&[u8]>>() + bounds)?;
+                        let range = self.view.child_values()?.range((child.as_slice(), key)..)?;
+                        values.insert(Box::new(range))
+                    }
+                };
+                next_out(values.as_mut(), |at| at.value().cmp(&(child.as_slice(), key)))
+            }
+        }
     }
 
     /// Admits the row's storage projection before handing its guards to the cursor.
@@ -1398,6 +1453,23 @@ impl Flat {
         grow(&mut self.capacity, required, reserve)?;
         Ok((row, written, required))
     }
+}
+
+/// The next `values` row from `values` whose key `order` places at the wanted key, stepping over
+/// those before it; none where the next one is after it.
+fn next_out<K: redb::Key + 'static>(
+    values: &mut redb::Range<'static, K, &'static [u8]>,
+    order: impl Fn(&redb::AccessGuard<'static, K>) -> core::cmp::Ordering,
+) -> Result<Option<redb::AccessGuard<'static, &'static [u8]>>, StoreError> {
+    for row in values {
+        let (at, value) = row?;
+        match order(&at) {
+            core::cmp::Ordering::Less => {}
+            core::cmp::Ordering::Equal => return Ok(Some(value)),
+            core::cmp::Ordering::Greater => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// The key at each side of the conversion and the selected row's own key and payload.
@@ -3166,6 +3238,191 @@ pub(crate) mod tests {
         );
         rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).unwrap();
         assert!(rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).is_err());
+    }
+
+    /// A key a scan read and its value, none where it was removed.
+    type Scanned = (Vec<u8>, Option<Vec<u8>>);
+
+    /// The keys and values a flat scan of `entry` under `prefix` reads at block 1, where `held`
+    /// was written over the flat rows `flat` sets.
+    fn flat_scan(
+        flat: impl FnOnce(&redb::WriteTransaction),
+        held: crate::changes::Changes,
+        entry: Entry,
+        prefix: &[u8],
+    ) -> Result<Vec<Scanned>, StoreError> {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        crate::store::tests::stated(&store, flat);
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
+        write.commit().unwrap();
+        let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
+        let changes = [Arc::new(held)];
+        generation.append(&changes).unwrap();
+        let mut published = store.core().facts();
+        published.committed = Some(crate::store::CommittedHead::new(1, &H256([1; 32])));
+        published.held =
+            crate::state::held::tests::undrained(0, published.committed.as_ref(), &changes);
+        published.generations =
+            Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
+        store.core().install(store.core().opened(published).unwrap());
+        let rows = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry,
+                block: 1,
+                prefix: prefix.to_vec(),
+                limit: Limit { rows: 2048, bytes: 1 << 20 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Applied,
+                admit: shukuzo_core::memory::Charge::default(),
+            },
+            crate::store::Hold::Work(store.core().lease(1)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+        );
+        let mut read = Vec::new();
+        for (batch, _) in rows {
+            for row in batch? {
+                let value = file::storage(row.payload()).unwrap();
+                read.push((row.key().to_vec(), value.map(|value| value.bytes.to_vec())));
+            }
+        }
+        Ok(read)
+    }
+
+    /// A flat scan reads its long values from a `values` walk stepped beside its heads: the rows
+    /// of keys that lost the merge to a held write or removal are stepped over, and a long value
+    /// whose row is gone is missing, whether a later row or none follows it, never skipped.
+    #[test]
+    fn flat_long_values_walk_beside_their_heads() {
+        let keys = (0..8_u8).map(|suffix| [&[7; 32][..], &[suffix]].concat()).collect::<Vec<_>>();
+        // reason: even keys hold values longer than a head row holds, odd keys short ones.
+        let flat = |index: u8| {
+            vec![index; if index.is_multiple_of(2) { crate::state::flat::BOUND + 8 } else { 1 }]
+        };
+        let held = || {
+            crate::changes::Changes::new(
+                1,
+                sp_storage::StateVersion::V1,
+                vec![
+                    (keys[2].clone(), Some(vec![9])),
+                    (keys[4].clone(), None),
+                    (keys[5].clone(), Some(vec![5; crate::state::flat::BOUND + 8])),
+                ],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let expected = [
+            (0, Some(flat(0))),
+            (1, Some(flat(1))),
+            (2, Some(vec![9])),
+            (3, Some(flat(3))),
+            (4, None),
+            (5, Some(vec![5; crate::state::flat::BOUND + 8])),
+            (6, Some(flat(6))),
+            (7, Some(flat(7))),
+        ]
+        .map(|(index, value)| (keys[index].clone(), value));
+        for missing in [None, Some(2), Some(4), Some(0), Some(6)] {
+            let result = flat_scan(
+                |write| {
+                    {
+                        let mut table =
+                            crate::state::flat::Trie::open(write, &crate::state::flat::MAIN)
+                                .unwrap();
+                        for (index, key) in (0..8_u8).zip(&keys) {
+                            crate::state::flat::tests::set(
+                                &mut table,
+                                &key.as_slice(),
+                                Some(StorageBytes::inline(flat(index).as_slice())),
+                                crate::state::flat::History::at(1),
+                            );
+                        }
+                    }
+                    if let Some(index) = missing {
+                        let mut values = write.open_table(crate::state::flat::MAIN.values).unwrap();
+                        assert!(values.remove(keys[index].as_slice()).unwrap().is_some());
+                    }
+                },
+                held(),
+                Entry::Main(Entry::of(&keys[0]).into_owned()),
+                &[7; 32],
+            );
+            match missing {
+                None | Some(2 | 4) => assert_eq!(result.unwrap(), expected, "{missing:?}"),
+                Some(_) => {
+                    assert!(matches!(result, Err(StoreError::MissingRecord)), "{result:?}");
+                }
+            }
+        }
+    }
+
+    /// A child trie's `values` walk ends at the next child's rows: a long value whose row is gone
+    /// is missing though a later child holds the same key.
+    #[test]
+    fn child_long_values_end_at_the_next_child() {
+        let keys = [0, 1, 2].map(|suffix| [&[7; 32][..], &[suffix]].concat());
+        let long = |index: u8| vec![index; crate::state::flat::BOUND + 8];
+        let name = |child: &[u8]| {
+            [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child].concat()
+        };
+        let (child, later) = (name(b"child"), name(b"child2"));
+        for missing in [false, true] {
+            let result = flat_scan(
+                |write| {
+                    {
+                        let mut table =
+                            crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN)
+                                .unwrap();
+                        for (trie, key, value) in [
+                            (&child, &keys[0], long(0)),
+                            (&child, &keys[1], long(1)),
+                            (&child, &keys[2], vec![2]),
+                            (&later, &keys[1], long(11)),
+                        ] {
+                            crate::state::flat::tests::set(
+                                &mut table,
+                                &(trie.as_slice(), key.as_slice()),
+                                Some(StorageBytes::inline(value.as_slice())),
+                                crate::state::flat::History::at(1),
+                            );
+                        }
+                    }
+                    if missing {
+                        let mut values =
+                            write.open_table(crate::state::flat::CHILDREN.values).unwrap();
+                        let removed = values.remove((child.as_slice(), keys[1].as_slice()));
+                        assert!(removed.unwrap().is_some());
+                    }
+                },
+                crate::changes::Changes::new(
+                    1,
+                    sp_storage::StateVersion::V1,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                Entry::Child(b"child".to_vec().into()),
+                &[7; 32],
+            );
+            if missing {
+                assert!(matches!(result, Err(StoreError::MissingRecord)), "{result:?}");
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    [(0, Some(long(0))), (1, Some(long(1))), (2, Some(vec![2]))]
+                        .map(|(index, value)| (keys[index].clone(), value))
+                );
+            }
+        }
     }
 
     #[test]

@@ -22,9 +22,10 @@ fn rows(blocks: &shukuzo_store::import::Blocks) -> Vec<shukuzo_store::finality::
         .headers(
             0..=u32::MAX,
             shukuzo_store::import::Direction::Forward,
-            &mut crate::admission(),
+            shukuzo_store::import::HeaderProof::Held,
             None,
         )
+        .map(|step| step.map(|(row, _)| row))
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
 }
@@ -110,7 +111,7 @@ fn captured_headers_preserve_head() {
             .headers(
                 0..=u32::MAX,
                 shukuzo_store::import::Direction::Forward,
-                &mut crate::admission(),
+                shukuzo_store::import::HeaderProof::Held,
                 None,
             )
             .collect::<Result<Vec<_>, _>>()

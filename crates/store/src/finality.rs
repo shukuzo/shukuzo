@@ -331,7 +331,7 @@ impl<'read> HeaderWalk<'read> {
                 *held = None;
                 let Some(((kind, _), kept)) = block_file(self.catalogue, number) else {
                     return crate::block::at(self.rows, number, self.through)?
-                        .map(|(_, row)| Source::Row(row).row(number, self.appended, None, admit))
+                        .map(|(_, row)| self.open(number, row, admit))
                         .transpose();
                 };
                 crate::probe::count(crate::probe::Site::FinalityFileOpened, 1);
@@ -348,10 +348,30 @@ impl<'read> HeaderWalk<'read> {
                 })
             }
         };
-        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let payload =
-            file_payload(&mut file.pages, &mut file.decoding, number, &mut working, reads)?;
+        // reason: the payload's bytes are admitted with the row it becomes.
+        let payload = file_payload(
+            &mut file.pages,
+            &mut file.decoding,
+            number,
+            &mut shukuzo_core::memory::Charge::default(),
+            reads,
+        )?;
         decoded_row_at(number, payload, self.appended, admit).map(Some)
+    }
+
+    /// The header of `row`, the open row at `number` a search of this walk's rows found.
+    pub(crate) fn open(
+        &self,
+        number: u32,
+        row: redb::AccessGuard<'static, crate::block::Row<'static>>,
+        admit: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Row, StoreError> {
+        Source::Row(row).row(number, self.appended, None, admit)
+    }
+
+    /// Whether the held Block file covers `number`, which it then holds a row for.
+    pub(crate) fn holds(&self, number: u32) -> bool {
+        self.held.as_ref().is_some_and(|file| file.blocks.contains(&number))
     }
 }
 

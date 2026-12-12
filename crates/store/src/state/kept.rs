@@ -3784,7 +3784,7 @@ pub(crate) mod tests {
                 .headers(
                     4092..=4094,
                     crate::import::Direction::Forward,
-                    &mut Charge::default(),
+                    crate::import::HeaderProof::Held,
                     None,
                 )
                 .map(Result::unwrap)

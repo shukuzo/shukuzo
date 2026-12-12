@@ -28,6 +28,8 @@ struct Pool {
     batches: AtomicUsize,
     bytes: AtomicUsize,
     active: AtomicUsize,
+    /// The growths each consumer asked for, by its name.
+    grows: parking_lot::Mutex<BTreeMap<String, usize>>,
 }
 
 impl Pool {
@@ -37,6 +39,7 @@ impl Pool {
             batches: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            grows: parking_lot::Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -70,6 +73,7 @@ impl MemoryPool for Pool {
         self.inner.shrink(reservation, shrink);
     }
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        *self.grows.lock().entry(reservation.consumer().name().to_owned()).or_insert(0) += 1;
         self.inner.try_grow(reservation, additional)?;
         if reservation.consumer().name() == "block" {
             let _ = self.batches.fetch_add(1, Ordering::Relaxed);
@@ -181,6 +185,59 @@ async fn block_limit_completes_with_bounded_batches() {
         assert_eq!(refused.reserved(), 0);
         assert_eq!(refused.batches.load(Ordering::Relaxed), 0);
     }
+}
+
+/// A header scan over Block files admits its rows' bytes once per batch and opens each file
+/// once per batch that reads it: neither its reservation nor its store reads grow per header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn header_scans_grow_per_batch_and_file() {
+    const FILE: u32 = 32;
+    const FILES: u32 = 3;
+    let states =
+        vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); ((FILES + 2) * FILE) as usize];
+    let (_directory, store, headers, mut authority, _document) =
+        tests::runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, FILE);
+    for index in 1..states.len() {
+        append(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+    }
+    let scanned = FILE..=(FILES + 1) * FILE - 1;
+    assert!(*store.unclosed().unwrap().unwrap().start() > *scanned.end());
+    let session = tests::session(&store, 64 << 20).await;
+    let pool = Arc::new(Pool::new(64 << 20));
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let head = &session.tables().head;
+    let prepared = Arc::new(
+        crate::preparation::Preparation::new(
+            &store,
+            head,
+            0..=head.header().number,
+            Some(crate::history::query(&shared).unwrap()),
+        )
+        .unwrap(),
+    );
+    let context = SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(tests::context(&session).state())
+            .with_config(session.state().config().clone().with_batch_size(FILE as usize))
+            .with_runtime_env(
+                RuntimeEnvBuilder::new().with_memory_pool(shared).build_arc().unwrap(),
+            )
+            .build(),
+    );
+    let blocks = block::table(&prepared, scanned.clone(), &StatementControl::new(None)).unwrap();
+    let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
+    pool.grows.lock().clear();
+    let batches =
+        context.sql("SELECT number, header FROM blocks").await.unwrap().collect().await.unwrap();
+    let numbers = batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!((batches.len(), numbers), (FILES as usize, scanned.collect::<Vec<_>>()));
+    let grows = pool.grows.lock();
+    assert_eq!(grows["store reads"], FILES as usize, "one workspace per Block file: {grows:?}");
+    // reason: a batch grows the producer for its slots, its rows' bytes and its output; the scan
+    // once for its header queue and once for the slots of the call that finds the headers ended.
+    assert_eq!(grows["blocks producer"], 3 * FILES as usize + 2, "{grows:?}");
 }
 
 #[tokio::test]

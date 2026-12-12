@@ -1690,12 +1690,13 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .headers(
                 before.blocks(),
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None
             )
             .next()
             .unwrap()
             .unwrap()
+            .0
             .proof
             .is_none()
     );
@@ -1753,12 +1754,13 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .headers(
                 before.blocks(),
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None
             )
             .next()
             .unwrap()
             .unwrap()
+            .0
             .proof
             .is_none()
     );
@@ -1775,12 +1777,13 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .headers(
                 after.blocks(),
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None
             )
             .next()
             .unwrap()
             .unwrap()
+            .0
             .proof,
         Some(proof.to_vec())
     );

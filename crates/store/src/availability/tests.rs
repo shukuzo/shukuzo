@@ -705,12 +705,13 @@ fn block_capture_ignores_unrelated_state_inventory() {
             .headers(
                 1..=1,
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None
             )
             .next()
             .unwrap()
             .unwrap()
+            .0
             .header,
         header
     );

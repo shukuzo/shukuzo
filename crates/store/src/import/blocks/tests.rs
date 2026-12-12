@@ -93,35 +93,40 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
 #[test]
 fn captured_headers_decode_after_releasing_catalogue() {
     let (_directory, store, head) = setup(None, 1);
-    let captured = store.blocks(&head, 1..=1, None).unwrap();
+    let _ = block_file(&store, 1..=1, None);
     let admissions = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&admissions);
-    let mut charge = crate::tests::observed_charge(move |_| {
-        assert!(store.core().files.try_write().is_some(), "header decode holds the catalogue lock");
+    let observed = Arc::clone(&store);
+    let charge = crate::tests::observed_charge(move |_| {
+        assert!(
+            observed.core().files.try_write().is_some(),
+            "header decode holds the catalogue lock"
+        );
         let _ = seen.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         true
     });
-    let crate::finality::Row { header, .. } =
-        captured.headers(1..=1, Direction::Forward, &mut charge, None).next().unwrap().unwrap();
+    let captured = store.blocks(&head, 1..=1, charge.budget()).unwrap();
+    let captures = admissions.load(core::sync::atomic::Ordering::Relaxed);
+    let (crate::finality::Row { header, .. }, held) = captured
+        .headers(1..=1, Direction::Forward, HeaderProof::Held, None)
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(&header, head.header());
-    assert!(admissions.load(core::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(admissions.load(core::sync::atomic::Ordering::Relaxed) > captures);
+    assert!(held.budget().is_none() && held.bytes() > 0, "the row's bytes come to the caller");
 }
 
 #[test]
 fn captured_headers_keep_their_original_identity() {
-    let budget = Arc::new(Budget::new(32 << 20).unwrap());
-    let mut charge = budget.charge(0).unwrap();
     let (_directory, store, head) = setup(None, 1);
     let header = head.header().clone();
     let captured = store.blocks(&head, 0..=1, None).unwrap();
-    let before = budget.remaining();
-    let mut reverse = captured.headers(0..=1, Direction::Reverse, &mut charge, None);
-    assert_eq!(budget.remaining(), before);
-    assert_eq!(reverse.next().unwrap().unwrap().header.number, 1);
-    let first = budget.remaining();
-    assert!(first < before);
-    assert_eq!(reverse.next().unwrap().unwrap().header.number, 0);
-    assert!(budget.remaining() < first);
+    let mut reverse = captured.headers(0..=1, Direction::Reverse, HeaderProof::Held, None);
+    let (row, held) = reverse.next().unwrap().unwrap();
+    assert_eq!((row.header.number, held.bytes() > 0), (1, true));
+    let (row, held) = reverse.next().unwrap().unwrap();
+    assert_eq!((row.header.number, held.bytes() > 0), (0, true));
     assert!(reverse.next().is_none());
     let mut different = header.clone();
     different.state_root = H256::repeat_byte(9);
@@ -140,8 +145,8 @@ fn captured_headers_keep_their_original_identity() {
         )
         .unwrap();
     store.commit_unfinalized(write).unwrap();
-    let old = captured
-        .headers(captured.blocks(), Direction::Reverse, &mut charge, None)
+    let (old, _) = captured
+        .headers(captured.blocks(), Direction::Reverse, HeaderProof::Held, None)
         .next()
         .unwrap()
         .unwrap();
@@ -640,9 +645,10 @@ fn block_file(
     (file, bytes)
 }
 
-/// Walks over closed headers in two Block files and open rows after them hold each file they
-/// cross once, in either direction and split in two, yield the rows exact reads give, and
-/// report each step's reads once: every walk reads what the others read.
+/// Walks over genesis, closed headers in two Block files and open rows after them hold each
+/// file they cross once, in either direction and split in two, yield the rows and charges
+/// one-block reads give, and report each step's reads once: every walk reads what the others
+/// read.
 #[test]
 fn header_walks_hold_each_block_file_they_cross() {
     let walked = |walks: &[(core::ops::RangeInclusive<u32>, Direction)]| {
@@ -650,24 +656,26 @@ fn header_walks_hold_each_block_file_they_cross() {
         for blocks in [1..=4, 5..=8] {
             let _ = block_file(&store, blocks, None);
         }
-        let captured = store.blocks(&head, 1..=10, None).unwrap();
+        let captured = store.blocks(&head, 0..=10, None).unwrap();
         let _ = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
         let mut reads = crate::file::Reads::default();
         let mut rows = Vec::new();
         for (blocks, direction) in walks {
-            let admit = &mut Charge::default();
-            let walk = captured.headers(blocks.clone(), *direction, admit, Some(&mut reads));
+            let walk =
+                captured.headers(blocks.clone(), *direction, HeaderProof::Held, Some(&mut reads));
             rows.extend(walk.map(Result::unwrap));
         }
         let opened = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
-        for row in &rows {
+        for (row, held) in &rows {
             let number = row.header.number;
-            let exact = captured
-                .header_at(number, HeaderProof::Held, &mut Charge::default(), None)
+            let (exact, alone) = captured
+                .headers(number..=number, Direction::Forward, HeaderProof::Held, None)
+                .next()
+                .unwrap()
                 .unwrap();
-            assert_eq!(*row, exact, "block {number}");
+            assert_eq!((row, held.bytes()), (&exact, alone.bytes()), "block {number}");
         }
-        let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
+        let numbers: Vec<u32> = rows.iter().map(|(row, _)| row.header.number).collect();
         let reads = [
             reads.span_requests,
             reads.requested_bytes,
@@ -677,14 +685,14 @@ fn header_walks_hold_each_block_file_they_cross() {
         ];
         (numbers, opened, reads)
     };
-    let (numbers, opened, forward) = walked(&[(1..=10, Direction::Forward)]);
-    assert_eq!((numbers, opened), ((1..=10).collect(), 2));
+    let (numbers, opened, forward) = walked(&[(0..=10, Direction::Forward)]);
+    assert_eq!((numbers, opened), ((0..=10).collect(), 2));
     assert_eq!(forward[4], 8, "one row decoded per closed header");
-    let (numbers, opened, reverse) = walked(&[(1..=10, Direction::Reverse)]);
-    assert_eq!((numbers, opened, reverse), ((1..=10).rev().collect(), 2, forward));
+    let (numbers, opened, reverse) = walked(&[(0..=10, Direction::Reverse)]);
+    assert_eq!((numbers, opened, reverse), ((0..=10).rev().collect(), 2, forward));
     let (numbers, opened, split) =
-        walked(&[(1..=4, Direction::Forward), (5..=10, Direction::Forward)]);
-    assert_eq!((numbers, opened, split), ((1..=10).collect(), 2, forward));
+        walked(&[(0..=4, Direction::Forward), (5..=10, Direction::Forward)]);
+    assert_eq!((numbers, opened, split), ((0..=10).collect(), 2, forward));
 }
 
 #[test]
@@ -693,22 +701,22 @@ fn native_headers_materialize_only_the_requested_candidate() {
     let captured = store.blocks(&head, 1..=4, None).unwrap();
     let (rows, allocations) = crate::tests::allocations_of(bytes, || {
         captured
-            .headers(4..=4, Direction::Forward, &mut Charge::default(), None)
+            .headers(4..=4, Direction::Forward, HeaderProof::Held, None)
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     });
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].header, *head.header());
+    assert_eq!(rows[0].0.header, *head.header());
     assert_eq!(allocations, 1, "one native candidate buffer for the requested header");
     let rows = captured
-        .headers(1..=4, Direction::Forward, &mut Charge::default(), None)
+        .headers(1..=4, Direction::Forward, HeaderProof::Held, None)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(rows.iter().map(|row| row.header.number).collect::<Vec<_>>(), [1, 2, 3, 4]);
-    let mut denied = Arc::new(Budget::new(1).unwrap()).charge(0).unwrap();
-    let error =
-        captured.headers(1..=1, Direction::Forward, &mut denied, None).next().unwrap().unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
+    assert_eq!(rows.iter().map(|(row, _)| row.header.number).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    // A row's bytes, its payload buffer among them, come with it for the caller to admit.
+    for (row, held) in &rows {
+        assert!(held.budget().is_none() && held.bytes() >= row.encoded.capacity());
+    }
     // A budget without room for the file reader's workspace refuses it before it is allocated.
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let bounded = store.blocks(&head, 1..=4, Some(&budget)).unwrap();
@@ -726,7 +734,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
     opened.count();
     let mut reads = crate::file::Reads::default();
     let (read, allocations) = crate::tests::allocations_of(bytes, || {
-        bounded.headers(4..=4, Direction::Forward, &mut Charge::default(), Some(&mut reads)).next()
+        bounded.headers(4..=4, Direction::Forward, HeaderProof::Held, Some(&mut reads)).next()
     });
     assert!(matches!(read, Some(Err(StoreError::InsufficientMemory))));
     assert_eq!(reads.span_requests, 0, "a refused reader reads no page");
@@ -734,8 +742,8 @@ fn native_headers_materialize_only_the_requested_candidate() {
     assert_eq!(opened.of(file.hash()).opens, 0, "workspace is admitted before opening");
     assert_eq!(budget.remaining(), workspace - 1);
     drop(hold);
-    let permitted = bounded
-        .headers(4..=4, Direction::Forward, &mut Charge::default(), None)
+    let (permitted, _) = bounded
+        .headers(4..=4, Direction::Forward, HeaderProof::Held, None)
         .next()
         .unwrap()
         .unwrap();
@@ -745,7 +753,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
     let captured = store.blocks(&head, 1..=4, None).unwrap();
     let (error, allocations) = crate::tests::allocations_of(bytes, || {
         captured
-            .headers(3..=3, Direction::Forward, &mut Charge::default(), None)
+            .headers(3..=3, Direction::Forward, HeaderProof::Held, None)
             .next()
             .unwrap()
             .unwrap_err()

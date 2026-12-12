@@ -509,48 +509,30 @@ impl BlocksTable {
         })
     }
 
+    /// The selected headers in reading order, read a batch at a time: at most `batch_size`
+    /// headers, ending once their bytes reach a batch's. Each input holds its row's bytes
+    /// uncharged until its batch is charged.
     fn headers(
         &self,
-        budget: Arc<Budget>,
+        batch_size: usize,
         counters: Option<[Count; COUNTERS]>,
     ) -> impl Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>> + use<> {
         let source = Arc::clone(&self.source);
-        let reverse = self.reverse;
+        let direction =
+            if self.reverse { import::Direction::Reverse } else { import::Direction::Forward };
         let proof = if self.has(BlocksColumn::Justification) {
             import::HeaderProof::Held
         } else {
             import::HeaderProof::Omit
         };
-        let mut remaining = Some(self.range.clone());
+        let chunk = Chunk { direction, proof, batch_size, counters };
+        let mut remaining = self.selected(self.limit);
+        let mut read = VecDeque::new();
         core::iter::from_fn(move || {
-            let mut range = remaining.take()?;
-            let required = if reverse { range.next_back() } else { range.next() }?;
-            let mut memory = match budget.charge(0) {
-                Ok(memory) => memory,
-                Err(error) => return Some(Err(shukuzo_store::StoreError::from(error))),
-            };
-            let mut reads = shukuzo_store::file::Reads::default();
-            let metrics = counters.as_ref().map(|_| &mut reads);
-            let row = source.header_at(required, proof, &mut memory, metrics);
-            if let Some(counters) = &counters {
-                // reason: both sides hold three values, so `zip` visits every counter.
-                for (counter, amount) in counters.iter().zip([
-                    reads.requested_bytes,
-                    reads.unit_decodes,
-                    reads.logical_decodes,
-                ]) {
-                    counter
-                        .add(usize::try_from(amount).expect("a byte count fits the address space"));
-                }
+            if read.is_empty() {
+                remaining = chunk.read(&source, remaining.take()?, &mut read);
             }
-            match row {
-                Ok(row) if row.header.number == required => {
-                    remaining = Some(range);
-                    Some(Ok(Input { row, body: None, memory, body_memory: Charge::default() }))
-                }
-                Ok(_) => Some(Err(shukuzo_store::StoreError::MissingHeader { block: required })),
-                Err(error) => Some(Err(error)),
-            }
+            read.pop_front()
         })
     }
 
@@ -700,7 +682,7 @@ impl BlocksTable {
         let blocks = usize::try_from(blocks).expect("a block count fits the address space");
         let batch_size = batch_size.min(blocks);
         let reading = table::budget(reading)?;
-        let headers = self.headers(Arc::clone(&reading), counters);
+        let headers = self.headers(batch_size, counters);
         let state_needed =
             self.has(BlocksColumn::StateCodeHash) || self.has(BlocksColumn::StateCodeSource);
         let execution_needed = self.has(BlocksColumn::ExecutionCodeHash)
@@ -1122,6 +1104,64 @@ struct Producer<H> {
     code: Charge,
 }
 
+/// How a header scan reads its chunks.
+struct Chunk {
+    direction: import::Direction,
+    proof: import::HeaderProof,
+    batch_size: usize,
+    counters: Option<[Count; COUNTERS]>,
+}
+
+impl Chunk {
+    /// Reads the next headers of `range` into `read` in reading order: at most `batch_size`, ending
+    /// once their bytes reach a batch's, at a gap or at an error, which ends the scan. Returns the
+    /// part of `range` left to read.
+    fn read(
+        &self,
+        source: &import::Blocks,
+        mut range: RangeInclusive<u32>,
+        read: &mut VecDeque<core::result::Result<Input, shukuzo_store::StoreError>>,
+    ) -> Option<RangeInclusive<u32>> {
+        let reverse = self.direction == import::Direction::Reverse;
+        let mut reads = shukuzo_store::file::Reads::default();
+        let metrics = self.counters.as_ref().map(|_| &mut reads);
+        let mut steps = source.headers(range.clone(), self.direction, self.proof, metrics);
+        let mut bytes = 0;
+        while read.len() < self.batch_size && bytes < table::BATCH_BYTES {
+            let Some(required) = (if reverse { range.next_back() } else { range.next() }) else {
+                break;
+            };
+            let input = match steps.next() {
+                Some(Ok((row, memory))) if row.header.number == required => {
+                    bytes += memory.bytes();
+                    Ok(Input { row, body: None, memory, body_memory: Charge::default() })
+                }
+                Some(Ok(_)) | None => {
+                    Err(shukuzo_store::StoreError::MissingHeader { block: required })
+                }
+                Some(Err(error)) => Err(error),
+            };
+            let ended = input.is_err();
+            read.push_back(input);
+            if ended {
+                break;
+            }
+        }
+        drop(steps);
+        if let Some(counters) = &self.counters {
+            // reason: both sides hold three values, so `zip` visits every counter.
+            for (counter, amount) in counters.iter().zip([
+                reads.requested_bytes,
+                reads.unit_decodes,
+                reads.logical_decodes,
+            ]) {
+                counter.add(usize::try_from(amount).expect("a byte count fits the address space"));
+            }
+        }
+        if read.back().is_some_and(Result::is_ok) && !range.is_empty() { Some(range) } else { None }
+    }
+}
+
 impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>> Producer<H> {
     fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
         if !self.context.continuing() {
@@ -1136,6 +1176,13 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         let (Some(first), Some(last)) = (headers.first(), headers.last()) else { return None };
         let blocks = first.row.header.number.min(last.row.header.number)
             ..=first.row.header.number.max(last.row.header.number);
+        let held = headers.iter().map(|input| input.memory.bytes()).sum();
+        let _held_guard = match self.context.reading.charge(held) {
+            Ok(charge) => charge,
+            Err(error) => {
+                return Some(Err(external("block")(shukuzo_store::StoreError::from(error))));
+            }
+        };
         match self.batch(&headers, &bytes, blocks) {
             Ok(batch) => Some(Ok(batch)),
             Err(error) => Some(Err(external("block")(error))),

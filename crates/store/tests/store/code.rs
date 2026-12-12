@@ -2492,12 +2492,16 @@ fn block_files_keep_the_file_range_at_bootstrap() {
     for (from, to) in [(31, 32), (32, 64)] {
         let pin = store.pin(&Kind::Chain(shukuzo_store::file::Chain::Block), from).unwrap();
         let captured = store.blocks(authority.head().unwrap(), from..=to - 1, None).unwrap();
-        let mut temporary = shukuzo_core::memory::Charge::default();
         let mut retained = shukuzo_core::memory::Charge::default();
         let actual = captured
-            .headers(from..=to - 1, shukuzo_store::import::Direction::Forward, &mut temporary, None)
+            .headers(
+                from..=to - 1,
+                shukuzo_store::import::Direction::Forward,
+                shukuzo_store::import::HeaderProof::Held,
+                None,
+            )
             .map(|row| {
-                let header = row.unwrap().header;
+                let header = row.unwrap().0.header;
                 retained
                     .grow(
                         size_of_val(&header)

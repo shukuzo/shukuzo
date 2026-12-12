@@ -97,15 +97,12 @@ fn captures_without_files_keep_core() {
     let sources: Vec<_> = code.sources().collect();
     let selected = sources[0].1.unwrap().prepare(CallContext::Offchain).unwrap().unwrap();
     assert_eq!(selected.code().hash(), expected);
-    let budget = crate::store::tests::budget();
-    let mut charge = budget.charge(0).unwrap();
-
     let headers = blocks
-        .headers(0..=0, crate::import::Direction::Forward, &mut charge, None)
+        .headers(0..=0, crate::import::Direction::Forward, crate::import::HeaderProof::Held, None)
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(headers.len(), 1);
-    assert_eq!(headers[0].header, header);
+    assert_eq!(headers[0].0.header, header);
     let _ = history.rows(&BTreeSet::new(), 0..=0, None).unwrap();
     drop(code);
     assert!(owner.upgrade().is_some());

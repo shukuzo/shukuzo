@@ -679,12 +679,13 @@ fn append_justification_revises_a_closed_block_without_a_justification() {
         old.headers(
             header.number..=header.number,
             shukuzo_store::import::Direction::Forward,
-            &mut shukuzo_core::memory::Charge::default(),
+            shukuzo_store::import::HeaderProof::Held,
             None
         )
         .next()
         .unwrap()
         .unwrap()
+        .0
         .proof
         .is_none()
     );

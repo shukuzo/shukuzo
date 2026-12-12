@@ -499,10 +499,19 @@ pub(crate) fn value<'row, 'key, K: redb::Key + 'static>(
     key: impl core::borrow::Borrow<K::SelfType<'key>>,
     row: &Row<'row>,
 ) -> Result<Value<'row>, StoreError> {
+    held(row, || Ok(values.get(key)?))
+}
+
+/// The value of the head row `row`: the row's own, or its `values` row, which `out` finds. A long
+/// value without one is missing.
+pub(crate) fn held<'row>(
+    row: &Row<'row>,
+    out: impl FnOnce() -> Result<Option<redb::AccessGuard<'row, &'static [u8]>>, StoreError>,
+) -> Result<Value<'row>, StoreError> {
     let hashed = row.hashed;
     match row.held {
         Held::Inline(inline) => Ok(Value { hashed, inline, out: None }),
-        Held::Out(_) => match values.get(key)? {
+        Held::Out(_) => match out()? {
             Some(bytes) => Ok(Value { hashed, inline: &[], out: Some(bytes) }),
             None => Err(StoreError::MissingRecord),
         },

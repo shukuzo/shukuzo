@@ -874,8 +874,13 @@ fn captured_reads_take_no_files_lock() {
     let read = || {
         let mut admit = shukuzo_core::memory::Charge::default();
         let headers = captured
-            .headers(blocks.clone(), crate::import::Direction::Forward, &mut admit, None)
-            .map(|row| row.unwrap().header.number)
+            .headers(
+                blocks.clone(),
+                crate::import::Direction::Forward,
+                crate::import::HeaderProof::Held,
+                None,
+            )
+            .map(|row| row.unwrap().0.header.number)
             .collect::<Vec<_>>();
         assert_eq!(headers, blocks.clone().collect::<Vec<_>>());
         assert!(!captured.bodies(blocks.clone(), &mut admit).unwrap().is_empty());

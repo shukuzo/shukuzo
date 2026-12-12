@@ -11,7 +11,7 @@ use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::Direction;
+use shukuzo_store::import::{Direction, HeaderProof};
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 
@@ -28,10 +28,13 @@ fn direct(
     let captured =
         store.blocks(head, 0..=head.header().number, Some(&memory::budget(&pool))).unwrap();
     let mut admit = memory::admission("header decoding", &pool);
-    let rows = captured
-        .headers(range, Direction::Forward, &mut admit, None)
+    let (rows, held): (Vec<_>, Vec<_>) = captured
+        .headers(range, Direction::Forward, HeaderProof::Held, None)
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .unzip();
+    admit.grow(held.iter().map(shukuzo_core::memory::Charge::bytes).sum()).unwrap();
     let bytes = rows.iter().map(|row| row.encoded.len()).sum::<usize>();
     let output = MemoryConsumer::new("block columns").register(&pool);
     output.try_grow(rows.len() * 8 + bytes + 1024).unwrap();

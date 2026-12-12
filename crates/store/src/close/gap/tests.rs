@@ -250,14 +250,18 @@ fn sql_capture_preserves_its_header_identity() {
     let unread = publications();
 
     let clones = crate::probe::tests::counted(crate::probe::Site::IdentityShared);
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let mut reading = captured.headers(range, crate::import::Direction::Forward, &mut charge, None);
-    let crate::finality::Row { header, proof: justification, .. } =
+    let mut reading = captured.headers(
+        range,
+        crate::import::Direction::Forward,
+        crate::import::HeaderProof::Held,
+        None,
+    );
+    let (crate::finality::Row { header, proof: justification, .. }, _) =
         reading.next().unwrap().unwrap();
     assert_eq!(publications(), unread, "an iterator parked between rows holds no publication");
     assert_eq!(header, headers[0]);
     assert!(justification.is_none(), "the capture omits the proof added after it");
-    assert_eq!(reading.next().unwrap().unwrap().header, headers[1]);
+    assert_eq!(reading.next().unwrap().unwrap().0.header, headers[1]);
     assert!(reading.next().is_none());
     assert_eq!(
         crate::probe::tests::counted(crate::probe::Site::IdentityShared),
@@ -300,12 +304,8 @@ fn kept(
     let head = store.authority_set().head().unwrap().clone();
     let fresh = store.blocks(&head, range.clone(), None).unwrap();
     let current = fresh
-        .headers(
-            range,
-            crate::import::Direction::Forward,
-            &mut shukuzo_core::memory::Charge::default(),
-            None,
-        )
+        .headers(range, crate::import::Direction::Forward, crate::import::HeaderProof::Held, None)
+        .map(|step| step.map(|(row, _)| row))
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(current[0].header, headers[0]);
@@ -316,9 +316,10 @@ fn kept(
             .headers(
                 headers[0].number..=headers[1].number,
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None,
             )
+            .map(|step| step.map(|(row, _)| row))
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(old[0].header, headers[0]);
@@ -1262,11 +1263,11 @@ fn replacement_block_files_preserve_neighboring_justifications() {
             .headers(
                 range.clone(),
                 crate::import::Direction::Forward,
-                &mut shukuzo_core::memory::Charge::default(),
+                crate::import::HeaderProof::Held,
                 None,
             )
             .map(|row| {
-                let crate::finality::Row { header, proof, .. } = row.unwrap();
+                let (crate::finality::Row { header, proof, .. }, _) = row.unwrap();
                 (header, proof)
             })
             .collect::<Vec<_>>()

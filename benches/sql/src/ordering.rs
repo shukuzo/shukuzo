@@ -23,7 +23,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use parity_scale_codec::Encode as _;
 use shukuzo_store::Store;
 use shukuzo_store::finality::{Finalized, Row};
-use shukuzo_store::import::Direction;
+use shukuzo_store::import::{Direction, HeaderProof};
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 
@@ -58,16 +58,19 @@ fn read(
     let captured =
         store.blocks(head, 0..=head.header().number, Some(&memory::budget(pool))).unwrap();
     let mut admit = memory::admission("ordered header reading", pool);
-    let rows = captured
+    let (rows, held): (Vec<_>, Vec<_>) = captured
         .headers(
             range,
             if reverse { Direction::Reverse } else { Direction::Forward },
-            &mut admit,
+            HeaderProof::Held,
             None,
         )
         .take(count)
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .unzip();
+    admit.grow(held.iter().map(shukuzo_core::memory::Charge::bytes).sum()).unwrap();
     let bytes = if headers { rows.iter().map(|row| row.encoded.len()).sum() } else { 0 };
     let output = MemoryConsumer::new("ordered block columns").register(pool);
     output.try_grow(bytes + rows.len() * 8 + 1024).unwrap();
