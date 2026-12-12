@@ -104,14 +104,15 @@ pub fn decode_prefix_with<
     E,
     Admit: FnMut(usize) -> Result<(), E>,
     Invalid: Fn(ScaleError) -> E,
+    Source: Input,
 >(
-    bytes: &mut &[u8],
+    input: &mut Source,
     mut admit: Admit,
     invalid: Invalid,
 ) -> Result<T, E> {
     let mut refused = None;
     let result = decode(&mut Admitted {
-        bytes,
+        input,
         admit: |requested| {
             if refused.is_none() {
                 match admit(requested) {
@@ -156,22 +157,24 @@ fn decode<T: Decode, I: Input>(input: &mut I) -> Result<T, parity_scale_codec::E
     T::decode_with_depth_limit(u32::try_from(MAX_DEPTH).expect("MAX_DEPTH fits in u32"), input)
 }
 
-struct Admitted<'call, 'bytes, A> {
-    bytes: &'call mut &'bytes [u8],
+struct Admitted<'call, I, A> {
+    input: &'call mut I,
     admit: A,
 }
 
-impl<A: FnMut(usize) -> Result<(), parity_scale_codec::Error>> Input for Admitted<'_, '_, A> {
+impl<I: Input, A: FnMut(usize) -> Result<(), parity_scale_codec::Error>> Input
+    for Admitted<'_, I, A>
+{
     fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
-        self.bytes.remaining_len()
+        self.input.remaining_len()
     }
 
     fn read(&mut self, into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
-        self.bytes.read(into)
+        self.input.read(into)
     }
 
     fn read_byte(&mut self) -> Result<u8, parity_scale_codec::Error> {
-        self.bytes.read_byte()
+        self.input.read_byte()
     }
 
     fn on_before_alloc_mem(&mut self, bytes: usize) -> Result<(), parity_scale_codec::Error> {
@@ -291,7 +294,7 @@ mod tests {
         let _exact = decode_all::<Nesting>(&[limit]).unwrap();
         let over = decode_all::<Nesting>(&[limit + 1]).unwrap_err();
         let mut bytes = &[limit + 1][..];
-        let error = decode_prefix_with::<Nesting, _, _, _>(
+        let error = decode_prefix_with::<Nesting, _, _, _, _>(
             &mut bytes,
             |_| panic!("depth requires no allocation"),
             core::convert::identity,
@@ -310,7 +313,7 @@ mod tests {
         let input = (vec![1_u8; 3], vec![2_u8; 3], 9_u8).encode();
         let mut budget = Budget::new(5).unwrap();
         let mut bytes = input.as_slice();
-        let first = decode_prefix_with::<Vec<u8>, _, _, _>(
+        let first = decode_prefix_with::<Vec<u8>, _, _, _, _>(
             &mut bytes,
             |bytes| budget.spend(bytes),
             |error| panic!("first value should decode: {error}"),
@@ -318,7 +321,7 @@ mod tests {
         .unwrap();
         assert_eq!(first, vec![1; 3]);
         assert_eq!(bytes, &[Compact(3_u8).encode()[0], 2, 2, 2, 9]);
-        let error = decode_prefix_with::<Vec<u8>, _, _, _>(
+        let error = decode_prefix_with::<Vec<u8>, _, _, _, _>(
             &mut bytes,
             |bytes| budget.spend(bytes),
             |error| panic!("the mapper must not replace the typed refusal: {error}"),

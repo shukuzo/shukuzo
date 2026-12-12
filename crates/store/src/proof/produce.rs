@@ -182,12 +182,16 @@ fn chosen(
     span: &RangeInclusive<u32>,
 ) -> Vec<(file::Storage, Record)> {
     let body = matches!(entry, Entry::Extrinsics);
+    // reason: bodies and an index are held over their own files and read no earlier one; an
+    // index's snapshot holds it only at its own block.
+    let own = !matches!(entry, Entry::Main(_) | Entry::Child(_));
     let mut selected = Vec::new();
     let mut start = *span.start();
     let snapshot = file::Storage::Snapshot(entry.clone());
-    if body {
+    if own {
         let kind = Kind::Storage(snapshot.clone());
-        for (key, row) in catalogue.candidates().range(&kind, start..=*span.end()) {
+        let through = if body { *span.end() } else { start };
+        for (key, row) in catalogue.candidates().range(&kind, start..=through) {
             if catalogue.permits(key, row) {
                 selected.push((snapshot.clone(), row.record().clone()));
             }
@@ -206,7 +210,7 @@ fn chosen(
     let kind = Kind::Storage(delta.clone());
     for (key, row) in catalogue.candidates().overlapping(&kind, &(start..=*span.end())) {
         let end = *row.record().range.blocks().end();
-        let covers = end > start || body && end == start;
+        let covers = end > start || own && end == start;
         if covers && catalogue.permits(key, row) {
             selected.push((delta.clone(), row.record().clone()));
         }

@@ -31,14 +31,24 @@ pub(crate) fn files(
     if let Some(requested) = requested {
         for entry in requested {
             first_file(catalogue, entry, through, &mut firsts, charge)?;
-            if let Some(snap) = catalogue.latest(entry, from) {
-                start = start.min(snap.key.1);
+            if let Some(snap) = anchor(catalogue, entry, from) {
+                start = start.min(snap);
             }
         }
     } else {
         start = all_files(catalogue, from, through, &mut firsts, charge)?;
     }
     Ok((firsts, start))
+}
+
+/// The block of the latest snapshot at or before `from` that a read of `entry` from `from` starts
+/// at. Only state is read forward from a snapshot; bodies and an index are read over their own
+/// blocks.
+fn anchor(catalogue: &FileCatalogue<'_>, entry: &Entry, from: u32) -> Option<u32> {
+    match entry {
+        Entry::Main(_) | Entry::Child(_) => catalogue.latest(entry, from).map(|snap| snap.key.1),
+        Entry::Extrinsics | Entry::Index(_) => None,
+    }
 }
 
 fn all_files(
@@ -56,9 +66,9 @@ fn all_files(
         let Some(((_, first), _)) = catalogue.first_visible(kind, ..=through) else { continue };
         note(firsts, entry, *first, charge)?;
         if matches!(kind, Kind::Storage(Storage::Snapshot(_)))
-            && let Some(snap) = catalogue.latest(entry, from)
+            && let Some(snap) = anchor(catalogue, entry, from)
         {
-            start = start.min(snap.key.1);
+            start = start.min(snap);
         }
     }
     firsts.sort_unstable();
@@ -268,25 +278,26 @@ fn windows(
     let (start, end) = (*blocks.start(), *blocks.end());
     let facts = &published.published;
     let mut held = Vec::new();
-    if matches!(entry, Entry::Extrinsics) {
-        return Ok(Windows { held, empty: Vec::new() });
+    match entry {
+        Entry::Extrinsics => return Ok(Windows { held, empty: Vec::new() }),
+        Entry::Index(_) => {
+            // reason: an index is held where its own files hold the blocks; none reads an
+            // earlier one.
+            let keys = Occurrence::Keys.entry(entry)?;
+            for storage in [Storage::Snapshot(keys.clone()), Storage::Changes(keys)] {
+                for range in super::filed_ranges(&facts.catalogue, storage, blocks) {
+                    append(&mut held, range, working)?;
+                }
+            }
+            crate::prune::coalesce(&mut held);
+            return Ok(Windows { held, empty: Vec::new() });
+        }
+        Entry::Main(_) | Entry::Child(_) => {}
     }
-    let physical;
-    let index = matches!(entry, Entry::Index(_));
-    let filed = if index {
-        physical = Occurrence::Keys.entry(entry)?;
-        &physical
-    } else {
-        entry
-    };
-    let floor = crate::state::kept::floor(&facts.catalogue, filed, start);
+    let floor = crate::state::kept::floor(&facts.catalogue, entry, start);
     let span = floor..=end;
-    for range in super::filed_ranges(&facts.catalogue, Storage::Snapshot(filed.clone()), &span) {
+    for range in super::filed_ranges(&facts.catalogue, Storage::Snapshot(entry.clone()), &span) {
         append(&mut held, range, working)?;
-    }
-    if index {
-        let changes = super::filed_ranges(&facts.catalogue, Storage::Changes(filed.clone()), &span);
-        return Ok(Windows { held: connected(held, changes), empty: Vec::new() });
     }
     let empty = empty_windows(core, published, entry, blocks, working)?;
     let chain = core.chain.genesis_hash();

@@ -115,7 +115,7 @@ impl fmt::Display for ChainInput {
 }
 
 /// The position of an input in a block's derived index.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum IndexInput {
     /// The block's event vector or the event at its zero-based position.
     Event(Option<u32>),
@@ -494,8 +494,6 @@ pub enum StoreError {
     MissingWarpTarget,
     /// A worker the node cannot run without failed.
     MissingWorker,
-    /// A proof's SCALE encoding is not canonical.
-    NonCanonicalProof,
     /// A value is stored hashed below the size that the SDK hashes.
     NonCanonicalValue,
     /// A new store's path already exists and is not an empty directory.
@@ -867,7 +865,6 @@ impl StoreError {
             | Self::MissingHardFork { block: _ }
             | Self::MissingJustification { block: _ }
             | Self::MissingRegion
-            | Self::NonCanonicalProof
             | Self::NonCanonicalValue
             | Self::ParentMismatch { block: _ }
             | Self::ParseChainSpec(_)
@@ -1186,7 +1183,6 @@ impl StoreError {
             }
             Self::MissingWarpTarget => out.write_str("no warp target is set"),
             Self::MissingWorker => out.write_str("a worker the node cannot run without failed"),
-            Self::NonCanonicalProof => out.write_str("proof SCALE encoding is not canonical"),
             Self::NonCanonicalValue => {
                 out.write_str("value is stored hashed below the SDK's threshold")
             }
@@ -1462,7 +1458,6 @@ impl error::Error for StoreError {
             | Self::MissingVersion { block: _ }
             | Self::MissingWarpTarget
             | Self::MissingWorker
-            | Self::NonCanonicalProof
             | Self::NonCanonicalValue
             | Self::OccupiedPath { path: _ }
             | Self::OrdinalOverflow

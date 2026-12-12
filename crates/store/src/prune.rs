@@ -396,8 +396,8 @@ fn snapshot_floors(
         let Kind::Storage(file::Storage::Snapshot(entry)) = kind else { continue };
         let last = match entry {
             Entry::Extrinsics if bodies.0 < head => bodies.1,
-            Entry::Extrinsics => continue,
-            Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => states,
+            Entry::Main(_) | Entry::Child(_) => states,
+            Entry::Extrinsics | Entry::Index(_) => continue,
         };
         if let Some(((_, at), _)) = files.range(kind, ..=last).next_back()
             && !absent_child(store, published, entry, last, &mut roots)?
@@ -528,20 +528,12 @@ fn removals(
 /// source entries with the merged ranges.
 fn typed_requirements(
     store: &Store,
-    files: &crate::store::Catalogue,
-    indices: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
+    indices: &Ranges,
     prepared: &mut BTreeMap<(u32, u32), (Runs, shukuzo_core::memory::Charge)>,
 ) -> Result<(Ranges, Vec<RangeInclusive<u32>>), StoreError> {
-    let mut typed_ranges: Vec<RangeInclusive<u32>> = Vec::new();
     let mut required: BTreeMap<Entry, Vec<RangeInclusive<u32>>> = BTreeMap::new();
-    for (index, points) in &mut *indices {
-        for range in points {
-            from_snapshot(files, index, range);
-            typed_ranges.push(range.clone());
-        }
-    }
-    coalesce(&mut typed_ranges);
-    let merged = typed_ranges;
+    let mut merged: Vec<RangeInclusive<u32>> = indices.values().flatten().cloned().collect();
+    coalesce(&mut merged);
     for range in &merged {
         let _lease_guard = store.core().lease(*code::parents(range).start());
         let key = (*range.start(), *range.end());
@@ -610,7 +602,7 @@ fn selected(
     // reason: the state at the window's first block below the head reads each entry's latest
     // snapshot at or before it, the changes files after that snapshot and the merkle values at
     // it, so the window keeps them, as the SDK's state pruning keeps the window's states; an
-    // index is such an entry, its window blocks answered from its own snapshot and changes.
+    // index reads only its own files over the window's blocks, so it has no floor.
     // A kept state at the flat head can later be read from files after the drain moves ahead,
     // so it needs the same anchors when the window holds only that head. The next close continues
     // each entry from the last closed block, so a window risen past it keeps them from there.
@@ -619,15 +611,14 @@ fn selected(
     // solely for themselves.
     let runtime_code = [CODE, HEAP_PAGES].map(|key| Entry::Main(Entry::of(key).into_owned()));
     let floors = snapshot_floors(store, &published, start, bodies, closing, head)?;
-    let (mut remove, mut indices) =
-        removals(&files, start, bodies, &floors, &runtime_code, closing);
+    let (mut remove, indices) = removals(&files, start, bodies, &floors, &runtime_code, closing);
     crate::probe::reach(crate::probe::Site::PruneSelected(crate::probe::Seen(store)));
     let abandons = has_abandoned(store, start)?;
     // Dependencies are prepared before excluding file readers; the revision is checked below.
     if remove.is_empty() && !abandons {
         return settled(store, revision, start);
     }
-    let (mut required, merged) = typed_requirements(store, &files, &mut indices, prepared)?;
+    let (mut required, merged) = typed_requirements(store, &indices, prepared)?;
     // reason: kept history typed below the window keeps the code ranges its typing added above,
     // and execution reads the `RuntimeCode` pair at the window's parent state; the next close
     // types its range from its parent and executes it from the parent's parent, which a window

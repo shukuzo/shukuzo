@@ -14,8 +14,8 @@ use crate::import::index::domain::TypeDomain;
 use crate::import::index::fold::{Batch, Fold};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::tests::{
-    RuntimeEvent, UnkeyedRuntimeEvent, admission, entry, evented, extension, metadata, path, row,
-    schema,
+    Alias, RuntimeEvent, UnkeyedRuntimeEvent, admission, entry, evented, extension, metadata, path,
+    row, schema,
 };
 use crate::import::index::{Folded, METADATA_HASH_LEN, Wanted, extract};
 use crate::{ErrorKind, IndexInput, StoreError};
@@ -157,13 +157,15 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         .expect("the event source is declared");
     let alone = Arc::new(Budget::new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
+    let mut domains = Vec::new();
+    charge.reserve(&mut domains, wanted.len()).unwrap();
     let domain = TypeDomain::new(storage.types(), &region.extension, indexed, &mut charge).unwrap();
-    let scanner = extract::Events::new(storage, domain, &mut charge).unwrap();
+    domains.push((0, domain));
+    let scanner = extract::Events::new(storage, domains, &mut charge).unwrap();
     let program = alone.limit() - alone.remaining();
     drop((scanner, charge));
     let node =
-        crate::availability::tree_bytes::<((usize, [u8; METADATA_HASH_LEN]), extract::Events)>(1)
-            .unwrap();
+        crate::availability::tree_bytes::<([u8; METADATA_HASH_LEN], extract::Events)>(1).unwrap();
 
     let value = [Compact(1_u32).encode(), vec![1, 0, 0], vec![7; 32], vec![0]].concat();
     let expected = [row(&[7; 32], "Events", &[0, 0, 0], 10, true)];
@@ -373,4 +375,139 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         // reason: three rows are expected.
         assert_eq!(rows, expected.get(..2).expect("three rows"));
     }
+}
+
+#[derive(scale_info::TypeInfo)]
+#[expect(dead_code, reason = "declared only for its type information")]
+enum PairedEvent {
+    Moved(AccountId32),
+    Met(Alias),
+}
+
+#[derive(scale_info::TypeInfo)]
+#[expect(dead_code, reason = "declared only for its type information")]
+enum PairedRuntimeEvent {
+    Keys(PairedEvent),
+}
+
+/// The events of block 10 under the `PairedRuntimeEvent` metadata, as the events regions of an
+/// `AccountId32` index and an `Alias` index derive them.
+struct Paired {
+    indices: [Entry; 2],
+    extension: Extension,
+    source: Entry,
+    declarations: [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::Sources>); 1]; 2],
+}
+
+impl Paired {
+    fn new() -> Self {
+        let indices =
+            [Entry::Index(path(AccountId32::type_info())), Entry::Index(path(Alias::type_info()))];
+        let extension = extension(false);
+        // reason: the upgraded `First` map is keyed by `Alias`, a second source of its index.
+        let metadata = evented::<PairedRuntimeEvent>(true, true, false);
+        let source = metadata.events().unwrap().clone();
+        let declarations = indices
+            .each_ref()
+            .map(|index| [(10..=10, schema(&metadata, &extension, index).unwrap())]);
+        Self { indices, extension, source, declarations }
+    }
+
+    fn wanted(&self) -> Vec<Wanted<'_>> {
+        // reason: each index has its declarations.
+        self.indices
+            .iter()
+            .zip(&self.declarations)
+            .map(|(index, declared)| Wanted::new(index, declared, 10..=10, Occurrence::Events))
+            .collect()
+    }
+
+    /// `Moved(alice)`, `Met(alias)` and `Moved(bob)` in `Finalization`, each with no topics.
+    fn value() -> Vec<u8> {
+        [
+            Compact(3_u32).encode(),
+            vec![1, 0, 0],
+            vec![3; 32],
+            vec![0],
+            vec![1, 0, 1],
+            vec![9; 32],
+            vec![0],
+            vec![1, 0, 0],
+            vec![5; 32],
+            vec![0],
+        ]
+        .concat()
+    }
+
+    /// The rows and refusals of each of `wanted` from one fold of `value` after `prepare`, and
+    /// the event programs it compiled.
+    fn walk(
+        &self,
+        wanted: &[Wanted<'_>],
+        value: &[u8],
+        prepare: impl FnOnce(&mut Fold<'_>),
+    ) -> (Vec<Vec<Row>>, Vec<(usize, StoreError)>, usize) {
+        let mut fold = row_by_row(wanted, &self.extension);
+        prepare(&mut fold);
+        let mut rows = vec![Vec::new(); wanted.len()];
+        let mut refusals = Vec::new();
+        let walked = fold.strict_events(&self.source, 10, Some(value), &mut |at, batch| {
+            match batch {
+                // reason: the fold emits only for its wanted regions.
+                Batch::Rows { rows: emitted, charge: _ } => {
+                    rows.get_mut(at).expect("a wanted region").extend(emitted);
+                }
+                Batch::Refused(error) => refusals.push((at, error)),
+            }
+            Ok(true)
+        });
+        assert!(walked.unwrap());
+        (rows, refusals, fold.event_scanners.len())
+    }
+}
+
+/// One walk of a block's events serves every Events index: each gets the rows its own walk
+/// derives, from one program for the metadata.
+#[test]
+fn one_event_walk_gives_each_index_its_own_rows() {
+    let paired = Paired::new();
+    let wanted = paired.wanted();
+    let value = Paired::value();
+    let (rows, refusals, programs) = paired.walk(&wanted, &value, |_| {});
+    assert!(refusals.is_empty());
+    assert_eq!(programs, 1);
+    assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    for (at, own) in rows.iter().enumerate() {
+        let (alone, refused, _) = paired.walk(wanted.get(at..=at).unwrap(), &value, |_| {});
+        assert!(refused.is_empty());
+        assert_eq!(alone, core::slice::from_ref(own));
+    }
+}
+
+/// A failure of the shared walk refuses every index reading it at the failing record; an index
+/// already refused leaves the other its rows.
+#[test]
+fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
+    let paired = Paired::new();
+    let wanted = paired.wanted();
+    // `Moved(alice)`, then a record whose event index no variant has.
+    let broken = [Compact(2_u32).encode(), vec![1, 0, 0], vec![3; 32], vec![0, 1, 9, 0]].concat();
+    let (rows, refusals, _) = paired.walk(&wanted, &broken, |_| {});
+    assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
+    assert!(matches!(
+        refusals.as_slice(),
+        [
+            (0, StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), .. }),
+            (1, StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), .. }),
+        ]
+    ));
+
+    let value = Paired::value();
+    let (rows, refusals, _) = paired.walk(&wanted, &value, |fold| {
+        // reason: the pair has two outputs.
+        fold.outputs.get_mut(0).expect("the first output").refused = true;
+    });
+    let (alone, _, _) = paired.walk(wanted.get(1..).unwrap(), &value, |_| {});
+    assert!(refusals.is_empty());
+    assert_eq!(rows, [Vec::new(), alone.concat()]);
 }

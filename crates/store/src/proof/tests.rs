@@ -2,6 +2,7 @@ use crate::StoreError;
 use crate::proof::Proof;
 use crate::proof::kind::Kind;
 use parity_scale_codec::Encode as _;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::{block::Header, merkle::Entry};
 use sp_core::H256;
 
@@ -10,7 +11,7 @@ fn proof_refuses_another_version_before_decoding_its_body() {
     for version in [1, 3] {
         for body in [&[][..], &[255, 255, 255][..]] {
             let bytes = [&[version, 0, 0, 0][..], body].concat();
-            let error = Proof::from_bytes(&bytes).unwrap_err();
+            let error = Proof::read(&bytes[..], &mut Charge::default()).unwrap_err();
             assert!(matches!(
                 error,
                 StoreError::UnsupportedProofVersion { version: found } if found == u32::from(version)
@@ -71,7 +72,7 @@ fn point_proof_preserves_the_complete_version_two_envelope() {
         proof: sp_trie::StorageProof::new([vec![0xAB, 0xCD]]),
     });
     assert_eq!(proof.encode(), bytes);
-    assert_eq!(Proof::from_bytes(&bytes).unwrap().encode(), bytes);
+    assert_eq!(Proof::read(&bytes[..], &mut Charge::default()).unwrap().encode(), bytes);
 }
 
 #[test]
@@ -98,5 +99,5 @@ fn interval_proof_preserves_the_complete_version_two_envelope() {
         files: vec![crate::File::import(&mut std::io::Cursor::new(b"kept")).unwrap()],
     });
     assert_eq!(proof.encode(), bytes);
-    assert_eq!(Proof::from_bytes(&bytes).unwrap().encode(), bytes);
+    assert_eq!(Proof::read(&bytes[..], &mut Charge::default()).unwrap().encode(), bytes);
 }

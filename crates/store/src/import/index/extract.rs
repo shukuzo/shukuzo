@@ -93,18 +93,19 @@ pub(crate) fn signer<'encoded>(
     })
 }
 
-/// The complete event record and the extent of its event member, excluding phase and topics.
+/// The complete event record and the extent of its event member, excluding phase and topics, for
+/// every Events index `domains` names by its wanted file, one walk serving them all.
 pub(crate) struct Events {
     program: Program,
     outer: u32,
     keyed: [bool; PALLET_COUNT],
-    domain: TypeDomain,
+    domains: Vec<(usize, TypeDomain)>,
 }
 
 impl Events {
     pub(crate) fn new(
         storage: &Storage,
-        domain: TypeDomain,
+        domains: Vec<(usize, TypeDomain)>,
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let registry = storage.types().registry();
@@ -124,21 +125,27 @@ impl Events {
         let outer = event.ty.id;
         let keyed = crate::schema::events::keyed(registry, records)?;
         let mut work = admit.split(0);
-        work.grow(crate::availability::tree_bytes::<u32>(domain.len() + 1)?)?;
-        let mut reported: BTreeSet<_> = domain.ids().collect();
+        let ids = domains.iter().map(|(_, domain)| domain.len()).sum::<usize>();
+        work.grow(crate::availability::tree_bytes::<u32>(ids + 1)?)?;
+        let mut reported: BTreeSet<_> =
+            domains.iter().flat_map(|(_, domain)| domain.ids()).collect();
         let _ = reported.insert(outer);
         let program = Program::scanner_item(storage.types(), 0, &reported, &mut work)?;
         admit.absorb(work.split(program.size()));
-        Ok(Self { program, outer, keyed, domain })
+        Ok(Self { program, outer, keyed, domains })
     }
 
+    /// Walks the event records of `value` once, handing each of the wanted files `takers` its
+    /// rows through `emit`, or the failure of a member only its index reads. A failure of the walk
+    /// itself is returned, the same input failing for every taker.
     pub(crate) fn values(
         &self,
         entry: &Entry,
         block: u32,
         value: &[u8],
+        takers: &[usize],
         admit: &mut Charge,
-        mut emit: impl FnMut(crate::file::Row) -> Result<bool, StoreError>,
+        mut emit: impl FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let mut input = value;
         let count = Compact::<u32>::decode(&mut input)
@@ -152,6 +159,7 @@ impl Events {
                 match self.record(
                     &Record { entry, block, position, bytes: record },
                     found,
+                    takers,
                     admit,
                     &mut emit,
                 ) {
@@ -177,8 +185,9 @@ impl Events {
         &self,
         source: &Record<'_>,
         found: &[ScannedMember],
+        takers: &[usize],
         admit: &mut Charge,
-        emit: &mut impl FnMut(crate::file::Row) -> Result<bool, StoreError>,
+        emit: &mut impl FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let Record { entry, block, position, bytes: record } = *source;
         let Some((suffix, used)) = event_suffix(record, &self.keyed, position) else {
@@ -202,53 +211,78 @@ impl Events {
             ));
         };
         let payload = start + 2..event.range().end;
-        let mut scratch = admit.split(0);
-        let mut values = BTreeSet::<Cow<'_, [u8]>>::new();
-        for member in found {
-            let range = member.range();
-            if range.start < payload.start
-                || range.end > payload.end
-                || self.domain.position(member.ty()).is_none()
-            {
-                continue;
-            }
-            let raw = record.get(range.clone()).expect("a scanner report is within the record");
-            let mut integer = [0; size_of::<u128>()];
-            let plain = member.plain(record, &mut integer).map_err(|error| {
-                at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))
-            })?;
-            let mut member_charge = scratch.split(0);
-            let value = self.domain.occurrence(member.ty(), plain, &mut member_charge).map_err(
-                |error| at_input(block, IndexInput::Event(Some(position)), alignment_error(error)),
-            )?;
-            if values.contains(value.as_ref()) {
-                continue;
-            }
-            scratch.absorb(member_charge);
-            scratch.grow(crate::availability::tree_bytes::<Cow<'_, [u8]>>(2)?)?;
-            let value = match value {
-                Cow::Borrowed(bytes) if bytes == raw => Cow::Borrowed(raw),
-                Cow::Borrowed(bytes) => {
-                    scratch.grow(bytes.len())?;
-                    Cow::Owned(Vec::from(bytes))
+        for (at, domain) in self.domains.iter().filter(|(at, _)| takers.contains(at)) {
+            let mut scratch = admit.split(0);
+            let values = match occurrences(domain, source, found, &payload, &mut scratch) {
+                Ok(values) => values,
+                Err(error) => {
+                    if !emit(*at, Err(error))? {
+                        return Ok(false);
+                    }
+                    continue;
                 }
-                Cow::Owned(bytes) => Cow::Owned(bytes),
             };
-            let _ = values.insert(value);
-        }
-        for value in values {
-            let term = (value.as_ref(), entry, suffix);
-            admit.grow(
-                term.encoded_size()
-                    + crate::file::raw::PRESENCE_BYTES
-                    + 3 * size_of::<crate::file::Row>(),
-            )?;
-            if !emit(super::indexed(&term, block, crate::file::raw::Presence::Present))? {
-                return Ok(false);
+            for value in values {
+                let term = (value.as_ref(), entry, suffix);
+                admit.grow(
+                    term.encoded_size()
+                        + crate::file::raw::PRESENCE_BYTES
+                        + 3 * size_of::<crate::file::Row>(),
+                )?;
+                let row = super::indexed(&term, block, crate::file::raw::Presence::Present);
+                if !emit(*at, Ok(row))? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
     }
+}
+
+/// The distinct occurrences in `domain` of the members `found` within the event `payload` of the
+/// record `source`, charged to `scratch`.
+fn occurrences<'record>(
+    domain: &TypeDomain,
+    source: &Record<'record>,
+    found: &[ScannedMember],
+    payload: &core::ops::Range<usize>,
+    scratch: &mut Charge,
+) -> Result<BTreeSet<Cow<'record, [u8]>>, StoreError> {
+    let Record { entry: _, block, position, bytes: record } = *source;
+    let mut values = BTreeSet::<Cow<'record, [u8]>>::new();
+    for member in found {
+        let range = member.range();
+        if range.start < payload.start
+            || range.end > payload.end
+            || domain.position(member.ty()).is_none()
+        {
+            continue;
+        }
+        let raw = record.get(range.clone()).expect("a scanner report is within the record");
+        let mut integer = [0; size_of::<u128>()];
+        let plain = member.plain(record, &mut integer).map_err(|error| {
+            at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))
+        })?;
+        let mut member_charge = scratch.split(0);
+        let value = domain.occurrence(member.ty(), plain, &mut member_charge).map_err(|error| {
+            at_input(block, IndexInput::Event(Some(position)), alignment_error(error))
+        })?;
+        if values.contains(value.as_ref()) {
+            continue;
+        }
+        scratch.absorb(member_charge);
+        scratch.grow(crate::availability::tree_bytes::<Cow<'_, [u8]>>(2)?)?;
+        let value = match value {
+            Cow::Borrowed(bytes) if bytes == raw => Cow::Borrowed(raw),
+            Cow::Borrowed(bytes) => {
+                scratch.grow(bytes.len())?;
+                Cow::Owned(Vec::from(bytes))
+            }
+            Cow::Owned(bytes) => Cow::Owned(bytes),
+        };
+        let _ = values.insert(value);
+    }
+    Ok(values)
 }
 
 struct Record<'event> {

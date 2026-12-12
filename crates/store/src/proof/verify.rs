@@ -162,6 +162,7 @@ mod tests {
     use either::Either;
     use parity_scale_codec::Encode as _;
     use shukuzo_core::block::Header;
+    use shukuzo_core::memory::Charge;
     use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
     use shukuzo_test_support::spec;
     use sp_core::H256;
@@ -295,7 +296,7 @@ mod tests {
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         for last in 0..states.len() {
             let (chain, proof) = proof_over(&states[..=last]);
-            let decoded = Proof::from_bytes(&proof.encode()).unwrap();
+            let decoded = Proof::read(&proof.encode()[..], &mut Charge::default()).unwrap();
             let Either::Right(proven) = decoded.verify(&chain, &budget).unwrap() else {
                 panic!("an interval yields proven merkle values")
             };
@@ -307,11 +308,9 @@ mod tests {
         }
     }
 
-    /// Verifying an interval holds one block's values beside its headers, whatever its length,
-    /// and charges at least what it holds at its peak.
-    #[test]
-    fn interval_verification_holds_one_block() {
-        let states: Vec<MerkleValues> = (0..64_u8)
+    /// Sixty-four blocks of sixty-four rows, each block changing one value.
+    fn sixty_four_blocks() -> Vec<MerkleValues> {
+        (0..64_u8)
             .map(|block| {
                 let rows = (0..64_u8)
                     .map(|key| {
@@ -321,7 +320,35 @@ mod tests {
                     .collect();
                 MerkleValues::new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
             })
-            .collect();
+            .collect()
+    }
+
+    /// Reading a proof charges what its decoding allocates, so a budget below that refuses the
+    /// proof before it is read whole and leaves the budget whole.
+    #[test]
+    fn reading_a_proof_charges_what_it_holds() {
+        let (_, proof) = proof_over(&sixty_four_blocks());
+        let bytes = proof.encode();
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+        let mut held = budget.charge(0).unwrap();
+        let (read, peak) = crate::tests::allocated(|| Proof::read(&bytes[..], &mut held).unwrap());
+        assert!(held.bytes() >= peak * 9 / 10, "charged {} of a {peak}-byte peak", held.bytes());
+        assert_eq!(read.encode(), bytes);
+        drop((read, held));
+        assert_eq!(budget.remaining(), budget.limit());
+        let tight = std::sync::Arc::new(shukuzo_core::memory::Budget::new(peak * 9 / 10).unwrap());
+        let mut rest = &bytes[..];
+        let error = Proof::read(&mut rest, &mut tight.charge(0).unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::InsufficientMemory));
+        assert_ne!(rest, <&[u8]>::default());
+        assert_eq!(tight.remaining(), tight.limit());
+    }
+
+    /// Verifying an interval holds one block's values beside its headers, whatever its length,
+    /// and charges at least what it holds at its peak.
+    #[test]
+    fn interval_verification_holds_one_block() {
+        let states = sixty_four_blocks();
         let held = 2 * size_of::<Header>()
             + size_of::<crate::finality::Finalized>()
             + size_of::<(u32, Option<H256>)>();
@@ -329,7 +356,7 @@ mod tests {
         let mut measured = Vec::new();
         for count in [8, 64] {
             let (chain, proof) = proof_over(&states[..count]);
-            let decoded = Proof::from_bytes(&proof.encode()).unwrap();
+            let decoded = Proof::read(&proof.encode()[..], &mut Charge::default()).unwrap();
             let (verified, peak) =
                 crate::tests::allocated(|| decoded.verify(&chain, &budget).unwrap());
             let Either::Right(proven) = verified else { panic!("interval") };
@@ -357,7 +384,7 @@ mod tests {
         let (chain, proof) = proof_over(&states);
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         let refused = |altered: &Proof| {
-            let error = Proof::from_bytes(&altered.encode())
+            let error = Proof::read(&altered.encode()[..], &mut Charge::default())
                 .and_then(|decoded| decoded.verify(&chain, &budget).map(drop))
                 .unwrap_err();
             assert_eq!(budget.remaining(), budget.limit());

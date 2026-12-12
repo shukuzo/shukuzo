@@ -35,10 +35,12 @@ pub(crate) mod merge;
 pub(crate) mod segment;
 pub(crate) mod snapshot;
 
-// reason: measured over recorded Finney blocks as the snapshot trigger that bounds reconstruction.
+// reason: specified, not measured: a historic scan of a storage entry reads at most its live keys
+// plus four times as many versions written since its snapshot.
 pub(crate) const SNAPSHOT_MULTIPLE: u64 = 4;
 
-// reason: an unmeasured default; no comparison has yet selected it over another count.
+// reason: bounds the changes files a historic scan or decoded read opens beside the entry's
+// snapshot; not yet measured against storage snapshot bytes.
 pub(crate) const SNAPSHOT_FILES: usize = 64;
 
 pub(crate) struct Writing<'store> {
@@ -1066,13 +1068,13 @@ fn planned<'entries>(
     Ok((tasks, held_bodies))
 }
 
-/// The current counts and run indexes of the changes files written for the entries.
-fn current_runs(written: &mut [Written]) -> BTreeMap<(Kind, u32), snapshot::Current> {
+/// The current counts of the changes files written for the entries.
+fn current_counts(written: &mut [Written]) -> BTreeMap<(Kind, u32), snapshot::Current> {
     let mut current = BTreeMap::new();
     for file in written {
         if matches!(file.kind, Kind::Storage(file::Storage::Changes(_))) {
             let key = (file.kind.clone(), *file.record.range.blocks().start());
-            let _ = current.insert(key, file.current(None));
+            let _ = current.insert(key, file.current());
         }
     }
     current
@@ -1269,7 +1271,7 @@ impl<
         range: file::Range,
         written: &mut Vec<Written>,
     ) -> Result<(), StoreError> {
-        let current = current_runs(written);
+        let current = current_counts(written);
         // reason: one builder was made for each wanted file, in the same order.
         let built = wanted.iter().zip(builders).peekable();
         let Self { writing, published, backing, range: closing, lease, starts, indices, live: _ } =
@@ -1280,7 +1282,6 @@ impl<
             published,
             backing,
             range: closing,
-            lease,
             starts,
             indices,
             full: &|entry: &Entry,
@@ -1312,7 +1313,6 @@ pub(crate) struct Indexing<'output, B> {
     pub backing: &'output Backing<'output, B>,
     /// The closing's range, at whose end each index's snapshot is selected.
     pub range: &'output file::Range,
-    pub lease: &'output Arc<crate::store::Lease>,
     pub starts: &'output BTreeMap<Entry, u32>,
     pub indices: &'output changes::Indices,
     /// Derives an index's snapshot where no earlier one serves.
@@ -1358,18 +1358,9 @@ impl<
         encoded: &mut Vec<Encoded>,
         mut packed: file::packed::Packed<'packed>,
     ) -> Result<file::packed::Packed<'packed>, StoreError> {
-        let Self {
-            writing,
-            published,
-            backing,
-            range: closing,
-            lease: _,
-            starts: _,
-            indices: _,
-            full: _,
-        } = self;
+        let Self { writing, published, backing, range: closing, starts: _, indices: _, full: _ } =
+            self;
         let physical = occurrence.entry(entry)?;
-        let mut current = BTreeMap::new();
         while let Some((wanted_file, builder)) = built
             .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)
         {
@@ -1378,7 +1369,7 @@ impl<
             if builder.refused() {
                 continue;
             }
-            let runs = Arc::new(builder.finish()?);
+            let runs = builder.finish()?;
             let kind = Kind::Storage(file::Storage::Changes(physical.clone()));
             let rows = index::Rows::Runs { runs: &runs };
             let (next, file) = Writer::prepare(
@@ -1390,15 +1381,12 @@ impl<
             )?
             .append(Some(&rows), packed, None)?;
             packed = next;
-            if let Some(file) = file {
-                let _ = current.insert((kind, *range.start()), file.current(Some(runs)));
-                encoded.push(file);
-            }
+            encoded.extend(file);
         }
         if occurrence != Occurrence::Keys {
             return Ok(packed);
         }
-        let snapshot = self.snapshot(entry, &physical, &current);
+        let snapshot = self.snapshot(entry, &physical);
         let Some(source) = (match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) if error.kind() == crate::ErrorKind::Source => return Ok(packed),
@@ -1407,7 +1395,7 @@ impl<
             return Ok(packed);
         };
         let kind = Kind::Storage(file::Storage::Snapshot(physical));
-        let rows = index::Rows::Snapshot { snapshot: &source };
+        let rows = index::Rows::Runs { runs: &source };
         let range = file::Range::Snapshot(*closing.blocks().end());
         let (next, region) = Writer::prepare(writing, published, backing, &kind, range)?.append(
             Some(&rows),
@@ -1418,34 +1406,21 @@ impl<
         Ok(next)
     }
 
-    /// The snapshot of the index `entry` at the closing's end, where its rule selects one.
-    fn snapshot(
-        &self,
-        entry: &Entry,
-        physical: &Entry,
-        current: &BTreeMap<(Kind, u32), snapshot::Current>,
-    ) -> Result<Option<index::Snapshot>, StoreError> {
-        let Self { writing, published, backing: _, range: closing, lease, starts, indices, full } =
-            self;
-        let end = *closing.blocks().end();
-        let files = &published.published.catalogue;
-        let physical_starts =
-            starts.get(entry).map(|&start| BTreeMap::from([(physical.clone(), start)]));
-        let starts = physical_starts.as_ref().unwrap_or(starts);
-        snapshot::select_index(
-            &snapshot::Selecting { chain: writing.chain, blocks_per_file: writing.blocks_per_file },
-            &published.published,
-            physical,
-            starts,
-            current,
-            closing,
-            |previous| index::SnapshotMode::new(indices.get(entry), previous, files, end),
-            |mode| {
-                let selected =
-                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical };
-                mode.snapshot(index::Writer { writing, lease }, full, selected, end, current)
-            },
-        )
+    /// The snapshot of the index `entry` at the closing's end, where its rule selects one and the
+    /// index is declared there.
+    fn snapshot(&self, entry: &Entry, physical: &Entry) -> Result<Option<index::Runs>, StoreError> {
+        let Self { writing, published, backing: _, range: closing, starts, indices, full } = self;
+        let settings =
+            snapshot::Selecting { chain: writing.chain, blocks_per_file: writing.blocks_per_file };
+        let start = starts.get(entry).copied();
+        if !snapshot::index_due(&settings, &published.published, physical, start, closing) {
+            return Ok(None);
+        }
+        let declared = indices.get(entry).filter(|declarations| {
+            declarations.last().is_some_and(|(_, sources)| sources.is_some())
+        });
+        let Some(declarations) = declared else { return Ok(None) };
+        full(entry, declarations, *closing.blocks().end()).map(Some)
     }
 }
 
@@ -1519,10 +1494,6 @@ struct Encoded {
 }
 
 impl Encoded {
-    fn current(&self, runs: Option<Arc<index::Runs>>) -> snapshot::Current {
-        snapshot::Current { range: self.range.clone(), blocks: self.counts.clone(), runs }
-    }
-
     fn finish(self, finished: &file::packed::Finished) -> Result<Outcome, StoreError> {
         let points = match &self.kind {
             Kind::Storage(storage) if crate::point::keyed(storage) => {
@@ -1817,14 +1788,12 @@ impl Written {
         Ok(Self { kind, record, blocks: counts, points })
     }
 
-    /// This closing's view of the file: its record, the per-block counts its writer returned and
-    /// the run source an Index changes file's writer replayed. The counts move to the view, the
-    /// counts' only reader.
-    fn current(&mut self, runs: Option<Arc<index::Runs>>) -> snapshot::Current {
+    /// This closing's view of the file: its record and the per-block counts its writer returned.
+    /// The counts move to the view, the counts' only reader.
+    fn current(&mut self) -> snapshot::Current {
         snapshot::Current {
             range: self.record.range.clone(),
             blocks: core::mem::take(&mut self.blocks),
-            runs,
         }
     }
 }

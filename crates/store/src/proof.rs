@@ -4,7 +4,10 @@ use crate::verify::{Proven, Read};
 use either::Either;
 use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::scale::ScaleError;
 use sp_core::H256;
+use std::io::BufRead;
 
 pub(crate) const VERSION: u32 = 2;
 /// The memory a proof of this format verifies within. It belongs to the format beside `VERSION`:
@@ -37,13 +40,20 @@ pub struct Proof {
 }
 
 impl Proof {
-    /// Decode one complete SCALE envelope within the shared codec allocation limit.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, StoreError> {
-        let mut envelope = bytes;
-        check_version(shukuzo_core::scale::decode_prefix(&mut envelope)?)?;
-        let proof: Self = shukuzo_core::scale::decode_all(bytes)?;
-        if proof.encode() != bytes {
-            return Err(StoreError::NonCanonicalProof);
+    /// Decodes one complete proof from `input`, charging each allocation to `held` before it is
+    /// made, so a proof past the budget is refused before it is read whole.
+    pub fn read<Source: BufRead>(mut input: Source, held: &mut Charge) -> Result<Self, StoreError> {
+        check_version(shukuzo_core::scale::decode_prefix(
+            &mut input.fill_buf().map_err(StoreError::Read)?,
+        )?)?;
+        let proof = shukuzo_core::scale::decode_prefix_with(
+            &mut parity_scale_codec::IoReader(&mut input),
+            |bytes| held.grow(bytes).map_err(StoreError::from),
+            StoreError::InvalidScale,
+        )?;
+        let rest = input.fill_buf().map_err(StoreError::Read)?.len();
+        if rest != 0 {
+            return Err(StoreError::InvalidScale(ScaleError::UnexpectedBytes { count: rest }));
         }
         Ok(proof)
     }

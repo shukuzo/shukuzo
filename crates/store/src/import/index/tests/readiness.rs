@@ -869,9 +869,10 @@ fn a_closed_range_without_its_index_file_is_damage() {
     assert_eq!(index_files(&store, &index), held);
 }
 
-/// A range whose index file closing refused has none after the upgrade to version 7 either: a
-/// lookup over it returns the derivation's refusal without writing, before the fill and after it,
-/// which passes the range and so reaches its end.
+/// A range whose index file closing refused has none after the upgrade either: a lookup over it
+/// returns the derivation's refusal, before the fill and after it, which passes the range and so
+/// reaches its end. Before the fill the lookup publishes, as a fill step does, the Keys snapshot
+/// at the first history point and the range's other files, which the upgrade forgot.
 #[test]
 fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -894,7 +895,7 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     assert_eq!(unfilled(&store), Some(0));
     let revision = store.revision();
     refused(&store);
-    assert_eq!((ready_chunks(&store, &index), store.revision()), (Vec::new(), revision));
+    assert_eq!((ready_chunks(&store, &index), store.revision()), (Vec::new(), revision + 2));
     filled(&store);
     assert_eq!(ready_chunks(&store, &index), []);
     refused(&store);
@@ -931,6 +932,40 @@ fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() 
     assert_eq!(index_files(&store, &index), reopened);
     // reason: an open empties the scratch directory the upgrade's writes left, and adds nothing.
     assert!(listing(directory.path()).is_subset(&files));
+}
+
+/// A version 7 store forgets on open every index file the fill derives again, and once the fill
+/// after the open ends holds byte for byte the files closing wrote: genesis's in its own file,
+/// then one file for each closed range.
+#[test]
+fn an_upgrade_from_version_7_derives_its_index_files_again() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (document, index) = genesis_chain();
+    let store = genesis_open(directory.path(), &document);
+    let chain = crate::store::tests::Signed::new();
+    let key = storage_key(&entry("Events"), &[]);
+    let mut parent = store.chain().genesis().clone();
+    for number in 1_u8..=63 {
+        let record = [vec![1, 0, 0], [number; 32].to_vec(), vec![0]].concat();
+        let value = [Compact(1_u32).encode(), record].concat();
+        let (header, changed) = chain.child(&store, &parent, (&key, value), &[]);
+        crate::store::tests::import(&store, &header, changed, Vec::new(), NewBlockState::Final)
+            .unwrap();
+        store.close_all().unwrap();
+        parent = header;
+    }
+    let held = catalogued(&store);
+    let events = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&index).unwrap()));
+    let file = |from| held.iter().find(|(key, _)| *key == (events.clone(), from)).unwrap();
+    assert_ne!(file(0).1.file.hash(), file(1).1.file.hash(), "{held:?}");
+    record_metadata(&store, 0, 7);
+    drop(store);
+    let store = genesis_open(directory.path(), &document);
+    let version = crate::store::metadata_row(store.core().published.load().metadata().unwrap(), 0);
+    assert_eq!((version.unwrap(), unfilled(&store)), (Some(crate::format::STORE), Some(0)));
+    assert!(catalogued(&store).iter().all(|((kind, _), _)| kind.derived().is_none()));
+    filled(&store);
+    assert_eq!(catalogued(&store), held);
 }
 
 /// Each catalogued region with its record.

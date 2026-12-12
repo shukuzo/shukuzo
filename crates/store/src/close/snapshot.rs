@@ -6,7 +6,7 @@ use shukuzo_core::merkle::{Entry, Key};
 
 use core::ops::Bound;
 use sp_storage::ChildInfo;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Logical rows per block of one file: storage writes, extrinsics or index occurrences, but no
 /// vector element after a value's first and no empty-body marker.
@@ -15,11 +15,10 @@ pub(crate) type Counts = BTreeMap<u32, u32>;
 /// The longest prefix a main entry is named by.
 const PREFIX_BYTES: usize = 32;
 
-/// A region this closing streamed: its domain, logical counts and Index run source.
+/// A changes region this closing streamed: its domain and logical counts.
 pub(crate) struct Current {
     pub range: file::Range,
     pub blocks: Counts,
-    pub runs: Option<std::sync::Arc<crate::import::index::Runs>>,
 }
 
 /// Reads the captured boundary state in native key order, one owned raw row at a time.
@@ -181,154 +180,6 @@ fn kept_rows(
     Ok(rows)
 }
 
-/// The latest kept snapshot of an entry, which a merged snapshot starts from.
-#[derive(Clone, Copy)]
-pub(crate) struct Previous<'kept> {
-    /// The block the snapshot is at.
-    pub block: u32,
-    /// The kept file holding the snapshot.
-    pub kept: &'kept crate::pin::Kept,
-}
-
-/// What a merged snapshot is written with.
-#[derive(Clone, Copy)]
-pub(crate) struct Merging<'merging> {
-    /// The closing's writer, whose scratch the merged runs spill to.
-    pub writing: &'merging crate::close::Writing<'merging>,
-    /// The catalogue holding the changes files after the previous snapshot.
-    pub files: &'merging crate::store::Catalogue,
-    /// The lease holding the closing's files.
-    pub lease: &'merging std::sync::Arc<crate::store::Lease>,
-}
-
-struct MergedInputs {
-    inputs: Vec<crate::import::index::Input>,
-    maximum: usize,
-    admitted: shukuzo_core::memory::Charge,
-}
-
-fn merged_inputs(
-    chain: &sp_core::H256,
-    files: &crate::store::Catalogue,
-    entry: &Entry,
-    base: Previous<'_>,
-    boundary: u32,
-    current: &BTreeMap<(Kind, u32), Current>,
-    budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
-) -> Result<MergedInputs, StoreError> {
-    let Previous { block: since, kept: previous } = base;
-    let snapshot = Kind::Storage(Storage::Snapshot(entry.clone()));
-    let mut maximum = 0;
-    let mut admitted = crate::import::charge(budget, 0)?;
-    let mut inputs = Vec::new();
-    admitted.reserve(&mut inputs, 1)?;
-    let (input, bytes) = crate::import::index::Cursor::new(
-        previous.held(chain, &snapshot).owned(),
-        since..=since,
-        budget,
-    )?;
-    maximum = maximum.max(bytes);
-    inputs.push(crate::import::index::Input::File { cursor: input, change: false });
-    let changes = Kind::Storage(Storage::Changes(entry.clone()));
-    let blocks = since + 1..=boundary;
-    let mut records = Vec::new();
-    for (&(_, from), kept) in files.overlapping(&changes, &blocks) {
-        if !current.contains_key(&(changes.clone(), from)) {
-            admitted.reserve(&mut records, 1)?;
-            let (opened, opened_bytes) = crate::import::index::Cursor::new(
-                kept.held(chain, &changes).owned(),
-                blocks.clone(),
-                budget,
-            )?;
-            maximum = maximum.max(opened_bytes);
-            records
-                .push((from, crate::import::index::Input::File { cursor: opened, change: true }));
-        }
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the lower key holds block 0 and the upper key the boundary, so it is not the greater"
-    )]
-    let written = current.range((changes.clone(), 0)..=(changes.clone(), boundary));
-    for ((_kind, from), file) in written {
-        let domain = file.range.blocks();
-        if *domain.end() > since && *domain.start() <= boundary {
-            // reason: each caller's current Index changes file carries the run source its writer
-            // replayed.
-            let runs = file.runs.as_ref().expect("written Index changes run source");
-            maximum = maximum.max(runs.maximum());
-            admitted.reserve(&mut records, 1)?;
-            records.push((
-                *from,
-                crate::import::index::Input::Runs {
-                    source: std::sync::Arc::clone(runs),
-                    blocks: blocks.clone(),
-                },
-            ));
-        }
-    }
-    records.sort_unstable_by_key(|(from, _)| *from);
-    admitted.reserve(&mut inputs, records.len())?;
-    inputs.extend(records.into_iter().map(|(_, record)| record));
-    Ok(MergedInputs { inputs, maximum, admitted })
-}
-
-pub(crate) fn merged(
-    merging: &Merging<'_>,
-    entry: &Entry,
-    previous: Previous<'_>,
-    boundary: u32,
-    current: &BTreeMap<(Kind, u32), Current>,
-    excluded: std::sync::Arc<(BTreeSet<Entry>, shukuzo_core::memory::Charge)>,
-    budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
-) -> Result<crate::import::index::Snapshot, StoreError> {
-    let Merging { writing, files, lease } = *merging;
-    let MergedInputs { inputs, maximum, admitted } =
-        merged_inputs(&writing.chain, files, entry, previous, boundary, current, budget)?;
-    crate::import::index::Snapshot::merged(
-        writing.scratch()?,
-        boundary,
-        budget,
-        std::sync::Arc::clone(lease),
-        inputs,
-        maximum,
-        excluded,
-        admitted,
-    )
-}
-
-fn membership(
-    rows: impl Iterator<Item = Result<crate::import::index::IndexedRow, StoreError>>,
-) -> Result<usize, StoreError> {
-    let mut current: Option<crate::import::index::IndexedRow> = None;
-    let mut members = 0;
-    for row in rows {
-        let row = row?;
-        if let Some(previous) = &current
-            && previous.row.key() != row.row.key()
-        {
-            members += usize::from(previous.membership);
-        }
-        current = Some(row);
-    }
-    Ok(members + usize::from(current.is_some_and(|row| row.membership)))
-}
-
-pub(crate) fn live_members(snapshot: &crate::import::index::Snapshot) -> Result<usize, StoreError> {
-    membership(
-        snapshot
-            .indexed_rows(snapshot.maximum(), crate::import::index::snapshot::Removals::Included)?,
-    )
-}
-
-/// The live members of `snapshot`, as the index trigger counts them.
-fn members(snapshot: &crate::import::index::Snapshot) -> Result<u128, StoreError> {
-    let Ok(members) = u128::try_from(live_members(snapshot)?) else {
-        return Err(StoreError::CountOverflow);
-    };
-    Ok(members)
-}
-
 /// Where the snapshot rule reads an entry's live count at the closing's end.
 pub(crate) enum Live<'counts> {
     /// An execution run's counts.
@@ -399,34 +250,31 @@ pub(crate) struct Selecting {
     pub blocks_per_file: u32,
 }
 
-/// An entry's latest kept snapshot at or below `boundary`, and whether its next snapshot is due
-/// there: the floor `starts` names for it has no snapshot yet, or it has none at all.
-fn latest<'published>(
+/// The block of an entry's latest kept snapshot at or below `boundary`, and whether its next
+/// snapshot is due there: the floor `start` names for it has no snapshot yet, or it has none at
+/// all.
+fn latest(
     settings: &Selecting,
-    published: &'published crate::store::Published,
+    published: &crate::store::Published,
     entry: &Entry,
-    starts: &BTreeMap<Entry, u32>,
+    start: Option<u32>,
     boundary: u32,
-) -> (Option<Previous<'published>>, bool) {
+) -> (Option<u32>, bool) {
     let blocks_per_file = settings.blocks_per_file;
     // reason: a snapshot below the base of the closing's interval misses the changes of the
     // blocks validation has not joined between them.
     let latest = crate::state::kept::source(published, &published.catalogue, entry, boundary, None)
         .snapshot()
-        .map(|crate::import::history::point::Catalogued { key, held }| Previous {
-            block: key.1,
-            kept: held,
-        });
+        .map(|crate::import::history::point::Catalogued { key, held: _ }| key.1);
     let floor = match entry {
-        Entry::Index(_) => starts
-            .get(entry)
+        Entry::Index(_) => start
             .and_then(|start| start.checked_sub(1))
             .map(|start| start / blocks_per_file * blocks_per_file + (blocks_per_file - 1)),
-        Entry::Main(_) | Entry::Child(_) => starts.get(entry).copied(),
+        Entry::Main(_) | Entry::Child(_) => start,
         Entry::Extrinsics => None,
     };
     let due = match floor {
-        Some(floor) => floor <= boundary && latest.is_none_or(|last| last.block < floor),
+        Some(floor) => floor <= boundary && latest.is_none_or(|last| last < floor),
         None => latest.is_none(),
     };
     (latest, due)
@@ -469,12 +317,13 @@ pub(crate) fn select_storage<'entries>(
     let boundary = *closing.blocks().end();
     let mut selected = Vec::new();
     for entry in entries {
-        let (latest, due) = latest(settings, published, entry, starts, boundary);
+        let (latest, due) =
+            latest(settings, published, entry, starts.get(entry).copied(), boundary);
         if first || due {
             selected.push(entry.clone());
             continue;
         }
-        let Some(Previous { block: since, kept: _ }) = latest else { continue };
+        let Some(since) = latest else { continue };
         let (written, many_files) =
             changed(settings, &published.catalogue, current, entry, since, boundary)?;
         let live = live_count(live, entry)?;
@@ -485,135 +334,32 @@ pub(crate) fn select_storage<'entries>(
     Ok(selected)
 }
 
-/// The snapshot of the index `entry` closing writes at `closing`'s end, when its rule selects one,
-/// as [`select_storage`] decides for a storage entry but against the index's members. `decide`
-/// selects the declaration mode from the latest snapshot and `snapshot` derives its rows, only
-/// where the floor requires them or the trigger can fire; the trigger counts the members of the
-/// derived snapshot, which is written when it fires.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Closing supplies its entry, starts, newly written files and independent decision and derivation operations."
-)]
-pub(crate) fn select_index<'published, D>(
+/// Whether closing writes the snapshot of the index `entry` at `closing`'s end: at the first
+/// history point, and where `start`, the first block of the index's declaration after an
+/// undeclared gap, names a floor without a snapshot. Every reader of an index reads its changes
+/// over its own blocks, so no other snapshot shortens a read, and pruning keeps none below its
+/// start.
+pub(crate) fn index_due(
     settings: &Selecting,
-    published: &'published crate::store::Published,
+    published: &crate::store::Published,
     entry: &Entry,
-    starts: &BTreeMap<Entry, u32>,
-    current: &BTreeMap<(Kind, u32), Current>,
+    start: Option<u32>,
     closing: &file::Range,
-    mut decide: impl FnMut(Option<Previous<'published>>) -> Result<Option<D>, StoreError>,
-    mut snapshot: impl FnMut(D) -> Result<crate::import::index::Snapshot, StoreError>,
-) -> Result<Option<crate::import::index::Snapshot>, StoreError> {
-    let first = matches!(closing, file::Range::Snapshot(_));
-    let boundary = *closing.blocks().end();
-    let (latest, due) = latest(settings, published, entry, starts, boundary);
-    if first || due {
-        let previous = if first { None } else { latest };
-        let Some(decision) = decide(previous)? else { return Ok(None) };
-        return snapshot(decision).map(Some);
-    }
-    let Some(Previous { block: since, kept: previous }) = latest else { return Ok(None) };
-    let (written, many_files) =
-        changed(settings, &published.catalogue, current, entry, since, boundary)?;
-    let previous_members = logical(previous.record(), entry);
-    // Each change removes at most one member.
-    let least = previous_members.saturating_sub(written);
-    if !many_files && written <= u128::from(SNAPSHOT_MULTIPLE) * least {
-        return Ok(None);
-    }
-    let Some(decision) = decide(latest)? else { return Ok(None) };
-    let built = snapshot(decision)?;
-    if many_files || written > u128::from(SNAPSHOT_MULTIPLE) * members(&built)? {
-        return Ok(Some(built));
-    }
-    Ok(None)
+) -> bool {
+    matches!(closing, file::Range::Snapshot(_))
+        || start.is_some() && latest(settings, published, entry, start, *closing.blocks().end()).1
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::StoreError;
     use crate::close::SNAPSHOT_FILES;
-    use crate::close::snapshot::{Counts, Current, Live, Previous, Selecting};
+    use crate::close::snapshot::{Counts, Current, Live, Selecting};
     use crate::file::{Kind, LogicalWrites, Range, Storage};
     use crate::store::{RESUME, tests::open};
     use parity_scale_codec::Encode as _;
     use shukuzo_core::merkle::{Entry, StorageBytes};
     use sp_storage::ChildInfo;
     use std::collections::{BTreeMap, BTreeSet};
-
-    /// The entries one closing selects of `entries`: each storage entry through
-    /// `select_storage`, and each index entry through `select_index`, whose snapshot `emit` takes.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tests drive both selections with every operation an index's takes"
-    )]
-    fn select<'entries, 'published, D>(
-        settings: &Selecting,
-        published: &'published crate::store::Published,
-        live: &Live<'_>,
-        entries: impl IntoIterator<Item = &'entries Entry>,
-        starts: &BTreeMap<Entry, u32>,
-        current: &BTreeMap<(Kind, u32), Current>,
-        closing: &Range,
-        mut decide: impl FnMut(&Entry, Option<Previous<'published>>) -> Result<Option<D>, StoreError>,
-        mut snapshot: impl FnMut(&Entry, D) -> Result<crate::import::index::Snapshot, StoreError>,
-        mut emit: impl FnMut(&Entry, crate::import::index::Snapshot) -> Result<(), StoreError>,
-    ) -> Result<Vec<Entry>, StoreError> {
-        let mut selected = Vec::new();
-        for entry in entries {
-            if matches!(entry, Entry::Extrinsics) {
-                continue;
-            }
-            if !matches!(entry, Entry::Index(_)) {
-                selected.extend(super::select_storage(
-                    settings,
-                    published,
-                    live,
-                    [entry],
-                    starts,
-                    current,
-                    closing,
-                )?);
-                continue;
-            }
-            let derived = super::select_index(
-                settings,
-                published,
-                entry,
-                starts,
-                current,
-                closing,
-                |previous| decide(entry, previous),
-                |decision| snapshot(entry, decision),
-            )?;
-            if let Some(derived) = derived {
-                emit(entry, derived)?;
-                selected.push(entry.clone());
-            }
-        }
-        Ok(selected)
-    }
-
-    #[test]
-    fn exact_membership_keeps_owned_rows() {
-        let rows = [(1, true), (1, false), (2, true)].map(|(key, present)| {
-            crate::import::index::IndexedRow {
-                row: crate::file::raw::storage(
-                    &[key; 37],
-                    1,
-                    if present { Some(StorageBytes::inline(&[])) } else { None },
-                    crate::file::READ_BYTES,
-                )
-                .unwrap(),
-                membership: present,
-            }
-        });
-        let (members, allocated) = crate::tests::allocated_bytes(|| {
-            crate::close::snapshot::membership(rows.into_iter().map(Ok))
-        });
-        assert_eq!(members.unwrap(), 1);
-        assert_eq!(allocated, 0);
-    }
 
     /// A native file of `entry` over `range` written into the store's directory, with its record.
     fn written(
@@ -704,160 +450,62 @@ mod tests {
         for block in rows {
             *blocks.entry(*block).or_default() += 1;
         }
-        BTreeMap::from([((kind, from), Current { range: record.range, blocks, runs: None })])
+        BTreeMap::from([((kind, from), Current { range: record.range, blocks })])
     }
 
+    /// An index closed over more than `SNAPSHOT_FILES` files, with writes above
+    /// `SNAPSHOT_MULTIPLE` times its members, gets no snapshot after the history point, while a
+    /// storage entry over the same files does. A start after an undeclared gap names a floor that
+    /// gets one, once.
     #[test]
-    fn index_closing_uses_its_sources_at_snapshot_threshold() {
+    fn index_snapshots_only_at_first_and_due() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let entry =
+        let storage = Entry::Main(Entry::of(b"a").into_owned());
+        let index =
             Entry::Index(scale_info::Path { segments: vec!["generated".into(), "Account".into()] });
-        let members: Vec<_> = (0..5_u8)
-            .map(|key| {
-                (b"account".to_vec(), Entry::Main(Entry::of(&[7; 32]).into_owned()), vec![key])
-                    .encode()
-            })
-            .collect();
-        let point: Vec<_> = members
-            .iter()
-            .map(|member| crate::import::Row {
-                key: member.clone(),
-                block: 4095,
-                value: Some(StorageBytes::inline(Vec::new())),
-            })
-            .collect();
-        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
-        let mut output = tempfile::NamedTempFile::new().unwrap();
-        let (claim, counts) = crate::close::write(
-            &store,
-            &store.state().unwrap(),
-            crate::close::Region {
-                kind: &kind,
-                rows: Some(&crate::import::index::Rows::Slice(&point)),
-            },
-            Range::Snapshot(4095),
-            output.as_file_mut(),
-            None,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(counts, Counts::from([(4095, 5)]));
-        let _ =
-            std::fs::copy(output.path(), store.core().directory.join(claim.file.name())).unwrap();
-        store.core().checked.lock().insert(&claim.file.hash());
-        let write = store.core().db.begin_write().unwrap();
-        let mut publication = store.core().facts();
-        {
-            let key = (kind.clone(), 4095);
-            let record = crate::file::Record {
-                file: claim.file,
-                range: Range::Snapshot(4095),
-                crc: claim.footer_crc,
-                writes: LogicalWrites::new(vec![(entry.clone(), 5)]).unwrap(),
-            };
-            publication.insert(store.core(), &key, &record).unwrap();
-            let _ = crate::store::tests::advance(&write, crate::store::FILES)
-                .unwrap()
-                .insert(key, record)
-                .unwrap();
+        install(&store, &storage, Range::Snapshot(0), &[0]);
+        install(&store, &index, Range::Snapshot(0), &[0]);
+        let end = SNAPSHOT_FILES as u32 + 1;
+        for number in 1..end {
+            install(&store, &storage, Range::Changes(number..=number), &[number]);
+            install(&store, &index, Range::Changes(number..=number), &[number]);
         }
-        store.commit_flushed(write, publication).unwrap();
-        boundary(&store, &entry, 8191, 0);
-        let point: Vec<_> = members
-            .into_iter()
-            .map(|member| crate::import::Row {
-                key: member,
-                block: 8191,
-                value: Some(StorageBytes::inline(Vec::new())),
-            })
-            .collect();
-        let entries = BTreeSet::from([entry.clone()]);
+        boundary(&store, &storage, end, 100_000);
+        let settings = Selecting {
+            chain: store.chain().genesis_hash(),
+            blocks_per_file: store.chain().blocks_per_file(),
+        };
+        let loaded = store.core().published.load_full();
+        let published = &loaded.published;
+        let closing = Range::Changes(end..=end);
         assert_eq!(
-            select(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
-                &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
-                &entries,
+            super::select_storage(
+                &settings,
+                published,
+                &Live::Applied(&published.view),
+                [&storage],
                 &BTreeMap::new(),
-                &current(&store, &entry, 4096, &[4096]),
-                &Range::Changes(4096..=8191),
-                |_, _| Ok(Some(())),
-                |_, _| -> Result<_, StoreError> { panic!("derived an untriggerable snapshot") },
-                |_, _| panic!("wrote an untriggerable snapshot"),
+                &BTreeMap::new(),
+                &closing,
             )
             .unwrap(),
-            []
+            [storage]
         );
-        for (writes, expected) in [(20, false), (21, true)] {
-            let mut written = Vec::new();
-            let mut constructed = 0;
-            let rows: Vec<_> = (4096..4096 + writes).collect();
-            let selected = select(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
-                &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
-                &entries,
-                &BTreeMap::new(),
-                &current(&store, &entry, 4096, &rows),
-                &Range::Changes(4096..=8191),
-                |_, _| Ok(Some(())),
-                |_, _| {
-                    constructed += 1;
-                    crate::import::index::Snapshot::from_rows(
-                        &store,
-                        8191,
-                        &point,
-                        &crate::store::tests::budget(),
-                    )
-                },
-                |entry, rows| {
-                    let rows = crate::import::index::Rows::Snapshot { snapshot: &rows }
-                        .native(crate::file::READ_BYTES)?
-                        .map(|row| {
-                            let row = row?;
-                            assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
-                            Ok(crate::import::Row {
-                                key: row.key().to_vec(),
-                                block: row.block,
-                                value: Some(StorageBytes::inline(Vec::new())),
-                            })
-                        })
-                        .collect::<Result<Vec<crate::import::Row>, StoreError>>()?;
-                    written.push((entry.clone(), rows));
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(selected.contains(&entry), expected);
-            assert_eq!(written == [(entry.clone(), point.clone())], expected);
-            assert_eq!(constructed, 1);
-        }
-        assert_eq!(
-            select(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
-                &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
-                &entries,
-                &BTreeMap::new(),
-                &current(&store, &entry, 4096, &(4096..4117).collect::<Vec<_>>()),
-                &Range::Changes(4096..=8191),
-                |_, _| Ok(None::<()>),
-                |_, _| panic!("unexpected snapshot"),
-                |_, _| Ok(()),
-            )
-            .unwrap(),
-            []
-        );
+        assert!(!super::index_due(&settings, published, &index, None, &closing));
+        assert!(super::index_due(&settings, published, &index, None, &Range::Snapshot(end)));
+        let blocks_per_file = settings.blocks_per_file;
+        let gap = Range::Changes(blocks_per_file..=2 * blocks_per_file - 1);
+        assert!(super::index_due(&settings, published, &index, Some(blocks_per_file), &gap));
+        install(&store, &index, Range::Snapshot(blocks_per_file - 1), &[]);
+        let reloaded = store.core().published.load_full();
+        assert!(!super::index_due(
+            &settings,
+            &reloaded.published,
+            &index,
+            Some(blocks_per_file),
+            &gap
+        ));
     }
 
     #[test]
@@ -892,7 +540,7 @@ mod tests {
         for (rows, expected) in
             [(&[8192, 8193, 12286][..], false), (&[8192, 8193, 12286, 12287][..], true)]
         {
-            let selected = select(
+            let selected = super::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -903,16 +551,13 @@ mod tests {
                 &BTreeMap::new(),
                 &current(&store, &entry, 8192, rows),
                 &Range::Changes(8192..=12287),
-                |_, _| Ok(Some(())),
-                |_, _| panic!("unexpected snapshot"),
-                |_, _| Ok(()),
             )
             .unwrap();
             assert_eq!(selected.contains(&entry), expected);
         }
         let absent = Entry::Main(Entry::of(b"absent").into_owned());
         assert_eq!(
-            select(
+            super::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -923,9 +568,6 @@ mod tests {
                 &BTreeMap::from([(absent.clone(), u32::MAX)]),
                 &BTreeMap::new(),
                 &Range::Changes(u32::MAX..=u32::MAX),
-                |_, _| Ok(Some(())),
-                |_, _| panic!("unexpected snapshot"),
-                |_, _| Ok(()),
             )
             .unwrap(),
             [absent]
@@ -942,7 +584,7 @@ mod tests {
         install(&store, &entry, Range::Snapshot(4096), &[4096]);
         boundary(&store, &entry, 8191, 1);
         for (last, expected) in [(4100, false), (4101, true)] {
-            let selected = select(
+            let selected = super::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -953,89 +595,10 @@ mod tests {
                 &BTreeMap::new(),
                 &current(&store, &entry, 4096, &(4096..=last).collect::<Vec<_>>()),
                 &Range::Changes(4097..=8191),
-                |_, _| Ok(Some(())),
-                |_, _| panic!("unexpected snapshot"),
-                |_, _| Ok(()),
             )
             .unwrap();
             assert_eq!(selected.contains(&entry), expected, "{last}");
         }
-    }
-
-    #[test]
-    fn snapshot_file_trigger_counts_empty_index_files() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let storage = Entry::Main(Entry::of(b"a").into_owned());
-        let index =
-            Entry::Index(scale_info::Path { segments: vec!["generated".into(), "Account".into()] });
-        install(&store, &storage, Range::Snapshot(0), &[0]);
-        install(&store, &index, Range::Snapshot(0), &[]);
-        for number in 1..SNAPSHOT_FILES as u32 {
-            install(&store, &storage, Range::Changes(number..=number), &[number]);
-            install(&store, &index, Range::Changes(number..=number), &[]);
-        }
-        let end = SNAPSHOT_FILES as u32;
-        boundary(&store, &storage, end, 100_000);
-        let entries = BTreeSet::from([storage.clone(), index.clone(), Entry::Extrinsics]);
-        assert_eq!(
-            select(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
-                &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
-                &entries,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &Range::Changes(end..=end),
-                |_, _| Ok(Some(())),
-                |_, _| -> Result<_, StoreError> { panic!("derived below file threshold") },
-                |_, _| panic!("wrote below file threshold"),
-            )
-            .unwrap(),
-            []
-        );
-        let mut current = current(&store, &storage, end, &[end]);
-        current.extend(self::current(&store, &index, end, &[]));
-        let mut emitted = Vec::new();
-        let selected = select(
-            &Selecting {
-                chain: store.chain().genesis_hash(),
-                blocks_per_file: store.chain().blocks_per_file(),
-            },
-            &store.core().published.load().published,
-            &Live::Applied(&store.core().published.load().published.view),
-            &entries,
-            &BTreeMap::new(),
-            &current,
-            &Range::Changes(end..=end),
-            |_, _| Ok(Some(())),
-            |entry, _| {
-                assert_eq!(entry, &index);
-                crate::import::index::Snapshot::from_rows(
-                    &store,
-                    end,
-                    &[],
-                    &crate::store::tests::budget(),
-                )
-            },
-            |entry, rows| {
-                assert_eq!(
-                    crate::import::index::Rows::Snapshot { snapshot: &rows }
-                        .native(crate::file::READ_BYTES)?
-                        .count(),
-                    0
-                );
-                emitted.push(entry.clone());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(selected, [storage, index.clone()]);
-        assert_eq!(emitted, [index]);
-        assert!(!selected.contains(&Entry::Extrinsics));
     }
 
     #[test]
@@ -1106,7 +669,7 @@ mod tests {
         boundary(&store, &entry, 8191, 1);
         boundary(&store, &Entry::Child(b"ab".as_slice().into()), 8191, 10);
         assert_eq!(
-            select(
+            super::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -1117,9 +680,6 @@ mod tests {
                 &BTreeMap::new(),
                 &current(&store, &entry, 4096, &[4096, 4097, 4098, 4099, 4100]),
                 &Range::Changes(4096..=8191),
-                |_, _| Ok(Some(())),
-                |_, _| panic!("unexpected snapshot"),
-                |_, _| Ok(()),
             )
             .unwrap(),
             [entry]
@@ -1153,7 +713,7 @@ mod tests {
             let starts = BTreeMap::new();
             let current = BTreeMap::new();
             let (selected, copies) = crate::tests::allocations_of(bytes, || {
-                select(
+                super::select_storage(
                     &Selecting {
                         chain: store.chain().genesis_hash(),
                         blocks_per_file: store.chain().blocks_per_file(),
@@ -1164,9 +724,6 @@ mod tests {
                     &starts,
                     &current,
                     &Range::Changes(4096..=8191),
-                    |_, _| Ok(None::<()>),
-                    |_, _| panic!("unchanged storage needs no snapshot"),
-                    |_, _| Ok(()),
                 )
                 .unwrap()
             });

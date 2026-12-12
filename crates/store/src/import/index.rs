@@ -11,9 +11,7 @@ pub(crate) mod membership;
 pub(crate) mod prepare;
 pub(crate) mod snapshot;
 pub(crate) mod stream;
-pub(crate) use crate::import::index::snapshot::{
-    Cursor, IndexedRow, Input, Rows, RunBuilder, Runs, Scratch, Snapshot,
-};
+pub(crate) use crate::import::index::snapshot::{Rows, RunBuilder, Runs, Scratch};
 
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,11 +23,9 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 
 use crate::chain::extension::Extension;
-use crate::file::Kind;
 use crate::file::raw::Presence;
 use crate::schema::Storage;
-use crate::store::Lease;
-use crate::{StoreError, availability, close, file, import, pruning, runtime};
+use crate::{StoreError, availability, file, import, pruning, runtime};
 
 /// Bytes of a SCALE `Compact<u32>` at its widest.
 const COMPACT_LEN: usize = 5;
@@ -64,128 +60,10 @@ pub(crate) fn derived_after(kind: &file::Storage, parent: u32, history: u32) -> 
     }
 }
 
-type Declarations = Vec<(RangeInclusive<u32>, Option<Sources>)>;
-
-/// The writer a closing's index snapshot builds its runs with, and the lease holding the closing's
-/// files while the snapshot reads them.
-#[derive(Clone, Copy)]
-pub(crate) struct Writer<'held> {
-    /// Gives the scratch directory the runs spill to.
-    pub writing: &'held close::Writing<'held>,
-    /// Holds the closing's files.
-    pub lease: &'held Arc<Lease>,
-}
-
 /// Derives an index's snapshot at a block from its declarations alone: a closing from the state it
 /// applied, a fill from the state pruning kept with the block.
-pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<Sources>)], u32) -> Result<Snapshot, StoreError>
+pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<Sources>)], u32) -> Result<Runs, StoreError>
     + 'full;
-
-pub(crate) enum SnapshotMode<'held> {
-    Full(&'held Declarations),
-    Merged {
-        previous: close::snapshot::Previous<'held>,
-        files: &'held crate::store::Catalogue,
-        excluded: Arc<(BTreeSet<Entry>, Charge)>,
-    },
-}
-
-impl<'held> SnapshotMode<'held> {
-    pub(crate) fn new(
-        declarations: Option<&'held Declarations>,
-        previous: Option<close::snapshot::Previous<'held>>,
-        files: &'held crate::store::Catalogue,
-        end: u32,
-    ) -> Result<Option<Self>, StoreError> {
-        let Some(declarations) = declarations else { return Ok(None) };
-        if let Some(previous) = previous
-            && previous.block < end
-            && declarations_stable(declarations, previous.block, end)
-        {
-            return Ok(Some(Self::Merged {
-                previous,
-                files,
-                excluded: occurrence_exclusions(declarations, end, None)?,
-            }));
-        }
-        Ok(declarations
-            .last()
-            .filter(|(_, sources)| sources.is_some())
-            .map(|_| Self::Full(declarations)))
-    }
-
-    /// The snapshot of `entry` at `end`: `full` derives a full one, a merged one reads `writer`.
-    pub(crate) fn snapshot(
-        &self,
-        writer: Writer<'_>,
-        full: &Full<'_>,
-        entry: &Entry,
-        end: u32,
-        current: &BTreeMap<(Kind, u32), close::snapshot::Current>,
-    ) -> Result<Snapshot, StoreError> {
-        let Writer { writing, lease } = writer;
-        match self {
-            Self::Full(declarations) => full(entry, declarations.as_slice(), end),
-            Self::Merged { previous, files, excluded } => Ok(close::snapshot::merged(
-                &close::snapshot::Merging { writing, files, lease },
-                entry,
-                *previous,
-                end,
-                current,
-                Arc::clone(excluded),
-                None,
-            )?),
-        }
-    }
-}
-
-fn same_declarations(left: Option<&Sources>, right: Option<&Sources>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => {
-            // reason: the length comparison directly above makes both sides the same length.
-            left.len() == right.len()
-                && left.iter().zip(right).all(|(left, right)| {
-                    left.0 == right.0
-                        && left.1.0.metadata() == right.1.0.metadata()
-                        && left.1.1 == right.1.1
-                })
-        }
-        (None, Some(_)) | (Some(_), None) => false,
-    }
-}
-
-pub(crate) fn declarations_stable(
-    declarations: &[(RangeInclusive<u32>, Option<Sources>)],
-    since: u32,
-    end: u32,
-) -> bool {
-    let mut declarations =
-        declarations.iter().filter(|(range, _)| *range.start() <= end && *range.end() >= since);
-    let Some((_, first)) = declarations.next() else { return false };
-    declarations.all(|(_, next)| same_declarations(first.as_ref(), next.as_ref()))
-}
-
-pub(crate) fn occurrence_exclusions(
-    declarations: &[(RangeInclusive<u32>, Option<Sources>)],
-    end: u32,
-    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-) -> Result<Arc<(BTreeSet<Entry>, Charge)>, StoreError> {
-    let mut charge =
-        import::charge(budget, size_of::<(BTreeSet<Entry>, Charge)>() + 2 * size_of::<usize>())?;
-    let declared = declarations
-        .iter()
-        .rev()
-        .find(|(range, _)| range.contains(&end))
-        .and_then(|(_, sources)| sources.as_ref());
-    let entries = declared
-        .into_iter()
-        .flatten()
-        .filter(|(entry, (_, positions))| **entry == Entry::Extrinsics || positions.is_empty())
-        .map(|(entry, _)| entry);
-    let excluded = availability::entries(entries, &mut charge)?;
-    Ok(Arc::new((excluded, charge)))
-}
 
 fn snapshot_declarations<'schemas>(
     index: &Entry,
@@ -211,7 +89,7 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     extension: &Extension,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
-) -> Result<Snapshot, StoreError> {
+) -> Result<Runs, StoreError> {
     import::require_active(active)?;
     let (Selection { runs, required: _ }, mut metadata) =
         snapshot_declarations(index, declarations, builder.point(), budget)?;
@@ -265,7 +143,7 @@ fn snapshot_keys(
         &[u8],
         &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
     ) -> Result<(), StoreError>,
-) -> Result<Snapshot, StoreError> {
+) -> Result<Runs, StoreError> {
     let point = snapshot.point();
     for (entry, (schema, positions)) in sources.into_iter().flatten() {
         if positions.is_empty() {
@@ -308,7 +186,7 @@ fn snapshot_keys(
         })?;
     }
     import::require_active(active)?;
-    snapshot.finish().map(Snapshot::from)
+    snapshot.finish()
 }
 
 /// One index changes file a closing derives.
@@ -725,11 +603,11 @@ pub(crate) fn ranges(
     ranges
 }
 
-/// One stored extrinsic body and where it lies.
+/// The signed account of one stored extrinsic and where the extrinsic lies.
 #[derive(Clone, Copy)]
-pub(crate) struct Body<'body> {
-    /// The encoded extrinsic.
-    pub encoded: &'body [u8],
+pub(crate) struct Signed<'body> {
+    /// The encoded account.
+    pub account: &'body [u8],
     /// The block that holds it.
     pub block: u32,
     /// Its position in the block's body.

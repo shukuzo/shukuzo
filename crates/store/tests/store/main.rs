@@ -135,10 +135,10 @@ fn store_refuses_unknown_version() {
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 8).unwrap();
+        let _ = write.open_table(METADATA).unwrap().insert(0, 9).unwrap();
         write.commit().unwrap();
     }
-    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(8), opens: shukuzo_store::format::STORE }));
+    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(9), opens: shukuzo_store::format::STORE }));
     assert!(refused(open(&path)));
     assert!(refused(Store::open_existing(
         &path,
@@ -747,7 +747,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let metadata = main.open_table(METADATA).unwrap();
     let flat = metadata.get(14).unwrap().unwrap().value();
     assert_eq!(u32::as_bytes(&flat), [1, 0, 0, 0]);
-    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 7);
+    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 8);
     let versions = TableDefinition::<u8, u32>::new("state_metadata");
     assert_eq!(state.open_table(versions).unwrap().get(0).unwrap().unwrap().value(), 3);
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");

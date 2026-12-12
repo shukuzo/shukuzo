@@ -131,8 +131,8 @@ impl Settling {
     }
 }
 
-/// The closing worker's derivation of the index files an earlier version left to a lookup, as
-/// stated so far: the block where it began, when, and when it last stated its progress.
+/// The closing worker's derivation of the index files an earlier version left to a lookup or the
+/// upgrade forgot, as stated so far: the block where it began, when, and when it last stated its progress.
 #[derive(Debug, Default)]
 pub struct Deriving {
     stated: Option<(u32, Instant, Instant)>,

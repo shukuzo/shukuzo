@@ -240,6 +240,16 @@ fn change_rows(store: &Arc<Store>, occurrence: Occurrence, from: u32, to: u32) -
     result
 }
 
+/// Whether `store` holds the file of `kind` from `from`: it pins it, or refuses it as the history
+/// at `from` it lacks.
+fn holds(store: &Arc<Store>, kind: &Kind, from: u32) -> bool {
+    match store.pin(kind, from) {
+        Ok(_) => true,
+        Err(StoreError::MissingHistory { block }) if block == from => false,
+        Err(error) => panic!("{kind:?} from {from}: {error}"),
+    }
+}
+
 /// The bytes of the file `store` pins for `kind` at `from`.
 fn pinned(store: &Arc<Store>, kind: &Kind, from: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -347,10 +357,9 @@ fn index_membership_is_derived_from_state() {
     ];
     expected.sort();
     assert_eq!(actual, expected);
-    assert_eq!(
-        rows(&store, &pinned(&store, &keys, 31), 32, 32),
-        vec![(bob.to_vec(), entry("Second"), bob.to_vec(), 31, true)]
-    );
+    // reason: both runtimes declare the index, so no range of it starts after the first history
+    // point and it has no snapshot at 31; the changes above carry it there.
+    assert!(matches!(store.pin(&keys, 31), Err(StoreError::MissingHistory { block: 31 })));
 }
 
 #[test]
@@ -826,15 +835,15 @@ fn index_sources_survive_pruning() {
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        // The key point read still depends on its snapshot, and signer coverage at 29 has no
-        // point dependency after the window moves above it.
+        // Neither the key snapshot nor signer coverage at 29 is held after the window moves above
+        // it.
         let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
         assert_eq!(store.pin(&signers, 29).is_ok(), window.is_none());
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
         let _ =
             store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 32).unwrap();
-        let _ =
-            store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), 29).unwrap();
+        let keys = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
+        assert_eq!(holds(&store, &keys, 29), window.is_none());
         assert!(store.availability(62..=63).unwrap().as_slice().iter().all(|interval| {
             [index(), entry("First"), entry("Second"), entry("Empty")]
                 .iter()
@@ -866,8 +875,7 @@ fn index_sources_survive_pruning() {
                     store.pin(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), from).unwrap();
             }
         }
-        let _ =
-            store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), 29).unwrap();
+        assert_eq!(holds(&store, &keys, 29), window.is_none());
         assert_eq!(store.pin(&signers, 29).is_ok(), window.is_none());
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
         assert!(
@@ -888,23 +896,16 @@ fn index_sources_survive_pruning() {
                     .all(|source| interval.available.contains(source))
                 })
         );
-        // reason: the index files kept below the window keep the code typing their blocks, so a
-        // later pruning still derives the index's sources from it.
+        // reason: an index keeps no file below the window, so only the archive keeps the code
+        // snapshot that typed the index's first blocks.
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        assert!(
-            store
-                .pin(
-                    &Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned()))),
-                    headers[1].number
-                )
-                .is_ok(),
-            "{window:?}: the code typing the kept index range"
-        );
+        let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
+        assert_eq!(holds(&store, &code, headers[1].number), window.is_none(), "{window:?}");
         assert!(
             store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), headers[1].number).is_ok(),
-            "{window:?}: a source the kept index range derives from"
+            "{window:?}: Later keeps its own state at the window floor"
         );
         let history = store
             .code_history(
@@ -914,15 +915,28 @@ fn index_sources_survive_pruning() {
                 Some(&crate::budget()),
             )
             .unwrap();
-        for shukuzo_store::code::Run { states: _, selection } in shukuzo_store::code::prepare(
+        let mut selected = Vec::new();
+        for shukuzo_store::code::Run { states, selection } in shukuzo_store::code::prepare(
             history.sources(),
             sp_core::traits::CallContext::Onchain,
             &mut history.charge().unwrap(),
         )
         .unwrap()
         {
-            let _ = selection.unwrap().code().metadata().unwrap();
+            if let Some(selection) = &selection {
+                let _ = selection.code().metadata().unwrap();
+            }
+            selected.push((states, selection.is_some()));
         }
+        // reason: state 29 runs the added code and 30 and 31 the code that removes it; under the
+        // window no `:code` snapshot at or below them is kept, so neither run reads its code and
+        // the two absent runs coalesce.
+        let (first, last) = (headers[1].number, headers[3].number);
+        let expected = match window {
+            None => vec![(first..=first, true), (first + 1..=last, true)],
+            Some(_) => vec![(first..=last, false)],
+        };
+        assert_eq!(selected, expected, "{window:?}");
     }
     assert!(lost.is_empty(), "pruning deleted required source snapshots: {lost:?}");
 }
@@ -1130,28 +1144,46 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
         store.close().map(|closed| assert_eq!(closed, Some(29..=31)))
     }
     .unwrap();
-    assert!(matches!(
-        proof::produce::interval(&store, 29..=29, &BTreeSet::from([index()]), None),
-        Err(StoreError::MissingHistory { block: 29 })
-    ));
-    let proof =
-        proof::produce::interval(&store, 31..=31, &BTreeSet::from([index()]), None).unwrap();
-    let _ = proof.verify(store.chain(), &budget).unwrap();
-    let proof::kind::Kind::Interval { files, blocks: _, entries: _, merkle: _ } = proof.kind else {
-        unreachable!()
-    };
+    // reason: the index is not declared at 28, so no snapshot of it precedes 29 and its changes
+    // at 29 enter its whole membership; a proof of 29 reads those changes.
+    for number in 27..=29 {
+        assert_matches!(
+            store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), number),
+            Err(StoreError::MissingHistory { block }) if block == number
+        );
+    }
+    let mut entered = change_rows(&store, Occurrence::Keys, 29, 30);
+    entered.sort();
+    let mut membership = vec![
+        (alice.to_vec(), entry("First"), alice.to_vec(), 29, true),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), 29, true),
+    ];
+    membership.sort();
+    assert_eq!(entered, membership);
     let capture = store.capture().unwrap();
-    let named = capture
-        .records()
-        .filter_map(|shukuzo_store::testing::RecordEntry { kind, from: _, record }| {
-            let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind else {
-                return None;
-            };
-            if files.contains(&record.file) { Some(entry.clone()) } else { None }
-        })
-        .collect::<BTreeSet<_>>();
-    for source in [Entry::Main(Entry::of(CODE).into_owned()), entry("First"), entry("Second")] {
-        assert!(named.contains(&source));
+    for number in [29, 31] {
+        let proof =
+            proof::produce::interval(&store, number..=number, &BTreeSet::from([index()]), None)
+                .unwrap();
+        let _ = proof.verify(store.chain(), &budget).unwrap();
+        let proof::kind::Kind::Interval { files, blocks: _, entries: _, merkle: _ } = proof.kind
+        else {
+            unreachable!()
+        };
+        let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+        assert!(files.contains(&store.pin(&keys, number).unwrap().file()));
+        let named = capture
+            .records()
+            .filter_map(|shukuzo_store::testing::RecordEntry { kind, from: _, record }| {
+                let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind else {
+                    return None;
+                };
+                if files.contains(&record.file) { Some(entry.clone()) } else { None }
+            })
+            .collect::<BTreeSet<_>>();
+        for source in [Entry::Main(Entry::of(CODE).into_owned()), entry("First"), entry("Second")] {
+            assert!(named.contains(&source));
+        }
     }
     for number in [29, 31] {
         let bytes =
@@ -1608,7 +1640,11 @@ fn index_sources_in_interval_proof() {
         assert_eq!(entries, BTreeSet::from([identity.clone()]));
         let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
         assert!(files.contains(&store.pin(&code, 29).unwrap().file()));
-        for source in [indexed(Occurrence::Keys), entry("First"), entry("Second")] {
+        // reason: the index has no snapshot at 31, so the proof reads its own changes at 31 and
+        // its sources from their snapshots at 30.
+        let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+        assert!(files.contains(&store.pin(&keys, 31).unwrap().file()));
+        for source in [entry("First"), entry("Second")] {
             let file = store.pin(&Kind::Storage(Storage::Snapshot(source)), 30).unwrap().file();
             assert!(files.contains(&file));
         }
@@ -1808,8 +1844,9 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
 /// names them before it records them, and the store counts each.
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
-    // reason: closing writes the index with the range; a version 6 store that lost the index
-    // file derives it again on the first lookup over the range and publishes it alone.
+    // reason: closing writes the index with the range; the upgrade of a version 6 store forgets
+    // every index file, and the first lookup over the range derives them again, publishing the
+    // Keys snapshot at the first history point and then the range's files.
     let (directory, source) = withheld();
     source.close_all().unwrap();
     let chain = Arc::clone(source.chain());
@@ -1853,7 +1890,7 @@ fn index_publication_counts_its_directory_synchronization() {
     let after = syncs(&registry);
     let delta = |file: &str| after[file] - before[file];
     assert!(delta("history") > 0, "{before:?} {after:?}");
-    assert_eq!(delta("directory"), 1, "{before:?} {after:?}");
+    assert_eq!(delta("directory"), 2, "{before:?} {after:?}");
     let mut expected = withheld_rows();
     expected.retain(|(_, source, _, _, _)| source != &Entry::Extrinsics);
     assert_eq!(change_rows(&receiver, Occurrence::Keys, 30, 32), expected);

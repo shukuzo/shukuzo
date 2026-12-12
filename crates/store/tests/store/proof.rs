@@ -6,6 +6,7 @@ use std::sync::Arc;
 use either::Either;
 use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, MerkleValues};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::proof::Proof;
@@ -84,7 +85,7 @@ fn proof_point_preserves_sdk_proof_vectors() {
         };
         let Kind::Point { child, rows, proof, block: _ } = &point.kind else { unreachable!() };
         let node = proof.iter_nodes().next().unwrap();
-        let noncanonical = (
+        let repeated = (
             point.version,
             point.chain,
             point.specification,
@@ -98,11 +99,19 @@ fn proof_point_preserves_sdk_proof_vectors() {
             vec![node.clone(), node.clone()],
         )
             .encode();
-        assert!(
-            matches!(Proof::from_bytes(&noncanonical), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::NonCanonicalProof))
-        );
+        let once = Proof {
+            kind: Kind::Point {
+                block: 1,
+                child: child.clone(),
+                rows: rows.clone(),
+                proof: StorageProof::new([node.clone()]),
+            },
+            ..point.clone()
+        };
+        let collapsed = Proof::read(&repeated[..], &mut Charge::default()).unwrap();
+        assert_eq!(collapsed.encode(), once.encode());
         let bytes = point.encode();
-        let decoded = Proof::from_bytes(&bytes).unwrap();
+        let decoded = Proof::read(&bytes[..], &mut Charge::default()).unwrap();
         assert_eq!(decoded.encode(), bytes);
         let Either::Left(verified) = decoded.verify(&chain, &budget).unwrap() else {
             panic!("point proof")
@@ -141,12 +150,12 @@ fn proof_point_preserves_sdk_proof_vectors() {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(matches!(
-            Proof::from_bytes(&trailing),
+            Proof::read(&trailing[..], &mut Charge::default()),
             Err(error) if error.kind() == ErrorKind::Source
         ));
         let mut altered = point.clone();
         altered.version = 1;
-        let error = Proof::from_bytes(&altered.encode()).unwrap_err();
+        let error = Proof::read(&altered.encode()[..], &mut Charge::default()).unwrap_err();
         assert_eq!(error.to_string(), "proof version 1 is unsupported, expected 2");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 1 }));
@@ -158,7 +167,7 @@ fn proof_point_preserves_sdk_proof_vectors() {
             unreachable!()
         };
         rows.push(rows[0].clone());
-        assert!(matches!(Proof::from_bytes(&altered.encode())
+        assert!(matches!(Proof::read(&altered.encode()[..], &mut Charge::default())
                 .unwrap()
                 .verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::InvalidProof)));
         let mut altered = point.clone();
@@ -240,7 +249,10 @@ fn proof_interval_refuses_inconsistent_claims() {
         files[0] = File::decode(&mut (file.hash(), length).encode().as_slice()).unwrap();
         // A byte claim authenticates no file and allocates none of its claimed payload.
         let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-        let _ = Proof::from_bytes(&altered.encode()).unwrap().verify(&chain, &budget).unwrap();
+        let _ = Proof::read(&altered.encode()[..], &mut Charge::default())
+            .unwrap()
+            .verify(&chain, &budget)
+            .unwrap();
     }
     let mut altered = proof;
     altered.finality.clear();

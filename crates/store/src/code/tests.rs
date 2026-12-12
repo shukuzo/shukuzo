@@ -1266,11 +1266,12 @@ fn code_snapshots(store: &Store) -> Vec<u32> {
 #[test]
 fn code_sources_leave_with_pruned_blocks() {
     // reason: the upgrades start just before the fourth file boundary and end on the last block
-    // before the eighth. Even an unchanged Index eventually replaces its first snapshot, so
-    // those newer baselines no longer need the code that typed its earlier history.
+    // before the eighth, where closing snapshots `:code`. An Index snapshots only at the first
+    // history point, and the window keeps only its files after the ninth boundary, whose typing
+    // reads `:code` from that last snapshot.
     let blocks_per_file = 32;
     let last = 8 * blocks_per_file - 1;
-    let head = (8 + u32::try_from(crate::close::SNAPSHOT_FILES).unwrap()) * blocks_per_file + 16;
+    let head = 9 * blocks_per_file + 16;
     let (directory, store, _) = alternating_from_with_blocks_per_file(
         4 * blocks_per_file - 5,
         &[
@@ -1298,8 +1299,8 @@ fn code_sources_leave_with_pruned_blocks() {
     }
     assert!(!baselines.is_empty());
     assert!(
-        baselines.values().all(|from| *from > last),
-        "Index baselines still need earlier code: {baselines:?}"
+        baselines.values().all(|from| *from == 4 * blocks_per_file - 4),
+        "an Index snapshot after the first history point: {baselines:?}"
     );
     drop(store);
     let store = Store::open(

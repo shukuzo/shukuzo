@@ -729,27 +729,23 @@ fn refuse(block: Option<u32>) -> Result<(), StoreError> {
 }
 
 /// The first block of `blocks` at which `entry`'s own files do not hold it, for an entry no
-/// commitment names: bodies at each snapshot's block and over each changes file, an Index from a
-/// snapshot on, while changes files continue it.
+/// commitment names, bodies or an Index: at each snapshot's block and over each changes file.
 fn filed(
     catalogue: &crate::store::FileCatalogue<'_>,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
 ) -> Option<u32> {
     let (start, end) = (*blocks.start(), *blocks.end());
-    // The walk from the latest snapshot this reader sees, where the entry is available, answers as
-    // the walk from block 0.
-    let span = catalogue.latest(entry, start).map(|snapshot| snapshot.key.1).unwrap_or(start)..=end;
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let mut snapshots = BTreeSet::new();
-    for (key, row) in catalogue.candidates().overlapping(&snapshot, &span) {
+    for (key, row) in catalogue.candidates().overlapping(&snapshot, blocks) {
         if catalogue.permits(key, row) {
             let _ = snapshots.insert(*row.record().range.blocks().start());
         }
     }
     let delta = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut changes = Vec::new();
-    for (key, row) in catalogue.candidates().overlapping(&delta, &span) {
+    for (key, row) in catalogue.candidates().overlapping(&delta, blocks) {
         if catalogue.permits(key, row) {
             changes.push(row.record().range.blocks());
         }
@@ -763,17 +759,13 @@ fn filed(
         let _ = points.insert(*range.start());
         points.extend(range.end().checked_add(1));
     }
-    let body = matches!(entry, Entry::Extrinsics);
-    let mut available = false;
     let (mut points, mut sweep, mut reach) =
         (points.into_iter().peekable(), changes.iter().peekable(), None);
     while let Some(from) = points.next() {
         while let Some(range) = sweep.next_if(|range| *range.start() <= from) {
             reach = reach.max(Some(*range.end()));
         }
-        let changed = reach >= Some(from);
-        let continued = changed && (body || available);
-        available = snapshots.contains(&from) || continued;
+        let available = snapshots.contains(&from) || reach >= Some(from);
         let through = points.peek().map(|next| next - 1);
         if !available && through.is_none_or(|through| through >= start) && from <= end {
             return Some(from.max(start));

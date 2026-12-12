@@ -74,7 +74,7 @@ fn finalized_at(version: u32, committed: Head) -> Head {
     if version == crate::format::STORE_UPGRADED { None } else { committed }
 }
 
-/// A version 3 to 6 chain database opens as the current version with one logged line: version
+/// A version 3 to 7 chain database opens as the current version with one logged line: version
 /// 3's finalized head is the head it committed, recorded before the store loads, and the Merkle
 /// table versions 3 and 4 kept is deleted. The upgrade writes the chain database alone and leaves
 /// the state database as it is.

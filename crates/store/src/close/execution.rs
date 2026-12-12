@@ -1400,17 +1400,20 @@ pub(crate) mod tests {
                 ],
                 "every physical output kind is present"
             );
-            for snapshot in [false, true] {
-                assert!(
-                    actual.keys().any(|(kind, _)| match kind {
-                        Kind::Storage(Storage::Changes(Entry::Index(_))) => !snapshot,
-                        Kind::Storage(Storage::Snapshot(Entry::Index(_))) => snapshot,
-                        Kind::Storage(_) | Kind::Chain(_) => false,
-                    }),
-                    "Index {} are written",
-                    if snapshot { "snapshots" } else { "changes" }
-                );
-            }
+            assert!(
+                actual.keys().any(|(kind, _)| matches!(
+                    kind,
+                    Kind::Storage(Storage::Changes(Entry::Index(_)))
+                )),
+                "Index changes are written"
+            );
+            assert!(
+                !actual.keys().any(|(kind, _)| matches!(
+                    kind,
+                    Kind::Storage(Storage::Snapshot(Entry::Index(_)))
+                )),
+                "no Index snapshot is written within the range"
+            );
             assert!(
                 kinds.values().all(|files| files.len() == 1),
                 "each physical output kind is written once: {kinds:?}"

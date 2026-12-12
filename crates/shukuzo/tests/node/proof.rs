@@ -5,6 +5,7 @@ mod vectors;
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use shukuzo_node::cli::proof::{ProofError, Verify};
 use shukuzo_node::cli::{self, Cli, Command};
@@ -260,7 +261,7 @@ async fn proof_export_selects_kept_files() {
     wait::completed("the proof command returns", prove.run(Arc::clone(&store), VERIFY_BYTES))
         .await
         .unwrap();
-    let proof = Proof::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    let proof = Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
     let either::Either::Left(read) = proof
         .verify(store.chain(), &Arc::new(shukuzo_core::memory::Budget::new(256 << 20).unwrap()))
         .unwrap()
@@ -456,7 +457,8 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
             scope.extend(["--trie", &child_name]);
         }
         parse(&scope).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap();
-        let proof = Proof::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let proof =
+            Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
         let either::Either::Left(read) = proof.verify(store.chain(), &budget).unwrap() else {
             panic!("point");
         };
@@ -465,7 +467,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         assert_eq!(read.finalized(), &finalized[2]);
     }
     parse(&interval).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap();
-    let proof = Proof::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    let proof = Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
     let Kind::Interval { blocks, entries, files, merkle: _ } = &proof.kind else {
         panic!("interval");
     };

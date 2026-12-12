@@ -27,19 +27,18 @@ use crate::store::tests::Signed;
 /// The scratch merges' share of the descriptors, so every merge reads at fan-in F = 2.
 const MERGE_DESCRIPTORS: u64 = 4;
 /// Accounts one block adds to the index and the next removes, so one Index changes file holds
-/// twice as many rows, about twenty pages that run building reduces repeatedly at fan-in F, and
-/// the due snapshot keeps few members.
+/// twice as many rows, about twenty pages that run building reduces repeatedly at fan-in F.
 const ACCOUNTS: u32 = 5_000;
 /// A value above half a slice: two consecutive blocks writing it cut two slices.
 const LARGE: usize = 9 << 20;
-/// Range closings between the first Index snapshot and the due one, each keeping one Index
-/// changes file the due snapshot merges.
+/// Range closings between the first Index snapshot and the due storage snapshots, each keeping
+/// one Index changes file.
 const KEPT: u32 = 5;
-/// Members the bootstrap state holds, so the kept ranges' Index changes stay below the trigger.
+/// Members the bootstrap state holds.
 const MEMBERS: u32 = 64;
 /// The byte part of a `Long` key, so its Index keys are longer than one IO buffer.
 const LONG: usize = sizes::IO_BUFFER + (1 << 10);
-/// `Long` members a state holds, so an Index snapshot holding them spans more than one page.
+/// `Long` members a state holds, each Index key of which is longer than one IO buffer.
 const LONG_MEMBERS: u32 = 64;
 
 type Collection = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -72,11 +71,6 @@ fn long_members(main: &mut Collection, present: bool) {
         (0..LONG_MEMBERS)
             .map(|index| (long(account(index)), if present { Some(index.encode()) } else { None })),
     );
-}
-
-/// The rows longer than one IO buffer that the kept file `kind` at `from` holds.
-fn long_rows(store: &Arc<Store>, kind: &Kind, from: u32) -> usize {
-    rows(store, kind, from).iter().filter(|row| row.key().len() > sizes::IO_BUFFER).count()
 }
 
 fn account(index: u32) -> [u8; 32] {
@@ -283,11 +277,6 @@ fn index_kind(kind: &Kind) -> bool {
     )
 }
 
-/// The page allowance of a snapshot-merge cursor over the kept file `kind` at `from`.
-fn allowance(store: &Arc<Store>, kind: &Kind, from: u32) -> usize {
-    crate::import::index::Cursor::allowance(&store.pin(kind, from).unwrap(), None).unwrap().0
-}
-
 /// The rows of the kept file `kind` at `from`.
 fn rows(store: &Arc<Store>, kind: &Kind, from: u32) -> Vec<file::Row> {
     file::read_selected_test(
@@ -381,7 +370,9 @@ fn refusals<'a>(closings: impl IntoIterator<Item = &'a Closed>) -> Vec<String> {
     closings.into_iter().filter_map(|closed| closed.read.clone()).collect()
 }
 
-/// The kinds a range closing writes, each of which `closed` must hold.
+/// The kinds a range closing after its index's first snapshot writes, each of which `closed` must
+/// hold, and no Index snapshot: only the first history point and a declaration after a gap take
+/// one.
 fn every_kind(closed: &Closed) {
     let held = |wanted: fn(&Kind) -> bool| closed.written.keys().any(|(kind, _)| wanted(kind));
     assert!(held(|kind| matches!(kind, Kind::Storage(file::Storage::Changes(Entry::Main(_))))));
@@ -389,60 +380,15 @@ fn every_kind(closed: &Closed) {
     assert!(held(|kind| matches!(kind, Kind::Storage(file::Storage::Changes(Entry::Extrinsics)))));
     assert!(held(|kind| matches!(kind, Kind::Storage(file::Storage::Changes(Entry::Index(_))))));
     assert!(held(|kind| matches!(kind, Kind::Storage(file::Storage::Snapshot(Entry::Main(_))))));
-    assert!(held(|kind| matches!(kind, Kind::Storage(file::Storage::Snapshot(Entry::Index(_))))));
+    assert!(!held(|kind| matches!(kind, Kind::Storage(file::Storage::Snapshot(Entry::Index(_))))));
     assert!(held(|kind| matches!(kind, Kind::Chain(file::Chain::Merkle))));
     assert!(held(|kind| matches!(kind, Kind::Chain(file::Chain::Block))));
 }
 
-/// A due Index snapshot over a previous one, with the declarations unchanged between them,
-/// which the merge of the previous snapshot and the changes since derives: its kind, its point
-/// and its previous snapshot's point.
-fn merged_index_snapshot(closed: &Closed) -> (Kind, u32, u32) {
-    let (kind, point) = closed
-        .written
-        .keys()
-        .find(|(kind, _)| matches!(kind, Kind::Storage(file::Storage::Snapshot(Entry::Index(_)))))
-        .expect("a due Index snapshot");
-    let ((_, since), _) = closed
-        .before
-        .range((kind.clone(), 0)..(kind.clone(), *point))
-        .next_back()
-        .expect("the due Index snapshot has a previous snapshot to merge");
-    (kind.clone(), *point, *since)
-}
-
-/// The kept and written files the merge of `snapshot` reads.
-fn merge_files(closed: &Closed, (kind, point, since): &(Kind, u32, u32)) -> usize {
-    let Kind::Storage(file::Storage::Snapshot(entry)) = kind else {
-        unreachable!("Index snapshot")
-    };
-    let changes = Kind::Storage(file::Storage::Changes(entry.clone()));
-    let kept = closed
-        .before
-        .range((changes.clone(), 0)..=(changes.clone(), *point))
-        .filter(|(_, record)| record.range.blocks().end() > since)
-        .count();
-    let written = closed.written.keys().filter(|(held, _)| *held == changes).count();
-    1 + kept + written
-}
-
-/// A previous Index snapshot whose `LONG_MEMBERS` long rows the merge reads over more than one
-/// page, and whose members the changes since removed, so the merge collapses each of their
-/// keys across its inputs.
-fn removes_paged_long_members(store: &Arc<Store>, (kind, point, since): &(Kind, u32, u32)) {
-    assert_eq!(long_rows(store, kind, *since), LONG_MEMBERS as usize);
-    let held: usize = rows(store, kind, *since).iter().map(|row| row.key().len()).sum();
-    assert!(
-        held > allowance(store, kind, *since),
-        "the previous snapshot's rows span more than one page"
-    );
-    assert_eq!(long_rows(store, kind, *point), 0);
-}
-
 /// The head's closings through `close::close`. The first range closing counts its changes
 /// files after the first history point's snapshots and writes the first Index snapshot; the
-/// due one writes every kind and an Index snapshot merging that snapshot, the kept ranges'
-/// Index changes and its own; the last writes a multi-slice file and new code.
+/// due one writes every kind but an Index snapshot; the last writes a multi-slice file and new
+/// code.
 fn head() -> Vec<String> {
     let segment = crate::store::SEGMENT_BLOCKS;
     let mut bootstrap: Collection = (0..MEMBERS)
@@ -548,13 +494,6 @@ fn head() -> Vec<String> {
     assert!(overlapping > 0);
     let second = range((due + 1) * segment - 1);
     every_kind(second);
-    let long = merged_index_snapshot(second);
-    removes_paged_long_members(&store, &long);
-    let fan_in = store.core().scratch_fan_in;
-    assert!(
-        merge_files(second, &long) > fan_in * (fan_in + 1),
-        "the due snapshot merge reduces its first-level runs"
-    );
     assert!(longest_key(&store, second) > sizes::IO_BUFFER);
     let refused = refusals(&closings);
     let third = range(last);
@@ -603,10 +542,9 @@ fn execution() -> Vec<String> {
     let first = parent.number + 1;
     let child = b"child".to_vec();
     let mut closings = Vec::new();
-    // The first record writes a full Index snapshot at the file boundary; the second, whose
-    // changes far exceed the members left, merges that snapshot with its own changes through a
-    // reduction and adds the long members; the third removes them in one batch, which a direct
-    // merge of the second's snapshot and one run derives.
+    // The first record writes a full Index snapshot at the file boundary; the second reduces
+    // the runs of its many changes and adds the long members; the third removes them in one
+    // batch.
     for (records, last) in [(0, first + 1), (1, first + 3), (2, first + 5)] {
         let start = parent.number + 1;
         while parent.number < last {
@@ -672,7 +610,7 @@ fn execution() -> Vec<String> {
         .unwrap();
         closings.push(closed);
     }
-    let [full, merged, direct] = &closings[..] else { unreachable!("three records") };
+    let [full, second, third] = &closings[..] else { unreachable!("three records") };
     // The execution's commit records every :code it captured: the seed's and the changed one.
     let identities = crate::code::history::tests::identities(&store, 0..=run.parent());
     for (number, names) in
@@ -690,28 +628,8 @@ fn execution() -> Vec<String> {
         )),
         "the first record writes an Index snapshot"
     );
-    every_kind(merged);
-    let _ = merged_index_snapshot(merged);
-    let long = merged_index_snapshot(direct);
-    removes_paged_long_members(&store, &long);
-    let Kind::Storage(file::Storage::Snapshot(entry)) = &long.0 else {
-        unreachable!("Index snapshot")
-    };
-    let changes = Kind::Storage(file::Storage::Changes(entry.clone()));
-    let ((_, from), _) = direct
-        .written
-        .range((changes.clone(), 0)..=(changes.clone(), long.1))
-        .next()
-        .expect("the direct record's Long changes");
-    // One emitted batch is one run, so the previous snapshot and that run are the merge's F
-    // inputs.
-    assert!(rows(&store, &changes, *from).len() < file::PAGE_ROWS as usize);
-    assert!(longest_key(&store, direct) > sizes::IO_BUFFER);
-    assert_eq!(
-        (merge_files(direct, &long), store.core().scratch_fan_in),
-        (2, 2),
-        "a direct snapshot merge"
-    );
+    every_kind(second);
+    assert!(longest_key(&store, third) > sizes::IO_BUFFER);
     refusals(&closings)
 }
 

@@ -26,6 +26,33 @@ fn verify_reports_a_future_proof_version_before_decoding_its_body() {
     assert_eq!(output, Vec::<u8>::new());
 }
 
+#[test]
+fn verify_reports_an_unreadable_proof_as_a_read_failure() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let Command::Verify(command) = crate::cli::options::parse(&[
+        "shukuzo".into(),
+        "verify".into(),
+        "--chain".into(),
+        "fixture".into(),
+        directory.path().as_os_str().to_owned(),
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("verify command");
+    };
+    let chain = chain(&[shukuzo_test_support::spec::small_genesis()]);
+    let mut output = Vec::new();
+    let error = command.run(&chain, &mut output).unwrap_err();
+    assert_eq!(error.to_string(), "file read failed");
+    let source = core::error::Error::source(&error).unwrap();
+    assert_eq!(
+        source.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::IsADirectory
+    );
+    assert_eq!(output, Vec::<u8>::new());
+}
+
 #[tokio::test]
 async fn proof_error_does_not_repeat_its_source() {
     let handle = tokio::spawn(async {

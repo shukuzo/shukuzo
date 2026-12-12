@@ -6,7 +6,6 @@ use either::Either;
 use parity_scale_codec::Encode as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::scale::MAX_DECODE_BYTES;
 use shukuzo_store::chain::Spec;
 use shukuzo_store::proof::{Proof, VERIFY_BYTES, produce};
 use shukuzo_store::{Store, StoreError, verify};
@@ -14,7 +13,7 @@ use sp_runtime::generic::BlockId;
 use sp_storage::{ChildInfo, StorageKey};
 use std::fs::File;
 use std::io;
-use std::io::{Read as _, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinError;
@@ -35,15 +34,6 @@ pub enum ProofError {
     },
     /// The proof was not written to its output.
     Output(OutputError),
-    /// The proof is longer than `MAX_DECODE_BYTES`.
-    ProofTooLarge,
-    /// The proof file was not read.
-    Read {
-        /// The proof file.
-        path: PathBuf,
-        /// What the operating system returned.
-        source: io::Error,
-    },
     /// The report was not encoded to the output.
     Serialize(serde_json::Error),
     /// The store refused to produce or verify the proof.
@@ -61,8 +51,6 @@ impl fmt::Display for ProofError {
             Self::MissingHead => f.write_str("store has no committed head"),
             Self::Open { path, source: _ } => write!(f, "cannot open proof {}", path.display()),
             Self::Output(source) => fmt::Display::fmt(source, f),
-            Self::ProofTooLarge => write!(f, "proof exceeds MAX_DECODE_BYTES ({MAX_DECODE_BYTES})"),
-            Self::Read { path, source: _ } => write!(f, "cannot read proof {}", path.display()),
             Self::Serialize(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::Unverified { budget } => write!(
@@ -79,8 +67,8 @@ impl error::Error for ProofError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Join(source) => error::Error::source(source),
-            Self::MissingHead | Self::ProofTooLarge | Self::Unverified { budget: _ } => None,
-            Self::Open { path: _, source } | Self::Read { path: _, source } => Some(source),
+            Self::MissingHead | Self::Unverified { budget: _ } => None,
+            Self::Open { path: _, source } => Some(source),
             Self::Output(source) => error::Error::source(source),
             Self::Serialize(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
@@ -271,8 +259,7 @@ impl Prove {
         // reason: `verify` holds a proof's merkle values for every block it proves, which no
         // whole-file read bounds, so a proof is written only once it verifies as `verify` reads it.
         let bytes = crate::blocking::run(move || {
-            decoded(&bytes)
-                .and_then(|parsed| verified(&parsed, store.chain(), budget))
+            checked(&bytes[..], store.chain(), budget)
                 .map(drop)
                 .map_err(|error| refused(budget, error))?;
             Ok::<_, ProofError>(bytes)
@@ -292,16 +279,11 @@ pub struct Verify {
 
 impl Verify {
     pub fn run<T: Sized>(&self, chain: &Spec<T>, output: &mut dyn Write) -> Result<(), ProofError> {
-        let mut bytes = Vec::new();
-        let _ = File::open(&self.proof)
-            .map_err(|source| ProofError::Open { path: self.proof.clone(), source })?
-            .take(u64::try_from(MAX_DECODE_BYTES).expect("the decode bound fits in u64") + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|source| ProofError::Read { path: self.proof.clone(), source })?;
-        let proof = decoded(&bytes)?;
-        drop(bytes);
-        let checked = verified(&proof, chain, VERIFY_BYTES)?;
-        let report = match checked {
+        let file = File::open(&self.proof)
+            .map_err(|source| ProofError::Open { path: self.proof.clone(), source })?;
+        let verified = checked(io::BufReader::new(file), chain, VERIFY_BYTES)
+            .map_err(|error| refused(VERIFY_BYTES, error))?;
+        let report = match verified {
             Either::Left(read) => serde_json::json!({
                 "genesis_hash": chain.genesis().hash(),
                 "block": {
@@ -329,8 +311,9 @@ impl Verify {
     }
 }
 
-/// `error` as the command reports it: a memory refusal, the producer's or the check's before
-/// the proof is written, is a proof that needs more than the `budget` a verifier allows.
+/// `error` as the command reports it: a memory refusal, the producer's, the check's before the
+/// proof is written or the verifier's, is a proof that needs more than the `budget` a verifier
+/// allows.
 fn refused(budget: usize, error: ProofError) -> ProofError {
     if matches!(&error, ProofError::Store(store) if matches!(**store, StoreError::InsufficientMemory))
     {
@@ -355,22 +338,16 @@ fn number(store: &Arc<Store>, at: &BlockId<Block>) -> Result<u32, ProofError> {
     }
 }
 
-/// The proof `bytes` encode, as `verify` reads it: an encoding within `MAX_DECODE_BYTES`.
-fn decoded(bytes: &[u8]) -> Result<Proof, ProofError> {
-    if bytes.len() > MAX_DECODE_BYTES {
-        return Err(ProofError::ProofTooLarge);
-    }
-    Ok(Proof::from_bytes(bytes)?)
-}
-
-/// `proof` verified against `chain` within a `budget`-byte verification budget.
-fn verified<T: Sized>(
-    proof: &Proof,
+/// The proof `input` holds, read and verified against `chain` within one `budget`-byte
+/// verification budget, as `verify` reads it.
+fn checked<T: Sized>(
+    input: impl BufRead,
     chain: &Spec<T>,
     budget: usize,
 ) -> Result<Either<verify::Read, verify::Proven>, ProofError> {
-    let budget = shukuzo_core::memory::Budget::new(budget).map_err(StoreError::from)?;
-    Ok(proof.verify(chain, &Arc::new(budget))?)
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(budget).map_err(StoreError::from)?);
+    let mut held = budget.charge(0).map_err(StoreError::from)?;
+    Ok(Proof::read(input, &mut held)?.verify(chain, &budget)?)
 }
 
 #[cfg(test)]

@@ -83,14 +83,15 @@ pub(crate) fn emitted(builders: Vec<parking_lot::Mutex<index::RunBuilder>>) -> V
         .map(|builder| {
             let source = builder.into_inner().finish().unwrap();
             source
-                .indexed_rows(source.maximum())
+                .indexed_rows(usize::MAX)
                 .unwrap()
                 .map(|row| {
                     let row = row.unwrap();
+                    let present = crate::file::storage(row.payload()).unwrap().is_some();
                     presence(
-                        row.row.key().to_vec(),
-                        row.row.block,
-                        if row.membership { Presence::Present } else { Presence::Absent },
+                        row.key().to_vec(),
+                        row.block,
+                        if present { Presence::Present } else { Presence::Absent },
                     )
                 })
                 .collect()
@@ -210,7 +211,7 @@ fn membership(
 pub(crate) struct Blob(pub Vec<u8>);
 
 #[derive(Encode, TypeInfo)]
-struct Alias([u8; 32]);
+pub(crate) struct Alias([u8; 32]);
 
 /// A runtime's call enum: one pallet's calls at that pallet's index.
 #[derive(TypeInfo)]
@@ -1014,6 +1015,37 @@ fn index_membership_is_derived_from_signers() {
     );
 }
 
+/// A signer is decoded once, for its account type's index alone: an address no account decodes
+/// from refuses that index's region and leaves another index's region empty, and with no
+/// extrinsic declaration every signer region refuses.
+#[test]
+fn undecodable_signer_refuses_only_its_account_index() {
+    let metadata = metadata(false);
+    let (identity, metadata) = identity_of(&metadata).unwrap();
+    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let index = Entry::Index(path(AccountId32::type_info()));
+    let other = Entry::Index(path(Alias::type_info()));
+    let extension = extension(false);
+    let signed = body(Preamble::Signed(MultiAddress::Index(5), [37; 64], ()));
+    for (table, refused) in [(Some(&table), vec![0]), (None, vec![0, 1])] {
+        let mut refusals = Vec::new();
+        let folded =
+            fold_body(&[&index, &other], &extension, table, &signed, 19, 3, &mut |at, batch| {
+                let index::fold::Batch::Refused(error) = batch else {
+                    panic!("an undecodable signer has no row")
+                };
+                refusals.push((at, error));
+                Ok(true)
+            });
+        assert!(folded.unwrap());
+        assert_eq!(refusals.iter().map(|(at, _)| *at).collect::<Vec<_>>(), refused);
+        assert!(refusals.iter().all(|(_, error)| matches!(
+            error,
+            StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(_), .. }
+        )));
+    }
+}
+
 #[test]
 fn walked_signer_preserves_its_decoder_reservation_error() {
     #[derive(Encode, TypeInfo)]
@@ -1220,7 +1252,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let state = crate::store::tests::state(&store).unwrap();
     let budget = Arc::new(Budget::new(32 << 20).unwrap());
     let snapshot = from_state(&store, &state, &index, &schemas, &budget, None).unwrap();
-    let actual = index::Rows::Snapshot { snapshot: &snapshot }
+    let actual = index::Rows::Runs { runs: &snapshot }
         .native(crate::file::READ_BYTES)
         .unwrap()
         .map(|row| {
@@ -1245,7 +1277,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .collect::<Vec<_>>();
     for (rows, output) in [
         (index::Rows::Slice(&slice), original.as_file_mut()),
-        (index::Rows::Snapshot { snapshot: &snapshot }, bounded.as_file_mut()),
+        (index::Rows::Runs { runs: &snapshot }, bounded.as_file_mut()),
     ] {
         assert!(
             crate::close::write(
@@ -1302,7 +1334,7 @@ fn from_state(
     schemas: &[(RangeInclusive<u32>, Option<index::Sources>)],
     budget: &Arc<Budget>,
     active: Option<&dyn Fn() -> bool>,
-) -> Result<index::Snapshot, StoreError> {
+) -> Result<index::Runs, StoreError> {
     let lease = {
         let _files_guard = store.core().files.read();
         store.core().lease(10)
@@ -1751,19 +1783,6 @@ fn earlier_declaration_change_rederives_snapshot() {
     let extension = extension(false);
     let base = schema(&metadata(false), &extension, &index).unwrap();
     let changed = schema(&metadata(true), &extension, &index).unwrap();
-    let files = crate::store::Catalogue::new_sync();
-    let kind = crate::file::Kind::Storage(Storage::Snapshot(index.clone()));
-    let record = crate::close::tests::native_record(
-        &store,
-        &kind,
-        crate::file::Range::Snapshot(4095),
-        Vec::new(),
-    );
-    let kept = {
-        let _files = store.core().files.read();
-        crate::pin::Kept::new(store.core(), &(kind, 4095), record).unwrap()
-    };
-    let previous = crate::close::snapshot::Previous { block: 4095, kept: &kept };
     let writing = crate::close::Writing::new(&store).unwrap();
     let lease = Arc::new({
         let _files = store.core().files.read();
@@ -1789,34 +1808,29 @@ fn earlier_declaration_change_rederives_snapshot() {
     .into_iter()
     .enumerate()
     {
-        assert!(!index::declarations_stable(&declarations, 4095, 8191));
-        let mode = index::SnapshotMode::new(Some(&declarations), Some(previous), &files, 8191)
-            .unwrap()
-            .unwrap();
-        assert!(matches!(&mode, index::SnapshotMode::Full(_)));
-        let full = |entry: &Entry,
-                    declarations: &[(RangeInclusive<u32>, Option<index::Sources>)],
-                    end: u32| {
-            let builder =
-                index::RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(&lease))?;
-            let extension = writing.extension();
-            index::snapshot_from_state(builder, &state, entry, declarations, extension, None, None)
-        };
-        let snapshot = mode
-            .snapshot(
-                index::Writer { writing: &writing, lease: &lease },
-                &full,
-                &index,
-                8191,
-                &BTreeMap::new(),
-            )
-            .unwrap();
+        let builder =
+            index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, None, Arc::clone(&lease))
+                .unwrap();
+        let snapshot = index::snapshot_from_state(
+            builder,
+            &state,
+            &index,
+            &declarations,
+            writing.extension(),
+            None,
+            None,
+        )
+        .unwrap();
         let actual = snapshot
-            .indexed_rows(snapshot.maximum(), index::snapshot::Removals::Included)
+            .indexed_rows(usize::MAX)
             .unwrap()
             .map(|row| {
                 let row = row.unwrap();
-                (row.row.key().to_vec(), row.row.block, row.membership)
+                (
+                    row.key().to_vec(),
+                    row.block,
+                    crate::file::storage(row.payload()).unwrap().is_some(),
+                )
             })
             .collect::<Vec<_>>();
         let expected = if case == 0 {
@@ -1826,19 +1840,10 @@ fn earlier_declaration_change_rederives_snapshot() {
         };
         assert_eq!(actual, expected);
     }
-    let declarations = vec![(4095..=8191, base)];
-    assert!(index::declarations_stable(&declarations, 4095, 8191));
-    assert!(matches!(
-        index::SnapshotMode::new(Some(&declarations), Some(previous), &files, 8191).unwrap(),
-        Some(index::SnapshotMode::Merged { .. })
-    ));
 }
 
 #[test]
 fn declaration_removal_rederives_snapshot_content() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let index = Entry::Index(path(AccountId32::type_info()));
     let extension = extension(false);
     let declaration = schema(&metadata(false), &extension, &index).unwrap().map(|mut sources| {
@@ -1859,48 +1864,6 @@ fn declaration_removal_rederives_snapshot_content() {
         BTreeSet::from([([3_u8; 32].as_slice(), entry("First"), [3_u8; 32].as_slice()).encode()])
     );
     assert!(removed.is_empty());
-    let declarations = vec![(4095..=5000, declaration), (5001..=8191, None)];
-    assert!(!index::declarations_stable(&declarations, 4095, 8191));
-    let kind = crate::file::Kind::Storage(Storage::Snapshot(index.clone()));
-    let record = crate::close::tests::native_record(
-        &store,
-        &kind,
-        crate::file::Range::Snapshot(4095),
-        Vec::new(),
-    );
-    let kept = {
-        let _files = store.core().files.read();
-        crate::pin::Kept::new(store.core(), &(kind, 4095), record).unwrap()
-    };
-    let previous = crate::close::snapshot::Previous { block: 4095, kept: &kept };
-    assert!(
-        index::SnapshotMode::new(
-            Some(&declarations),
-            Some(previous),
-            &crate::store::Catalogue::new_sync(),
-            8191,
-        )
-        .unwrap()
-        .is_none()
-    );
-}
-
-#[test]
-fn index_occurrence_exclusions_are_per_index() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let declaration = schema(&metadata(false), &extension, &index).unwrap();
-    let mut other = declaration.clone();
-    for (_, (_, positions)) in other.iter_mut().flatten() {
-        positions.clear();
-    }
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let subject =
-        index::occurrence_exclusions(&[(4095..=8191, declaration)], 8191, Some(&budget)).unwrap();
-    let other = index::occurrence_exclusions(&[(4095..=8191, other)], 8191, Some(&budget)).unwrap();
-    let first = entry("First");
-    assert!(!subject.0.contains(&first));
-    assert!(other.0.contains(&first));
 }
 
 /// Closing's pass and the derivation from the kept files give equal Index rows over two ranges

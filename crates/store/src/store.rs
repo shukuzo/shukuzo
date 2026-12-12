@@ -2251,6 +2251,42 @@ pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     Ok(write)
 }
 
+/// Forgets in the upgrade `write` and in `next` the records of every index file whose blocks the
+/// fill derives again, each of whose regions starts on a block whose parent the store keeps, so
+/// the fill writes them as closing now does: versions before 8 also wrote an index snapshot
+/// wherever the changes since the last one grew large, which no read needs.
+fn forget_index_files(write: &WriteTransaction, next: &mut Published) -> Result<(), StoreError> {
+    let mut rederived = BTreeMap::new();
+    // The index files are the only derived kinds.
+    for kind in next.catalogue.kinds().filter(|kind| kind.derived().is_some()) {
+        for (_, row) in next.catalogue.range(kind, ..) {
+            let record = row.record();
+            let parent = record.range.blocks().start().checked_sub(1);
+            *rederived.entry(record.file.hash()).or_insert(true) &=
+                parent.is_none_or(|parent| parent >= next.first_kept);
+        }
+    }
+    let mut keys = Vec::new();
+    for kind in next.catalogue.kinds().filter(|kind| kind.derived().is_some()) {
+        for (key, row) in next.catalogue.range(kind, ..) {
+            if rederived.get(&row.record().file.hash()) == Some(&true) {
+                keys.push(key.clone());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut metadata = write.open_table(METADATA)?;
+    let (mut files, mut replay) = (write.open_table(FILES)?, write.open_table(REPLAY_FILES)?);
+    for key in &keys {
+        let _ = files.remove(key)?;
+        let _ = replay.remove(key)?;
+        next.remove(key);
+    }
+    files_changed(&mut metadata, &mut write.open_table(CATALOGUE_REVISION)?)
+}
+
 /// Opens the store whose database file is `store_file`, checking it against `chain` and the
 /// requested `pruning`, and records a changed pruning window. `database` builds the chain
 /// database and `state_cache` is the cache bytes of the state database.
@@ -5481,13 +5517,13 @@ impl Store {
         metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
     }
 
-    /// Upgrades the chain database from version `from` with [`upgraded`], deriving in its
-    /// transaction the declaration history of the codes the store records where `from` predates
-    /// it. Where an earlier binary's staged table names any block, every held block is reverted
-    /// first, with the SDK's revert: that binary's node start emptied the table, so a non-empty one
-    /// means its import wrote last and no node has run since, and no SDK consensus state covers a
-    /// staged block; sync fetches them again. A stop in between leaves the earlier version, and the
-    /// next open repeats all of it.
+    /// Upgrades the chain database from version `from` with [`upgraded`], forgetting in its
+    /// transaction every index file the fill derives again and deriving the declaration history
+    /// of the codes the store records where `from` predates it. Where an earlier binary's staged
+    /// table names any block, every held block is reverted first, with the SDK's revert: that
+    /// binary's node start emptied the table, so a non-empty one means its import wrote last and
+    /// no node has run since, and no SDK consensus state covers a staged block; sync fetches them
+    /// again. A stop in between leaves the earlier version, and the next open repeats all of it.
     fn upgrade(&self, from: u32) -> Result<(), StoreError> {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
         let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
@@ -5498,11 +5534,13 @@ impl Store {
         if staged {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
+        let mut next = self.core.facts();
         let write = upgraded(&self.core.db)?;
+        forget_index_files(&write, &mut next)?;
         if from < crate::format::DECLARED {
             code::declared::fold(&write, self)?;
         }
-        self.commit_flushed(write, self.core.facts())
+        self.commit_flushed(write, next)
     }
 
     /// The caller's hasher state for this open, also used by attached tables.
@@ -5788,8 +5826,8 @@ impl Store {
         Ok(())
     }
 
-    /// Derives the index files of the next file range that an earlier version left to a lookup,
-    /// in ascending order after an upgrade, and returns the closed blocks the fill has yet to
+    /// Derives the index files of the next file range that an earlier version left to a lookup or
+    /// the upgrade forgot, in ascending order after an upgrade, and returns the closed blocks the fill has yet to
     /// reach, or `None` once it has reached them all, while closing has work, or while its next
     /// range waits for the finalized head.
     pub fn fill(self: &Arc<Self>) -> Result<Option<RangeInclusive<u32>>, StoreError> {

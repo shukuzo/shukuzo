@@ -3720,9 +3720,8 @@ fn the_first_history_point_moves_when_validation_joins() {
 /// A store keeping a window whose first state is the starting state: the execution from it derives
 /// its first block against that state as any other, and every block of its first range reads as
 /// the execution from genesis leaves it, by the SDK state and the index files. Every block of that
-/// range has an index proof verified against the chain's roots, anchored at the Keys snapshot of
-/// the window's first history point, where the execution from genesis, whose index starts inside
-/// its history, proves only from the snapshot at the range's end.
+/// range has an index proof verified against the chain's roots, in the window as in the execution
+/// from genesis.
 #[test]
 fn a_window_whose_first_state_is_the_starting_state_reads_its_first_range() {
     let window =
@@ -3787,10 +3786,9 @@ fn a_window_whose_first_state_is_the_starting_state_reads_its_first_range() {
             false
         }
     };
-    let end = *range.end();
     for number in range {
         assert!(proven(&window.store, number), "block {number}");
-        assert_eq!(proven(&joined.store, number), number == end, "block {number}");
+        assert!(proven(&joined.store, number), "block {number}");
     }
 }
 

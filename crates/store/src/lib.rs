@@ -62,7 +62,8 @@
 //! let keys = BTreeSet::from([key.clone()]);
 //! let bytes = shukuzo_store::proof::produce::point(&store, 100, None, &keys, None)?.encode();
 //! let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(8 << 20)?);
-//! let Either::Left(read) = Proof::from_bytes(&bytes)?.verify(&chain, &budget)? else {
+//! let mut held = budget.charge(0)?;
+//! let Either::Left(read) = Proof::read(&bytes[..], &mut held)?.verify(&chain, &budget)? else {
 //!     unreachable!("a point proof verifies to a read");
 //! };
 //! assert_eq!(read.values().get(key), Some(&Some(value.clone())));

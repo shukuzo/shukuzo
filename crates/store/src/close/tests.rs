@@ -2638,10 +2638,179 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
     }
 }
 
-/// A one-state window keeps the Index baseline of members whose storage never changes, even
-/// after closing and pruning several ranges that change another member's value.
+/// A store of six closed ranges keeping the blocks of its last `window` ranges, or every block,
+/// whose `Kept` maps remove and insert again their key at the account of all ones every quarter
+/// range, with its account index.
+fn kept_index_store(directory: &std::path::Path, window: Option<u32>) -> (Arc<Store>, Entry) {
+    let names = ["Written", "Second"];
+    let chain = Signed::bootstrapped(vec![(
+        None,
+        names
+            .map(|name| (kept_key(name), Some(0_u32.encode())))
+            .into_iter()
+            .chain([(CODE.to_vec(), Some(kept_runtime(&names)))])
+            .collect(),
+    )]);
+    let per_file = chain.blocks_per_file;
+    let store = chain.open(directory, window.map(|ranges| ranges * per_file));
+    let _ = close_behind_finality_every(
+        &chain,
+        &store,
+        6,
+        per_file / 8,
+        |block| {
+            let mut changes = Vec::new();
+            if block.is_multiple_of(per_file / 4) {
+                let value = (block / (per_file / 4)).is_multiple_of(2).then(|| block.encode());
+                changes.extend(names.map(|name| (kept_key(name), value.clone())));
+            }
+            (changes, Vec::new())
+        },
+        |_, _| {},
+    );
+    (store, kept_account_index())
+}
+
+/// The rows a lookup of the Keys of `index` over `blocks` answers in `store`.
+fn keys_rows(
+    store: &Arc<Store>,
+    index: &Entry,
+    blocks: RangeInclusive<u32>,
+) -> Vec<file::raw::Row> {
+    let finalized = store.finalized(None).unwrap().unwrap();
+    let requested = crate::import::Requested {
+        entries: Some(BTreeSet::from([index.clone()])),
+        blocks: blocks.clone(),
+    };
+    let history = Arc::new(store.history(&finalized, &[requested], None).unwrap());
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let occurrence = crate::import::Occurrence::Keys;
+    let prepared = store
+        .prepare_lookup(history, index.clone(), occurrence, blocks, &[&[]], &budget, &|| true)
+        .unwrap();
+    let mut charge = budget.charge(0).unwrap();
+    let found = prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap();
+    found.map(Result::unwrap).collect()
+}
+
+/// The catalogue keys of the Keys files of `index` in `store` that `outside` selects by blocks.
+fn keys_files(
+    store: &Store,
+    index: &Entry,
+    outside: impl Fn(&RangeInclusive<u32>) -> bool,
+) -> Vec<(Kind, u32)> {
+    let physical = crate::import::Occurrence::Keys.entry(index).unwrap();
+    let published = store.core().facts();
+    let mut found = Vec::new();
+    for kind in [file::Storage::Snapshot(physical.clone()), file::Storage::Changes(physical)]
+        .map(Kind::Storage)
+    {
+        for (key, row) in published.catalogue.range(&kind, ..) {
+            if outside(&row.record().range.blocks()) {
+                found.push(key.clone());
+            }
+        }
+    }
+    found
+}
+
+/// A store keeping a two-range window, whose pruning dropped the account index's files of the
+/// ranges below it, answers the index's lookups from each window block to the head with the rows
+/// of an archive store.
 #[test]
-fn one_state_window_keeps_unchanged_index_members() {
+fn a_pruned_window_answers_index_lookups_as_an_archive() {
+    let (archived, kept) =
+        (shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch());
+    let (archive, index) = kept_index_store(archived.path(), None);
+    let (pruned, _) = kept_index_store(kept.path(), Some(2));
+    let window = pruned.window();
+    let (start, head) = (window.start, window.head.unwrap());
+    let below = |blocks: &RangeInclusive<u32>| *blocks.end() < start;
+    assert_eq!(keys_files(&pruned, &index, below), []);
+    assert_ne!(keys_files(&archive, &index, below), []);
+    assert_ne!(keys_rows(&archive, &index, start..=head), []);
+    let step = usize::try_from(pruned.chain().blocks_per_file() / 2).unwrap();
+    for from in (start..=head).step_by(step) {
+        let answered = keys_rows(&pruned, &index, from..=head);
+        assert_eq!(answered, keys_rows(&archive, &index, from..=head), "from {from}");
+    }
+}
+
+/// An archive store's account index lookups over a band of ranges far from its first block read
+/// only the band's index files: with every other one forgotten, they answer the same rows.
+#[test]
+fn index_lookups_over_a_band_read_only_its_files() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = kept_index_store(directory.path(), None);
+    let per_file = store.chain().blocks_per_file();
+    let band = 3 * per_file..=5 * per_file - 1;
+    let held = keys_rows(&store, &index, band.clone());
+    assert_ne!(held, []);
+    let outside = keys_files(&store, &index, |blocks| {
+        blocks.end() < band.start() || blocks.start() > band.end()
+    });
+    assert!(outside.iter().any(|(_, from)| *from < *band.start()), "{outside:?}");
+    let mut published = store.core().facts();
+    let write = store.core().db.begin_write().unwrap();
+    let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+    for key in &outside {
+        assert!(files.remove(key).unwrap().is_some());
+        published.remove(key);
+    }
+    drop(files);
+    store.commit_flushed(write, published).unwrap();
+    assert_eq!(keys_rows(&store, &index, band), held);
+}
+
+/// An interval proof of the account index over a span across two ranges far from the first
+/// history point names, of the store's Index files, only those holding the Keys changes over the
+/// span, and it verifies.
+#[test]
+fn an_index_interval_proof_names_only_the_changes_over_its_span() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = kept_index_store(directory.path(), None);
+    let per_file = store.chain().blocks_per_file();
+    let span = 3 * per_file - 2..=3 * per_file + 1;
+    let keys = Kind::Storage(file::Storage::Changes(
+        crate::import::Occurrence::Keys.entry(&index).unwrap(),
+    ));
+    let published = store.core().facts();
+    let (mut indexed, mut over) = (BTreeSet::new(), BTreeSet::new());
+    for kind in published.catalogue.kinds() {
+        if !matches!(
+            kind,
+            Kind::Storage(
+                file::Storage::Snapshot(Entry::Index(_)) | file::Storage::Changes(Entry::Index(_))
+            )
+        ) {
+            continue;
+        }
+        for (_, row) in published.catalogue.range(kind, ..) {
+            let record = row.record();
+            let blocks = record.range.blocks();
+            let _ = indexed.insert(record.file.hash());
+            if *kind == keys && blocks.start() <= span.end() && blocks.end() >= span.start() {
+                let _ = over.insert(record.file.hash());
+            }
+        }
+    }
+    drop(published);
+    assert_eq!(over.len(), 2, "{over:?}");
+    let proof =
+        crate::proof::produce::interval(&store, span, &BTreeSet::from([index]), None).unwrap();
+    let crate::proof::kind::Kind::Interval { files, .. } = &proof.kind else {
+        panic!("interval proof")
+    };
+    let named = files.iter().map(File::hash).filter(|hash| indexed.contains(hash));
+    assert_eq!(named.collect::<BTreeSet<_>>(), over);
+    let _ = proof.verify(store.chain(), &crate::store::tests::budget()).unwrap();
+}
+
+/// A one-state window keeps no Index file ending below it, every read of an index being over its
+/// own blocks, after closing and pruning several ranges that change a member's value and after a
+/// reopen.
+#[test]
+fn one_state_window_keeps_no_index_file_below_it() {
     let names = ["Written", "Second"];
     let chain = Signed::bootstrapped(vec![(
         None,
@@ -2670,61 +2839,16 @@ fn one_state_window_keeps_unchanged_index_members() {
         |_, _| {},
     );
 
-    let members = |store: &Arc<Store>| {
-        let head = store.finalized(None).unwrap().unwrap();
-        let at = head.header().number;
+    let below = |store: &Arc<Store>| {
+        let at = store.finalized(None).unwrap().unwrap().header().number;
         assert_eq!(store.window().start, at);
-        let index = kept_account_index();
-        let history = store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([index.clone()])),
-                    blocks: at..=at,
-                }],
-                None,
-            )
-            .unwrap();
-        let mut selected = Vec::new();
-        let _ = history
-            .files(&index, at..=at, |kind, blocks| {
-                selected.push((kind.clone(), blocks));
-                Ok(())
-            })
-            .unwrap();
-        assert!(selected.iter().any(|(kind, range)| {
-            matches!(kind, file::Storage::Snapshot(_)) && *range.start() < at
-        }));
-        let mut rows = Vec::new();
-        for (kind, blocks) in selected {
-            rows.extend(index_rows(store, &Kind::Storage(kind), *blocks.start()));
-        }
-        rows.sort_by_key(|row| row.3);
-        let mut members = BTreeSet::new();
-        for (member, source, suffix, block, present) in rows {
-            if block > at {
-                continue;
-            }
-            let key = (member, source, suffix);
-            if present {
-                let _ = members.insert(key);
-            } else {
-                let _ = members.remove(&key);
-            }
-        }
-        members
+        keys_files(store, &kept_account_index(), |blocks| *blocks.end() < at)
     };
-    let expected = names
-        .map(|name| {
-            (vec![1; 32], Entry::Main(Entry::of(&kept_key(name)).into_owned()), vec![1; 32])
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(members(&store), expected);
+    assert_eq!(below(&store), []);
     let pruning = store.pruning().clone();
     drop(store);
     let reopened = chain.reopen_pruned(directory.path(), pruning);
-    assert_eq!(members(&reopened), expected);
+    assert_eq!(below(&reopened), []);
 
     let head = reopened.finalized(None).unwrap().unwrap();
     let at = head.header().number;

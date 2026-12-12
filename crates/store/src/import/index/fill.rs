@@ -1,11 +1,11 @@
 //! Index files closing wants that the catalogue lacks: the Keys snapshot where kept history
 //! starts, at the first history point or the pruning floor above it, which no changes closing
 //! covers, and those of ranges closed before their index's derivation existed, which the closing
-//! worker derives after the upgrade to version 7, in ascending file ranges behind a mark. Each
-//! range's files are written as its closing writes them, through its writer, into one Index file
-//! holding every index's regions. A lookup at or above the mark that lacks a file fills its range
-//! first, as before the fill; a lookup still without its file derives the file in memory only to
-//! return its refusal: one that derives is missing by damage.
+//! worker derives after the upgrade to version 7, in ascending units behind a mark. Each unit's
+//! files are written as its closing writes them, through its writer, into one Index file holding
+//! every index's regions. A lookup at or above the mark that lacks a file fills its unit first, as
+//! before the fill; a lookup still without its file derives the file in memory only to return its
+//! refusal: one that derives is missing by damage.
 
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
@@ -17,7 +17,7 @@ use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Kind};
 use crate::import::index::identity::Occurrence;
-use crate::import::index::{RunBuilder, Snapshot, Sources, Wanted};
+use crate::import::index::{RunBuilder, Runs, Sources, Wanted};
 use crate::store::{BlockTimes, Committed, ReadView};
 use crate::{Store, StoreError, close, schema};
 use close::changes::Indices;
@@ -109,9 +109,9 @@ impl Closed {
         self.indices.get(one.index).ok_or(StoreError::UnknownIndex { block: *one.blocks.start() })
     }
 
-    /// The files closing wants of these blocks that the catalogue lacks, one per file range,
-    /// leaving out the blocks below the kept history, the changes whose first parent state pruning
-    /// retired, and the blocks validation has not reached.
+    /// The files closing wants of these blocks that the catalogue lacks, leaving out the blocks
+    /// below the kept history, the changes whose first parent state pruning retired, and the
+    /// blocks validation has not reached.
     fn missing(&self, store: &Store) -> Result<Vec<Missing<'_>>, StoreError> {
         let published = store.core().published.load_full();
         let catalogue = &published.published.catalogue;
@@ -150,25 +150,13 @@ impl Closed {
                 }
             }
         }
-        let blocks_per_file = store.chain().blocks_per_file();
         for request in close::missing_indices(wanted, catalogue)? {
-            let mut next = Some(*request.blocks().start());
-            while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
-                let through = if from == 0 {
-                    0
-                } else {
-                    gap_end(from, *request.blocks().end(), blocks_per_file)
-                };
-                if from.checked_sub(1).is_none_or(|parent| parent >= floor)
-                    && !unreached(unvalidated, &(from..=through))
-                {
-                    missing.push(Missing {
-                        index: request.index(),
-                        occurrence: request.occurrence(),
-                        blocks: from..=through,
-                    });
-                }
-                next = through.checked_add(1);
+            let blocks = request.blocks();
+            if blocks.start().checked_sub(1).is_none_or(|parent| parent >= floor)
+                && !unreached(unvalidated, blocks)
+            {
+                let (index, occurrence) = (request.index(), request.occurrence());
+                missing.push(Missing { index, occurrence, blocks: blocks.clone() });
             }
         }
         Ok(missing)
@@ -179,6 +167,17 @@ impl Closed {
 /// Keys changes start from, as closing types them, but not below kept history from `history`.
 fn typing(history: u32, blocks: &RangeInclusive<u32>) -> RangeInclusive<u32> {
     blocks.start().saturating_sub(1).max(history)..=*blocks.end()
+}
+
+/// The blocks of the Index file closing writes holding `block`: genesis alone, which its
+/// snapshot's closing derives, otherwise the rest of its file range, which the range's closing
+/// derives.
+fn unit(block: u32, blocks_per_file: u32) -> RangeInclusive<u32> {
+    if block == 0 {
+        return 0..=0;
+    }
+    let start = block / blocks_per_file * blocks_per_file;
+    start.max(1)..=start.saturating_add(blocks_per_file - 1)
 }
 
 /// Whether `blocks` meet the blocks validation has not reached.
@@ -205,7 +204,7 @@ pub(crate) fn mark(published: &Committed) -> Result<Option<u32>, StoreError> {
     crate::store::metadata_row(published.metadata()?, crate::store::UNFILLED)
 }
 
-/// Fills the file range at the mark, as [`fill`] fills a range, and records its changes file with
+/// Fills the unit at the mark, as [`fill`] fills a unit, and records its changes file with
 /// the mark advanced past it in one transaction, removing the mark with the range that reaches
 /// the blocks closing has closed. Returns the closed blocks the fill has yet to reach, or `None`
 /// once it has reached them all or while its range waits for the finalized head. The caller holds
@@ -222,13 +221,12 @@ pub(crate) fn step(
         record(store, Vec::new(), None)?;
         return Ok(None);
     };
-    let blocks_per_file = store.chain().blocks_per_file();
-    let start = first / blocks_per_file * blocks_per_file;
-    let end = start.saturating_add(blocks_per_file - 1).min(frontier - 1);
+    let unit = unit(first, store.chain().blocks_per_file());
+    let end = (*unit.end()).min(frontier - 1);
     if published.published.finalized().is_none_or(|head| head.number() < end) {
         return Ok(None);
     }
-    let written = range(store, &(start..=end), Some(&store.read_view()))?;
+    let written = range(store, &unit, Some(&store.read_view()))?;
     // reason: `end` lies below the first block closing has not closed.
     let next = end + 1;
     let left = Some(next..=frontier - 1).filter(|left| !left.is_empty());
@@ -236,32 +234,30 @@ pub(crate) fn step(
     Ok(left)
 }
 
-/// Derives and publishes each index file closing wants within the file ranges `span` meets that
-/// the catalogue lacks, leaving unwritten each whose derivation refuses, as closing does. The
+/// Derives and publishes each index file closing wants within the units `span` meets that the
+/// catalogue lacks, leaving unwritten each whose derivation refuses, as closing does. The
 /// caller holds the closing slot.
 pub(crate) fn fill(store: &Store, span: &RangeInclusive<u32>) -> Result<(), StoreError> {
     let published = store.core().published.load_full();
     let Some((_, blocks)) = Closed::blocks(store, &published, span)? else { return Ok(()) };
     let blocks_per_file = store.chain().blocks_per_file();
-    let mut next = Some(*blocks.start() / blocks_per_file * blocks_per_file);
-    while let Some(start) = next.filter(|start| start <= blocks.end()) {
-        let end = start.saturating_add(blocks_per_file - 1);
-        publish(store, range(store, &(start..=end), None)?)?;
-        next = end.checked_add(1);
+    let mut next = Some(*blocks.start());
+    while let Some(from) = next.filter(|from| from <= blocks.end()) {
+        let unit = unit(from, blocks_per_file);
+        publish(store, range(store, &unit, None)?)?;
+        next = unit.end().checked_add(1);
     }
     Ok(())
 }
 
-/// Derives and publishes the files of the file range holding `from` for a lookup at or above the
-/// mark, as a fill step derives the range. The caller holds the closing slot.
+/// Derives and publishes the files of the unit holding `from` for a lookup at or above the mark,
+/// as a fill step derives the unit. The caller holds the closing slot.
 pub(crate) fn lookup(store: &Arc<Store>, from: u32) -> Result<(), StoreError> {
-    let blocks_per_file = store.chain().blocks_per_file();
-    let start = from / blocks_per_file * blocks_per_file;
-    let end = start.saturating_add(blocks_per_file - 1);
-    publish(store, range(store, &(start..=end), Some(&store.read_view()))?)
+    let unit = unit(from, store.chain().blocks_per_file());
+    publish(store, range(store, &unit, Some(&store.read_view()))?)
 }
 
-/// Derives each index file closing wants within the file range `span` that the catalogue lacks,
+/// Derives each index file closing wants within the unit `span` that the catalogue lacks,
 /// publishing the Keys snapshot where kept history starts, which the range's changes derive from,
 /// and returning the range's changes file for the caller to record, leaving unwritten each whose
 /// derivation refuses and, after the fact, each whose sources `view` lacks.
@@ -283,10 +279,7 @@ fn range(
         Some(view) => sourced(view, &blocks, rest)?,
         None => rest,
     };
-    let first = rest.iter().map(|one| *one.blocks.start()).min();
-    let last = rest.iter().map(|one| *one.blocks.end()).max();
-    let (Some(first), Some(last)) = (first, last) else { return Ok(Vec::new()) };
-    let changes = derived(store, &closed, &file::Range::Changes(first..=last), &rest);
+    let changes = derived(store, &closed, &file::Range::Changes(blocks), &rest);
     Ok(unrefused(changes)?.unwrap_or(Vec::new()))
 }
 
@@ -351,9 +344,7 @@ fn rederive(
     from: u32,
     lookup: &(&Arc<Budget>, &dyn Fn() -> bool),
 ) -> Result<(), StoreError> {
-    let blocks_per_file = store.chain().blocks_per_file();
-    let range = from / blocks_per_file * blocks_per_file;
-    let span = range..=range.saturating_add(blocks_per_file - 1);
+    let span = unit(from, store.chain().blocks_per_file());
     let absent = StoreError::MissingHistory { block: from };
     let Some(closed) = Closed::of(store, &span, index, Some(lookup.0))? else { return Err(absent) };
     let missing = closed.missing(store)?;
@@ -389,7 +380,7 @@ fn from_state(
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<Sources>)],
     lookup: Option<&(&Arc<Budget>, &dyn Fn() -> bool)>,
-) -> Result<Snapshot, StoreError> {
+) -> Result<Runs, StoreError> {
     let (budget, active) = lookup.copied().unzip();
     let point = builder.point();
     let absent = StoreError::MissingHistory { block: point };
@@ -474,7 +465,6 @@ fn derived(
             published: &published,
             backing: &backing,
             range: unit,
-            lease: &lease,
             starts: &starts,
             indices: &indices,
             full: &|index: &Entry, declarations: &[(RangeInclusive<u32>, Option<Sources>)], end| {
@@ -519,14 +509,6 @@ fn record(
         return Err(StoreError::CatalogueMismatch);
     }
     Ok(())
-}
-
-/// The last block of the file range holding `first`, or `last` when it comes first.
-fn gap_end(first: u32, last: u32, blocks_per_file: u32) -> u32 {
-    let file_end =
-        (u64::from(first) / u64::from(blocks_per_file) + 1) * u64::from(blocks_per_file) - 1;
-    // reason: the capped file end cannot exceed its u32 cap.
-    u32::try_from(file_end.min(u64::from(last))).expect("the capped file end fits in 32 bits")
 }
 
 #[cfg(test)]
