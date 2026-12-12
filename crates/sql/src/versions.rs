@@ -116,7 +116,7 @@ pub(crate) fn table(
         Arc::new(Source { name: name.clone(), last, declared, slots, keyed, aligned, schema });
     let provider = provider_as_source(Arc::new(Table(source)));
     let plan = LogicalPlanBuilder::scan("table_versions", provider, None)?.build()?;
-    status::raw_table(statement, plan, Some(entries), 0..=last)
+    status::table(statement, plan, Some(entries), 0..=last)
 }
 
 struct Table(Arc<Source>);

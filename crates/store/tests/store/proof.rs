@@ -32,7 +32,6 @@ fn finalized(root: H256) -> (shukuzo_store::chain::Request, Finalized) {
     let store = shukuzo_store::Store::open(
         directory.path(),
         chain::chain(&forks),
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

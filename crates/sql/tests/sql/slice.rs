@@ -116,7 +116,6 @@ fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

@@ -300,7 +300,6 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
     let store = crate::Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

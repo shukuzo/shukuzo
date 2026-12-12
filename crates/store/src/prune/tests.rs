@@ -64,7 +64,6 @@ fn open(path: &Path, blocks: Option<NonZeroU32>) -> Arc<Store> {
     Store::open(
         path,
         chain(),
-        Vec::new(),
         Some(Pruning { states: blocks, blocks }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1804,7 +1803,6 @@ fn the_window_changes_between_opens() {
     let store = Store::open(
         directory.path(),
         chain(),
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1858,7 +1856,6 @@ fn a_store_without_a_recorded_first_kept_block_is_refused() {
         let refused = Store::open(
             directory.path(),
             chain(),
-            Vec::new(),
             Some(Pruning { states: recent(count), blocks: recent(count) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1929,7 +1926,6 @@ fn archive_and_window_refuse_each_other() {
         let Err(error) = Store::open(
             directory.path(),
             chain(),
-            Vec::new(),
             Some(Pruning { states: requested, blocks: requested }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -2061,7 +2057,6 @@ fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
     let store = Store::open(
         path,
         chain(),
-        Vec::new(),
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

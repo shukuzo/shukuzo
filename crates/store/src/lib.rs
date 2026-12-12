@@ -37,7 +37,6 @@
 //! let store = Store::open(
 //!     directory.path(),
 //!     chain.clone(),
-//!     Vec::new(),
 //!     None,
 //!     shukuzo_store::Resources {
 //!         effects: shukuzo_store::sync::issue,
@@ -78,7 +77,7 @@
     reason = "the sql, node and test crates name these items at the crate root and under `import`"
 )]
 mod error;
-pub use crate::error::{ErrorKind, IndexInput, StoreError, VersionedArtifact};
+pub use crate::error::{ChainInput, ErrorKind, IndexInput, StoreError, VersionedArtifact};
 pub mod ethereum;
 
 /// Which history entries the store keeps at each block.

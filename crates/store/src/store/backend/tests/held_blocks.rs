@@ -104,7 +104,7 @@ fn the_publication_holds_the_blocks_the_tree_answers() {
 fn refused(chain: &Signed, directory: &Path, expected: fn(&StoreError) -> bool) {
     for _ in 0..2_u8 {
         let resources = Signed::resources(64 << 20, crate::SeedableRandomState::fixed());
-        let opened = Store::open_existing(directory, chain.chain(), Vec::new(), resources);
+        let opened = Store::open_existing(directory, chain.chain(), resources);
         let error = opened.err().unwrap();
         assert!(expected(&error), "{error:?}");
         drop(redb::Database::open(directory.join("store.redb")).unwrap());

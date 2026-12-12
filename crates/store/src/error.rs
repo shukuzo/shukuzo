@@ -68,6 +68,52 @@ impl fmt::Display for VersionedArtifact {
     }
 }
 
+/// A chain-spec input a store binds from its first block on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainInput {
+    /// The GRANDPA hard fork at `block`.
+    HardFork {
+        /// The block the hard fork applies at.
+        block: u32,
+    },
+    /// The code substitute for `spec_version` from block `from`.
+    CodeSubstitute {
+        /// The spec version of the code the substitute replaces.
+        spec_version: u32,
+        /// The first block whose state selects the substitute.
+        from: u32,
+    },
+    /// The shukuzo section's timestamp binding.
+    Timestamp,
+    /// The shukuzo section's index aliases.
+    IndexAliases,
+}
+
+impl ChainInput {
+    /// The first block that uses the input.
+    pub(crate) const fn start(self) -> u32 {
+        match self {
+            Self::HardFork { block } | Self::CodeSubstitute { spec_version: _, from: block } => {
+                block
+            }
+            Self::Timestamp | Self::IndexAliases => 0,
+        }
+    }
+}
+
+impl fmt::Display for ChainInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HardFork { block } => write!(f, "the hard fork at block {block}"),
+            Self::CodeSubstitute { spec_version, from } => {
+                write!(f, "the code substitute for spec_version {spec_version} from block {from}")
+            }
+            Self::Timestamp => f.write_str("shukuzo.timestamp"),
+            Self::IndexAliases => f.write_str("shukuzo.indexAliases"),
+        }
+    }
+}
+
 /// The position of an input in a block's derived index.
 #[derive(Debug)]
 pub enum IndexInput {
@@ -158,10 +204,12 @@ pub enum StoreError {
         /// The genesis hash the store holds.
         genesis: H256,
     },
-    /// The chain spec changes inputs the store has used through `block`.
+    /// The chain spec changes `input`, which the store has used through block `used`.
     ChainSpecMismatch {
-        /// The last block that used the inputs.
-        block: u32,
+        /// The first changed input.
+        input: ChainInput,
+        /// The last block that used it.
+        used: u32,
     },
     /// A block's storage changes differ from those its root was checked or finalized with.
     ChangesMismatch,
@@ -718,7 +766,7 @@ impl StoreError {
             Self::AncestryMismatch
             | Self::BlocksPerFileMismatch { stored: _ }
             | Self::ChainMismatch { genesis: _ }
-            | Self::ChainSpecMismatch { block: _ }
+            | Self::ChainSpecMismatch { input: _, used: _ }
             | Self::CheckpointMismatch { block: _ }
             | Self::InvalidBlock { hash: _ }
             | Self::InvalidBlocksPerFile
@@ -948,9 +996,9 @@ impl StoreError {
                 out,
                 "store holds the chain with genesis {genesis:#x}; use the chain spec it was created with, or another store directory"
             ),
-            Self::ChainSpecMismatch { block } => write!(
+            Self::ChainSpecMismatch { input, used } => write!(
                 out,
-                "chain spec changes inputs the store has used through block {block}; restore them, or sync the chain into another store directory"
+                "chain spec changes {input}, which this store has used through block {used}; restore it, or sync the chain into another store directory"
             ),
             Self::ChangesMismatch => {
                 out.write_str("storage changes differ from those their root was checked with")
@@ -1318,7 +1366,7 @@ impl error::Error for StoreError {
             | Self::BranchBelowCommitted(_)
             | Self::CatalogueMismatch
             | Self::ChainMismatch { genesis: _ }
-            | Self::ChainSpecMismatch { block: _ }
+            | Self::ChainSpecMismatch { input: _, used: _ }
             | Self::ChangesMismatch
             | Self::ChangesTooLarge
             | Self::CheckpointMismatch { block: _ }

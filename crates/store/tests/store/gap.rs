@@ -12,7 +12,7 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncFragment;
-use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_store::{ChainInput, ErrorKind, Store, StoreError};
 use shukuzo_test_support::generated;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_consensus_grandpa::{
@@ -55,7 +55,6 @@ fn open(
     let store = Store::open(
         directory,
         chain,
-        Vec::new(),
         blocks.map(|blocks| shukuzo_store::pruning::Pruning {
             states: Some(blocks),
             blocks: Some(blocks),
@@ -385,7 +384,6 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -494,7 +492,6 @@ fn first_hard_fork_is_the_finality_trust_floor() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -612,7 +609,6 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -757,7 +753,6 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -862,7 +857,6 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
         Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1030,7 +1024,6 @@ fn checkpoint_warp(
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1196,7 +1189,6 @@ fn withheld_enactment_justification_holds_validated() {
     let reopened = Store::open(
         path.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1257,7 +1249,6 @@ fn reopening_accepts_a_consistent_checkpoint_origin() {
     let reopened = Store::open(
         path.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1297,7 +1288,6 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
         let error = Store::open(
             path.path(),
             chain,
-            Vec::new(),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1310,7 +1300,13 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
         .expect_err("changing the checked checkpoint set must be refused");
         assert_eq!(error.kind(), ErrorKind::Request);
         assert!(
-            matches!(error, StoreError::ChainSpecMismatch { block: TARGET }),
+            matches!(
+                error,
+                StoreError::ChainSpecMismatch {
+                    input: ChainInput::HardFork { block: CHECKPOINT },
+                    used: TARGET
+                }
+            ),
             "{name}: {error:?}"
         );
     }
@@ -1373,7 +1369,6 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
     let error = Store::open(
         path.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1433,7 +1428,6 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
     let reopened = Store::open(
         path.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

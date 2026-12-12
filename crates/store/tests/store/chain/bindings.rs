@@ -388,7 +388,6 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
     let store = Store::open(
         directory.path(),
         crate::chain::new(&serde_json::to_vec(&crate::chain::document()).unwrap()).unwrap().0,
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

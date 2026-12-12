@@ -19,10 +19,9 @@ use redb::{
 use crate::StoreError;
 use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
-use crate::import::index::identity::{self, Interpretation};
+use crate::import::index::identity;
 use crate::pruning::Pruning;
 use crate::state::flat;
-use crate::store::block_times::BlockTimeOrder;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
     RAW_REPLAY_FILES, STORE_ID, Stored, builder, catalogue_record, database, lock, named,
@@ -136,23 +135,21 @@ impl Admission {
     pub fn open_existing(
         self,
         chain: crate::chain::Request,
-        overrides: Vec<Vec<u8>>,
         resources: crate::Resources,
     ) -> Result<Arc<crate::Store>, StoreError> {
         let share = crate::store::MERGE_DESCRIPTORS;
-        crate::Store::accepted(self, chain, overrides, resources, None, share)?.open()
+        crate::Store::accepted(self, chain, resources, None, share)?.open()
     }
 
-    /// Accepts the inputs of a creating open of the admitted store, its runtime `overrides` and
-    /// its resources, making and changing nothing.
+    /// Accepts the inputs of a creating open of the admitted store and its resources, making and
+    /// changing nothing.
     ///
     /// # Errors
     ///
-    /// An override that does not compile or repeats a spec version.
+    /// The failure to build the store's write metrics.
     pub fn accept<'open>(
         self,
         chain: crate::chain::Request,
-        overrides: Vec<Vec<u8>>,
         pruning: crate::pruning::Request,
         resources: crate::Resources,
         registry: Option<&'open substrate_prometheus_endpoint::Registry>,
@@ -160,7 +157,7 @@ impl Admission {
     ) -> Result<crate::Accepted<'open>, StoreError> {
         let creating = crate::store::Creating { pruning, registry, randomness };
         let share = crate::store::MERGE_DESCRIPTORS;
-        crate::Store::accepted(self, chain, overrides, resources, Some(&creating), share)
+        crate::Store::accepted(self, chain, resources, Some(&creating), share)
     }
 
     pub(crate) fn create_directory(
@@ -571,36 +568,20 @@ fn catalogue_kind(encoded: &[u8]) -> Result<(Kind, Option<u8>), StoreError> {
     Ok((Kind::decode_all(&mut &*encoded)?, None))
 }
 
-fn obsolete(encoded: &[u8], interpretation: &Interpretation) -> Result<bool, StoreError> {
-    let (kind, revision) = catalogue_kind(encoded)?;
-    let Some(revision) = revision else { return Ok(false) };
-    let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
-        unreachable!("only a derived storage kind names a revision")
-    };
-    Ok(revision == LEGACY_INDEX_VERSION || !interpretation.accepts(&entry)?)
-}
-
-/// Retires derived indexes and timestamp checks that this open cannot reuse.
+/// Retires the derived Index records of the legacy revision.
 pub(crate) fn retire_derived_records(
     db: &redb::Database,
-    interpretation: &Interpretation,
     writes: &crate::metrics::Writes,
 ) -> Result<(), StoreError> {
     let write = db.begin_write()?;
-    let files = retire_from(&write, RAW_FILES, interpretation)?;
-    let pending = retire_from(&write, RAW_PENDING, interpretation)?;
-    let replay = retire_from(&write, RAW_REPLAY_FILES, interpretation)?;
-    let indexes = files || pending || replay;
-    let mut metadata = write.open_table(METADATA)?;
-    let times = BlockTimeOrder::retire(&mut metadata, interpretation)?;
-    if indexes {
+    let files = retire_from(&write, RAW_FILES)?;
+    let pending = retire_from(&write, RAW_PENDING)?;
+    let replay = retire_from(&write, RAW_REPLAY_FILES)?;
+    if files || pending || replay {
         crate::store::files_changed(
-            &mut metadata,
+            &mut write.open_table(METADATA)?,
             &mut write.open_table(crate::store::CATALOGUE_REVISION)?,
         )?;
-    }
-    drop(metadata);
-    if indexes || times {
         crate::sync::commit(write, writes)?;
     }
     Ok(())
@@ -609,13 +590,12 @@ pub(crate) fn retire_derived_records(
 fn retire_from<V: redb::Value + 'static>(
     write: &redb::WriteTransaction,
     table: TableDefinition<'_, (Stored<Kind>, u32), V>,
-    interpretation: &Interpretation,
 ) -> Result<bool, StoreError> {
     let mut table = write.open_table(table)?;
     let mut refusal = None;
     let mut changed = false;
-    for row in table.extract_if(|(encoded, _), _| match obsolete(encoded, interpretation) {
-        Ok(remove) => remove,
+    for row in table.extract_if(|(encoded, _), _| match catalogue_kind(encoded) {
+        Ok((_, revision)) => revision == Some(LEGACY_INDEX_VERSION),
         Err(error) => {
             refusal = Some(error);
             false

@@ -99,7 +99,6 @@ fn open_bootstrapped(path: &Path, signed: &Signed) -> Arc<Store> {
     let store = Store::open(
         path,
         signed.chain(),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

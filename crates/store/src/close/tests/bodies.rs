@@ -55,7 +55,6 @@ fn stored(rows: &[(Header, Vec<u8>)], chain: crate::chain::Request) -> (Scratch,
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

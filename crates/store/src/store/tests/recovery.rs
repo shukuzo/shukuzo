@@ -130,7 +130,6 @@ impl Recovery {
         Store::open(
             path,
             Arc::clone(&self.chain),
-            Vec::new(),
             Some(crate::pruning::Pruning { states: blocks, blocks }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -868,7 +867,6 @@ mod tests {
         let store = Store::open(
             directory.path(),
             Arc::clone(&recovery.chain),
-            Vec::new(),
             Some(crate::pruning::Pruning {
                 states: NonZeroU32::new(2),
                 blocks: NonZeroU32::new(2),

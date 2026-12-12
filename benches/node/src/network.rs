@@ -210,7 +210,6 @@ fn build(
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning {
             states: NonZeroU32::new(LAST - FIRST + 1),
             blocks: NonZeroU32::new(LAST - FIRST + 1),

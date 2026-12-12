@@ -152,7 +152,7 @@ fn view(
 ) -> Result<ViewTable> {
     let plan =
         LogicalPlanBuilder::scan("state", provider_as_source(Arc::new(source)), None)?.build()?;
-    status::raw_table(statement, plan, None, blocks)
+    status::table(statement, plan, None, blocks)
 }
 
 /// Folds each entry's rows in block order, one entry at a time, holding only each key's latest

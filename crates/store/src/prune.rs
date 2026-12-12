@@ -186,7 +186,7 @@ fn require_typed(
         let Some(metadata) = metadata else { continue };
         let (candidates, _) = store.indices(metadata, None, None)?;
         for (index, sources) in &candidates {
-            require_index(store, index, sources, indices, selected, required)?;
+            require_index(index, sources, indices, selected, required)?;
         }
     }
     Ok(())
@@ -194,7 +194,6 @@ fn require_typed(
 
 /// Adds the physical occurrences' source requirements for one logical index.
 fn require_index(
-    store: &Store,
     index: &Entry,
     sources: &BTreeMap<Entry, Vec<usize>>,
     indices: &Ranges,
@@ -202,7 +201,7 @@ fn require_index(
     required: &mut Ranges,
 ) -> Result<(), StoreError> {
     for occurrence in crate::import::index::identity::Occurrence::ALL {
-        let physical = store.core().interpretation.entry(occurrence, index)?;
+        let physical = occurrence.entry(index)?;
         let Some(ranges) = indices.get(&physical) else { continue };
         require_sources(ranges, sources, selected, required, occurrence);
     }
@@ -953,7 +952,7 @@ fn prune_code_history(
         &waiting,
         removed(remove, &abandoned),
     )?;
-    // reason: a former override's facts can become unused without deleting a recorded identity.
+    // reason: facts of code run before a block recorded it go unused with no identity deleted.
     crate::runtime::follow_code(write, store)?;
     if forgotten {
         code::declared::fold(write, store)?;

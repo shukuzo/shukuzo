@@ -757,7 +757,7 @@ impl Session {
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
         let planning = Arc::clone(&statement.control);
-        let inputs = status::read(&statement, &plan).await?;
+        let inputs = status::read(&statement, &plan)?;
         let field_owners = statement.field_owners();
         // reason: providers hold what they read; status was the statement's last reader.
         drop(statement);

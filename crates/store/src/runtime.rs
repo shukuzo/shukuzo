@@ -1,7 +1,7 @@
 use core::hash::BuildHasherDefault;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock, Weak};
 
 use frame_metadata::RuntimeMetadataPrefixed;
@@ -619,8 +619,8 @@ impl Store {
 
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
     pub fn runtime_version(&self, hash: &[u8; DIGEST_BYTES]) -> Result<RuntimeVersion, StoreError> {
-        match stored(self, hash)? {
-            Some(facts) => Ok(facts.version.clone()),
+        match self.runtimes().version(hash)? {
+            Some(version) => Ok(version),
             None => Ok(crate::code::history::runtime(self, hash, None)?.version().clone()),
         }
     }
@@ -691,17 +691,7 @@ fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepare
             return Ok(Some(Arc::clone(facts)));
         }
     }
-    crate::probe::count(crate::probe::Site::ReadBegun, 1);
-    let read = store.core().db.begin_read()?;
-    crate::probe::count(crate::probe::Site::TableOpened, 1);
-    let table = match read.open_table(PREPARED) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-        Err(error) => return Err(StoreError::from(error)),
-    };
-    let facts =
-        table.get(*hash)?.map(|row| Prepared::decode(row.value()).map(Arc::new)).transpose()?;
-    if let Some(facts) = facts {
+    if let Some(facts) = row(store, hash, |row| Prepared::decode(row).map(Arc::new))? {
         let mut preparations = store.runtimes().preparations.lock();
         trim(&mut preparations, idle_preparation);
         if let Some(existing) = preparations.get(hash) {
@@ -713,15 +703,30 @@ fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepare
     Ok(None)
 }
 
+/// The row `runtimes/2` records for `hash`, decoded by `decode`.
+fn row<T>(
+    store: &Store,
+    hash: &[u8; DIGEST_BYTES],
+    decode: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    crate::probe::count(crate::probe::Site::ReadBegun, 1);
+    let read = store.core().db.begin_read()?;
+    crate::probe::count(crate::probe::Site::TableOpened, 1);
+    let table = match read.open_table(PREPARED) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(StoreError::from(error)),
+    };
+    table.get(*hash)?.map(|row| decode(row.value())).transpose()
+}
+
 /// Keeps the runtime facts of exactly the code identities the store keeps: those its code history
-/// records, the chain's code substitutes, its document's code and the operator's overrides. A fact
-/// derives from its code, so one whose code no kept block or override selects copies nothing the
-/// store holds; facts of code that runs before its block is recorded derive again.
+/// records, the chain's code substitutes and its document's code. A fact derives from its code, so
+/// one whose code no kept block selects copies nothing the store holds; facts of code that runs before its block is recorded derive again.
 pub(crate) fn follow_code(write: &redb::WriteTransaction, store: &Store) -> Result<(), StoreError> {
     let chain = store.chain();
     let mut kept = std::collections::BTreeSet::from([chain.code().hash()]);
     kept.extend(chain.substitutes().values().map(|(_, code)| code.hash()));
-    kept.extend(store.runtimes().overrides.values().map(|code| code.hash()));
     for row in write.open_table(crate::code::history::IDENTITIES)?.iter()? {
         if let Some(hash) = row?.1.value() {
             let _ = kept.insert(hash);
@@ -852,7 +857,6 @@ struct Declarer {
 /// identity finds its schema without resolving history.
 /// Every key is content, so no entry is stale.
 pub(crate) struct Cache {
-    overrides: BTreeMap<u32, Arc<Code>>,
     codes: Mutex<Map<[u8; DIGEST_BYTES], Arc<Code>>>,
     preparations: Mutex<Owners<Arc<Prepared>>>,
     facts: Mutex<Owners<Option<Arc<Facts>>>>,
@@ -890,21 +894,12 @@ impl Cache {
         [codes, preparations, facts, tables, schemas, identities]
     }
 
-    /// The runtimes the operator supplied, by `spec_version`.
-    pub(crate) fn overrides(&self) -> &BTreeMap<u32, Arc<Code>> {
-        &self.overrides
-    }
-
     /// Starts from the chain input's own runtimes, which the chain keeps derived.
     #[expect(
         clippy::disallowed_types,
         reason = "the cache is owned by the store it points back to, so the store is held weakly"
     )]
-    pub(crate) fn new(
-        chain: &Spec<impl Sized>,
-        store: Weak<Store>,
-        overrides: BTreeMap<u32, Arc<Code>>,
-    ) -> Self {
+    pub(crate) fn new(chain: &Spec<impl Sized>, store: Weak<Store>) -> Self {
         let mut codes = map(RUNTIMES);
         for code in
             core::iter::once(chain.code()).chain(chain.substitutes().values().map(|(_, code)| code))
@@ -912,7 +907,6 @@ impl Cache {
             let _ = codes.insert(code.hash(), Arc::new(code.attached(Weak::clone(&store))));
         }
         Self {
-            overrides,
             codes: Mutex::new(codes),
             preparations: Mutex::new(Owners::default()),
             facts: Mutex::new(Owners::default()),
@@ -1036,6 +1030,22 @@ impl Cache {
         self.store.upgrade().map(|store| stored(&store, hash)).transpose().map(Option::flatten)
     }
 
+    /// The version of the code `hash` names, from its prepared facts or the row `runtimes/2`
+    /// records, decoding none of the row's other facts.
+    pub(crate) fn version(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+    ) -> Result<Option<RuntimeVersion>, StoreError> {
+        let Some(store) = self.store.upgrade() else { return Ok(None) };
+        store.core().report(&crate::sync::Event::RuntimeLookup);
+        if let Some(facts) = self.preparations.lock().get(hash) {
+            return Ok(Some(facts.version.clone()));
+        }
+        row(&store, hash, |mut row| {
+            Ok(RuntimeVersion::decode_with_version_hint(&mut row, Some(COMPLETE))?)
+        })
+    }
+
     /// A cache miss uses the caller's one lookup of prepared facts.
     #[expect(
         clippy::disallowed_types,
@@ -1145,46 +1155,6 @@ impl Cache {
         let _ = codes.insert(code.hash(), Arc::clone(&code));
         code
     }
-}
-
-// SDK wasm_override.rs:192 uses 128 pages to validate operator inputs.
-const OVERRIDE_HEAP_PAGES: u64 = 128;
-
-/// Operator inputs use the SDK override loader's version validation.
-#[expect(
-    clippy::disallowed_types,
-    reason = "overridden code is attached to no store and derives its facts on first use"
-)]
-pub(crate) fn overrides(
-    blobs: Vec<Vec<u8>>,
-    executor: &Executor,
-) -> Result<BTreeMap<u32, Arc<Code>>, StoreError> {
-    let mut overrides = BTreeMap::new();
-    for blob in blobs {
-        let hash = crate::code::history::hash(&blob).0;
-        let version = version_of(
-            executor,
-            &mut BasicExternalities::new_empty(),
-            &RuntimeCode {
-                code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob.as_slice())),
-                hash: Vec::from(hash),
-                heap_pages: Some(OVERRIDE_HEAP_PAGES),
-            },
-        )?;
-        let spec = version.spec_version;
-        let code = Arc::new(Code {
-            blob: Arc::from(blob),
-            hash,
-            version,
-            executor: executor.clone(),
-            facts: OnceLock::new(),
-            store: Weak::new(),
-        });
-        if overrides.insert(spec, code).is_some() {
-            return Err(StoreError::DuplicateSpecVersion { version: spec });
-        }
-    }
-    Ok(overrides)
 }
 
 impl Code {

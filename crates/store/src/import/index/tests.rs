@@ -470,7 +470,6 @@ pub(crate) fn schema(
     let runtimes = crate::runtime::Cache::new(
         &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
         std::sync::Weak::new(),
-        BTreeMap::new(),
     );
     let budget = Arc::new(Budget::new(1 << 24).unwrap());
     Ok(index::schemas(
@@ -1727,7 +1726,6 @@ fn v14_bodies_resolve_their_signers() {
     let cache = crate::runtime::Cache::new(
         &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
         std::sync::Weak::new(),
-        BTreeMap::new(),
     );
     for runtime in runtimes {
         let spec = runtime["spec_version"].as_u64().unwrap();
@@ -2064,7 +2062,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
     let store = crate::Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

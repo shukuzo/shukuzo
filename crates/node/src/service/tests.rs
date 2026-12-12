@@ -753,35 +753,6 @@ async fn a_creating_start_names_the_data_path_file_by_its_path() {
     assert!(refused.to_string().contains(&expected), "{refused}");
 }
 
-/// A start whose runtime overrides cannot be read is refused before any directory is made.
-#[tokio::test]
-async fn unreadable_runtime_overrides_refuse_a_start_before_any_directory_is_made() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    let (mut config, document) = configured(&root, &base);
-    config.wasm_runtime_overrides = Some(root.join("absent"));
-    let Err(refused) = started(&config, &document) else { panic!("a start without overrides") };
-    assert!(!base.exists(), "{refused}");
-}
-
-/// A start whose runtime override does not compile is refused before any store is created.
-#[tokio::test]
-async fn refused_store_inputs_create_no_store() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    let overrides = root.join("overrides");
-    std::fs::create_dir(&overrides).unwrap();
-    std::fs::write(overrides.join("broken.wasm"), b"not a runtime").unwrap();
-    let (mut config, document) = configured(&root, &base);
-    config.wasm_runtime_overrides = Some(overrides);
-    let store = crate::service::store_directory(&config.data_path);
-    let Err(refused) = started(&config, &document) else { panic!("a start over a broken runtime") };
-    assert_eq!(refused, "runtime call failed");
-    assert!(!store.exists(), "{refused}");
-}
-
 /// A start whose keystore path is a file, or holds the earlier generational layout, is refused
 /// before any directory is made.
 #[tokio::test]

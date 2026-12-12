@@ -1117,8 +1117,8 @@ fn added(
 struct Producer<H> {
     context: Reader,
     queue: Queue<H>,
-    state: Vec<code::Run>,
-    execution: Vec<code::Run>,
+    state: Vec<code::Identified>,
+    execution: Vec<code::Identified>,
     code: Charge,
 }
 
@@ -1195,7 +1195,7 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             Direction::Descending => Either::Left(runs.rev()),
             Direction::Ascending => Either::Right(runs),
         };
-        let runs = prepare_runs(runs, direction, CallContext::Offchain, &mut self.code)?;
+        let runs = identify(runs, direction, &mut self.code)?;
         append_runs(&mut self.state, runs, direction, &mut self.code)
     }
 
@@ -1214,7 +1214,7 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             Direction::Descending => Either::Left(runs.rev()),
             Direction::Ascending => Either::Right(runs),
         };
-        let runs = prepare_runs(runs, direction, CallContext::Onchain, &mut self.code)?;
+        let runs = identify(runs, direction, &mut self.code)?;
         append_runs(&mut self.execution, runs, direction, &mut self.code)
     }
 
@@ -1283,7 +1283,7 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
 }
 
 /// Whether `range` lies past the runs prepared so far, in the direction of the scan.
-fn beyond(runs: &[code::Run], range: &RangeInclusive<u32>, direction: Direction) -> bool {
+fn beyond(runs: &[code::Identified], range: &RangeInclusive<u32>, direction: Direction) -> bool {
     match direction {
         Direction::Descending => {
             runs.first().is_none_or(|prepared| range.end() < prepared.states.start())
@@ -1349,42 +1349,32 @@ fn hashes(
     Ok(Arc::new(values.finish()))
 }
 
-fn sources(rows: &[Input], runs: &[code::Run], block: fn(u32) -> Option<u32>) -> ArrayRef {
+fn sources(rows: &[Input], runs: &[code::Identified], block: fn(u32) -> Option<u32>) -> ArrayRef {
     let mut values = StringBuilder::with_capacity(rows.len(), rows.len() * 10);
     for header in rows.iter().map(|input| &input.row.header) {
-        values.append_option(selected(runs, block(header.number)).map(source_name));
+        values.append_option(
+            selected(runs, block(header.number))
+                .map(|code| if code.substitute.is_some() { "substitute" } else { "stored" }),
+        );
     }
     Arc::new(values.finish())
 }
 
-fn source_name(selected: &code::Selection) -> &'static str {
-    if selected.substitute().is_some() {
-        "substitute"
-    } else if selected.is_override() {
-        "override"
-    } else {
-        "stored"
-    }
-}
-
 fn code_hashes(
     rows: &[Input],
-    runs: &[code::Run],
+    runs: &[code::Identified],
     block: fn(u32) -> Option<u32>,
 ) -> Result<ArrayRef, SqlError> {
-    hashes(rows, &|row| {
-        selected(runs, block(row.header.number)).map(|selected| H256::from(selected.code().hash()))
-    })
+    hashes(rows, &|row| selected(runs, block(row.header.number)).map(|code| H256(code.hash)))
 }
 
-fn prepare_runs<'source>(
+fn identify<'source>(
     sources: impl Iterator<Item = (RangeInclusive<u32>, Option<&'source code::Source>)>,
     direction: Direction,
-    context: CallContext,
     charge: &mut Charge,
-) -> Result<Vec<code::Run>, shukuzo_store::StoreError> {
+) -> Result<Vec<code::Identified>, shukuzo_store::StoreError> {
     if direction == Direction::Ascending {
-        return code::prepare(sources, context, charge);
+        return code::identities(sources, charge);
     }
     let mut selected = Vec::new();
     for source in sources {
@@ -1393,14 +1383,14 @@ fn prepare_runs<'source>(
     }
     selected.reverse();
     let bytes = selected.capacity() * size_of::<(RangeInclusive<u32>, Option<&code::Source>)>();
-    let runs = code::prepare(selected, context, charge)?;
+    let runs = code::identities(selected, charge)?;
     charge.shrink(bytes);
     Ok(runs)
 }
 
 fn append_runs(
-    kept: &mut Vec<code::Run>,
-    runs: Vec<code::Run>,
+    kept: &mut Vec<code::Identified>,
+    runs: Vec<code::Identified>,
     direction: Direction,
     charge: &mut Charge,
 ) -> Result<(), SqlError> {
@@ -1409,11 +1399,11 @@ fn append_runs(
     };
     if capacity > kept.capacity() {
         charge
-            .grow((capacity - kept.capacity()) * size_of::<code::Run>())
+            .grow((capacity - kept.capacity()) * size_of::<code::Identified>())
             .map_err(shukuzo_store::StoreError::from)?;
         let Ok(()) = kept.try_reserve_exact(runs.len()) else { return Err(SqlError::OutOfMemory) };
     }
-    let released = runs.capacity() * size_of::<code::Run>();
+    let released = runs.capacity() * size_of::<code::Identified>();
     let count = runs.len();
     kept.extend(runs);
     if direction == Direction::Descending {
@@ -1596,10 +1586,10 @@ const fn invalid(block: u32) -> SqlError {
     SqlError::InvalidTimestamp { block }
 }
 
-fn selected(runs: &[code::Run], block: Option<u32>) -> Option<&code::Selection> {
+fn selected(runs: &[code::Identified], block: Option<u32>) -> Option<&code::Identity> {
     let number = block?;
     runs.get(runs.partition_point(|run| *run.states.end() < number))
-        .and_then(|run| run.selection.as_ref())
+        .and_then(|run| run.code.as_ref())
 }
 
 fn hash(capture: Option<&code::Capture>, block: u32) -> Option<H256> {

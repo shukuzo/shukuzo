@@ -257,7 +257,6 @@ pub(crate) fn history_with_child_values(
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1240,7 +1239,6 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

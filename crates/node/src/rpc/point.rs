@@ -57,7 +57,7 @@ fn runtime_version(client: Arc<Client>) -> Point {
     })
 }
 
-/// Runtime-version answers select overrides and substitutes as the SDK's code provider does
+/// Runtime-version answers select substitutes as the SDK's code provider does
 /// (`code_provider.rs:96-133`), without compiling code whose embedded section holds its version.
 pub(crate) fn code(client: &Client, hash: Option<&H256>) -> Result<Selection, RpcError> {
     let hash = match hash {

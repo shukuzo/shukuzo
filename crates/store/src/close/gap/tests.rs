@@ -593,7 +593,6 @@ pub(crate) fn warped_later_proof()
     let store = Store::open(
         directory.path(),
         chain.chain(),
-        Vec::new(),
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -764,7 +763,6 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(crate::pruning::Pruning {
                 states: Some(core::num::NonZeroU32::new(LAST as u32 - START + 1).unwrap()),
                 blocks: Some(core::num::NonZeroU32::new(LAST as u32 - START + 1).unwrap()),
@@ -1007,8 +1005,8 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     }
     assert!(closed.iter().any(|range| range.contains(&last.number)));
     let logical = crate::close::tests::kept_account_index();
-    let kind = |occurrence| {
-        let entry = store.core().interpretation.entry(occurrence, &logical).unwrap();
+    let kind = |occurrence: crate::import::Occurrence| {
+        let entry = occurrence.entry(&logical).unwrap();
         Kind::Storage(file::Storage::Changes(entry))
     };
     let signers = kind(crate::import::Occurrence::Signers);
@@ -1047,7 +1045,6 @@ fn warp_range_snapshots_wait_for_validation() {
     let target = Store::open(
         &directory.path().join("target"),
         chain.chain(),
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1233,7 +1230,6 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
         let store = Store::open_existing(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,

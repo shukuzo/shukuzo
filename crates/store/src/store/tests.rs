@@ -206,7 +206,7 @@ pub(crate) fn with_backend(
         reason = "the runtime cache keeps a weak handle to the store that owns it, so it cannot keep the store alive"
     )]
     let store = Arc::new_cyclic(|this| Store {
-        runtimes: Arc::new(runtime::Cache::new(&chain, Weak::clone(this), BTreeMap::new())),
+        runtimes: Arc::new(runtime::Cache::new(&chain, Weak::clone(this))),
         ..store
     });
     (store, io, entering, resume)
@@ -217,7 +217,6 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
     Store::open(
         path,
         chain(&[spec::small_genesis()]),
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -299,7 +298,6 @@ fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
     Store::open(
         path,
         chain,
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -317,7 +315,6 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
     Store::open(
         path,
         crate::chain::tests::chain_with_blocks_per_file(&[spec::small_genesis()], requested),
-        Vec::new(),
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1540,7 +1537,6 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
     let result = Store::open(
         directory.path(),
         changed,
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1550,7 +1546,10 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         None,
         &crate::testing::RANDOMNESS,
     );
-    assert!(matches!(result, Err(StoreError::ChainSpecMismatch { block: _ })));
+    assert!(matches!(
+        result,
+        Err(StoreError::ChainSpecMismatch { input: crate::ChainInput::Timestamp, used: _ })
+    ));
     assert!(stored_tables(directory.path()) == before, "a refused open changed the files table");
     assert!(kept(&seeded), "a refused open removed disposable work");
     drop(open(directory.path(), &forks));
@@ -1589,7 +1588,6 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
     let error = Store::open(
         directory.path(),
         signed.chain(),
-        Vec::new(),
         Some(Pruning {
             states: core::num::NonZeroU32::new(1),
             blocks: core::num::NonZeroU32::new(1),
@@ -1663,7 +1661,6 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
         let error = Store::open(
             directory.path(),
             signed.chain(),
-            Vec::new(),
             Some(Pruning {
                 states: core::num::NonZeroU32::new(1),
                 blocks: core::num::NonZeroU32::new(1),
@@ -1782,7 +1779,6 @@ fn reopen_refused(
     Store::open(
         directory,
         chain(forks),
-        Vec::new(),
         requested,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1846,7 +1842,6 @@ fn contradictory_checkpoint_refuses_before_recovery() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1905,7 +1900,6 @@ fn contradictory_checkpoint_refuses_before_recovery() {
     let error = Store::open(
         directory.path(),
         chain_of(&changed).0,
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1934,7 +1928,6 @@ fn contradictory_checkpoint_refuses_before_recovery() {
     let reopened = Store::open(
         directory.path(),
         chain_of(&document).0,
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2122,7 +2115,6 @@ pub(crate) fn open_pruned(
     Store::open(
         path,
         crate::chain::tests::chain_with_blocks_per_file(forks, blocks_per_file),
-        Vec::new(),
         Some(pruning),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2291,7 +2283,6 @@ fn flat_state_serves_backend() {
     let store = Store::open(
         directory.path(),
         slice_chain(),
-        Vec::new(),
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2391,7 +2382,6 @@ fn flat_state_serves_backend() {
     let reopened = Store::open(
         directory.path(),
         slice_chain(),
-        Vec::new(),
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2898,7 +2888,6 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
     let store = Store::open(
         directory.path(),
         crate::chain::tests::chain_with_blocks_per_file(&forks, 32),
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -3088,7 +3077,6 @@ fn materialize_resolves_by_hash() {
         let store = Store::open(
             directory.path(),
             chain(&[spec::small_genesis()]),
-            Vec::new(),
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -3304,7 +3292,6 @@ fn root_error_names_entry() {
         let error = Store::open(
             directory.path(),
             chain(&forks),
-            Vec::new(),
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -3428,7 +3415,6 @@ fn storage_root_matches_delta_trie_root() {
         let store = Store::open(
             directory.path(),
             chain(&[spec::small_genesis()]),
-            Vec::new(),
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -3786,7 +3772,6 @@ fn admission_refuses_a_state_database_from_a_divergent_history() {
         let store = Store::open(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4092,15 +4077,10 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     let logical = Entry::Index(scale_info::Path {
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
     });
-    let entry = store.core().interpretation.entry(import::Occurrence::Keys, &logical).unwrap();
+    let entry = import::Occurrence::Keys.entry(&logical).unwrap();
     let current = Kind::Storage(Storage::Changes(entry));
     let current_record =
         close::tests::native_record(&store, &current, Range::Changes(5..=5), Vec::new());
-    let foreign = Interpretation::new([(2, [63; 32])].into_iter()).unwrap();
-    let entry = foreign.entry(import::Occurrence::Keys, &logical).unwrap();
-    let retired = Kind::Storage(Storage::Changes(entry));
-    let retired_record =
-        close::tests::native_record(&store, &retired, Range::Changes(5..=5), Vec::new());
     let revision = store.revision();
     let code = {
         let published = store.core().published.load_full();
@@ -4137,14 +4117,6 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
         let _ = write.open_table(RAW_REPLAY_FILES).unwrap().insert(key, raw.file.hash().0).unwrap();
     }
     let _ = write.open_table(FILES).unwrap().insert((current.clone(), 5), &current_record).unwrap();
-    let _ = write.open_table(FILES).unwrap().insert((retired.clone(), 5), &retired_record).unwrap();
-    let _ =
-        write.open_table(PENDING).unwrap().insert((retired.clone(), 5), &retired_record).unwrap();
-    let _ = write
-        .open_table(REPLAY_FILES)
-        .unwrap()
-        .insert((retired.clone(), 5), retired_record.file.hash().0)
-        .unwrap();
     write.commit().unwrap();
     drop(db);
     let _ = Store::admit_directory(directory.path(), 64 << 20).unwrap();
@@ -4155,9 +4127,6 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     let read = store.core().db.begin_read().unwrap();
     assert_eq!(read.open_table(RAW_FILES).unwrap().len().unwrap(), initial + 1);
     let _ = read.open_table(FILES).unwrap().get((current, 5)).unwrap().unwrap();
-    assert!(read.open_table(FILES).unwrap().get((retired.clone(), 5)).unwrap().is_none());
-    assert!(read.open_table(PENDING).unwrap().get((retired.clone(), 5)).unwrap().is_none());
-    assert!(read.open_table(REPLAY_FILES).unwrap().get((retired, 5)).unwrap().is_none());
     for (key, first, _) in &keys {
         let key = (key.as_slice(), *first);
         assert!(read.open_table(RAW_FILES).unwrap().get(key).unwrap().is_none());
@@ -4221,7 +4190,6 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
     let reopened = Store::open(
         path,
         chain.chain(),
-        Vec::new(),
         Some(Pruning {
             states: core::num::NonZeroU32::new(80),
             blocks: core::num::NonZeroU32::new(80),
@@ -4412,7 +4380,6 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
     let existing = Store::open_existing(
         &file,
         chain(&[spec::small_genesis()]),
-        Vec::new(),
         Resources {
             effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20 },
@@ -4424,7 +4391,6 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
     let created = Store::open(
         &file,
         chain(&[spec::small_genesis()]),
-        Vec::new(),
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -5112,7 +5078,6 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
     let opened = absent
         .accept(
             crate::chain::Request::from(chain.chain()),
-            Vec::new(),
             pruning::Request::from(&requested),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -5142,7 +5107,6 @@ pub(crate) fn opened_stating(
         .unwrap()
         .accept(
             chain.into(),
-            Vec::new(),
             pruning::Request::from(pruning),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -5231,7 +5195,6 @@ fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, Sto
     Store::open_existing(
         directory,
         signed.chain(),
-        Vec::new(),
         Resources {
             effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },

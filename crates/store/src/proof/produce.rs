@@ -112,8 +112,7 @@ pub fn interval(
     while let Some((entry, span)) = gathered.pending.pop_front() {
         let physical;
         let file_entry = if matches!(entry, Entry::Index(_)) {
-            physical =
-                store.core().interpretation.entry(crate::import::Occurrence::Keys, &entry)?;
+            physical = crate::import::Occurrence::Keys.entry(&entry)?;
             &physical
         } else {
             &entry

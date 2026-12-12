@@ -426,7 +426,7 @@ fn metadata_state_call_keys_and_errors() {
 #[test]
 fn concurrent_storage_entries_share_one_schema_owner() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new(), std::collections::BTreeMap::new());
+    let cache = Cache::new(&chain, std::sync::Weak::new());
     let mut input = shukuzo_test_support::runtime::storage_metadata(
         ("Example", 0),
         "Physical",
@@ -508,7 +508,7 @@ fn named_metadata(number: u32) -> Metadata {
 #[test]
 fn projected_schema_survives_owner_pressure_and_idle_contraction() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new(), std::collections::BTreeMap::new());
+    let cache = Cache::new(&chain, std::sync::Weak::new());
     let metadata = named_metadata(0);
     let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
     let projection = facts.types().select(&[("value", 0)]).unwrap();
@@ -546,7 +546,6 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
     let store = crate::Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -611,7 +610,7 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
 #[test]
 fn schema_owner_does_not_validate_unrequested_storage() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new(), std::collections::BTreeMap::new());
+    let cache = Cache::new(&chain, std::sync::Weak::new());
     let mut input = shukuzo_test_support::runtime::storage_metadata(
         ("Example", 0),
         "Physical",
@@ -662,7 +661,7 @@ fn schema_owner_does_not_validate_unrequested_storage() {
 #[test]
 fn schema_owner_failure_is_retryable() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new(), std::collections::BTreeMap::new());
+    let cache = Cache::new(&chain, std::sync::Weak::new());
     let metadata = Metadata::new(&parity_scale_codec::Encode::encode(
         &shukuzo_test_support::runtime::empty_metadata(),
     ))
@@ -680,7 +679,6 @@ fn tables_derive_once_per_identity() {
     let cache = Cache::new(
         &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
         std::sync::Weak::new(),
-        std::collections::BTreeMap::new(),
     );
     let mut derived = 0;
     for _ in 0..2 {

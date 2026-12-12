@@ -9,7 +9,7 @@ use shukuzo_test_utils::vectors::protected;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_store::{ChainInput, ErrorKind, Store, StoreError};
 use shukuzo_test_support::runtime::{executor, module, version};
 use sp_consensus_grandpa::AuthorityList;
 use sp_core::{H256, ed25519};
@@ -140,7 +140,6 @@ fn imports_are_chain_bound() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -172,7 +171,6 @@ fn imports_are_chain_bound() {
         Store::open(
             directories[0].path(),
             new(document).unwrap().0,
-            Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -195,7 +193,7 @@ fn imports_are_chain_bound() {
     let mut changed: Value = serde_json::from_slice(&documents[0]).unwrap();
     changed["shukuzo"]["timestamp"] = Value::Null;
     assert!(
-        matches!(open(&serde_json::to_vec(&changed).unwrap()), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::ChainSpecMismatch { block: 0 }))
+        matches!(open(&serde_json::to_vec(&changed).unwrap()), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::ChainSpecMismatch { input: ChainInput::Timestamp, used: 0 }))
     );
     assert_eq!(std::fs::read(pending.join("preserve")).unwrap(), b"pending bytes");
     let mut whitespace = documents[0].clone();

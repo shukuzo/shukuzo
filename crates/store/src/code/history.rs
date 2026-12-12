@@ -746,6 +746,11 @@ impl Release {
         self.hash
     }
 
+    /// Whether this reader can obtain the identity's bytes.
+    pub(crate) const fn held(&self) -> bool {
+        self.origin.is_some()
+    }
+
     /// Reads only this identity's bytes under the caller's budget.
     pub(crate) fn read(
         &self,
@@ -893,20 +898,20 @@ pub(crate) mod tests {
         assert_eq!(small.remaining(), 16);
     }
 
-    /// Discovery takes each identity from code history without hashing returned bytes.
+    /// Discovery takes each held identity from code history, reading no code.
     #[test]
-    fn blob_discovery_reuses_only_exact_origin_code() {
+    fn held_code_is_named_without_reading_it() {
         for upgraded in [false, true] {
             let origin = kept::runtime(false);
             let next = if upgraded { kept::runtime(true) } else { origin.clone() };
             let (_directory, store, _) =
                 kept::history([origin.clone(), next.clone(), next.clone(), next.clone()]);
             let head = store.authority_set().head().unwrap().clone();
-            let mut expected = vec![(sp_crypto_hashing::blake2_256(&origin), origin)];
+            let mut expected = vec![sp_crypto_hashing::blake2_256(&origin)];
             if upgraded {
-                expected.push((sp_crypto_hashing::blake2_256(&next), next));
+                expected.push(sp_crypto_hashing::blake2_256(&next));
             }
-            expected.sort_unstable_by_key(|(hash, _)| *hash);
+            expected.sort_unstable();
             for _ in 0..2 {
                 let budget = crate::store::tests::budget();
                 let captured = std::sync::Arc::new(
@@ -920,20 +925,19 @@ pub(crate) mod tests {
                         .unwrap(),
                 );
                 crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
-                let blobs: Vec<_> = captured
-                    .blobs(&budget)
-                    .unwrap()
-                    .map(|blob| {
-                        let blob = blob.unwrap();
-                        (*blob.hash(), Vec::from(blob.bytes()))
-                    })
-                    .collect();
+                crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
+                let held = captured.held(&mut captured.charge().unwrap()).unwrap();
                 assert_eq!(
                     crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes),
                     0,
-                    "a code read hashes no blob"
+                    "naming held code hashes no blob"
                 );
-                assert_eq!(blobs, expected);
+                assert_eq!(
+                    crate::probe::tests::counted(crate::probe::Site::CodeValueRead),
+                    0,
+                    "naming held code reads none"
+                );
+                assert_eq!(held, expected);
             }
         }
     }

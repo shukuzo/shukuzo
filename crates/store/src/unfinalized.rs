@@ -1666,7 +1666,6 @@ mod tests {
         let store = Store::open(
             directory.path(),
             chain(&[spec::small_genesis()]),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1866,7 +1865,6 @@ mod tests {
             let store = Store::open(
                 directory.path(),
                 chain(&[spec::fork(0, (first.hash(), first.number))]),
-                Vec::new(),
                 Some(crate::pruning::Pruning::default()),
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),

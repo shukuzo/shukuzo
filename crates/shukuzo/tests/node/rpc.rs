@@ -3180,13 +3180,8 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     node.shutdown().await;
 }
 
-type Facts = (
-    (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
-    Option<Vec<u8>>,
-);
-
-/// One history and one set of runtime inputs compare the store with the pinned SDK across
-/// selection boundaries and changes to the operator's inputs between opens.
+/// One history compares the store with the pinned SDK across a chain-spec substitute's selection
+/// boundary, and again after a reopen that derives no fact twice.
 #[test]
 fn executed_runtime_facts_match_sdk_and_reopen() {
     shukuzo_test_utils::process::alone(|| {
@@ -3197,21 +3192,9 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
             .unwrap()
             .block_on(async {
                 let directory = shukuzo_test_utils::directory::scratch();
-                let inputs = directory.path().join("overrides");
-                std::fs::create_dir(&inputs).unwrap();
-                std::fs::write(inputs.join("ignored.WASM"), [1]).unwrap();
-                std::fs::create_dir(inputs.join("nested")).unwrap();
-                std::fs::write(inputs.join("nested/ignored.wasm"), [1]).unwrap();
                 let specifications = [
                     ("generated", 1, Some(6000_u64.encode()), "Original", "aura_node_matrix_Original"),
                     ("substitute", 1, Some(9000_u64.encode()), "Substitute", "aura_node_matrix_Substitute"),
-                    ("generated", 1, Some(12000_u64.encode()), "Override", "aura_node_matrix_Override"),
-                    ("generated", 1, Some(18000_u64.encode()), "Replacement", "aura_node_matrix_Replacement"),
-                    ("substitute", 1, Some(24000_u64.encode()), "WrongName", "aura_node_matrix_WrongName"),
-                    ("generated", 2, Some(30000_u64.encode()), "WrongVersion", "aura_node_matrix_WrongVersion"),
-                    ("generated", 1, None, "Missing", "aura_node_matrix_Missing"),
-                    ("generated", 1, Some(vec![1]), "Truncated", "aura_node_matrix_Truncated"),
-                    ("generated", 1, Some(vec![0; 9]), "Trailing", "aura_node_matrix_Trailing"),
                 ];
                 let blobs = specifications
                     .each_ref()
@@ -3240,38 +3223,19 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                 document["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&blobs[1]))});
                 let document = serde_json::to_vec(&document).unwrap();
                 let canonical = [0, 0, 1, 1, 0];
-                let phases = [
-                    ("canonical", None, canonical),
-                    ("wrong-name", Some(4), canonical),
-                    ("wrong-version", Some(5), canonical),
-                    ("override", Some(2), [2; 5]),
-                    ("unchanged", Some(2), [2; 5]),
-                    ("replacement", Some(3), [3; 5]),
-                    ("removed", None, canonical),
-                    ("readded", Some(2), [2; 5]),
-                    ("Missing", Some(6), [6; 5]),
-                    ("Truncated", Some(7), [7; 5]),
-                    ("Trailing", Some(8), [8; 5]),
-                ];
+                let phases = [("canonical", canonical), ("reopened", canonical)];
                 let mut blocks = vec![genesis];
                 let mut prepared = BTreeSet::new();
                 let mut table = Vec::new();
-                for (phase, replacement, expected) in phases {
+                for (phase, expected) in phases {
                     let before = aura_calls();
                     let mut new_facts = 0;
-                    let file = inputs.join("runtime.wasm");
-                    match replacement {
-                        Some(index) => std::fs::write(&file, &blobs[index]).unwrap(),
-                        None if file.exists() => std::fs::remove_file(&file).unwrap(),
-                        None => {}
-                    }
-                    let (mut config, command) = node::configuration(
+                    let (config, command) = node::configuration(
                         &document,
                         &directory.path().join("node"),
                         &["--sync=full"],
                         32,
                     );
-                    config.wasm_runtime_overrides = Some(inputs.clone());
                     let database = service::store_directory(&config.data_path).join("store.redb");
                     let node = configured(config, command, &document);
                     if blocks.len() == 1 {
@@ -3288,237 +3252,131 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                             ));
                         }
                     }
-                    if phase == "canonical" {
-                        let invalid = directory.path().join("invalid");
-                        std::fs::create_dir(&invalid).unwrap();
-                        for (case, files, path) in [
-                            ("invalid-wasm", vec![("one.wasm", vec![1])], invalid.clone()),
-                            (
-                                "duplicate-version",
-                                vec![
-                                    ("one.wasm", blobs[0].clone()),
-                                    ("two.wasm", blobs[4].clone()),
-                                ],
-                                invalid.clone(),
-                            ),
-                            ("missing-directory", Vec::new(), invalid.join("missing")),
-                            (
-                                "not-directory",
-                                vec![("one.wasm", blobs[0].clone())],
-                                invalid.join("one.wasm"),
-                            ),
-                        ] {
-                            for entry in std::fs::read_dir(&invalid).unwrap() {
-                                std::fs::remove_file(entry.unwrap().path()).unwrap();
-                            }
-                            for (name, bytes) in files {
-                                std::fs::write(invalid.join(name), bytes).unwrap();
-                            }
-                            let (mut config, command) = node::configuration(
-                                &document,
-                                &directory.path().join("invalid-node"),
-                                &["--sync=full"],
-                                32,
-                            );
-                            config.wasm_runtime_overrides = Some(path.clone());
-                            let refused = node::store(&config, &command, &document).is_err();
-                            let executor = node.store.chain().executor().clone();
-                            let sdk = sc_service::client::LocalCallExecutor::<shukuzo_core::block::Block, _, _>::new(
-                                Arc::clone(&node.store),
-                                executor.clone(),
-                                sc_service::client::ClientConfig {
-                                    wasm_runtime_overrides: Some(path),
-                                    ..Default::default()
-                                },
-                                sc_client_api::execution_extensions::ExecutionExtensions::new(
-                                    None,
-                                    Arc::new(executor),
-                                ),
-                            );
-                            table.push(json!({"case":case,"expected_refusal":true,"store_refused":refused,"sdk_refused":sdk.is_err(),"pass":refused && sdk.is_err() && !service::store_directory(&config.data_path).exists()}));
-                        }
-                    }
-                    match phase {
-                        "Missing" | "Truncated" | "Trailing" => {
-                            let case = phase;
-                            let answer = &specifications[expected[0]].2;
-                            let selected = node
-                                .client
-                                .state_at(blocks[0].hash())
-                                .unwrap()
-                                .code(CallContext::Offchain)
-                                .unwrap();
-                            let _ = selected.code().metadata().unwrap();
-                            for attempt in 0..2 {
-                                let before = aura_calls();
-                                let result = selected.code().aura_slot_duration();
-                                let calls = aura_calls() - before;
-                                // reason: a runtime without the export answers before it enters one.
-                                let expected_calls = usize::from(answer.is_some());
-                                let (exact, report) = match result {
-                                    Err(fault) => {
-                                        let scale = |error: Option<&shukuzo_core::scale::ScaleError>| {
-                                            answer.is_some() && matches!(
-                                                (case, error),
-                                                ("Trailing", Some(shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }))
-                                                    | ("Truncated", Some(shukuzo_core::scale::ScaleError::Decode(_)))
-                                            )
-                                        };
-                                        let exact = match &fault {
-                                            shukuzo_store::StoreError::CallClient(source) => match &**source {
-                                                sp_blockchain::Error::Execution(_) => answer.is_none(),
-                                                sp_blockchain::Error::Application(error) => {
-                                                    scale(error.downcast_ref::<shukuzo_core::scale::ScaleError>())
-                                                }
-                                                _ => false,
-                                            },
-                                            shukuzo_store::StoreError::CallRuntime(_) => answer.is_none(),
-                                            shukuzo_store::StoreError::InvalidScale(error) => scale(Some(error)),
-                                            _ => false,
-                                        };
-                                        (
-                                            fault.kind() == shukuzo_store::ErrorKind::Source && exact,
-                                            shukuzo_core::error::report(&fault),
-                                        )
-                                    }
-                                    Ok(value) => (false, format!("unexpected duration {}", value.as_millis())),
-                                };
-                                let sdk = sc_consensus_aura::standalone::slot_duration_at::<
-                                    sp_consensus_aura::sr25519::AuthorityId,
-                                    _,
-                                    _,
-                                >(&*node.client, blocks[0].hash());
-                                table.push(json!({"case":case,"attempt":attempt,"expected_new_calls":expected_calls,"observed_new_calls":calls,"store_error":report,"expected_sdk_refusal":case != "Trailing","sdk_refused":sdk.is_err(),"pass":exact && calls == expected_calls && sdk.is_err() == (case != "Trailing")}));
-                            }
-                        }
-                        _ => {
-                            let revisited = if phase == "canonical" {
-                                let mut state = InMemoryBackend::from((
-                                    BTreeMap::from([(CODE.to_vec(), blobs[0].clone())]),
-                                    StateVersion::V1,
-                                ));
-                                node.import(
-                                    &blocks[0],
-                                    &mut state,
-                                    writes(None, &[(b"fork", Some(b"shorter"))]),
-                                    NewBlockState::Normal,
-                                )
-                            } else {
-                                blocks[1].clone()
-                            };
-                            for (header, selected_index) in
-                                [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &revisited]
-                                    .into_iter()
-                                    .zip(expected)
-                            {
-                                let point = header.number;
-                                let hash = header.hash();
-                                let selected = node
-                                    .client
-                                    .state_at(hash)
-                                    .unwrap()
-                                    .code(CallContext::Offchain)
-                                    .unwrap();
-                                let metadata = selected.code().metadata().unwrap();
-                                let duration = selected.code().aura_slot_duration().unwrap().as_millis();
-                                new_facts += usize::from(prepared.insert(hashes[selected_index]));
-                                let sdk = |method| {
-                                    node.client
-                                        .executor()
-                                        .call(hash, method, &[], CallContext::Offchain)
-                                        .unwrap()
-                                };
-                                let sdk_duration = shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
-                                    &sdk("AuraApi_slot_duration"),
-                                )
-                                .unwrap()
-                                .as_millis();
-                                let sdk_metadata =
-                                    shukuzo_core::scale::decode_all::<OpaqueMetadata>(&sdk("Metadata_metadata"))
-                                        .unwrap();
-                                let version_bytes = sdk("Core_version");
-                                let sdk_version =
-                                    shukuzo_core::scale::decode_all::<sp_version::RuntimeVersion>(&version_bytes)
-                                        .unwrap();
-                                let call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Core_version","0x",hash]}).to_string();
-                                let (call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&call)).await.unwrap();
-                                let call: Value = serde_json::from_str(&call).unwrap();
-                                let metadata_call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Metadata_metadata","0x",hash]}).to_string();
-                                let (metadata_call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&metadata_call)).await.unwrap();
-                                let metadata_call: Value = serde_json::from_str(&metadata_call).unwrap();
-                                let request =
-                                    json!({"jsonrpc":"2.0", "id":1, "method":"state_getMetadata", "params":[hash]})
-                                        .to_string();
-                                let (rpc, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
-                                let rpc: Value = serde_json::from_str(&rpc).unwrap();
-                                let raw = node
-                                    .client
-                                    .state_at(hash)
-                                    .unwrap()
-                                    .storage_hash(CODE)
-                                    .unwrap();
-                                let expected_metadata =
-                                    named_metadata(specifications[selected_index].3).encode();
-                                let pass = selected.code().hash() == hashes[selected_index]
-                                    && metadata.original().encode() == expected_metadata
-                                    && sdk_metadata.as_slice() == expected_metadata.as_slice()
-                                    && duration == sdk_duration
-                                    && specifications[selected_index].2.as_deref()
-                                        == Some(duration.to_le_bytes().as_slice())
-                                    && selected.code().version() == &sdk_version
-                                    && call["result"] == json!(format!("0x{}", hex::encode(&version_bytes)))
-                                    && rpc["result"]
-                                        == json!(format!("0x{}", hex::encode(sdk_metadata.as_slice())))
-                                    && metadata_call["result"]
-                                        == json!(format!("0x{}", hex::encode(sdk_metadata.encode())))
-                                    && raw == Some(H256::from(hashes[0]));
-                                table.push(json!({"phase":phase,"parent":point,"parent_hash":hash,"shorter_fork":phase == "canonical" && hash == revisited.hash(),"expected_code":specifications[selected_index].3,"selected_hash":hex::encode(selected.code().hash()),"expected_hash":hex::encode(hashes[selected_index]),"expected_duration_bytes":specifications[selected_index].2,"store_ms":duration,"sdk_ms":sdk_duration,"pass":pass}));
-                            }
-                            if phase == "canonical" {
-                                node.client
-                                    .finalize_block(blocks[3].hash(), None, true)
-                                    .unwrap();
-                            }
-                            let session = shukuzo_sql::session::Session::new(
-                                &shukuzo_sql::session::Head::new(Arc::clone(&node.store)),
-                                node.store.finalized(None).unwrap().unwrap(),
-                                64 << 20,
-                            )
-                            .await
+                    let revisited = if phase == "canonical" {
+                        let mut state = InMemoryBackend::from((
+                            BTreeMap::from([(CODE.to_vec(), blobs[0].clone())]),
+                            StateVersion::V1,
+                        ));
+                        node.import(
+                            &blocks[0],
+                            &mut state,
+                            writes(None, &[(b"fork", Some(b"shorter"))]),
+                            NewBlockState::Normal,
+                        )
+                    } else {
+                        blocks[1].clone()
+                    };
+                    for (header, selected_index) in
+                        [&blocks[0], &blocks[1], &blocks[2], &blocks[3], &revisited]
+                            .into_iter()
+                            .zip(expected)
+                    {
+                        let point = header.number;
+                        let hash = header.hash();
+                        let selected = node
+                            .client
+                            .state_at(hash)
+                            .unwrap()
+                            .code(CallContext::Offchain)
                             .unwrap();
-                            let reader = session
-                                .execute(
-                                    "SELECT code_hash FROM runtime_history WHERE context = 'state' AND from_block <= 3 AND to_block > 3",
-                                    shukuzo_sql::ParamValues::List(Vec::new()),
-                                )
-                                .await
+                        let metadata = selected.code().metadata().unwrap();
+                        let duration = selected.code().aura_slot_duration().unwrap().as_millis();
+                        new_facts += usize::from(prepared.insert(hashes[selected_index]));
+                        let sdk = |method| {
+                            node.client
+                                .executor()
+                                .call(hash, method, &[], CallContext::Offchain)
+                                .unwrap()
+                        };
+                        let sdk_duration = shukuzo_core::scale::decode_all::<sp_consensus_aura::SlotDuration>(
+                            &sdk("AuraApi_slot_duration"),
+                        )
+                        .unwrap()
+                        .as_millis();
+                        let sdk_metadata =
+                            shukuzo_core::scale::decode_all::<OpaqueMetadata>(&sdk("Metadata_metadata"))
                                 .unwrap();
-                            let batches =
-                                tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-                                    .await
-                                    .unwrap()
-                                    .unwrap();
-                            let sql_hashes = batches
-                                .iter()
-                                .flat_map(|batch| {
-                                    let column = batch
-                                        .column(0)
-                                        .as_any()
-                                        .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
-                                        .unwrap();
-                                    (0..batch.num_rows())
-                                        .map(|row| column.value(row).to_vec())
-                                        .collect::<Vec<_>>()
-                                })
-                                .collect::<Vec<_>>();
-                            table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[3]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[3]].to_vec()]}));
-                            let charged = aura_calls() - before;
-                            // The five SDK controls execute the Aura API once each; all other calls are
-                            // cold Code facts.
-                            let expected_calls = new_facts + expected.len();
-                            table.push(json!({"phase":phase,"new_executed_hashes":new_facts,"sdk_controls":expected.len(),"expected_calls":expected_calls,"observed_calls":charged,"pass":charged == expected_calls}));
-                        }
+                        let version_bytes = sdk("Core_version");
+                        let sdk_version =
+                            shukuzo_core::scale::decode_all::<sp_version::RuntimeVersion>(&version_bytes)
+                                .unwrap();
+                        let call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Core_version","0x",hash]}).to_string();
+                        let (call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&call)).await.unwrap();
+                        let call: Value = serde_json::from_str(&call).unwrap();
+                        let metadata_call = json!({"jsonrpc":"2.0","id":1,"method":"state_call","params":["Metadata_metadata","0x",hash]}).to_string();
+                        let (metadata_call, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&metadata_call)).await.unwrap();
+                        let metadata_call: Value = serde_json::from_str(&metadata_call).unwrap();
+                        let request =
+                            json!({"jsonrpc":"2.0", "id":1, "method":"state_getMetadata", "params":[hash]})
+                                .to_string();
+                        let (rpc, _) = node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+                        let rpc: Value = serde_json::from_str(&rpc).unwrap();
+                        let raw = node
+                            .client
+                            .state_at(hash)
+                            .unwrap()
+                            .storage_hash(CODE)
+                            .unwrap();
+                        let expected_metadata =
+                            named_metadata(specifications[selected_index].3).encode();
+                        let pass = selected.code().hash() == hashes[selected_index]
+                            && metadata.original().encode() == expected_metadata
+                            && sdk_metadata.as_slice() == expected_metadata.as_slice()
+                            && duration == sdk_duration
+                            && specifications[selected_index].2.as_deref()
+                                == Some(duration.to_le_bytes().as_slice())
+                            && selected.code().version() == &sdk_version
+                            && call["result"] == json!(format!("0x{}", hex::encode(&version_bytes)))
+                            && rpc["result"]
+                                == json!(format!("0x{}", hex::encode(sdk_metadata.as_slice())))
+                            && metadata_call["result"]
+                                == json!(format!("0x{}", hex::encode(sdk_metadata.encode())))
+                            && raw == Some(H256::from(hashes[0]));
+                        table.push(json!({"phase":phase,"parent":point,"parent_hash":hash,"shorter_fork":phase == "canonical" && hash == revisited.hash(),"expected_code":specifications[selected_index].3,"selected_hash":hex::encode(selected.code().hash()),"expected_hash":hex::encode(hashes[selected_index]),"expected_duration_bytes":specifications[selected_index].2,"store_ms":duration,"sdk_ms":sdk_duration,"pass":pass}));
                     }
+                    if phase == "canonical" {
+                        node.client
+                            .finalize_block(blocks[3].hash(), None, true)
+                            .unwrap();
+                    }
+                    let session = shukuzo_sql::session::Session::new(
+                        &shukuzo_sql::session::Head::new(Arc::clone(&node.store)),
+                        node.store.finalized(None).unwrap().unwrap(),
+                        64 << 20,
+                    )
+                    .await
+                    .unwrap();
+                    let reader = session
+                        .execute(
+                            "SELECT code_hash FROM runtime_history WHERE context = 'state' AND from_block <= 3 AND to_block > 3",
+                            shukuzo_sql::ParamValues::List(Vec::new()),
+                        )
+                        .await
+                        .unwrap();
+                    let batches =
+                        tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let sql_hashes = batches
+                        .iter()
+                        .flat_map(|batch| {
+                            let column = batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                                .unwrap();
+                            (0..batch.num_rows())
+                                .map(|row| column.value(row).to_vec())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[3]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[3]].to_vec()]}));
+                    let charged = aura_calls() - before;
+                    // The five SDK controls execute the Aura API once each; all other calls are
+                    // cold Code facts.
+                    let expected_calls = new_facts + expected.len();
+                    table.push(json!({"phase":phase,"new_executed_hashes":new_facts,"sdk_controls":expected.len(),"expected_calls":expected_calls,"observed_calls":charged,"pass":charged == expected_calls}));
                     node.shutdown().await;
                     let db = redb::Database::open(database).unwrap();
                     let read = db.begin_read().unwrap();
@@ -3527,17 +3385,6 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                         .unwrap();
                     for hash in &prepared {
                         table.push(json!({"phase":phase,"persisted_hash":hex::encode(hash),"pass":rows.get(hash).unwrap().is_some()}));
-                    }
-                    if matches!(phase, "Missing" | "Truncated" | "Trailing") {
-                        let case = phase;
-                        let clean = match rows.get(hashes[expected[0]]).unwrap() {
-                            Some(row) => {
-                                let facts: Facts = shukuzo_core::scale::decode_all(row.value()).unwrap();
-                                facts.1.is_none()
-                            }
-                            None => false,
-                        };
-                        table.push(json!({"case":case,"failed_response_not_persisted":true,"pass":clean}));
                     }
                 }
                 eprintln!(

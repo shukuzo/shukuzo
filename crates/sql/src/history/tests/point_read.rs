@@ -459,7 +459,6 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
             store = Store::open_existing(
                 directory.path(),
                 Arc::clone(&chain),
-                Vec::new(),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::testing::observed,

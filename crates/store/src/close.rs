@@ -1,6 +1,6 @@
 use crate::file::Kind;
 use crate::import::index;
-use crate::import::index::identity::{Interpretation, Occurrence};
+use crate::import::index::identity::Occurrence;
 use crate::store::{FILES, blockchain};
 use crate::{BlockTrie, Store, StoreError, file, pruning};
 use core::ops::{Bound, ControlFlow, RangeInclusive};
@@ -46,7 +46,6 @@ pub(crate) struct Writing<'store> {
     pending: tempfile::TempDir,
     writes: &'store crate::metrics::Writes,
     checked: &'store parking_lot::Mutex<crate::pin::Checked>,
-    interpretation: &'store Interpretation,
     extension: &'store crate::chain::extension::Extension,
     chain: sp_core::H256,
     blocks_per_file: u32,
@@ -61,7 +60,6 @@ impl<'store> Writing<'store> {
             pending: store.pending()?,
             writes: &store.core().writes,
             checked: &store.core().checked,
-            interpretation: &store.core().interpretation,
             extension: store.chain().extension(),
             chain: store.chain().genesis_hash(),
             blocks_per_file: store.chain().blocks_per_file(),
@@ -164,13 +162,12 @@ pub(crate) fn wanted_ranges<'index>(
 /// Removes already held ranges from the Index jobs a closing would derive.
 pub(crate) fn missing_indices<'index>(
     wanted: Vec<index::Wanted<'index>>,
-    interpretation: &Interpretation,
     catalogue: &crate::store::Catalogue,
 ) -> Result<Vec<index::Wanted<'index>>, StoreError> {
     let mut missing = Vec::new();
     for request in wanted {
         let occurrence = request.occurrence();
-        let entry = interpretation.entry(occurrence, request.index())?;
+        let entry = occurrence.entry(request.index())?;
         let kind = Kind::Storage(file::Storage::Changes(entry));
         let range = request.blocks();
         let mut next = Some(*range.start());
@@ -693,7 +690,7 @@ fn wanted<'index>(
             )?;
         }
     }
-    missing_indices(wanted, &store.core().interpretation, catalogue)
+    missing_indices(wanted, catalogue)
 }
 
 /// A key transition starts only where both declarations can be known.
@@ -1277,7 +1274,7 @@ impl<
             range: closing,
             live: _,
         } = self;
-        let physical = writing.interpretation.entry(occurrence, entry)?;
+        let physical = occurrence.entry(entry)?;
         let mut current = BTreeMap::new();
         while let Some((wanted_file, builder)) = built
             .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)

@@ -18,7 +18,7 @@ fn captures(future: impl Future<Output = ()>) -> usize {
     let previous = CAPTURES.replace(0);
     let workers = Arc::new(AtomicUsize::new(0));
     let stopped = Arc::clone(&workers);
-    // reason: preparation and status use Tokio blocking workers; their existing thread-local
+    // reason: preparation uses Tokio blocking workers; their existing thread-local
     // counters are read at worker exit, after which dropping the runtime joins every worker.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -58,10 +58,10 @@ fn prepared_statement_reuses_capture_through_status_and_streams() {
         let session = tests::session(&store, 64 << 20).await;
         let (plan, statement) =
             session.prepare(SQL, ParamValues::List(Vec::new()), false).await.unwrap();
-        let first = status::read(&statement, &plan).await.unwrap();
+        let first = status::read(&statement, &plan).unwrap();
         assert_eq!(first.len(), 2);
         for _ in 0..2 {
-            assert_eq!(status::read(&statement, &plan).await.unwrap(), first);
+            assert_eq!(status::read(&statement, &plan).unwrap(), first);
             let _ = rows(
                 DataFrame::new(session.state().clone(), plan.clone())
                     .execute_stream()
@@ -85,8 +85,8 @@ fn fresh_statements_keep_distinct() {
             session.prepare(SQL, ParamValues::List(Vec::new()), false).await.unwrap();
         assert!(!Arc::ptr_eq(&first.preparation().unwrap(), &second.preparation().unwrap()));
         assert_eq!(
-            status::read(&first, &first_plan).await.unwrap(),
-            status::read(&second, &second_plan).await.unwrap()
+            status::read(&first, &first_plan).unwrap(),
+            status::read(&second, &second_plan).unwrap()
         );
         for plan in [first_plan, second_plan] {
             let _ =

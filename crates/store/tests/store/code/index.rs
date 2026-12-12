@@ -1891,7 +1891,6 @@ fn index_publication_counts_its_directory_synchronization() {
     let receiver = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

@@ -45,7 +45,7 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "runtimes",
-        "One row per runtime the chain has executed through the session block: code_hash, code, the version fields and metadata_identity.",
+        "One row per runtime the chain has executed through the session block: code_hash, the version fields and metadata_identity. Its code is JSON-RPC's `state_getStorage` of `:code`, or the chain spec's for a code substitute.",
     ),
 ];
 

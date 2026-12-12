@@ -1548,7 +1548,6 @@ pub(crate) mod tests {
             Store::open_existing(
                 directory.path(),
                 crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-                Vec::new(),
                 crate::Resources {
                     effects: crate::sync::testing::observed,
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -1672,7 +1671,6 @@ pub(crate) mod tests {
         let store = Store::open(
             directory.path(),
             crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

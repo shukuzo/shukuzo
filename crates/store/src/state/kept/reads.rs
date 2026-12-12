@@ -123,7 +123,6 @@ pub(crate) mod tests {
         let store = Store::open(
             directory.path(),
             crate::chain::tests::chain(&forks),
-            Vec::new(),
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

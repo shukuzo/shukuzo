@@ -56,7 +56,6 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher,

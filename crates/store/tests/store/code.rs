@@ -325,7 +325,6 @@ fn history_from_headers(
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -535,7 +534,6 @@ fn open_over(
         )
         .unwrap()
         .0,
-        Vec::new(),
         pruning,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1305,28 +1303,17 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             for context in [CallContext::Offchain, CallContext::Onchain] {
                 let history =
                     store.code_history(&head, 28..=32, context, Some(&crate::budget())).unwrap();
-                let expected_blobs: BTreeMap<_, _> = [&old, &new]
+                let mut expected_held: Vec<_> = [&old, &new]
                     .into_iter()
                     .chain(if substituted { Some(&substitute) } else { None })
-                    .map(|bytes| (BlakeTwo256::hash(bytes).to_fixed_bytes(), bytes.clone()))
+                    .map(|bytes| BlakeTwo256::hash(bytes).to_fixed_bytes())
                     .collect();
-                let budget = crate::budget();
-                let blobs = Arc::new(
-                    store
-                        .code_history(&head, 28..=32, CallContext::Offchain, Some(&budget))
-                        .unwrap(),
-                );
+                expected_held.sort_unstable();
+                expected_held.dedup();
                 for _ in 0..2 {
                     assert_eq!(
-                        blobs
-                            .blobs(&budget)
-                            .unwrap()
-                            .map(|blob| {
-                                let blob = blob.unwrap();
-                                (*blob.hash(), Vec::from(blob.bytes()))
-                            })
-                            .collect::<BTreeMap<_, _>>(),
-                        expected_blobs
+                        history.held(&mut history.charge().unwrap()).unwrap(),
+                        expected_held
                     );
                 }
                 let actual: Vec<_> = hashes(&history)
@@ -1581,6 +1568,105 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         assert!(!replaced.contains_key(&(snapshot, 31)), "the parent snapshot retires");
         assert!(!replaced.contains_key(&(changes, 29)), "the covered deletion stays retired");
     }
+}
+
+/// A spec adding a substitute for the head's code from two blocks past the head opens: the
+/// declarations gain its step at once, the blocks from its start run it once reached and their
+/// values read in its types, and from then on a spec moving it is refused.
+#[test]
+fn a_substitute_added_past_the_head_is_read_once_reached() {
+    let stored = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let substitute = metadata_runtime(1, meta_type::<u64>(), v14::StorageHasher::Identity);
+    let hashes = [&stored, &substitute].map(|code| sp_crypto_hashing::blake2_256(code));
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
+    let wide = u64::from(u32::MAX) + 1;
+    // reason: block 4 runs the stored code and writes its u32; block 5 runs the substitute that
+    // state 4 selects and writes its u64. The states reach the end of the first file range.
+    let states = (0..BLOCKS_PER_FILE)
+        .map(|block| {
+            BTreeMap::from([
+                (CODE.to_vec(), stored.clone()),
+                (
+                    key.to_vec(),
+                    match block {
+                        0..=3 => 7_u32.encode(),
+                        4 => 8_u32.encode(),
+                        _ => wide.encode(),
+                    },
+                ),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    for index in 1..=2 {
+        advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+    }
+    drop(store);
+    let mut spec: Value = serde_json::from_slice(&document).unwrap();
+    spec["codeSubstitutes"] = json!({"4": format!("0x{}", hex::encode(&substitute))});
+    let store = crate::open_input(directory.path(), &spec).unwrap();
+    let declarations = store
+        .read_view()
+        .declarations(code::declared::Kind::Storage, "Example", "Encoded")
+        .unwrap()
+        .into_iter()
+        .map(|(state, held)| match held {
+            code::declared::Held::Typed { declared: Some((_, code)), .. } => (state, code),
+            code::declared::Held::Typed { declared: None, .. } | code::declared::Held::Untyped => {
+                panic!("state {state} declares no type: {held:?}")
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(declarations, vec![(0, hashes[0]), (4, hashes[1])]);
+    for index in 3..states.len() {
+        advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+    }
+    {
+        let head = authority.head().unwrap().clone();
+        let captured = store
+            .code_history(&head, 2..=5, CallContext::Offchain, Some(&crate::budget()))
+            .unwrap();
+        let runs =
+            code::prepare(captured.sources(), captured.context(), &mut captured.charge().unwrap())
+                .unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|code::Run { states, selection }| {
+                    let selected = selection.as_ref().unwrap();
+                    (states.clone(), selected.code().hash(), selected.substitute())
+                })
+                .collect::<Vec<_>>(),
+            vec![(2..=3, hashes[0], None), (4..=5, hashes[1], Some(4))]
+        );
+    }
+    settle(&store).unwrap();
+    {
+        let changes = store
+            .changes(&Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))), 1)
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in typed_batches(&store, &changes).unwrap() {
+            let value = batch.column_by_name("value").unwrap();
+            let widened = arrow::compute::cast(value, &arrow::datatypes::DataType::UInt64).unwrap();
+            values.push((
+                value.data_type().clone(),
+                widened.as_primitive::<arrow::datatypes::UInt64Type>().value(0),
+            ));
+        }
+        assert_eq!(
+            values,
+            [(arrow::datatypes::DataType::UInt32, 8), (arrow::datatypes::DataType::UInt64, wide)]
+        );
+    }
+    drop(store);
+    spec["codeSubstitutes"] = json!({"5": format!("0x{}", hex::encode(&substitute))});
+    assert_matches!(
+        crate::open_input(directory.path(), &spec),
+        Err(StoreError::ChainSpecMismatch {
+            input: shukuzo_store::ChainInput::CodeSubstitute { spec_version: 1, from: 4 },
+            used: 31
+        })
+    );
 }
 
 fn entry_records(
@@ -2727,7 +2813,6 @@ fn code_pruning_is_required() {
     let receiver = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

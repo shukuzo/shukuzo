@@ -651,7 +651,6 @@ async fn a_bare_command_line_configures_the_derived_values() {
         ));
         assert_eq!(config.dev_key_seed, None);
         assert!(!config.offchain_worker.enabled);
-        assert!(config.wasm_runtime_overrides.is_none());
         assert_eq!(config.base_path.path(), directory.path());
     }
 }

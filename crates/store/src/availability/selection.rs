@@ -175,7 +175,7 @@ fn name_filed(
     if !matches!(entry, Entry::Index(_)) {
         return availability::insert(names, entry, working);
     }
-    let (occurrence, path, _) = identity::decode(entry)?;
+    let (occurrence, path) = identity::decode(entry)?;
     if occurrence != Occurrence::Keys {
         return Ok(());
     }
@@ -274,7 +274,7 @@ fn windows(
     let physical;
     let index = matches!(entry, Entry::Index(_));
     let filed = if index {
-        physical = core.interpretation.entry(Occurrence::Keys, entry)?;
+        physical = Occurrence::Keys.entry(entry)?;
         &physical
     } else {
         entry

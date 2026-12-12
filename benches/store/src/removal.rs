@@ -104,7 +104,6 @@ fn orphans(inputs: &Inputs) {
         let store = Store::open(
             directory.path(),
             inputs.chain.clone(),
-            Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -153,7 +152,6 @@ fn orphans(inputs: &Inputs) {
                 Store::open_existing(
                     awaiting.next().unwrap().path(),
                     inputs.chain.clone(),
-                    Vec::new(),
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
                         effects: shukuzo_store::sync::issue,
@@ -213,7 +211,6 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
             let store = Store::open_existing(
                 copy.path(),
                 inputs.chain.clone(),
-                Vec::new(),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::issue,

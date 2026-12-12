@@ -529,7 +529,7 @@ fn prepared_rows(
         }],
         Some(&budget),
     )?);
-    let expected = store.core().interpretation.entry(occurrence, entry)?;
+    let expected = occurrence.entry(entry)?;
     let pinned =
         store.prepare_lookup(history, entry.clone(), occurrence, blocks, &[&[]], &budget, &|| true);
     if pinned.is_err() {
@@ -679,7 +679,7 @@ fn open_chunk_source(directory: &Path, bad: bool, create: bool) -> (Arc<crate::S
             store.close_all().unwrap();
         }
     }
-    let path = store.core().interpretation.entry(Occurrence::Events, &index).unwrap();
+    let path = Occurrence::Events.entry(&index).unwrap();
     let kind = Kind::Storage(Storage::Changes(path));
     let mut published = store.core().facts();
     let old =
@@ -714,7 +714,7 @@ fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import:
 }
 
 fn ready_chunks(store: &crate::Store, logical: &Entry) -> Vec<(u32, u32)> {
-    let physical = store.core().interpretation.entry(Occurrence::Events, logical).unwrap();
+    let physical = Occurrence::Events.entry(logical).unwrap();
     let kind = Kind::Storage(Storage::Changes(physical));
     let published = store.core().published.load_full();
     published

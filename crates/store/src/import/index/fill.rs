@@ -10,7 +10,7 @@ use shukuzo_core::merkle::Entry;
 
 use crate::close::changes::Indices;
 use crate::file::{self, Kind};
-use crate::import::index::identity::{Interpretation, Occurrence};
+use crate::import::index::identity::Occurrence;
 use crate::import::index::{Rows, RunBuilder};
 use crate::{Store, StoreError};
 
@@ -80,7 +80,6 @@ fn discover(
     let typing = crate::close::changes::Typing { entries: &bodies, indices: Some(&selected) };
     let (_, indices, _charge) =
         crate::close::changes::schemas(store, &published, typing, first..=closed, None)?;
-    let interpretation = &store.core().interpretation;
     let catalogue = &published.published.catalogue;
     let floor = published.published.first_kept;
     let mut wanted = Vec::new();
@@ -102,10 +101,10 @@ fn discover(
     }
     let mut missing = Vec::new();
     if occurrence == Occurrence::Keys && first == 0 && !unreached(unvalidated, &(0..=0)) {
-        genesis_snapshots(index, &indices, interpretation, catalogue, &mut missing)?;
+        genesis_snapshots(index, &indices, catalogue, &mut missing)?;
     }
     let blocks_per_file = store.chain().blocks_per_file();
-    let requests = crate::close::missing_indices(wanted, interpretation, catalogue)?;
+    let requests = crate::close::missing_indices(wanted, catalogue)?;
     for request in requests {
         let mut next = Some(*request.blocks().start());
         while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
@@ -125,12 +124,11 @@ fn discover(
 fn genesis_snapshots(
     index: &Entry,
     indices: &Indices,
-    interpretation: &Interpretation,
     catalogue: &crate::store::Catalogue,
     missing: &mut Vec<Missing>,
 ) -> Result<(), StoreError> {
     let Some(sources) = indices.get(index) else { return Ok(()) };
-    let physical = interpretation.entry(Occurrence::Keys, index)?;
+    let physical = Occurrence::Keys.entry(index)?;
     let genesis = Kind::Storage(file::Storage::Snapshot(physical));
     if super::ranges(sources).first().is_some_and(|range| range.contains(&0))
         && catalogue.get(&(genesis, 0)).is_none()
@@ -153,7 +151,7 @@ fn write(
     }
     let Missing { blocks, snapshot } = one;
     let start = *blocks.start();
-    let physical = store.core().interpretation.entry(occurrence, index)?;
+    let physical = occurrence.entry(index)?;
     let state = store.state()?;
     let mut staged = None;
     let record = if *snapshot {

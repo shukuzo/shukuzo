@@ -310,7 +310,7 @@ impl Store {
         occurrence: import::Occurrence,
         from: u32,
     ) -> Result<pin::Pin<'static>, StoreError> {
-        let physical = self.core.interpretation.entry(occurrence, entry)?;
+        let physical = occurrence.entry(entry)?;
         self.pin(&Kind::Storage(file::Storage::Changes(physical)), from)
     }
 

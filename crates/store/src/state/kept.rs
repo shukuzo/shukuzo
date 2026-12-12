@@ -3534,7 +3534,6 @@ pub(crate) mod tests {
         let store = crate::Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

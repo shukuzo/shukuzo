@@ -513,7 +513,7 @@ pub(crate) fn prepare(
     let mut kinds = Vec::new();
     charge.reserve(&mut kinds, occurrences.len())?;
     for &occurrence in occurrences {
-        let physical = store.core().interpretation.entry(occurrence, &entry)?;
+        let physical = occurrence.entry(&entry)?;
         let path = availability::entry_bytes(&physical)?;
         charge.grow(path * (1 + usize::from(occurrence == Occurrence::Keys)))?;
         let genesis = if occurrence == Occurrence::Keys {

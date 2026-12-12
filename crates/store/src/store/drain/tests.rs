@@ -564,7 +564,6 @@ impl History {
         let store = crate::Store::open_existing(
             _directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -1299,7 +1298,6 @@ fn index_rebuilt_at_open_equals_the_drained_one() {
     let store = crate::Store::open_existing(
         _directory.path(),
         chain.chain(),
-        Vec::new(),
         crate::Resources {
             effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },

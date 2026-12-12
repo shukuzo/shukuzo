@@ -23,7 +23,7 @@ use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, V
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
-use shukuzo_store::{Checked, ErrorKind, Store, StoreError, Unfinalized, genesis};
+use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, Unfinalized, genesis};
 use shukuzo_test_utils::allocations::Counting;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -53,7 +53,6 @@ fn open(path: &Path) -> Result<Arc<Store>, StoreError> {
     Store::open(
         path,
         chain(&[shukuzo_test_support::spec::small_genesis()]),
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -144,7 +143,6 @@ fn store_refuses_unknown_version() {
     assert!(refused(Store::open_existing(
         &path,
         chain(&[shukuzo_test_support::spec::small_genesis()]),
-        Vec::new(),
         shukuzo_store::Resources {
             effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
@@ -241,7 +239,6 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
             Store::open(
                 &path,
                 chain(&[shukuzo_test_support::spec::small_genesis()]),
-                Vec::new(),
                 Some(shukuzo_store::pruning::Pruning {
                     states: NonZeroU32::new(blocks),
                     blocks: NonZeroU32::new(blocks),
@@ -278,7 +275,6 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
             Store::open_existing(
                 &path,
                 chain(&[shukuzo_test_support::spec::small_genesis()]),
-                Vec::new(),
                 shukuzo_store::Resources {
                     effects: shukuzo_store::sync::testing::observed,
                     budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
@@ -386,7 +382,6 @@ fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
     Store::open(
         path,
         chain,
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -452,13 +447,15 @@ fn cosmetic_chain_spec_edit_opens() {
     drop(open_input(directory.path(), &original).unwrap());
 }
 
-/// A changed code substitute refuses at any head, naming `codeSubstitutes`, even one starting
-/// above the head: every substitute the store records is compared, not only those it has used.
+/// A code substitute starting above the head binds nothing yet: adding, moving or removing it
+/// opens, and the binding identity at the head stays the same.
 #[test]
-fn changed_code_substitute_refuses_at_any_head() {
+fn code_substitute_above_the_head_binds_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
     let original = input();
-    drop(bootstrap(directory.path(), &original));
+    let store = bootstrap(directory.path(), &original);
+    let identity = store.chain().identity(0);
+    drop(store);
     let substitute = format!(
         "0x{}",
         hex::encode(shukuzo_test_support::runtime::metadata_code(
@@ -471,22 +468,13 @@ fn changed_code_substitute_refuses_at_any_head() {
     added["codeSubstitutes"] = json!({"100": substitute});
     let mut moved = original.clone();
     moved["codeSubstitutes"] = json!({"200": substitute});
-    for changed in [&added, &moved] {
-        assert!(matches!(
-            open_input(directory.path(), changed),
-            Err(StoreError::ChainSpecMismatch { block: 0 })
-        ));
-    }
     let created = shukuzo_test_utils::directory::scratch();
     drop(bootstrap(created.path(), &added));
-    for changed in [&original, &moved] {
-        assert!(matches!(
-            open_input(created.path(), changed),
-            Err(StoreError::ChainSpecMismatch { block: 0 })
-        ));
+    for path in [directory.path(), created.path()] {
+        for document in [&added, &moved, &original] {
+            assert_eq!(open_input(path, document).unwrap().chain().identity(0), identity);
+        }
     }
-    drop(open_input(created.path(), &added).unwrap());
-    drop(open_input(directory.path(), &original).unwrap());
 }
 
 /// `forkBlocks` and `badBlocks` bind nothing in the store: they are read from the document at each
@@ -574,7 +562,7 @@ fn hard_fork_above_head_adopted_at_open() {
     changed_used["shukuzo"]["hardForks"][1]["authorities"][0][1] = json!(2);
     assert!(matches!(
         open_input(directory.path(), &changed_used),
-        Err(StoreError::ChainSpecMismatch { block: 1 })
+        Err(StoreError::ChainSpecMismatch { input: ChainInput::HardFork { block: 1 }, used: 1 })
     ));
     assert_eq!(open_input(directory.path(), &original).unwrap_err().kind(), ErrorKind::Request);
     drop(open_input(directory.path(), &edited).unwrap());
@@ -594,25 +582,30 @@ fn hard_fork_above_head_adopted_at_open() {
 fn substitute_change_refused_at_open() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut original = input();
-    original["codeSubstitutes"] = json!({"2": original["genesis"]["raw"]["top"]["0x3a636f6465"]});
-    drop(bootstrap(directory.path(), &original));
-    for substitutes in [json!({}), json!({"3": original["codeSubstitutes"]["2"]})] {
+    original["codeSubstitutes"] = json!({"0": original["genesis"]["raw"]["top"]["0x3a636f6465"]});
+    let store = bootstrap(directory.path(), &original);
+    let changed = ChainInput::CodeSubstitute {
+        spec_version: store.chain().code().version().spec_version,
+        from: 0,
+    };
+    drop(store);
+    for substitutes in [json!({}), json!({"3": original["codeSubstitutes"]["0"]})] {
         let mut edited = original.clone();
         edited["codeSubstitutes"] = substitutes;
         assert!(matches!(
             open_input(directory.path(), &edited),
-            Err(StoreError::ChainSpecMismatch { block: 0 })
+            Err(StoreError::ChainSpecMismatch { input, used: 0 }) if input == changed
         ));
     }
     let mut changed_blob = original.clone();
     let mut code =
-        hex::decode(original["codeSubstitutes"]["2"].as_str().unwrap().trim_start_matches("0x"))
+        hex::decode(original["codeSubstitutes"]["0"].as_str().unwrap().trim_start_matches("0x"))
             .unwrap();
     code.extend_from_slice(&[0, 3, 2, b'x', b'x']);
-    changed_blob["codeSubstitutes"]["2"] = json!(format!("0x{}", hex::encode(code)));
+    changed_blob["codeSubstitutes"]["0"] = json!(format!("0x{}", hex::encode(code)));
     assert!(matches!(
         open_input(directory.path(), &changed_blob),
-        Err(StoreError::ChainSpecMismatch { block: 0 })
+        Err(StoreError::ChainSpecMismatch { input, used: 0 }) if input == changed
     ));
     drop(open_input(directory.path(), &original).unwrap());
 }
@@ -631,13 +624,15 @@ fn interpretation_changes_refused_before_recovery() {
     let orphan = directory.path().join("a".repeat(64));
     fs::write(&orphan, b"unreferenced bytes").unwrap();
     let mut edits = Vec::new();
-    for field in ["timestamp", "indexAliases"] {
+    for (field, input) in
+        [("timestamp", ChainInput::Timestamp), ("indexAliases", ChainInput::IndexAliases)]
+    {
         let mut edited = original.clone();
         edited["shukuzo"][field] = match field {
             "timestamp" => json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]),
             _ => json!([[["a", "Key"], ["b", "Key"]]]),
         };
-        edits.push(edited);
+        edits.push((edited, Some(input)));
     }
     let mut changed = original.clone();
     changed["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
@@ -654,18 +649,19 @@ fn interpretation_changes_refused_before_recovery() {
         .collect();
     genesis.state_root = BlakeTwo256::trie_root(top, StateVersion::V1);
     changed["shukuzo"]["hardForks"][0]["block"][0] = json!(genesis.hash());
-    edits.push(changed);
-    let genesis_edit = edits.len() - 1;
-    for (index, edited) in edits.into_iter().enumerate() {
+    edits.push((changed, None));
+    for (edited, changed) in edits {
         let error = open_input(directory.path(), &edited).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Request);
-        if index == genesis_edit {
-            assert!(
+        match changed {
+            None => assert!(
                 matches!(error, StoreError::ChainMismatch { genesis } if genesis == stored_genesis),
                 "{error:?}"
-            );
-        } else {
-            assert!(matches!(error, StoreError::ChainSpecMismatch { block: 0 }), "{error:?}");
+            ),
+            Some(changed) => assert!(
+                matches!(error, StoreError::ChainSpecMismatch { input, used: 0 } if input == changed),
+                "{error:?}"
+            ),
         }
         assert_eq!(fs::read(pending.join("sentinel")).unwrap(), b"pending bytes");
         assert_eq!(fs::read(&orphan).unwrap(), b"unreferenced bytes");

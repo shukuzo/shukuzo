@@ -68,7 +68,6 @@ fn captures_without_files_keep_core() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -185,7 +184,6 @@ fn code_read_failure_is_not_absence() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -235,7 +233,7 @@ fn code_read_failure_is_not_absence() {
         {
             let selected = select(
                 chain,
-                &crate::runtime::Cache::new(chain, std::sync::Weak::new(), BTreeMap::new()),
+                &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
                 state.flat(),
                 context,
             )
@@ -247,7 +245,7 @@ fn code_read_failure_is_not_absence() {
         fail.store(true, Ordering::Relaxed);
         let error = select(
             chain,
-            &crate::runtime::Cache::new(chain, std::sync::Weak::new(), BTreeMap::new()),
+            &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
             state.flat(),
             context,
         )
@@ -265,7 +263,7 @@ fn code_read_failure_is_not_absence() {
         assert!(!fail.load(Ordering::Relaxed));
         let error = select(
             chain,
-            &crate::runtime::Cache::new(chain, std::sync::Weak::new(), BTreeMap::new()),
+            &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
             state.flat(),
             context,
         )
@@ -353,8 +351,8 @@ fn statement_reads_no_cached_code() {
     drop(cached);
 }
 
-/// A source declares what `prepare` selects under an override and a substitute, read from
-/// `runtimes/2` by the stored code's hash, so typing a recorded runtime loads no code.
+/// A source declares and identifies what `prepare` selects under a substitute, read from
+/// `runtimes/2` by the stored code's hash, so typing or naming a recorded runtime loads no code.
 #[test]
 fn declared_sources_load_no_recorded_code() {
     let runtime = |spec_version, entry| {
@@ -372,9 +370,8 @@ fn declared_sources_load_no_recorded_code() {
     let substitute = runtime(3, "Substitute");
     let input = Input {
         first: 0,
-        codes: [runtime(1, "Stored"), runtime(2, "Overridden"), runtime(3, "Substituted")],
+        codes: [runtime(1, "Stored"), runtime(2, "Second"), runtime(3, "Substituted")],
         substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(substitute))}),
-        overrides: vec![runtime(2, "Override")],
     };
     let code = |number| {
         Some(match number {
@@ -392,11 +389,8 @@ fn declared_sources_load_no_recorded_code() {
         .iter()
         .map(|source| source.prepare(CallContext::Offchain).unwrap().unwrap())
         .collect();
-    let kinds: BTreeSet<_> = selections
-        .iter()
-        .map(|selection| (selection.is_override(), selection.substitute()))
-        .collect();
-    assert_eq!(kinds, BTreeSet::from([(false, None), (true, None), (false, Some(30))]));
+    let kinds: BTreeSet<_> = selections.iter().map(|selection| selection.substitute()).collect();
+    assert_eq!(kinds, BTreeSet::from([None, Some(30)]));
     let selected: Vec<_> = selections
         .iter()
         .map(|selection| {
@@ -414,6 +408,20 @@ fn declared_sources_load_no_recorded_code() {
             .collect::<Vec<_>>()
     };
     assert_eq!(declared(), selected);
+    let mut charge = capture.charge().unwrap();
+    let identified: Vec<_> =
+        crate::code::prepare(capture.sources(), CallContext::Offchain, &mut charge)
+            .unwrap()
+            .into_iter()
+            .map(|crate::code::Run { states, selection }| crate::code::Identified {
+                states,
+                code: selection.map(|selected| crate::code::Identity {
+                    hash: selected.code().hash(),
+                    substitute: selected.substitute(),
+                }),
+            })
+            .collect();
+    assert_eq!(identified.len(), 4);
     let hashes = codes.each_ref().map(|code| crate::code::history::hash(code).0);
     for hash in &hashes {
         let _ = store.metadata_identity(hash).unwrap();
@@ -421,6 +429,7 @@ fn declared_sources_load_no_recorded_code() {
     }
     crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     assert_eq!(declared(), selected);
+    assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
     assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
 }
@@ -481,22 +490,20 @@ fn alternating_from_with_blocks_per_file(
 }
 
 /// The runtimes a `coded` store's blocks hold from `first`, under the chain input's
-/// `substitutes` and the operator's `overrides`.
+/// `substitutes`.
 struct Input<const N: usize> {
     first: u32,
     codes: [Vec<u8>; N],
     substitutes: serde_json::Value,
-    overrides: Vec<Vec<u8>>,
 }
 
 impl Input<2> {
-    /// The two kept runtimes, neither substituted nor overridden.
+    /// The two kept runtimes, neither substituted.
     fn kept(first: u32) -> Self {
         Self {
             first,
             codes: [kept::runtime(false), kept::runtime(true)],
             substitutes: serde_json::json!({}),
-            overrides: Vec::new(),
         }
     }
 }
@@ -513,7 +520,7 @@ fn coded<const N: usize>(
     blocks: Option<u32>,
     blocks_per_file: u32,
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Vec<u8>; N]) {
-    let Input { first, codes, substitutes, overrides } = input;
+    let Input { first, codes, substitutes } = input;
     let state = |number: u32| {
         let mut state = BTreeMap::from([(b"raw".to_vec(), number.encode())]);
         if let Some(code) = code(number) {
@@ -545,7 +552,6 @@ fn coded<const N: usize>(
     let store = Store::open(
         directory.path(),
         chain,
-        overrides,
         Some(Pruning {
             states: blocks.and_then(NonZeroU32::new),
             blocks: blocks.and_then(NonZeroU32::new),
@@ -706,7 +712,6 @@ fn code_bytes_read_the_value_path_only() {
             store = Store::open(
                 directory.path(),
                 Arc::clone(&chain),
-                Vec::new(),
                 Some(Pruning::default()),
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),
@@ -1147,7 +1152,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
         Store::open(
             directory.path(),
             Arc::clone(&chain),
-            Vec::new(),
             Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1233,7 +1237,6 @@ fn reopened_code_history_preserves_identities() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1315,7 +1318,6 @@ fn code_sources_leave_with_pruned_blocks() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1412,7 +1414,6 @@ fn code_identities_survive_reopen_and_pruning() {
         let store = Store::open(
             directory.path(),
             Arc::clone(&chain),
-            Vec::new(),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1605,7 +1606,6 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
         Store::open(
             directory.path(),
             Arc::clone(&chain),
-            Vec::new(),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

@@ -17,15 +17,11 @@ impl Scratch {
     }
 }
 
-/// The build directory of the running test binary, which libtest runs from its deps directory,
-/// and the binary's file name.
+/// The directory in the build that holds the running test binary, and the binary's file name. A
+/// doctest's binary sits in a directory rustdoc makes for it and removes after it.
 pub fn build() -> (PathBuf, PathBuf) {
     let binary = std::env::current_exe().expect("test binary path");
-    let root = binary
-        .parent()
-        .and_then(Path::parent)
-        .expect("test binary in a build directory")
-        .to_owned();
+    let root = binary.parent().expect("test binary in a build directory").to_owned();
     (root, binary.file_name().expect("test binary name").into())
 }
 

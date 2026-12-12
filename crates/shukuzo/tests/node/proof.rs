@@ -218,7 +218,6 @@ async fn proof_export_selects_kept_files() {
     let store = Store::open(
         &directory.path().join("store"),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -390,7 +389,6 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     let store = Store::open(
         &directory.path().join("store"),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

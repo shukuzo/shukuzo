@@ -290,21 +290,18 @@ async fn runtime_columns_are_lazy_and_captured() {
     for sql in [
         "SELECT code_hash FROM runtimes",
         "SELECT code_hash AS a, code_hash AS b FROM runtimes",
-        "SELECT code, code_hash FROM runtimes",
         "SELECT a.code_hash FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash",
     ] {
         assert_eq!(collect(&context, sql).await.num_rows(), 2, "{sql}");
     }
-    let rows = collect(&context, "SELECT code_hash, code FROM runtimes ORDER BY code_hash").await;
-    let blobs = rows.column(1).as_binary::<i32>();
+    let rows = collect(&context, "SELECT code_hash FROM runtimes ORDER BY code_hash").await;
+    let mut expected = [BlakeTwo256::hash(&old), BlakeTwo256::hash(&invalid)];
+    expected.sort_unstable();
     let hashes = rows.column(0).as_fixed_size_binary();
-    let expected = BTreeMap::from([
-        (BlakeTwo256::hash(&old), old.clone()),
-        (BlakeTwo256::hash(&invalid), invalid),
-    ]);
-    for row in 0..2 {
-        assert_eq!(blobs.value(row), expected[&H256::from_slice(hashes.value(row))]);
-    }
+    assert_eq!(
+        hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(count(&context, "SELECT count(*) FROM runtimes").await, 2);
     let rows = collect(
         &context,
@@ -410,11 +407,12 @@ async fn runtime_history_preserves_sources_and_intervals() {
     let names: ArrayRef = Arc::new(StringArray::from(vec!["generated", "generated"]));
     assert_eq!(output.column_by_name("spec_name").unwrap(), &names);
     let hashes = output.column_by_name("code_hash").unwrap().as_fixed_size_binary();
-    let blobs = output.column_by_name("code").unwrap().as_binary::<i32>();
-    let expected_blobs = BTreeMap::from([(old_hash, old), (new_hash, new)]);
-    for row in 0..2 {
-        assert_eq!(blobs.value(row), expected_blobs[&H256::from_slice(hashes.value(row))]);
-    }
+    let mut expected = [old_hash, new_hash];
+    expected.sort_unstable();
+    assert_eq!(
+        hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
 }
 
@@ -503,18 +501,15 @@ async fn runtime_history_preserves_substitutes() {
         assert_eq!(count(&context, "SELECT count(*) FROM initial WHERE spec_version=2").await, 1);
         assert_eq!(count(&context, "SELECT count(*) FROM initial").await, 2 + i64::from(distinct));
         let expected = collect(&context, "SELECT * FROM runs ORDER BY context, from_block").await;
-        let expected_blobs = collect(&context, "SELECT * FROM initial ORDER BY code_hash").await;
-        let known = BTreeMap::from([
-            (old_hash, old.clone()),
-            (substitute_hash, substitute.clone()),
-            (BlakeTwo256::hash(&future), future.clone()),
-        ]);
-        assert_eq!(expected_blobs.num_rows(), known.len());
-        let hashes = expected_blobs.column_by_name("code_hash").unwrap().as_fixed_size_binary();
-        let blobs = expected_blobs.column_by_name("code").unwrap().as_binary::<i32>();
-        for row in 0..expected_blobs.num_rows() {
-            assert_eq!(blobs.value(row), known[&H256::from_slice(hashes.value(row))]);
-        }
+        let expected_runtimes = collect(&context, "SELECT * FROM initial ORDER BY code_hash").await;
+        let mut known = vec![old_hash, substitute_hash, BlakeTwo256::hash(&future)];
+        known.sort_unstable();
+        known.dedup();
+        let hashes = expected_runtimes.column_by_name("code_hash").unwrap().as_fixed_size_binary();
+        assert_eq!(
+            hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
+            known
+        );
         let table = inventory(session.tables()).unwrap();
         let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
         drop(store);
@@ -525,13 +520,14 @@ async fn runtime_history_preserves_substitutes() {
         );
         assert_eq!(
             collect(&context, "SELECT * FROM runtimes ORDER BY code_hash").await,
-            expected_blobs
+            expected_runtimes
         );
     }
 }
 
+/// `runtimes` names more code than the query can hold, reading none of it.
 #[tokio::test]
-async fn runtime_code_inventory_streams_more_wasm_than_the_query_can_hold() {
+async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     const PAYLOAD: usize = 128 << 10;
     const MAX_QUERY_BYTES: usize = 1 << 20;
     let mut padded = code(Vec::new());
@@ -563,45 +559,37 @@ async fn runtime_code_inventory_streams_more_wasm_than_the_query_can_hold() {
                 )
                 .unwrap(),
         );
-        let reader = captured.blobs(&budget).unwrap();
+        let mut charge = captured.charge().unwrap();
+        let held = captured.held(&mut charge).unwrap();
         let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         let allocated = calls.bytes;
-        assert!(allocated < PAYLOAD as u64, "pass {pass} opening allocated {allocated} bytes");
+        assert!(allocated < PAYLOAD as u64, "pass {pass} listing allocated {allocated} bytes");
         if pass == 1 {
-            assert_eq!(calls.allocations, 101, "capture and iterator pass {pass}");
+            assert_eq!(calls.allocations, 101, "capture and hashes pass {pass}");
         }
-        drop(reader);
+        assert_eq!(held.len(), states.len(), "pass {pass}");
+        drop(held);
+        drop(charge);
         drop(captured);
-        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and iterator pass {pass}");
+        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and hashes pass {pass}");
     }
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session
-        .stream(
-            "SELECT code_hash, code FROM runtimes",
-            datafusion::common::ParamValues::List(Vec::new()),
-        )
+        .stream("SELECT code_hash FROM runtimes", datafusion::common::ParamValues::List(Vec::new()))
         .await
         .unwrap();
     let mut hashes = Vec::new();
-    let mut total = 0;
     while let Some(batch) = stream.try_next().await.unwrap() {
-        let row = hashes.len();
-        assert_eq!(batch.num_rows(), 1, "row {row}");
-        let bytes = batch.column(1).as_binary::<i32>().value(0);
-        assert!(bytes.len() >= PAYLOAD, "row {row}");
-        let hash = BlakeTwo256::hash(bytes);
-        assert_eq!(batch.column(0).as_fixed_size_binary().value(0), hash.as_bytes(), "row {row}");
-        assert!(pool.reserved() >= bytes.len(), "row {row}");
-        hashes.push(hash);
-        total += bytes.len();
+        assert_eq!(batch.num_rows(), 1, "row {}", hashes.len());
+        hashes.push(H256::from_slice(batch.column(0).as_fixed_size_binary().value(0)));
     }
     let mut expected: Vec<_> = states.iter().map(|state| BlakeTwo256::hash(&state[CODE])).collect();
     expected.sort_unstable();
     assert_eq!(hashes, expected);
-    assert!(total > MAX_QUERY_BYTES);
+    assert!(states.iter().map(|state| state[CODE].len()).sum::<usize>() > MAX_QUERY_BYTES);
     drop(stream);
     assert_eq!(pool.reserved(), 0);
 }
@@ -736,15 +724,12 @@ async fn functions_read_prepared_code_by_hash() {
     let prepared = store.runtime(&original).unwrap();
     let identity = prepared.metadata().unwrap().identity();
     let session = tests::session(&store, 64 << 20).await;
-    let schema = Arc::new(runtime::fields().project(&[0, 1]).unwrap());
+    let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
     let rows = RecordBatch::try_new(
         Arc::clone(&schema),
-        vec![
-            Arc::new(
-                FixedSizeBinaryArray::try_from_iter(core::iter::once(prepared.hash())).unwrap(),
-            ),
-            Arc::new(arrow::array::BinaryArray::from_vec(vec![b"no runtime"])),
-        ],
+        vec![Arc::new(
+            FixedSizeBinaryArray::try_from_iter(core::iter::once(prepared.hash())).unwrap(),
+        )],
     )
     .unwrap();
     let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
@@ -772,7 +757,7 @@ async fn functions_read_prepared_code_by_hash() {
 }
 
 /// The `runtimes` functions take a row's version and its metadata identity from one store call:
-/// one lookup of `runtimes/2`, for code it holds and for code derived from the row's bytes.
+/// one lookup of `runtimes/2`, for code it holds and for code it derives from its kept bytes.
 #[tokio::test]
 async fn take_one_store_call() {
     let prepared = code(Vec::new());
@@ -789,13 +774,12 @@ async fn take_one_store_call() {
     for (blob, kept) in [(&prepared, true), (&derived, false)] {
         let hash: [u8; 32] = BlakeTwo256::hash(blob).0;
         for column in ["spec_version", "metadata_identity"] {
-            let schema = Arc::new(runtime::fields().project(&[0, 1]).unwrap());
+            let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
             let rows = RecordBatch::try_new(
                 Arc::clone(&schema),
-                vec![
-                    Arc::new(FixedSizeBinaryArray::try_from_iter(core::iter::once(hash)).unwrap()),
-                    Arc::new(arrow::array::BinaryArray::from_vec(vec![blob.as_slice()])),
-                ],
+                vec![Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(core::iter::once(hash)).unwrap(),
+                )],
             )
             .unwrap();
             let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();

@@ -72,7 +72,6 @@ pub(crate) fn run() {
         let store = Store::open(
             &directory.path().join("state"),
             chain.clone(),
-            Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

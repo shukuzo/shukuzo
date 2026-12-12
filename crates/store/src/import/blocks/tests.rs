@@ -56,7 +56,6 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

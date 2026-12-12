@@ -1390,7 +1390,6 @@ mod tests {
                 Store::open(
                     path.path(),
                     chain,
-                    Vec::new(),
                     None,
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),

@@ -336,7 +336,6 @@ fn held_overlay_cursors_match_sdk_across_finality() {
     let store = Store::open(
         directory.path(),
         crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1405,7 +1404,6 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
     let store = Store::open(
         directory.path(),
         crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

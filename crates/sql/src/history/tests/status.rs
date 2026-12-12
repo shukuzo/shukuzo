@@ -19,7 +19,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 fn status(batch: &RecordBatch) -> Value {
@@ -137,34 +137,9 @@ async fn result_status_pinned() {
             assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 14);
             assert_eq!(input["from_block"], 4094);
             assert_eq!(input["to_block"], 4095);
-            assert_eq!(
-                input["state_code"],
-                serde_json::json!([
-                    {"from_block":4094,"to_block":4095,"hash":new_hash,"spec_version":2,"substitute_from_block":null},
-                ])
-            );
-            assert_eq!(
-                input["execution_code"],
-                serde_json::json!([
-                    {"from_block":4094,"to_block":4095,"hash":old_hash,"spec_version":1,"substitute_from_block":null},
-                ])
-            );
         } else {
             assert_eq!(input["from_block"], 4094);
             assert_eq!(input["to_block"], 4096);
-            assert_eq!(
-                input["state_code"],
-                serde_json::json!([
-                    {"from_block":4094,"to_block":4096,"hash":new_hash,"spec_version":2,"substitute_from_block":null},
-                ])
-            );
-            assert_eq!(
-                input["execution_code"],
-                serde_json::json!([
-                    {"from_block":4094,"to_block":4095,"hash":old_hash,"spec_version":1,"substitute_from_block":null},
-                    {"from_block":4095,"to_block":4096,"hash":new_hash,"spec_version":2,"substitute_from_block":null},
-                ])
-            );
             if sql.contains("count(*)") {
                 assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 2);
                 assert_eq!(Some(value), range_status);
@@ -319,11 +294,10 @@ async fn result_status_pinned() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn result_status_is_constant_size() {
-    let code = ledger(1);
     let key = encode_storage_key_prefix("Values", "Count");
     let states: Vec<_> = (0..4_u32)
         .map(|value| {
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
+            BTreeMap::from([(CODE.to_vec(), ledger(1 + value / 2)), (key.to_vec(), value.encode())])
         })
         .collect();
     let (_directory, store, headers, mut authority, _document) = setup_keeping(
@@ -346,10 +320,16 @@ async fn result_status_is_constant_size() {
         let value: Value = serde_json::from_str(&status).unwrap();
         let input = &value["inputs"][0];
         assert_eq!(input["to_block"], 4097, "{sql}");
-        assert_eq!(input["state_code"].as_array().unwrap().len(), 1, "{sql}");
+        let fields: BTreeSet<_> = input.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            fields,
+            BTreeSet::from(["from_block", "requested_entries", "to_block"]),
+            "{sql}"
+        );
         sizes.push(status.len());
     }
-    // reason: ranges stand for their blocks, so one block and four blocks state equal-width facts.
+    // reason: ranges stand for their blocks and runtimes, so one block and a range across two
+    // runtimes state equal-width facts.
     assert_eq!(sizes[0], sizes[1], "{sizes:?}");
     assert!(sizes[0] < 1024, "{sizes:?}");
 }
@@ -371,7 +351,7 @@ async fn prepared_status_follows_native_view_sources() {
         let (plan, statement) =
             session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
         assert!(!statement.inputs.lock().is_empty(), "{sql}");
-        let inputs = crate::status::read(&statement, &plan).await.unwrap();
+        let inputs = crate::status::read(&statement, &plan).unwrap();
         assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
         for input in inputs {
             assert_eq!(input["requested_entries"], serde_json::json!([]), "{sql}");
@@ -383,9 +363,7 @@ async fn prepared_status_follows_native_view_sources() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_history_preserves_status_inputs() {
-    let code = ledger(1);
-    let code_hash = format!("{:x}", BlakeTwo256::hash(&code));
-    let state = BTreeMap::from([(CODE.to_vec(), code)]);
+    let state = BTreeMap::from([(CODE.to_vec(), ledger(1))]);
     let (_directory, store, _, _document) =
         tests::closed(vec![state; 3], Default::default(), None, &[], &[]);
     let head = store.authority_set().head().unwrap().clone();
@@ -408,8 +386,6 @@ async fn empty_history_preserves_status_inputs() {
         "from_block": 4094,
         "to_block": 4096,
         "requested_entries": [hex::encode(entry.encode())],
-        "state_code": [{"from_block":4094,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
-        "execution_code": [{"from_block":4094,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
     });
     for (sql, count, history, rows) in [
         ("SELECT * FROM table_changes('Ledger.Count', 4094, 4095)", 1, true, 0),
@@ -456,72 +432,4 @@ async fn empty_history_preserves_status_inputs() {
         let batches = drain(reader).await;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), rows, "{sql}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn result_status_preserves_substitutes_and_the_execution_parent() {
-    let old = ledger(1);
-    let mut substitute = old.clone();
-    substitute.extend([0, 2, 1, b'x']);
-    let old_hash = format!("{:x}", BlakeTwo256::hash(&old));
-    let substitute_hash = format!("{:x}", BlakeTwo256::hash(&substitute));
-    assert_ne!(old_hash, substitute_hash);
-    let key = encode_storage_key_prefix("Values", "Count");
-    let states: Vec<_> = (10..14_u32)
-        .map(|value| BTreeMap::from([(CODE.to_vec(), old.clone()), (key.to_vec(), value.encode())]))
-        .collect();
-    let (_directory, store, headers, mut authority, _document) = setup_keeping(
-        &states,
-        serde_json::json!({"12": format!("0x{}", hex::encode(substitute))}),
-        serde_json::json!({}),
-        10,
-        Pruning::default(),
-    );
-    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let head = authority.head().unwrap().clone();
-    let run = |from: u32, to: u32, substituted: bool| {
-        serde_json::json!({
-            "from_block": from,
-            "to_block": to,
-            "hash": if substituted { &substitute_hash } else { &old_hash },
-            "spec_version": 1,
-            "substitute_from_block": substituted.then_some(12),
-        })
-    };
-    for (point, state_substitute, execution_substitute) in
-        [(11, false, false), (12, true, false), (13, true, true)]
-    {
-        let sql = format!("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF {point}");
-        let batches = drain(execute(&store, &head, &sql).await).await;
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        let value = status(&batches[0]);
-        let inputs = value["inputs"].as_array().unwrap();
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(
-            inputs[0]["state_code"],
-            serde_json::json!([run(point, point + 1, state_substitute)])
-        );
-        assert_eq!(
-            inputs[0]["execution_code"],
-            serde_json::json!([run(point, point + 1, execution_substitute)])
-        );
-    }
-    let batches = drain(
-        execute(
-            &store,
-            &head,
-            "SELECT value FROM table_changes('Ledger.Count', 11, 13) ORDER BY block",
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
-    let value = status(&batches[0]);
-    let inputs = value["inputs"].as_array().unwrap();
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0]["state_code"], serde_json::json!([run(11, 12, false), run(12, 14, true)]));
-    assert_eq!(
-        inputs[0]["execution_code"],
-        serde_json::json!([run(11, 13, false), run(13, 14, true)])
-    );
 }

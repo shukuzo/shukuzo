@@ -379,7 +379,6 @@ fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> 
     Store::open(
         path,
         chain,
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

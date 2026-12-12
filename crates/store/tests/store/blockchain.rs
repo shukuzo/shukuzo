@@ -120,7 +120,6 @@ impl History {
             )
             .unwrap()
             .0,
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

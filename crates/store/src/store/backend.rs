@@ -3322,7 +3322,6 @@ pub(crate) mod tests {
             Store::open(
                 path,
                 self.chain(),
-                Vec::new(),
                 Some(pruning),
                 Self::resources(cache_bytes, crate::SeedableRandomState::fixed()),
                 None,
@@ -3340,8 +3339,7 @@ pub(crate) mod tests {
         }
 
         fn reopen_seeded(&self, path: &Path, hasher: crate::SeedableRandomState) -> Arc<Store> {
-            Store::open_existing(path, self.chain(), Vec::new(), Self::resources(64 << 20, hasher))
-                .unwrap()
+            Store::open_existing(path, self.chain(), Self::resources(64 << 20, hasher)).unwrap()
         }
 
         pub(crate) fn bootstrap(&self, store: &Arc<Store>) {
@@ -3880,7 +3878,6 @@ pub(crate) mod tests {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4007,7 +4004,6 @@ pub(crate) mod tests {
         let store = Store::open(
             directory.path(),
             signed.chain(),
-            Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4248,7 +4244,6 @@ pub(crate) mod tests {
         Store::open_existing(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
@@ -4592,7 +4587,6 @@ pub(crate) mod tests {
         let Err(error) = Store::open_existing(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -4670,7 +4664,6 @@ pub(crate) mod tests {
                 let Err(error) = Store::open_existing(
                     directory.path(),
                     chain.chain(),
-                    Vec::new(),
                     crate::Resources {
                         effects: crate::sync::testing::observed,
                         budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -4788,7 +4781,6 @@ pub(crate) mod tests {
         let Err(refused) = Store::open_existing(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -4960,7 +4952,6 @@ pub(crate) mod tests {
         let store = Store::open_existing(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -6607,7 +6598,6 @@ pub(crate) mod tests {
             Store::open(
                 directory.path(),
                 signed.chain(),
-                Vec::new(),
                 None,
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),

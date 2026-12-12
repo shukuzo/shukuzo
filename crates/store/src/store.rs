@@ -49,7 +49,6 @@ use crate::file::{Kind, Record};
 use crate::finality::{AuthoritySet, Finalized};
 #[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
-use crate::import::index::identity::Interpretation;
 use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
 use crate::pruning::Pruning;
@@ -1242,7 +1241,6 @@ fn written_code(write: &WriteTransaction, published: &Published) -> Result<HeadC
 pub(crate) struct Core {
     pub hasher: crate::SeedableRandomState,
     pub chain: Arc<Chain>,
-    pub interpretation: Interpretation,
     /// After files when nested. Serializes the first computation of an availability slot's
     /// timeline, which a reader waiting for it can cancel.
     pub db: Arc<Database>,
@@ -3212,7 +3210,6 @@ pub enum Settling {
 pub struct Accepted<'open> {
     admission: Admission,
     request: crate::chain::Request,
-    overrides: BTreeMap<u32, Arc<runtime::Code>>,
     requested: pruning::Request,
     registry: Option<&'open Registry>,
     randomness: Option<&'open Randomness>,
@@ -3320,7 +3317,6 @@ impl<'open> Accepted<'open> {
         let Self {
             admission,
             request,
-            overrides,
             requested,
             registry,
             randomness,
@@ -3348,17 +3344,14 @@ impl<'open> Accepted<'open> {
             Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
             None => None,
         };
-        let interpretation =
-            Interpretation::new(overrides.iter().map(|(&version, code)| (version, code.hash())))?;
         // A new pair has just created empty catalogues.
         if !fresh {
-            admission::retire_derived_records(&db, &interpretation, &writes)?;
+            admission::retire_derived_records(&db, &writes)?;
         }
         remove_leftovers(&directory)?;
         let store = Store::load(
             CoreParts {
                 hasher,
-                interpretation,
                 directory,
                 lock,
                 db,
@@ -3370,7 +3363,6 @@ impl<'open> Accepted<'open> {
             },
             dense,
             chain,
-            overrides,
             registry,
         )?;
         if let Some(from) = upgrading {
@@ -3415,7 +3407,6 @@ impl fmt::Debug for Accepted<'_> {
 /// What `Store::open_core` builds the store's core from.
 struct CoreParts {
     hasher: crate::SeedableRandomState,
-    interpretation: Interpretation,
     /// The canonical store directory.
     directory: PathBuf,
     /// The exclusive lock on `directory`.
@@ -3510,7 +3501,6 @@ impl Store {
     pub fn open<Source: Into<crate::chain::Request>>(
         path: &Path,
         chain: Source,
-        overrides: Vec<Vec<u8>>,
         pruning: Option<Pruning>,
         resources: Resources,
         registry: Option<&Registry>,
@@ -3523,7 +3513,6 @@ impl Store {
         Self::open_at(
             path,
             chain,
-            overrides,
             resources,
             &Creating { pruning, registry, randomness },
             MERGE_DESCRIPTORS,
@@ -3535,7 +3524,6 @@ impl Store {
     pub fn open_requesting(
         path: &Path,
         chain: crate::chain::Request,
-        overrides: Vec<Vec<u8>>,
         pruning: pruning::Request,
         resources: Resources,
         registry: Option<&Registry>,
@@ -3544,7 +3532,6 @@ impl Store {
         Self::open_at(
             path,
             chain,
-            overrides,
             resources,
             &Creating { pruning, registry, randomness },
             MERGE_DESCRIPTORS,
@@ -3556,7 +3543,6 @@ impl Store {
     pub fn open_existing<Source: Into<crate::chain::Request>>(
         path: &Path,
         chain: Source,
-        overrides: Vec<Vec<u8>>,
         resources: Resources,
     ) -> Result<Arc<Self>, StoreError> {
         #[expect(
@@ -3564,8 +3550,7 @@ impl Store {
             reason = "callers hand over a chain or its request through the public parameter bound"
         )]
         let chain = chain.into();
-        Self::admit_directory(path, resources.budgets.cache_bytes)?
-            .open_existing(chain, overrides, resources)
+        Self::admit_directory(path, resources.budgets.cache_bytes)?.open_existing(chain, resources)
     }
 
     /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
@@ -3591,7 +3576,6 @@ impl Store {
     pub(crate) fn open_at<Source: Into<crate::chain::Request>>(
         path: &Path,
         chain: Source,
-        overrides: Vec<Vec<u8>>,
         resources: Resources,
         creating: &Creating<'_>,
         merge_descriptors: u64,
@@ -3603,18 +3587,16 @@ impl Store {
         let chain = chain.into();
         let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
         let creating = Some(creating);
-        Self::accepted(admission, chain, overrides, resources, creating, merge_descriptors)?.open()
+        Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
     }
 
     fn accepted<'open>(
         admission: Admission,
         request: crate::chain::Request,
-        overrides: Vec<Vec<u8>>,
         resources: Resources,
         creating: Option<&Creating<'open>>,
         merge_descriptors: u64,
     ) -> Result<Accepted<'open>, StoreError> {
-        let overrides = runtime::overrides(overrides, request.executor())?;
         let (requested, registry, randomness) = match creating {
             Some(&Creating { pruning, registry, randomness }) => {
                 (pruning, registry, Some(randomness))
@@ -3626,7 +3608,6 @@ impl Store {
         Ok(Accepted {
             admission,
             request,
-            overrides,
             requested,
             registry,
             randomness,
@@ -3640,7 +3621,6 @@ impl Store {
         parts: CoreParts,
         dense: Option<crate::nodes::head::Head>,
         chain: Arc<Chain>,
-        overrides: BTreeMap<u32, Arc<runtime::Code>>,
         registry: Option<&Registry>,
     ) -> Result<Arc<Self>, StoreError> {
         if cfg!(target_os = "linux") {
@@ -3655,7 +3635,7 @@ impl Store {
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
         let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
-        let store = Self::assemble(core, nodes, progress, chain, overrides, histograms);
+        let store = Self::assemble(core, nodes, progress, chain, histograms);
         let published = store.catalogued(&read)?;
         descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, dense)?;
@@ -3681,7 +3661,6 @@ impl Store {
             writes,
             pruning,
             cache,
-            interpretation,
             scratch_fan_in,
         } = parts;
         let progress = progress::Progress::start();
@@ -3702,7 +3681,6 @@ impl Store {
         let core = Arc::new(Core {
             hasher,
             chain: Arc::clone(chain),
-            interpretation,
             db: Arc::clone(&db),
             state,
             state_writes: writes.database("state"),
@@ -3744,7 +3722,6 @@ impl Store {
         nodes: Arc<SharedCache>,
         progress: Arc<progress::Progress>,
         chain: Arc<Chain>,
-        overrides: BTreeMap<u32, Arc<runtime::Code>>,
         histograms: Option<Metrics>,
     ) -> Arc<Self> {
         let overlay =
@@ -3753,8 +3730,7 @@ impl Store {
         let headers = Mutex::new(LruMap::with_hasher(ByLength::new(CACHE_HEADERS), core.hasher));
         let lowest_pin = Arc::clone(tree.lowest_bound());
         Arc::new_cyclic(|this| {
-            let runtimes =
-                Arc::new(runtime::Cache::new(&chain, Weak::<Self>::clone(this), overrides));
+            let runtimes = Arc::new(runtime::Cache::new(&chain, Weak::<Self>::clone(this)));
             Self {
                 core,
                 import_lock: RwLock::new(()),
@@ -4025,6 +4001,7 @@ impl Store {
         }
         let write = self.core.db.begin_write()?;
         if self.chain().write(&write)? {
+            code::declared::fold(&write, self)?;
             self.commit_flushed(write, self.core.facts())?;
         }
         // reason: an open refused before this point leaves its registry as it found it, so a

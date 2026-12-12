@@ -390,8 +390,7 @@ fn native_prepared(
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, crate::import::Index, Arc<Budget>)
 {
     let (directory, store, mut index, budget) = prepared(3, 4);
-    let physical =
-        store.core().interpretation.entry(super::Occurrence::Keys, index.entry()).unwrap();
+    let physical = super::Occurrence::Keys.entry(index.entry()).unwrap();
     let kind = crate::file::Storage::Changes(physical);
     let file_kind = crate::file::Kind::Storage(kind.clone());
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();

@@ -564,23 +564,19 @@ async fn in_number_order_are_not_sorted() {
 }
 
 fn timestamp_code(ty: MetaType) -> (Vec<u8>, Value, Vec<u8>) {
-    timestamp_code_with_prefix(&ty, "Storage")
-}
-
-fn timestamp_code_with_prefix(ty: &MetaType, prefix: &str) -> (Vec<u8>, Value, Vec<u8>) {
     let mut metadata = metadata(
         meta_type::<MultiAddress<AccountId32, u32>>(),
         vec![v15::StorageEntryMetadata {
             name: "Now",
             modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Plain(*ty),
+            ty: v15::StorageEntryType::Plain(ty),
             default: Vec::new(),
             docs: Vec::new(),
         }],
     );
     metadata.pallets[0].name = String::from("Timestamp");
-    metadata.pallets[0].storage.as_mut().unwrap().prefix = String::from(prefix);
-    let key = Vec::from(encode_storage_key_prefix(prefix, "Now"));
+    metadata.pallets[0].storage.as_mut().unwrap().prefix = String::from("Storage");
+    let key = Vec::from(encode_storage_key_prefix("Storage", "Now"));
     let extension = json!({"timestamp": [H256::from_slice(&key), TypeDefPrimitive::U64]});
     (metadata_code(1, 1, metadata.into()), extension, key)
 }
@@ -1930,122 +1926,6 @@ async fn a_date_is_its_first_instant_in_utc() {
             "{time}"
         );
     }
-}
-
-#[derive(Clone, Copy)]
-enum TimeOrder {
-    Increasing,
-    Reversed,
-}
-
-impl TimeOrder {
-    const fn opposite(self) -> Self {
-        match self {
-            Self::Increasing => Self::Reversed,
-            Self::Reversed => Self::Increasing,
-        }
-    }
-}
-
-#[tokio::test]
-async fn temporal_override_rechecks_a_previously_verified_prefix() {
-    timestamp_override_order(TimeOrder::Increasing).await;
-}
-
-#[tokio::test]
-async fn temporal_override_rechecks_a_previously_refused_prefix() {
-    timestamp_override_order(TimeOrder::Reversed).await;
-}
-
-async fn timestamp_override_order(initial: TimeOrder) {
-    let changed = initial.opposite();
-    let (directory, document, alternative) = timestamp_override_history(initial);
-    let (fresh, fresh_document, _) = timestamp_override_history(initial);
-    let baseline = tests::reopen(directory.path(), &document);
-    check_timestamp_version(&baseline, initial).await;
-    let (old, new) = match initial {
-        TimeOrder::Increasing => (BlockTimeOrder::Verified(4), BlockTimeOrder::FirstBad(3)),
-        TimeOrder::Reversed => (BlockTimeOrder::FirstBad(3), BlockTimeOrder::Verified(4)),
-    };
-    assert_eq!(record_times(&baseline), old);
-    drop(baseline);
-
-    let clean =
-        tests::reopen_overriding(fresh.path(), &fresh_document, 32, vec![alternative.clone()]);
-    assert_eq!(clean.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
-    check_timestamp_version(&clean, changed).await;
-    assert_eq!(record_times(&clean), new);
-
-    let reopened =
-        tests::reopen_overriding(directory.path(), &document, 32, vec![alternative.clone()]);
-    check_timestamp_version(&reopened, changed).await;
-    assert_eq!(record_times(&reopened), new);
-    drop(reopened);
-    let identical = tests::reopen_overriding(directory.path(), &document, 32, vec![alternative]);
-    assert_eq!(identical.block_time_order().unwrap(), new);
-    check_timestamp_version(&identical, changed).await;
-}
-
-fn timestamp_override_history(order: TimeOrder) -> (Scratch, Vec<u8>, Vec<u8>) {
-    let (runtime, _, key) = timestamp_code(meta_type::<u64>());
-    let (alternative, _, other) = timestamp_code_with_prefix(&meta_type::<u64>(), "Alternative");
-    let ordered = [10_u64, 20, 30, 40, 50];
-    let reversed = [10_u64, 20, 40, 30, 50];
-    let (original, overridden) = match order {
-        TimeOrder::Increasing => (ordered, reversed),
-        TimeOrder::Reversed => (reversed, ordered),
-    };
-    let states: Vec<_> = original
-        .into_iter()
-        .zip(overridden)
-        .map(|(original, overridden)| {
-            BTreeMap::from([
-                (Vec::from(CODE), runtime.clone()),
-                (key.clone(), original.encode()),
-                (other.clone(), overridden.encode()),
-            ])
-        })
-        .collect();
-    let (directory, store, headers, mut authority, document) =
-        setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
-    }
-    drop(store);
-    (directory, document, alternative)
-}
-
-async fn check_timestamp_version(store: &Arc<Store>, order: TimeOrder) {
-    let mut session = tests::session(store, 64 << 20).await;
-    let sql = "SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T00:00:00.025Z'";
-    if matches!(order, TimeOrder::Reversed) {
-        let result = Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await;
-        let error = result.err().expect("an interior reversal must refuse timestamp selection");
-        let report = shukuzo_core::error::report(&error);
-        assert!(report.contains("blocks 2 and 3 are out of order"), "{report}");
-    } else {
-        let rows = tests::rows(&mut session, sql).await;
-        assert_eq!(rows.schema().field(0).data_type(), &DataType::UInt64);
-        assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
-    }
-}
-
-#[tokio::test]
-async fn temporal_discards_existing_height_only_order() {
-    let (directory, document, _) = timestamp_override_history(TimeOrder::Reversed);
-    {
-        let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
-        let write = database.begin_write().unwrap();
-        let _ = write
-            .open_table(redb::TableDefinition::<u8, u32>::new("metadata"))
-            .unwrap()
-            .insert(16, 4)
-            .unwrap();
-        write.commit().unwrap();
-    }
-    let store = tests::reopen(directory.path(), &document);
-    check_timestamp_version(&store, TimeOrder::Reversed).await;
-    assert_eq!(record_times(&store), BlockTimeOrder::FirstBad(3));
 }
 
 async fn timestamp_parameters(session: &Session) {

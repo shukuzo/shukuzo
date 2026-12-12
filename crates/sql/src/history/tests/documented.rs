@@ -17,15 +17,21 @@ use std::sync::Arc;
 #[path = "../../../tests/sql/slice.rs"]
 mod slice;
 
-fn built_slice() -> &'static slice::Built {
-    static BUILT: std::sync::LazyLock<slice::Built> =
-        std::sync::LazyLock::new(|| slice::build(32, &RANDOMNESS));
-    &BUILT
+/// The slice at 32 blocks per file. One build serves every check, which only reads it, and its
+/// directory goes with the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slice_at_32_blocks_per_file() {
+    let built = slice::build(32, &RANDOMNESS);
+    metagraph_discovery_distinguishes_bootstrap_from_typed_history(&built).await;
+    statements_answer_alike_whatever_the_filters(&built).await;
+    scans_keep_sql_rows_and_global_limits(&built).await;
+    dropping_body_stream_refunds_its_reservation(&built).await;
+    extrinsic_bounds_follow_written_columns_and_occurrences(&built).await;
+    variant_inherits_a_correlated_scalar_source(&built).await;
+    history_refusals_name_the_missing_block_or_declaration(&built).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history() {
-    let built = built_slice();
+async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &slice::Built) {
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let last = built.store.finalized(None).unwrap().unwrap();
     let discovery = include_str!("../../../../../docs/types/metagraph_tables.sql");
@@ -152,9 +158,7 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
 /// Over one build of the slice, which every check only reads: each documented statement plans
 /// every native scan at one partition and no repartition, and answers alike with and without
 /// dynamic filters.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn statements_answer_alike_whatever_the_filters() {
-    let built = built_slice();
+async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
     let mut paths: Vec<_> =
@@ -274,9 +278,7 @@ pub(crate) async fn partitions(session: &Session, sql: &str) -> Vec<(String, usi
     nodes
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scans_keep_sql_rows_and_global_limits() {
-    let built = built_slice();
+async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
@@ -376,9 +378,7 @@ async fn ordered_limit_sources(session: &Session, body: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropping_body_stream_refunds_its_reservation() {
-    let built = built_slice();
+async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
@@ -476,9 +476,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
     assert_eq!(actual, expected);
 }
 
-#[tokio::test]
-async fn extrinsic_bounds_follow_written_columns_and_occurrences() {
-    let built = built_slice();
+async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND index = 0";
@@ -505,9 +503,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[tokio::test]
-async fn variant_inherits_a_correlated_scalar_source() {
-    let built = built_slice();
+async fn variant_inherits_a_correlated_scalar_source(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     let (expected, _) = answer(
@@ -528,9 +524,7 @@ async fn variant_inherits_a_correlated_scalar_source() {
     }
 }
 
-#[tokio::test]
-async fn history_refusals_name_the_missing_block_or_declaration() {
-    let built = built_slice();
+async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     assert_eq!(

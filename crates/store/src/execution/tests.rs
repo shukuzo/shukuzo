@@ -51,7 +51,6 @@ pub(crate) fn starting_pruned_at(
     let store = Store::open(
         directory,
         chain,
-        Vec::new(),
         blocks.map(|blocks| crate::pruning::Pruning { states: Some(blocks), blocks: Some(blocks) }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -767,7 +766,6 @@ fn closing_completes_beside_backfill_and_execution() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(crate::pruning::Pruning {
                 states: core::num::NonZeroU32::new(3),
                 blocks: core::num::NonZeroU32::new(3),
@@ -1014,7 +1012,6 @@ fn absent_heap_pages_seed_survives_reopen_under(warp: Option<u64>) {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(crate::pruning::Pruning {
             states: core::num::NonZeroU32::new(3),
             blocks: core::num::NonZeroU32::new(3),
@@ -1117,7 +1114,6 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(crate::pruning::Pruning {
             states: core::num::NonZeroU32::new(3),
             blocks: core::num::NonZeroU32::new(3),
@@ -2685,7 +2681,6 @@ fn generated_store(
     let store = Store::open(
         directory,
         chain,
-        Vec::new(),
         pruning,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2955,7 +2950,7 @@ fn index_files_derived_before_validation_joins_equal_those_derived_after() {
     assert!(unjoined.store.validated().unwrap().is_none_or(|validated| validated < BELOW_STARTING));
     for occurrence in [Occurrence::Events, Occurrence::Keys, Occurrence::Signers] {
         let logical = crate::close::tests::kept_account_index();
-        let entry = unjoined.store.core().interpretation.entry(occurrence, &logical).unwrap();
+        let entry = occurrence.entry(&logical).unwrap();
         let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
         assert_eq!(
             rows(&unjoined.store, crate::store::PENDING)
@@ -3653,7 +3648,7 @@ fn the_first_history_point_moves_when_validation_joins() {
     let index = BTreeSet::from([entry.clone()]);
     let imported = BELOW_WARP + 1;
     assert_eq!(first(&below.store), Some(imported));
-    let entry = below.store.core().interpretation.entry(Occurrence::Keys, &entry).unwrap();
+    let entry = Occurrence::Keys.entry(&entry).unwrap();
     let held = |store: &Store| {
         rows(store, crate::store::FILES)
             .into_iter()

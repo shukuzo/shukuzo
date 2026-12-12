@@ -302,7 +302,6 @@ fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError>
     Store::open(
         directory,
         Arc::clone(&recovery.chain),
-        Vec::new(),
         Some(Pruning {
             states: Some(NonZeroU32::new(8).unwrap()),
             blocks: Some(NonZeroU32::new(8).unwrap()),
@@ -407,7 +406,6 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
     let store = Store::open(
         &root,
         Arc::clone(&recovery.chain),
-        Vec::new(),
         Some(Pruning {
             states: Some(NonZeroU32::new(8).unwrap()),
             blocks: Some(NonZeroU32::new(8).unwrap()),
@@ -449,7 +447,6 @@ fn creating(
     Store::open(
         root,
         Arc::clone(&recovery.chain),
-        Vec::new(),
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -540,7 +537,6 @@ fn forward_completion_names_nothing_for_a_refused_request() {
     let existing = Store::open_existing(
         &root,
         Arc::clone(&recovery.chain),
-        Vec::new(),
         crate::Resources {
             effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -982,7 +978,6 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
     let complete = match Store::open_existing(
         &path,
         Arc::clone(&recovery.chain),
-        Vec::new(),
         crate::Resources {
             effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -1138,7 +1133,6 @@ fn concurrent_creation_is_refused() {
                 let opened = Store::open(
                     &path,
                     chain(&[shukuzo_test_support::spec::small_genesis()]),
-                    Vec::new(),
                     None,
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
@@ -1156,7 +1150,6 @@ fn concurrent_creation_is_refused() {
     let first = Store::open(
         &path,
         chain(&[shukuzo_test_support::spec::small_genesis()]),
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1175,7 +1168,6 @@ fn concurrent_creation_is_refused() {
         &Store::open_existing(
             &path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -1189,7 +1181,6 @@ fn concurrent_creation_is_refused() {
         Store::open_existing(
             &path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             crate::Resources {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },

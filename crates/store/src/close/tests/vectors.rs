@@ -89,7 +89,6 @@ fn open(directory: &std::path::Path) -> Arc<Store> {
     Store::open(
         directory,
         finney(&[shukuzo_test_support::spec::finney_genesis()]),
-        Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

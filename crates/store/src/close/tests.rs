@@ -1135,7 +1135,6 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         let reopened = Store::open_existing(
             directory.path(),
             chain,
-            Vec::new(),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
@@ -1789,8 +1788,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     let index = Entry::Index(scale_info::Path {
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
     });
-    let index =
-        store.core().interpretation.entry(crate::import::Occurrence::Signers, &index).unwrap();
+    let index = crate::import::Occurrence::Signers.entry(&index).unwrap();
     let kind = Kind::Storage(file::Storage::Changes(index));
     let from = store
         .core()
@@ -1831,7 +1829,6 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
     let store = Store::open(
         directory.path(),
         chain.chain(),
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -2024,7 +2021,6 @@ fn head_closing_packs_entries_by_kind() {
     let store = Store::open_existing(
         directory.path(),
         chain,
-        Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
@@ -2735,7 +2731,7 @@ fn one_state_window_keeps_unchanged_index_members() {
     let at = head.header().number;
     let index = kept_account_index();
     let occurrence = crate::import::Occurrence::Keys;
-    let physical = reopened.core().interpretation.entry(occurrence, &index).unwrap();
+    let physical = occurrence.entry(&index).unwrap();
     let kind = Kind::Storage(file::Storage::Changes(physical));
     // A store can reopen without derived regions after a change in derivation; closing writes
     // them again.
@@ -3190,7 +3186,6 @@ fn closing_merge(sources: u32) -> (usize, u64) {
     let store = Store::open_existing(
         directory.path(),
         chain.chain(),
-        Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,

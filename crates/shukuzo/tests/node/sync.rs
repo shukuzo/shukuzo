@@ -676,19 +676,19 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 const VALUE: &[u8] = b"only runtime two writes this";
                 const OLD: &str = "aura_node_upgrade_old";
                 const NEW: &str = "aura_node_upgrade_new";
-                const OVERRIDE: &str = "aura_node_upgrade_override";
+                const SUBSTITUTE: &str = "aura_node_upgrade_substitute";
                 let new = shukuzo_test_support::generated::aura_counting(2, 12000, NEW, Some((MARKER, VALUE)));
                 let old = shukuzo_test_support::generated::aura_counting(1, 6000, OLD, Some((CODE, &new)));
                 let replacement = shukuzo_test_support::generated::aura_facts(
                     ("generated", 1),
                     Some(Encode::encode(&6000_u64)),
                     shukuzo_test_support::runtime::storage_metadata(
-                        ("Override", 0),
-                        "Override",
+                        ("Substitute", 0),
+                        "Substitute",
                         "Value",
                         frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                     ),
-                    OVERRIDE,
+                    SUBSTITUTE,
                     Some((CODE, &new)),
                 );
                 let initial = (
@@ -696,7 +696,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                     0,
                     logged_calls(OLD),
                     0,
-                    logged_calls(OVERRIDE),
+                    logged_calls(SUBSTITUTE),
                     0,
                     logged_calls(NEW),
                 );
@@ -707,6 +707,9 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 assert_ne!(hashes[0], hashes[1]);
                 let root = |rows| BlakeTwo256::trie_root(rows, StateVersion::V1);
                 let (genesis, input) = aura_input(vec![(CODE.to_vec(), old.clone())]);
+                let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
+                input["codeSubstitutes"] = json!({"0": format!("0x{}", hex::encode(&replacement))});
+                let input = serde_json::to_vec(&input).unwrap();
                 let first = child(
                     &genesis,
                     root(vec![(CODE.to_vec(), new.clone())]),
@@ -732,11 +735,9 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                     "A6 queued upgrade scratch: {}",
                     directory.path().display()
                 );
-                std::fs::write(directory.path().join("override.wasm"), &replacement).unwrap();
                 let (tasks, database, store, result) = {
-                    let (mut config, command) =
+                    let (config, command) =
                         node::configuration(&input, directory.path(), &["--sync=full"], 32);
-                    config.wasm_runtime_overrides = Some(directory.path().to_owned());
                     let (store, initial_state) = node::store(&config, &command, &input).unwrap();
                     let mut service = service::new_partial(&config, store, initial_state).unwrap();
                     let store = service.parts.backend.clone();
@@ -803,14 +804,14 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                                 "the runtime that executed each queued block"
                             );
                             let _ = selected.code().metadata().unwrap();
-                            observations.push((header.number, 0, logged_calls(OLD), 1, logged_calls(OVERRIDE), usize::from(header.number > 1), logged_calls(NEW)));
+                            observations.push((header.number, 0, logged_calls(OLD), 1, logged_calls(SUBSTITUTE), usize::from(header.number > 1), logged_calls(NEW)));
                             assert_eq!(
                                 selected.code().aura_slot_duration().unwrap().as_millis(),
                                 if header.number == 1 { 6000 } else { 12000 },
                                 "the first post-upgrade verification has the new code's duration"
                             );
                         }
-                        eprintln!("upgrade Aura counts (block, expected canonical, observed canonical, expected override, observed override, expected new, observed new): {observations:?}");
+                        eprintln!("upgrade Aura counts (block, expected canonical, observed canonical, expected substitute, observed substitute, expected new, observed new): {observations:?}");
                         assert!(observations.iter().all(|(_, expected, observed, replacement, selected, new, calls)| expected == observed && replacement == selected && new == calls), "one Aura execution for the new code hash: {observations:?}");
                         let state = service.parts
                             .backend

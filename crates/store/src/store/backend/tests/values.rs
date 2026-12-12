@@ -448,7 +448,6 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
     let store = Store::open(
         directory.path(),
         chain.chain(),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

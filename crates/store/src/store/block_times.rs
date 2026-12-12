@@ -1,10 +1,7 @@
 //! The persisted order check for finalized block timestamps.
 
 use super::{Durability, METADATA, Store, StoreError, metadata_row, write_metadata};
-use core::ops::RangeInclusive;
-use redb::{ReadableDatabase as _, Table};
-
-use crate::import::index::identity::Interpretation;
+use redb::ReadableDatabase as _;
 
 /// A checked prefix from block 1, or the right block of the first non-increasing pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,23 +14,6 @@ pub enum BlockTimeOrder {
 
 const VERIFIED: u8 = 16;
 const FIRST_BAD: u8 = 17;
-
-// The discriminator distinguishes an unbound height from a check with no overrides.
-const BINDING: RangeInclusive<u8> = 18..=26;
-const DIGEST_WORDS: usize = 8;
-
-fn binding(interpretation: &Interpretation) -> impl Iterator<Item = (u8, Option<u32>)> {
-    let digest = interpretation.digest();
-    let mut words = [None; DIGEST_WORDS];
-    if let Some(digest) = digest {
-        // reason: the eight words hold all thirty-two digest bytes.
-        for (word, bytes) in words.iter_mut().zip(digest.as_chunks::<4>().0) {
-            *word = Some(u32::from_le_bytes(*bytes));
-        }
-    }
-    // reason: one metadata key holds the tag and eight hold the digest words.
-    BINDING.zip(core::iter::once(Some(u32::from(digest.is_some()))).chain(words))
-}
 
 fn order(verified: Option<u32>, bad: Option<u32>) -> Result<BlockTimeOrder, StoreError> {
     match (verified, bad) {
@@ -49,25 +29,6 @@ impl BlockTimeOrder {
         let read = store.core.db.begin_read()?;
         let table = read.open_table(METADATA)?;
         order(metadata_row(&table, VERIFIED)?, metadata_row(&table, FIRST_BAD)?)
-    }
-
-    /// Retires height-only marks and checks made with a different interpretation.
-    pub(crate) fn retire(
-        table: &mut Table<'_, u8, u32>,
-        interpretation: &Interpretation,
-    ) -> Result<bool, StoreError> {
-        if metadata_row(table, VERIFIED)?.is_none() && metadata_row(table, FIRST_BAD)?.is_none() {
-            return Ok(false);
-        }
-        for (key, value) in binding(interpretation) {
-            if metadata_row(table, key)? != value {
-                for stale in [VERIFIED, FIRST_BAD].into_iter().chain(BINDING) {
-                    write_metadata(table, stale, None)?;
-                }
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Extends the checked prefix or records its first reversal. The caller verified the
@@ -95,9 +56,6 @@ impl BlockTimeOrder {
                     write_metadata(&mut table, FIRST_BAD, Some(right))?;
                 }
                 _ => return Err(StoreError::RecordMismatch),
-            }
-            for (key, value) in binding(&store.core.interpretation) {
-                write_metadata(&mut table, key, value)?;
             }
         }
         store.core.publish(write, store.core.facts(), Durability::Unflushed)?;

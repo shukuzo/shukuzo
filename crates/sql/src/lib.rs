@@ -36,7 +36,6 @@
 //! let store = Store::open(
 //!     directory.path(),
 //!     chain,
-//!     Vec::new(),
 //!     None,
 //!     shukuzo_store::Resources {
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),

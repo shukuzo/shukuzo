@@ -348,7 +348,7 @@ impl Run {
             let (chain, runtimes) = (self.store.chain(), self.store.runtimes());
             if let Some(crate::code::Run { states, selection: Some(previous) }) = runs.last_mut()
                 && (previous.code().hash(), previous.substitute())
-                    == crate::code::identity(chain, runtimes, number, code)
+                    == crate::code::identity(chain, number, code)
             {
                 *states = *states.start()..=number;
                 continue;

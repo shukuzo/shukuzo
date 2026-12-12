@@ -259,7 +259,6 @@ fn a_configured_fork_off_the_committed_blocks_refuses_its_crossing() {
     let store = Store::open(
         directory.path(),
         request,
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
         None,
@@ -526,7 +525,6 @@ fn a_reopen_declaring_a_fork_above_the_finalized_head_crosses_it() {
     let reopened = Store::open(
         directory.path(),
         request,
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
         None,
@@ -632,7 +630,6 @@ fn forked_past_the_bound(
     let store = Store::open(
         path,
         request,
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
         None,

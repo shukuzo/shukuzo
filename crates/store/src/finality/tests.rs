@@ -273,7 +273,6 @@ pub(crate) fn open(
     Store::open(
         path,
         chain(forks),
-        Vec::new(),
         Some(Pruning {
             states: Some(NonZeroU32::new(1).unwrap()),
             blocks: Some(NonZeroU32::new(1).unwrap()),
@@ -592,7 +591,6 @@ fn authority_set_persists_across_open() {
         let result = Store::open(
             directory.path(),
             chain(&forks),
-            Vec::new(),
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1094,7 +1092,6 @@ fn authority_resume_is_bound_to_its_header() {
     let result = Store::open(
         directory.path(),
         chain(&forks),
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1203,7 +1200,6 @@ fn backfill_restores_its_lowest_authenticated_row() {
         Store::open(
             directory.path(),
             chain(&forks),
-            Vec::new(),
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -2037,7 +2033,6 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

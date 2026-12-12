@@ -34,8 +34,7 @@ pub fn open(
     let budgets = crate::Budgets { cache_bytes: 64 << 20 };
     let resources =
         crate::Resources { hasher: crate::SeedableRandomState::fixed(), effects, budgets };
-    Store::open(path, chain, Vec::new(), pruning, resources, None, &RANDOMNESS)
-        .expect("the test store opens")
+    Store::open(path, chain, pruning, resources, None, &RANDOMNESS).expect("the test store opens")
 }
 
 /// Bootstraps `store` at `finalized` from `rows`, without a body, holding the import lock.

@@ -393,15 +393,6 @@ fn reopen_with_blocks_per_file(
     document: &[u8],
     blocks_per_file: u32,
 ) -> Arc<Store> {
-    reopen_overriding(directory, document, blocks_per_file, Vec::new())
-}
-
-fn reopen_overriding(
-    directory: &Path,
-    document: &[u8],
-    blocks_per_file: u32,
-    overrides: Vec<Vec<u8>>,
-) -> Arc<Store> {
     let chain = Request::new(
         document,
         &executor(),
@@ -413,7 +404,6 @@ fn reopen_overriding(
     Store::open(
         directory,
         chain,
-        overrides,
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

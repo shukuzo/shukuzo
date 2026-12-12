@@ -928,7 +928,6 @@ mod tests {
         Store::open(
             path,
             crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -1158,7 +1157,6 @@ mod tests {
                 &[shukuzo_test_support::spec::small_genesis()],
                 2048,
             ),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

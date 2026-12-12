@@ -879,7 +879,6 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(crate::pruning::Pruning {
                 states: core::num::NonZeroU32::new(head - start + 1),
                 blocks: core::num::NonZeroU32::new(head - start + 1),

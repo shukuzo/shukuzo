@@ -160,7 +160,6 @@ impl GeneratedHistory {
         Store::open(
             &service::store_directory(&config.data_path),
             Arc::clone(&self.chain),
-            Vec::new(),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -408,7 +407,6 @@ async fn check_cell(
     let store = Store::open_existing(
         &service::store_directory(&config.data_path),
         Arc::clone(&history.chain),
-        Vec::new(),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::testing::observed,
@@ -1868,12 +1866,11 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
 #[test]
 #[expect(
     clippy::disallowed_methods,
-    reason = "the test re-runs its own binary as a child that receives its arguments through the environment"
+    reason = "the child shows that a panic outside supervision never returns through catch_unwind, and exits with a code the parent refuses if it does"
 )]
 fn supervised_pending_restores_the_sdk_panic_policy() {
     use core::task::{Context, Poll, Waker};
 
-    const CHILD: &str = "SHUKUZO_TEST_SUPERVISED_PENDING_ABORT_CHILD";
     const TEST: &str = "client::supervised_pending_restores_the_sdk_panic_policy";
     const SUPERVISED: &str = "supervised panic must reach failure handoff";
     const HANDOFF: &str = "supervised panic reached failure handoff";
@@ -1881,15 +1878,15 @@ fn supervised_pending_restores_the_sdk_panic_policy() {
     const PANIC: &str = "outside supervised poll must use SDK abort";
     const AFTER: &str = "outside panic returned through catch_unwind";
 
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("native-hook")) {
+    // The child ends by the SDK's abort, which runs no destructor, so the parent owns its directory.
+    if let Some(directory) = shukuzo_test_utils::process::handed_directory() {
         sp_panic_handler::set("", env!("CARGO_PKG_VERSION"));
         let mut context = Context::from_waker(Waker::noop());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // reason: the service the store opens under spawns onto the runtime it runs in.
         let _entered = runtime.enter();
-        let directory = shukuzo_test_utils::directory::scratch();
         let (store, _service) =
-            start(directory.path(), &generated::document(&[(generated::genesis().hash(), 0)]));
+            start(&directory, &generated::document(&[(generated::genesis().hash(), 0)]));
         {
             let mut panicking = std::pin::pin!(service::supervised(
                 Arc::downgrade(&store),
@@ -1919,10 +1916,10 @@ fn supervised_pending_restores_the_sdk_panic_policy() {
         std::process::exit(97);
     }
 
+    let directory = shukuzo_test_utils::directory::scratch();
     let output = wait::output(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "native-hook")
+        shukuzo_test_utils::process::test_command_in(TEST, directory.path())
+            .unwrap()
             .stdin(Stdio::null()),
     )
     .unwrap();
@@ -2865,8 +2862,6 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert_eq!(status["head"]["hash"], format!("{:x}", headers[1].hash()));
     assert_eq!(status["inputs"][0]["from_block"], 0);
     assert_eq!(status["inputs"][0]["to_block"], 2);
-    assert_eq!(status["inputs"][0]["state_code"][0]["spec_version"], 1);
-    assert_eq!(status["inputs"][0]["state_code"][1]["spec_version"], 2);
     let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
         .await
         .unwrap()

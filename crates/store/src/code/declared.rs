@@ -29,9 +29,9 @@ use crate::{Store, StoreError, code};
 /// event are named by their pallet and their own name; the extrinsic envelope has the one empty
 /// name of its kind. The rows of the empty storage name hold the code selected from each state
 /// where it changes, or that its runtime has no metadata this node reads; before the first of
-/// them none has. A function of `code/1`, the chain's substitutes and the operator's overrides,
-/// written in the transaction of every `code/1` write; its last row, under [`REVISION`], counts
-/// the transactions that changed the others.
+/// them none has. A function of `code/1` and the chain's substitutes, written in the transaction
+/// of every `code/1` write; its last row, under [`REVISION`], counts the transactions that changed
+/// the others.
 pub(crate) const DECLARATIONS: Declarations = TableDefinition::new("declarations/1");
 
 /// The key of the row that counts the changes of the others, after every name's.
@@ -547,8 +547,8 @@ impl History {
 }
 
 /// The runtimes of the code that `identity` names from state `block`, each with the state it is
-/// selected from, below `until`: the recorded code, replaced where the operator's override or
-/// the chain's substitute names its spec (see `code::replaced`). `None` is a runtime without
+/// selected from, below `until`: the recorded code, replaced where the chain's substitute names
+/// its spec (see `code::replaced`). `None` is a runtime without
 /// metadata this node reads; the metadata a selected code lacks in `runtimes/2` is derived from
 /// its blob and recorded in `write`.
 fn boundaries<B: AsRef<[u8]>>(
@@ -564,8 +564,8 @@ fn boundaries<B: AsRef<[u8]>>(
     let Some(admitted) = runtimes.admitted(write, &hash.0, blob)? else {
         return Ok(vec![(block, None)]);
     };
-    let replacement = code::replaced(store.chain(), runtimes, u32::MAX, admitted.version())
-        .filter(|(from, _)| from.is_none_or(|from| until.is_none_or(|until| from < until)));
+    let replacement = code::replaced(store.chain(), u32::MAX, admitted.version())
+        .filter(|(from, _)| until.is_none_or(|until| *from < until));
     let Some((from, replacement)) = replacement else {
         let prepared = runtimes.declared(write, admitted)?;
         return Ok(vec![(block, Declaring::of(runtimes, &hash.0, &prepared))]);
@@ -580,12 +580,11 @@ fn boundaries<B: AsRef<[u8]>>(
         None => None,
     };
     // reason: a code replaced from its first state declares nothing, so only its version is read.
-    Ok(match from.filter(|from| *from > block) {
-        Some(from) => {
-            let prepared = runtimes.declared(write, admitted)?;
-            vec![(block, Declaring::of(runtimes, &hash.0, &prepared)), (from, replaced)]
-        }
-        None => vec![(block, replaced)],
+    Ok(if from > block {
+        let prepared = runtimes.declared(write, admitted)?;
+        vec![(block, Declaring::of(runtimes, &hash.0, &prepared)), (from, replaced)]
+    } else {
+        vec![(block, replaced)]
     })
 }
 

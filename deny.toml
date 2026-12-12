@@ -170,11 +170,11 @@ deny = [
     { crate = "shukuzo-node", wrappers = ["shukuzo", "shukuzo-node_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node, then the binary" },
     { crate = "shukuzo-test-support", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench"], reason = "test support serves the packages above core" },
     { crate = "datafusion", wrappers = ["shukuzo-sql", "shukuzo-sql_bench"], reason = "only SQL and its benchmarks run the query engine" },
-    { crate = "parquet", wrappers = ["shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-sql_bench"], reason = "only SQL, the node and their benchmarks write Parquet" },
+    { crate = "parquet", wrappers = ["shukuzo-sql", "shukuzo-sql_bench"], reason = "only SQL and its benchmarks write Parquet" },
     { crate = "redb", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-store_bench"], reason = "core and the executor never open the database" },
-    { crate = "sc-state-db", wrappers = ["sc-client-db"], reason = "the SDK's state pruning stays inside its client database; the store keeps the state" },
-    { crate = "sc-allocator", wrappers = ["sc-executor-common", "sc-executor-wasmtime", "shukuzo-executor", "shukuzo-executor_bench"], reason = "only the executor and its benchmarks use the runtime allocator directly" },
-    { crate = "tokio-util", wrappers = ["datafusion-execution", "h2", "jsonrpsee-client-transport", "jsonrpsee-server", "litep2p", "tokio-stream", "tower", "unsigned-varint"], reason = "no package of the workspace uses tokio-util" },
+    { crate = "sc-state-db", reason = "the SDK's state pruning stays inside its client database; the store keeps the state" },
+    { crate = "sc-allocator", wrappers = ["shukuzo-executor", "shukuzo-executor_bench"], reason = "only the executor and its benchmarks use the runtime allocator directly" },
+    { crate = "tokio-util", reason = "no package of the workspace uses tokio-util" },
 ]
 
 [sources]

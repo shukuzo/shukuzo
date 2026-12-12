@@ -33,7 +33,6 @@ fn open(
     Store::open(
         path,
         chain(hard_forks),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),

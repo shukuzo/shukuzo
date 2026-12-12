@@ -138,7 +138,6 @@ pub(crate) fn inputs_at(
     let store = Store::open(
         directory.path(),
         chain.clone(),
-        Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -170,7 +169,6 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
     let store = Store::open(
         directory.path(),
         inputs.chain.clone(),
-        Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

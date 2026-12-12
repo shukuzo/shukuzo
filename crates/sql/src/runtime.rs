@@ -3,8 +3,8 @@ use crate::preparation::overlap;
 use crate::table;
 use arrow::array::builder::NullBufferBuilder;
 use arrow::array::{
-    Array as _, AsArray as _, BinaryBuilder, BooleanBuilder, FixedSizeBinaryBuilder, RecordBatch,
-    StringBuilder, StructArray, UInt8Builder, UInt32Builder, UInt64Builder,
+    Array as _, AsArray as _, BooleanBuilder, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
+    RecordBatch, StringBuilder, StructArray, UInt8Builder, UInt32Builder, UInt64Builder,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
@@ -127,7 +127,6 @@ enum Origin {
     Genesis,
     Stored,
     Substitute(u32),
-    Override,
 }
 
 #[derive(Debug)]
@@ -138,24 +137,10 @@ struct RuntimeRow {
 
 const _: () = assert!(size_of::<RuntimeRow>() <= 64, "runtime intervals are retained by value");
 
-fn identity(
-    source: &code::Source,
-    context: CallContext,
-    block: u32,
-) -> Result<Identity, shukuzo_store::StoreError> {
-    if !source.replacement_possible() {
-        return Ok(Identity { hash: source.stored_hash().0, origin: Origin::Stored });
-    }
-    let selected =
-        source.prepare(context)?.ok_or(shukuzo_store::StoreError::MissingCode { block })?;
-    let origin = if let Some(from) = selected.substitute() {
-        Origin::Substitute(from)
-    } else if selected.is_override() {
-        Origin::Override
-    } else {
-        Origin::Stored
-    };
-    Ok(Identity { hash: selected.code().hash(), origin })
+fn identity(source: &code::Source, block: u32) -> Result<Identity, shukuzo_store::StoreError> {
+    let code::Identity { hash, substitute } =
+        source.identity()?.ok_or(shukuzo_store::StoreError::MissingCode { block })?;
+    Ok(Identity { hash, origin: substitute.map(Origin::Substitute).unwrap_or(Origin::Stored) })
 }
 
 #[derive(Debug)]
@@ -215,8 +200,7 @@ impl Versions {
                 return Err(unknown(next + u64::from(offset)));
             }
             let Some(source) = source else { return Err(unknown(u64::from(block))) };
-            let code =
-                identity(source, self.context, block).map_err(external("runtime_history"))?;
+            let code = identity(source, block).map_err(external("runtime_history"))?;
             let last = *states.end();
             let first = if self.context == CallContext::Offchain && block == 0 {
                 let genesis = Identity { hash: code.hash, origin: Origin::Genesis };
@@ -289,7 +273,6 @@ impl Versions {
                 Origin::Genesis => "genesis",
                 Origin::Stored => "stored",
                 Origin::Substitute(_) => "substitute",
-                Origin::Override => "override",
             };
             sources.append_value(source);
             if let Origin::Substitute(substituted) = code.origin {
@@ -341,17 +324,14 @@ fn version() -> Vec<Field> {
 }
 
 pub(crate) fn fields() -> SchemaRef {
-    let mut fields = vec![
-        Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false),
-        Field::new("code", DataType::Binary, false),
-    ];
+    let mut fields = vec![Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false)];
     fields.extend(version());
     fields.push(Field::new("metadata_identity", DataType::FixedSizeBinary(HASH_WIDTH), true));
     Arc::new(Schema::new(fields))
 }
 
 pub(crate) fn table(store: &Arc<Store>, source: &Arc<code::Capture>) -> Result<ViewTable> {
-    let schema = Arc::new(fields().project(&[0, 1])?);
+    let schema = Arc::new(fields().project(&[0])?);
     let table = StreamingTable::try_new(
         Arc::clone(&schema),
         vec![Arc::new(Code { source: Arc::clone(source), schema })],
@@ -377,74 +357,35 @@ impl PartitionStream for Code {
         let schema = Arc::clone(&self.schema);
         let batch_size = ctx.session_config().batch_size();
         table::stream("runtime", Arc::clone(&schema), ctx, move |output, _active| {
-            let budget =
-                table::budget(Arc::new(output.new_empty())).map_err(external("runtime"))?;
-            let mut blobs = source.blobs(&budget).map_err(external("runtime"))?.peekable();
-            let mut staging = budget
-                .charge(0)
-                .map_err(shukuzo_store::StoreError::from)
-                .map_err(external("runtime"))?;
-            let output = Arc::clone(output);
-            Ok(core::iter::from_fn(move || {
-                blob_batch(&mut blobs, batch_size, &schema, &output, &mut staging.split(0))
-                    .map_err(|error| error.context("runtime"))
-                    .transpose()
-            }))
+            let mut charge = table::charge(Arc::new(output.new_empty()))?;
+            let hashes = source.held(&mut charge).map_err(external("runtime"))?.into_iter();
+            Ok(Held { hashes, rows: batch_size, schema, _charge: charge })
         })
     }
 }
 
-/// The next batch of the code blobs, reserving exactly its three Arrow buffers before copying.
-fn blob_batch(
-    blobs: &mut core::iter::Peekable<code::BlobRows>,
-    batch_size: usize,
-    schema: &SchemaRef,
-    output: &datafusion::execution::memory_pool::MemoryReservation,
-    stage: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<RecordBatch>> {
-    let mut group = Vec::new();
-    let mut bytes = 0;
-    while group.len() < batch_size && bytes < table::BATCH_BYTES {
-        let Some(next) = blobs.peek() else { break };
-        if let Ok(next) = next
-            && !group.is_empty()
-            && bytes + next.bytes().len() > table::BATCH_BYTES
-        {
-            break;
+/// The held codes' hashes in batches of at most `rows`, with the charge their slots hold.
+struct Held {
+    hashes: std::vec::IntoIter<[u8; HASH_LEN]>,
+    rows: usize,
+    schema: SchemaRef,
+    _charge: shukuzo_core::memory::Charge,
+}
+
+impl Iterator for Held {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rows = self.hashes.len().min(self.rows);
+        if rows == 0 {
+            return None;
         }
-        let blob = blobs.next().expect("peeked a runtime blob").map_err(external("runtime"))?;
-        bytes += blob.bytes().len();
-        if i32::try_from(bytes).is_err() {
-            return Err(DataFusionError::from(arrow::error::ArrowError::MemoryError(
-                String::from("runtime field exceeds Arrow offset capacity"),
-            )));
-        }
-        if group.len() == group.capacity() {
-            let additional = group.capacity().max(1).min(batch_size - group.len());
-            stage
-                .reserve(&mut group, additional)
-                .map_err(shukuzo_store::StoreError::from)
-                .map_err(external("runtime"))?;
-        }
-        group.push(blob);
+        let column = FixedSizeBinaryArray::try_from_iter(self.hashes.by_ref().take(rows));
+        let batch = column.and_then(|column| {
+            RecordBatch::try_new(Arc::clone(&self.schema), vec![Arc::new(column)])
+        });
+        Some(batch.map_err(DataFusionError::from))
     }
-    let rows = group.len();
-    if rows == 0 {
-        return Ok(None);
-    }
-    let capacity = [rows * HASH_LEN, (rows + 1) * size_of::<i32>(), bytes]
-        .map(|length| length.next_multiple_of(arrow::alloc::ALIGNMENT));
-    output.try_resize(capacity.into_iter().sum())?;
-    let mut hashes = FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH);
-    let mut codes = BinaryBuilder::with_capacity(rows, bytes);
-    for blob in group {
-        hashes.append_value(blob.hash())?;
-        codes.append_value(blob.bytes());
-    }
-    Ok(Some(RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![Arc::new(hashes.finish()), Arc::new(codes.finish())],
-    )?))
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -578,14 +519,9 @@ pub(crate) fn columns(store: &Arc<Store>, plan: LogicalPlan) -> Result<ViewTable
         }),
     );
     let plan = LogicalPlanBuilder::from(plan)
+        .project([col("code_hash"), version.call(vec![col("code_hash")]).alias("Core_version")])?
         .project([
             col("code_hash"),
-            col("code"),
-            version.call(vec![col("code_hash")]).alias("Core_version"),
-        ])?
-        .project([
-            col("code_hash"),
-            col("code"),
             get_field(col(Column::from_name("Core_version")), "spec_version").alias("spec_version"),
             get_field(col(Column::from_name("Core_version")), "spec_name").alias("spec_name"),
             get_field(col(Column::from_name("Core_version")), "system_version")

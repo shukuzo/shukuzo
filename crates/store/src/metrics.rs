@@ -651,7 +651,6 @@ mod tests {
         let store = crate::Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -759,7 +758,6 @@ mod tests {
         let store = crate::Store::open(
             directory.path(),
             chain.chain(),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -899,7 +897,6 @@ mod tests {
         let store = crate::Store::open(
             directory.path(),
             crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

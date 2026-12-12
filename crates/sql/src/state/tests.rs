@@ -222,7 +222,6 @@ fn closed_difference_repeats_its_read_count() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             None,
             Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

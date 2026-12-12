@@ -84,7 +84,6 @@ fn pruning_is_a_store_fact() {
         Store::open(
             path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             pruning,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -135,7 +134,6 @@ fn pruning_refusal_names_flags() {
         Store::open(
             path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
             pruning,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

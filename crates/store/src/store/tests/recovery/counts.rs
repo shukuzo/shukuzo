@@ -106,7 +106,6 @@ fn recovery_heap_stays_within_its_limit() {
                     Store::open_existing(
                         directory.path(),
                         request,
-                        Vec::new(),
                         crate::Resources {
                             effects: crate::sync::testing::observed,
                             budgets: crate::Budgets { cache_bytes: 64 << 20 },

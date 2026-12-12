@@ -145,7 +145,6 @@ fn upgraded() -> Coded {
             runtime(3, "New", &[("Changed", wide), ("Kept", narrow)]),
         ],
         substitutes: serde_json::json!({}),
-        overrides: Vec::new(),
     };
     let (directory, store, codes) = coded(
         input,
@@ -164,21 +163,19 @@ fn upgraded() -> Coded {
     Coded { directory, store, codes, replacing: Vec::new() }
 }
 
-/// A store whose second code the operator overrides and whose third the chain substitutes from
-/// state 30, with the override and the substitute after its codes.
+/// A store whose third code the chain substitutes from state 30, with the substitute after its
+/// codes.
 fn replaced() -> Coded {
     let narrow = meta_type::<u32>();
     let substitute = runtime(3, "Old", &[("Substitute", narrow)]);
-    let overriding = runtime(2, "Old", &[("Override", narrow)]);
     let input = Input {
         first: 0,
         codes: [
             runtime(1, "Old", &[("Stored", narrow)]),
-            runtime(2, "Old", &[("Overridden", narrow)]),
+            runtime(2, "Old", &[("Second", narrow)]),
             runtime(3, "Old", &[("Substituted", narrow)]),
         ],
         substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(&substitute))}),
-        overrides: vec![overriding.clone()],
     };
     let (directory, store, codes) = coded(
         input,
@@ -193,7 +190,7 @@ fn replaced() -> Coded {
         None,
         1024,
     );
-    Coded { directory, store, codes, replacing: vec![overriding, substitute] }
+    Coded { directory, store, codes, replacing: vec![substitute] }
 }
 
 /// The state import and each finalized block write, with the code they record, a row for
@@ -296,7 +293,6 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         first: 0,
         codes: [acting::<u32>(1), acting::<u64>(2)],
         substitutes: serde_json::json!({}),
-        overrides: Vec::new(),
     };
     let (_directory, store, codes) =
         coded(input, |number| Some(usize::from(number >= 8)), &[], |_| None, 16, None, 1024);
@@ -319,20 +315,20 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
 }
 
 /// A name's row starts at the state its selected runtime changes from: the recorded code's
-/// state where the operator overrides it, and the state the chain substitutes it from.
+/// state, and the state the chain substitutes it from.
 #[test]
 fn replaced_codes_declare_from_the_state_they_are_selected_at() {
     let Coded { directory: _directory, store, codes, replacing } = replaced();
-    let [overriding, substitute] = [replacing[0].as_slice(), replacing[1].as_slice()];
+    let substitute = replacing[0].as_slice();
     assert_eq!(
         rows(&store),
         [
             selected(0, Some(codes[0].as_slice())),
-            selected(10, Some(overriding)),
+            selected(10, Some(codes[1].as_slice())),
             selected(20, Some(codes[2].as_slice())),
             selected(30, Some(substitute)),
-            row("Override", 10, Some(("Old", overriding)), &[]),
-            row("Override", 20, None, &["Old"]),
+            row("Second", 10, Some(("Old", codes[1].as_slice())), &[]),
+            row("Second", 20, None, &["Old"]),
             row("Stored", 0, Some(("Old", codes[0].as_slice())), &[]),
             row("Stored", 10, None, &["Old"]),
             row("Substitute", 30, Some(("Old", substitute)), &[]),
@@ -376,7 +372,6 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
             runtime(3, "New", &[("Changed", wide), ("Kept", narrow)]),
         ],
         substitutes: serde_json::json!({}),
-        overrides: Vec::new(),
     };
     let (_directory, store, codes) = forgetting(input);
     let (recorded, admitted) = (rows(&store), revision(&store));
@@ -400,57 +395,14 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     write.abort().unwrap();
 }
 
-/// Pruning derives the codes it keeps as an open does: a code the operator overrides never runs
-/// and leaves no facts, and its states, the head among them, stay the override's, which a later
-/// open still types.
-#[test]
-fn pruning_keeps_the_override_of_a_kept_code() {
-    let narrow = meta_type::<u32>();
-    let overriding = runtime(3, "Old", &[("Override", narrow)]);
-    let input = Input {
-        first: 0,
-        codes: [
-            runtime(1, "Old", &[("Stored", narrow)]),
-            runtime(2, "Old", &[("Kept", narrow)]),
-            runtime(3, "Old", &[("Overridden", narrow)]),
-        ],
-        substitutes: serde_json::json!({}),
-        overrides: vec![overriding.clone()],
-    };
-    let (directory, store, _codes) = forgetting(input);
-    let recorded = rows(&store);
-    assert!(store.prune().unwrap().is_some());
-    let pruned = rows(&store);
-    assert!(pruned.len() < recorded.len(), "{} of {} rows", pruned.len(), recorded.len());
-    let selecting = BlakeTwo256::hash(&overriding).0;
-    let selections: Vec<_> = pruned
-        .iter()
-        .filter(|((kind, pallet, _, _), _)| *kind == 0 && pallet.is_empty())
-        .map(|(_, value)| match shukuzo_core::scale::decode_all(value).unwrap() {
-            Held::Typed { declared, retained: _ } => declared.map(|(_, code)| code),
-            Held::Untyped => None,
-        })
-        .collect();
-    assert!(!selections.contains(&None), "{selections:?}");
-    assert_eq!(selections.last(), Some(&Some(selecting)));
-    let store = reopened(&directory, store, vec![overriding]);
-    assert_eq!(rows(&store), pruned);
-    assert_eq!(store.declaring(&selecting).unwrap().1, 3);
-}
-
-/// The store in `directory` opened again under `overrides`, after `store` closed it.
-fn reopened(
-    directory: &shukuzo_test_utils::directory::Scratch,
-    store: Arc<Store>,
-    overrides: Vec<Vec<u8>>,
-) -> Arc<Store> {
+/// The store in `directory` opened again, after `store` closed it.
+fn reopened(directory: &shukuzo_test_utils::directory::Scratch, store: Arc<Store>) -> Arc<Store> {
     let chain = Arc::clone(store.chain());
     let pruning = store.pruning().clone();
     drop(store);
     Store::open(
         directory.path(),
         chain,
-        overrides,
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -495,10 +447,10 @@ fn earlier(store: &Store, unrun: &[u8]) -> Result<(), StoreError> {
 /// for byte, reading from the store the one code whose facts it lacks.
 #[test]
 fn an_earlier_store_derives_the_declarations_admission_wrote() {
-    for Coded { directory, store, codes, replacing } in [upgraded(), replaced()] {
+    for Coded { directory, store, codes, replacing: _ } in [upgraded(), replaced()] {
         let admitted = rows(&store);
         earlier(&store, &codes[0]).unwrap();
-        let store = reopened(&directory, store, replacing.into_iter().take(1).collect());
+        let store = reopened(&directory, store);
         assert_eq!(rows(&store), admitted);
         let read = store.core().db.begin_read().unwrap();
         let version = read.open_table(crate::store::METADATA).unwrap().get(0).unwrap();

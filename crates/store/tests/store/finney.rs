@@ -110,7 +110,6 @@ fn finney_vectors_fold() {
     let store = shukuzo_store::Store::open(
         directory.path(),
         chain,
-        Vec::new(),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -250,7 +249,6 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         let store = shukuzo_store::Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

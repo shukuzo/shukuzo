@@ -94,7 +94,6 @@ fn open(
     crate::Store::open(
         path,
         chain.chain(),
-        Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -327,7 +326,6 @@ fn a_path_another_creator_made_empty_syncs_its_parent() {
     let store = absent
         .accept(
             crate::chain::Request::from(chain.chain()),
-            Vec::new(),
             crate::pruning::Request::from(&crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),

@@ -997,7 +997,7 @@ impl Statement {
             block::require_timestamps(&source, prepared.source(), blocks.clone())
                 .map_err(external("blocks timestamp"))?;
         }
-        Ok(Arc::new(status::raw_table(
+        Ok(Arc::new(status::table(
             self,
             table.logical_plan().clone(),
             Some(BTreeSet::new()),
@@ -1019,7 +1019,7 @@ impl Statement {
             }
         };
         let plan = LogicalPlanBuilder::scan("input", provider_as_source(table), None)?.build()?;
-        Ok(Arc::new(status::raw_table(self, plan, Some(entries), blocks)?))
+        Ok(Arc::new(status::table(self, plan, Some(entries), blocks)?))
     }
 
     /// Classifies and prepares every relation and table function the statement names, capturing
@@ -1136,7 +1136,7 @@ impl Statement {
         self.captured = Some(Arc::new(capture));
     }
 
-    /// The statement's code capture, made by its first typed provider or its status.
+    /// The statement's code capture, made by its first typed provider.
     pub(crate) fn preparation(&self) -> Result<Arc<Preparation>> {
         self.control.authority().check()?;
         if let Some(preparation) = self.preparation.get() {

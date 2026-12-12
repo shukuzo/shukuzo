@@ -1,8 +1,8 @@
-use crate::StoreError;
 use crate::chain::extension::Extension;
 use crate::finality::AuthoritySet;
 use crate::runtime::Code;
 use crate::store::CHAIN;
+use crate::{ChainInput, StoreError};
 use core::fmt;
 use core::num::NonZeroU32;
 use parity_scale_codec::{Decode, Encode};
@@ -383,6 +383,27 @@ fn genesis_header(storage: &mut Storage, code: &Code) -> (Header, crate::ethereu
     )
 }
 
+/// The earlier-starting of the two inputs at the first position where two ordered lists differ.
+fn first_change<T: PartialEq>(
+    stored: impl IntoIterator<Item = (ChainInput, T)>,
+    configured: impl IntoIterator<Item = (ChainInput, T)>,
+) -> Option<ChainInput> {
+    let (mut stored, mut configured) = (stored.into_iter(), configured.into_iter());
+    loop {
+        match (stored.next(), configured.next()) {
+            (None, None) => return None,
+            (Some(kept), Some(declared)) if kept == declared => {}
+            (kept, declared) => {
+                return kept
+                    .into_iter()
+                    .chain(declared)
+                    .map(|(input, _)| input)
+                    .min_by_key(|input| input.start());
+            }
+        }
+    }
+}
+
 /// The hard forks a chain input declares with its trusted checkpoint inserted in block order.
 fn hard_fork_extension(
     declared: Option<Declaration>,
@@ -527,7 +548,7 @@ impl Request {
             blocks_per_file,
             genesis,
             inputs: extension::Inputs { hard_forks: mut forks, timestamp, index_aliases: aliases },
-            substitutes,
+            mut substitutes,
             checkpoint,
         } = stored;
         self.check_file_range(blocks_per_file)?;
@@ -538,24 +559,36 @@ impl Request {
             index_aliases: configured_aliases,
         } = self.extension.inputs(at);
         forks.retain(|fork| fork.block.1 <= at);
+        substitutes.retain(|(_, from, _)| *from <= at);
         let removed = checkpoint
             .filter(|block| changed && !configured.iter().any(|fork| fork.block == *block));
         let added = self
             .checkpoint
             .filter(|block| changed && !forks.iter().any(|fork| fork.block == *block));
         forks.retain(|fork| Some(fork.block) != removed);
-        let configured: Vec<_> =
-            configured.iter().filter(|fork| Some(fork.block) != added).collect();
+        let configured = configured.iter().filter(|fork| Some(fork.block) != added);
         self.check_genesis(&genesis)?;
-        // reason: the interpretation identity hashes these inputs' concatenated encodings, so
-        // comparing each encoding refuses what the identity refuses.
-        let interpreted = forks.encode() != configured.encode()
-            || timestamp.encode() != configured_timestamp.encode();
-        if interpreted
-            || aliases.encode() != configured_aliases.encode()
-            || substitutes != self.substitute_hashes()
-        {
-            return Err(StoreError::ChainSpecMismatch { block: at });
+        // reason: the interpretation identity hashes these inputs' encodings, so comparing each
+        // encoding refuses what the identity refuses.
+        let edits = [
+            first_change(forks.iter().map(hard_fork), configured.map(hard_fork)),
+            first_change(
+                substitutes.iter().map(code_substitute),
+                self.substitute_hashes(at).iter().map(code_substitute),
+            ),
+            if timestamp.encode() == configured_timestamp.encode() {
+                None
+            } else {
+                Some(ChainInput::Timestamp)
+            },
+            if aliases.encode() == configured_aliases.encode() {
+                None
+            } else {
+                Some(ChainInput::IndexAliases)
+            },
+        ];
+        if let Some(input) = edits.into_iter().flatten().min_by_key(|input| input.start()) {
+            return Err(StoreError::ChainSpecMismatch { input, used: at });
         }
         Ok((blocks_per_file, changed))
     }
@@ -575,6 +608,19 @@ impl Request {
         }
         Ok(())
     }
+}
+
+/// A hard fork as the chain input it is, with the encoding the store binds.
+fn hard_fork(fork: &AuthoritySetHardFork) -> (ChainInput, Vec<u8>) {
+    (ChainInput::HardFork { block: fork.block.1 }, fork.encode())
+}
+
+/// A code substitute as the chain input it is, with the hash of its code.
+const fn code_substitute(
+    substitute: &(u32, u32, [u8; CODE_HASH_BYTES]),
+) -> (ChainInput, [u8; CODE_HASH_BYTES]) {
+    let (spec_version, from, hash) = *substitute;
+    (ChainInput::CodeSubstitute { spec_version, from }, hash)
 }
 
 impl<N> Spec<N> {
@@ -600,10 +646,12 @@ impl<N> Spec<N> {
         }
     }
 
-    /// Each code substitute's spec version, first block and code hash, as identities bind them.
-    fn substitute_hashes(&self) -> Vec<(u32, u32, [u8; CODE_HASH_BYTES])> {
+    /// The spec version, first block and code hash of each code substitute in force by `through`,
+    /// as identities bind them.
+    fn substitute_hashes(&self, through: u32) -> Vec<(u32, u32, [u8; CODE_HASH_BYTES])> {
         self.substitutes
             .iter()
+            .filter(|(_, (start, _))| *start <= through)
             .map(|(version, (start, code))| (*version, *start, code.hash()))
             .collect()
     }
@@ -635,7 +683,7 @@ impl<N> Spec<N> {
             self.genesis_hash,
             BlakeTwo256::hash_of(&(
                 self.extension.inputs(at),
-                self.substitute_hashes(),
+                self.substitute_hashes(at),
                 self.checkpoint.filter(|(_, number)| *number <= at),
             )),
         )
@@ -742,7 +790,7 @@ impl Chain {
         let mut bytes = self.blocks_per_file.get().encode();
         self.genesis_hash.encode_to(&mut bytes);
         self.extension.inputs(u32::MAX).encode_to(&mut bytes);
-        self.substitute_hashes().encode_to(&mut bytes);
+        self.substitute_hashes(u32::MAX).encode_to(&mut bytes);
         self.checkpoint.encode_to(&mut bytes);
         let mut table = write.open_table(CHAIN)?;
         if table.get(0)?.is_some_and(|row| row.value() == bytes.as_slice()) {

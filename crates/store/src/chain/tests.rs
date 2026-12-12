@@ -74,7 +74,6 @@ fn first_startup(path: &Path, document: &[u8]) -> Request {
     let store = admission
         .accept(
             chain.clone(),
-            Vec::new(),
             crate::pruning::Request::default(),
             resources(),
             None,
@@ -207,9 +206,9 @@ fn an_existing_store_types_its_chain_without_asking_genesis_code() {
     let other = undeclared(&[("0x00", "0x00")]);
     let (other, _) = Request::new(&other, &executor(), None, admission.chain()).unwrap();
     assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 1);
-    let refused = admission.open_existing(other, Vec::new(), resources()).map(drop);
+    let refused = admission.open_existing(other, resources()).map(drop);
     let genesis = created.genesis().hash();
     assert!(matches!(refused, Err(StoreError::ChainMismatch { genesis: kept }) if kept == genesis));
     let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
-    admission.open_existing(chain, Vec::new(), resources()).unwrap().close_all().unwrap();
+    admission.open_existing(chain, resources()).unwrap().close_all().unwrap();
 }

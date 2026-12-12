@@ -1576,7 +1576,6 @@ fn state_import_keeps_child_roots() {
                 authorities: vec![(history.key.public(), 1)],
                 last_finalized: None,
             }]),
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1623,7 +1622,6 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
         let store = Store::open_existing(
             directory.path(),
             crate::support::chain::chain(&history.hard_forks()),
-            Vec::new(),
             shukuzo_store::Resources {
                 effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20 },

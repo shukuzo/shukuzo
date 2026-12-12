@@ -465,24 +465,6 @@ fn not_a_directory(path: &Path) -> std::io::Error {
     )
 }
 
-/// Reads the fixed operator inputs the Store and SDK select at startup.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the operator sets the size of each runtime blob in their own directory, and the store validates each as a runtime"
-)]
-pub fn overrides(path: Option<&Path>) -> Result<Vec<Vec<u8>>, std::io::Error> {
-    let mut blobs = Vec::new();
-    if let Some(path) = path {
-        for entry in std::fs::read_dir(path)? {
-            let file = entry?.path();
-            if file.extension().is_some_and(|extension| extension == "wasm") {
-                blobs.push(std::fs::read(file)?);
-            }
-        }
-    }
-    Ok(blobs)
-}
-
 /// The historical executions that run at once over `store`, kept in `directory`: `slots`, within
 /// the free space of its file system (`execution::width`), read once at start.
 pub fn execution_width(
@@ -537,20 +519,17 @@ impl From<shukuzo_store::StoreError> for OpenError {
 /// Node inputs validated before any directory is made or the store opens.
 pub struct Inputs {
     existing_key: Option<NodeKeyConfig>,
-    overrides: Vec<Vec<u8>>,
 }
 
-/// Reads the existing peer key and runtime overrides and checks the keystore path without creating
-/// any directory.
+/// Reads the existing peer key and checks the keystore path without creating any directory.
 ///
 /// # Errors
 ///
-/// Returns the first input error from the node key, runtime overrides, or keystore path.
+/// Returns the first input error from the node key or keystore path.
 pub fn inputs(config: &Configuration) -> Result<Inputs, std::io::Error> {
     let existing_key = existing_node_key(&config.network.node_key)?;
-    let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
     let _ = crate::rpc::keystore::location(config)?;
-    Ok(Inputs { existing_key, overrides })
+    Ok(Inputs { existing_key })
 }
 
 /// The service's store of `chain` under `config` and its resolved network key.
@@ -593,14 +572,7 @@ pub fn open_admitted(
     randomness: &Randomness,
 ) -> Result<(Arc<Store>, NodeKeyConfig), OpenError> {
     let mut opening = admission
-        .accept(
-            chain,
-            inputs.overrides,
-            pruning,
-            resources,
-            config.prometheus_registry(),
-            randomness,
-        )?
+        .accept(chain, pruning, resources, config.prometheus_registry(), randomness)?
         .opening()?;
     let store = loop {
         match opening {
@@ -735,7 +707,7 @@ pub fn client_config(config: &Configuration, chain: &Chain) -> ClientConfig<Bloc
     ClientConfig {
         offchain_worker_enabled: config.offchain_worker.enabled,
         offchain_indexing_api: config.offchain_worker.indexing_enabled,
-        wasm_runtime_overrides: config.wasm_runtime_overrides.clone(),
+        wasm_runtime_overrides: None,
         no_genesis: config.no_genesis(),
         wasm_runtime_substitutes: chain
             .substitutes()

@@ -189,7 +189,7 @@ fn selected_indices(
     )?;
     if let Some(inventory) = all_inventory {
         for (entry, _) in inventory.iter().filter(|(entry, _)| matches!(entry, Entry::Index(_))) {
-            let (_, path, _) = index::identity::decode(entry)?;
+            let (_, path) = index::identity::decode(entry)?;
             let logical = Entry::Index(scale_info::Path { segments: Vec::from(path) });
             availability::insert(&mut selected, &logical, working)?;
         }
@@ -272,7 +272,7 @@ fn pin(
             keep_input(&mut scoped, entry, &mut scoped_charge)?;
         }
         for logical in indices.keys() {
-            let physical = store.core().interpretation.entry(Occurrence::Keys, logical)?;
+            let physical = Occurrence::Keys.entry(logical)?;
             keep_input(&mut scoped, &physical, &mut scoped_charge)?;
         }
         scoped.sort_unstable();
@@ -1246,7 +1246,7 @@ impl History {
         }
         let physical;
         let entry = if matches!(entry, Entry::Index(_)) {
-            physical = self.core.interpretation.entry(Occurrence::Keys, entry)?;
+            physical = Occurrence::Keys.entry(entry)?;
             self.index_sources(entry, &physical, &blocks, catalogue, budget)?;
             &physical
         } else {

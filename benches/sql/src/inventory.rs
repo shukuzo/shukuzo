@@ -1,12 +1,11 @@
-//! Runtime inventory projections beside direct code-blob capture, version/metadata lookup and
+//! Runtime inventory projections beside direct held-hash capture, version/metadata lookup and
 //! Arrow construction on the same hashes. One and all recorded runtimes are selected in hash
 //! order at each kept head. The recorded slice, declaration owner and one-worker Tokio runtime
-//! are built once; blob reading remains inside every call, including hash-only projections.
+//! are built once.
 use crate::{memory, query, slice};
 
 use arrow::array::{
-    ArrayRef, BinaryBuilder, FixedSizeBinaryBuilder, RecordBatch, StringBuilder, UInt8Builder,
-    UInt32Builder,
+    ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringBuilder, UInt8Builder, UInt32Builder,
 };
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -41,35 +40,22 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
     let pool = memory::pool();
     let budget = memory::budget(&pool);
     let captured = capture(store, at, &budget);
-    let blobs: Vec<_> =
-        captured.blobs(&budget).unwrap().take(count).collect::<Result<_, _>>().unwrap();
+    let mut charge = captured.charge().unwrap();
+    let mut held = captured.held(&mut charge).unwrap();
+    held.truncate(count);
     let output = MemoryConsumer::new("runtime columns").register(&pool);
-    output
-        .try_grow(blobs.iter().map(|blob| blob.bytes().len()).sum::<usize>() + count * 256 + 1024)
-        .unwrap();
+    output.try_grow(count * 256 + 1024).unwrap();
     let mut hashes = FixedSizeBinaryBuilder::with_capacity(count, 32);
-    for blob in &blobs {
-        let hash = blob.hash();
+    for hash in &held {
         hashes.append_value(hash).unwrap();
     }
     let mut fields = vec![Field::new("code_hash", DataType::FixedSizeBinary(32), false)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(hashes.finish())];
-    if selection == "blobs" {
-        let bytes = blobs.iter().map(|blob| blob.bytes().len()).sum();
-        let mut codes = BinaryBuilder::with_capacity(count, bytes);
-        for blob in &blobs {
-            let bytes = blob.bytes();
-            codes.append_value(bytes);
-        }
-        fields.push(Field::new("code", DataType::Binary, false));
-        columns.push(Arc::new(codes.finish()));
-    }
     if selection == "versions" {
         let mut specifications = UInt32Builder::with_capacity(count);
         let mut names = StringBuilder::with_capacity(count, 0);
         let mut systems = UInt8Builder::with_capacity(count);
-        for blob in &blobs {
-            let hash = blob.hash();
+        for hash in &held {
             let version = store.runtime_version(hash).unwrap();
             specifications.append_value(version.spec_version);
             names.append_value(version.spec_name.as_ref());
@@ -85,8 +71,7 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
     }
     if selection == "metadata" {
         let mut identities = FixedSizeBinaryBuilder::with_capacity(count, 32);
-        for blob in &blobs {
-            let hash = blob.hash();
+        for hash in &held {
             identities.append_value(store.metadata_identity(hash).unwrap()).unwrap();
         }
         fields.push(Field::new("metadata_identity", DataType::FixedSizeBinary(32), true));
@@ -115,14 +100,13 @@ pub(crate) fn run() {
         let at = store.finalized(Some(&BlockId::Number(block))).unwrap().unwrap();
         let budget = memory::budget(&memory::pool());
         let captured = capture(&store, &at, &budget);
-        let total = captured.blobs(&budget).unwrap().map(Result::unwrap).count();
+        let total = captured.held(&mut captured.charge().unwrap()).unwrap().len();
         let mut counts = vec![1, total];
         counts.sort_unstable();
         counts.dedup();
         for count in counts {
             for (selection, columns) in [
                 ("hashes", "code_hash"),
-                ("blobs", "code_hash, code"),
                 ("versions", "code_hash, spec_version, spec_name, system_version"),
                 ("metadata", "code_hash, metadata_identity"),
             ] {
@@ -139,7 +123,7 @@ pub(crate) fn run() {
                     || answer(&at, &sql),
                 );
                 bench(
-                    &format!("materialize {count} code blobs as {selection} {place}"),
+                    &format!("materialize {count} held runtimes as {selection} {place}"),
                     ITERATIONS,
                     || direct(&store, &at, count, selection),
                 );

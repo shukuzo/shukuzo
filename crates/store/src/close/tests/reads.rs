@@ -125,7 +125,6 @@ fn open(chain: &Signed, path: &std::path::Path) -> Arc<Store> {
     let store = Store::open_at(
         path,
         chain.chain(),
-        Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,

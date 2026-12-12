@@ -932,7 +932,7 @@ async fn open_existing(
     let (chain, _) = service::chain(config, document, None, None, admission.chain())?;
     Ok(blocking::run(move || {
         let resources = service::resources(shukuzo_store::sync::issue, hasher);
-        admission.open_existing(chain, Vec::new(), resources)
+        admission.open_existing(chain, resources)
     })
     .await??)
 }
@@ -1359,7 +1359,6 @@ mod tests {
         let store = shukuzo_store::Store::open_requesting(
             &path,
             chain,
-            Vec::new(),
             cli::pruning::parse(run.pruning, cli::pruning::Existence::New),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1508,7 +1507,6 @@ mod tests {
                 let store = shukuzo_store::Store::open_requesting(
                     &path,
                     chain.clone(),
-                    Vec::new(),
                     new,
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1541,7 +1539,6 @@ mod tests {
                 let reopen = shukuzo_store::Store::open_requesting(
                     &path,
                     chain,
-                    Vec::new(),
                     kept,
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),

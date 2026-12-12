@@ -192,7 +192,6 @@ fn bootstrap_is_first_snapshot() {
         let store = Store::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(pruning.clone()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
