@@ -1783,15 +1783,20 @@ pub(crate) mod tests {
         for (base, block) in
             versions.into_iter().flat_map(|base| versions.map(|block| (base, block)))
         {
+            // reason: the committed block's state version is the one its parent's runtime
+            // declares.
+            let system_version = match block {
+                StateVersion::V0 => 0,
+                StateVersion::V1 => 1,
+            };
+            let code = shukuzo_test_support::runtime::metadata_code(
+                1,
+                system_version,
+                shukuzo_test_support::runtime::empty_metadata(),
+            );
             let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
             sdk.insert(
-                vec![(
-                    None,
-                    vec![(
-                        sp_storage::well_known_keys::CODE.to_vec(),
-                        Some(crate::store::tests::runtime_code()),
-                    )],
-                )],
+                vec![(None, vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))])],
                 base,
             );
             let mut keys = BTreeMap::<Option<ChildInfo>, BTreeSet<Vec<u8>>>::new();
@@ -1883,11 +1888,10 @@ pub(crate) mod tests {
                 [&first, &second],
                 &justifications,
                 bootstrap,
-                [(changes, block)],
-                |header, main, children, version| {
-                    Unfinalized::new(header, main, children, version)
-                },
-                crate::Candidate
+                [changes],
+                |state, header, main, children| {
+                    Materialized::new(state, Unfinalized::new(header, main, children, block))
+                }
             );
             let state = store.state().unwrap();
             assert_eq!(state.merkle().unwrap().root(), second.state_root);
@@ -2079,14 +2083,17 @@ pub(crate) mod tests {
         .unwrap();
         let state = store.state().unwrap();
         let finalized = authority.advance(core::slice::from_ref(&target), None).unwrap().unwrap();
-        let _ = {
+        {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(target.clone(), delta.clone(), Vec::new(), version),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version,
-                },
+                Materialized::received(
+                    &store.state().unwrap(),
+                    target.clone(),
+                    delta.clone(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
         }
@@ -2145,14 +2152,17 @@ pub(crate) mod tests {
             "{error:?}"
         );
         let finalized = authority.advance(core::slice::from_ref(&end), None).unwrap().unwrap();
-        let _ = {
+        {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(end.clone(), Vec::new(), Vec::new(), version),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version,
-                },
+                Materialized::received(
+                    &store.state().unwrap(),
+                    end.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
         }
@@ -2274,19 +2284,17 @@ pub(crate) mod tests {
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
         let inserted = (0..2000).map(|index| (key(2 * index + 1), Some(vec![1; 8]))).collect();
-        let _ = {
+        {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(
-                        headers[1].clone(),
-                        inserted,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
+                Materialized::received(
+                    &store.state().unwrap(),
+                    headers[1].clone(),
+                    inserted,
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
         }
@@ -2613,22 +2621,17 @@ pub(crate) mod tests {
         let closed = store.state().unwrap();
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
-        let _ = {
+        {
             let _import = store.import_lock().write();
-            store.commit(
-                crate::Candidate {
-                    changes: unfinalized(1, StateVersion::V1),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
-                &finalized,
-            )
+            let block =
+                Materialized::new(&store.state().unwrap(), unfinalized(1, StateVersion::V1))
+                    .unwrap();
+            store.commit(block, shukuzo_test_support::history::empty_body(), &finalized).unwrap();
         }
-        .unwrap();
         let committed = store.state().unwrap();
         let second =
             Materialized::new(&store.state().unwrap(), unfinalized(2, StateVersion::V0)).unwrap();
-        let parent = store.state().unwrap().above(&[&second]).unwrap();
+        let parent = crate::state::tests::above(store.state().unwrap(), &[&second]).unwrap();
         let cache =
             Arc::new(crate::nodes::SharedCache::new(capacity, crate::SeedableRandomState::fixed()));
         let mut states = [closed, committed, parent];
@@ -4004,11 +4007,13 @@ pub(crate) mod tests {
         let mut starts = Vec::new();
         opened
             .visit(&output, |region| {
-                let pages = crate::file::raw::Pages::from_checked_region(
+                let pages = crate::file::raw::Pages::open(
                     crate::file::Input::Shared(Arc::new(output.try_clone().unwrap())),
-                    &region,
+                    region.base(),
+                    region.descriptor()?.clone(),
                     None,
                     64 << 20,
+                    None,
                 )?;
                 let index = pages.index();
                 starts.extend(
@@ -4252,18 +4257,16 @@ pub(crate) mod tests {
             let finalized =
                 authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            delta.clone(),
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        delta.clone(),
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -4467,18 +4470,16 @@ pub(crate) mod tests {
             let finalized =
                 authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            delta,
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        delta,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -4646,18 +4647,19 @@ pub(crate) mod tests {
             let finalized =
                 authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: Unfinalized::new(
+                    Materialized::new(
+                        &store.state().unwrap(),
+                        Unfinalized::new(
                             header.clone(),
                             top,
                             vec![(child.storage_key().to_vec(), children)],
                             StateVersion::V1,
                         ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();

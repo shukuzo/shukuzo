@@ -1906,8 +1906,8 @@ pub(crate) mod tests {
         assert_eq!(
             rows(&store),
             [
-                selected(imported, Some(first)),
-                selected(imported + 8, Some(above)),
+                selected(imported, first),
+                selected(imported + 8, above),
                 row("Changed", imported, Some(("Old", first)), &[]),
                 row("Kept", imported, Some(("Old", first)), &[]),
                 row("Later", imported, Some(("Old", first)), &[]),
@@ -1921,9 +1921,9 @@ pub(crate) mod tests {
         assert_eq!(
             rows(&store),
             [
-                selected(imported, Some(first)),
-                selected(imported + 4, Some(below)),
-                selected(imported + 8, Some(above)),
+                selected(imported, first),
+                selected(imported + 4, below),
+                selected(imported + 8, above),
                 row("Changed", imported, Some(("Old", first)), &[]),
                 row("Changed", imported + 4, Some(("Old", below)), &[]),
                 row("Changed", imported + 8, Some(("Old", above)), &[]),

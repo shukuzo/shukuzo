@@ -6,7 +6,7 @@ use sc_client_api::in_mem;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_store::{Store, StoreError, Unfinalized};
+use shukuzo_store::{Store, StoreError};
 const BLOCKS_PER_FILE: u32 = 32;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
@@ -191,20 +191,19 @@ impl History {
 
     /// Commits and flushes the finalized block `index`.
     pub(crate) fn commit(&self, store: &Store, index: usize, finalized: &Finalized) {
-        let changes = vec![(b"a".to_vec(), self.states[index].get(&b"a"[..]).cloned())];
+        let changes =
+            shukuzo_test_support::history::changes(&self.states[index - 1], &self.states[index]);
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        self.headers[index].clone(),
-                        changes,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: self.bodies[index].as_ref().unwrap().encode(),
-                    version: StateVersion::V0,
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    self.headers[index].clone(),
+                    changes,
+                    Vec::new(),
+                )
+                .unwrap(),
+                self.bodies[index].as_ref().unwrap().encode(),
                 finalized,
             )
             .unwrap();
@@ -545,74 +544,6 @@ fn finalized_aux_survives_kill() {
         recovered.header(history.headers[2].hash()).unwrap(),
         Some(history.headers[2].clone())
     );
-}
-
-/// The store's own finality refuses to keep a block the live node imported above the head it
-/// finalizes, since it writes GRANDPA's and BABE's live state at that head.
-#[test]
-fn own_finality_refuses_a_live_block_above_it() {
-    let history = History::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = history.open(directory.path());
-    let finalized = history.finalized(&store);
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                history.states[0].iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                &finalized[0],
-                None,
-            )
-            .unwrap();
-    }
-    settle(&store);
-    for index in 1..3 {
-        let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, history.headers[index - 1].hash()).unwrap();
-        operation
-            .update_storage(
-                vec![(b"a".to_vec(), history.states[index].get(&b"a"[..]).cloned())],
-                Vec::new(),
-            )
-            .unwrap();
-        operation
-            .set_block_data(
-                history.headers[index].clone(),
-                history.bodies[index].clone(),
-                None,
-                None,
-                NewBlockState::Best,
-            )
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-    }
-    let _import = store.import_lock().write();
-    let refused = store.commit(
-        shukuzo_store::Candidate {
-            changes: Unfinalized::new(
-                history.headers[1].clone(),
-                vec![(b"a".to_vec(), history.states[1].get(&b"a"[..]).cloned())],
-                Vec::new(),
-                StateVersion::V1,
-            ),
-            body: history.bodies[1].as_ref().unwrap().encode(),
-            version: StateVersion::V0,
-        },
-        &finalized[1],
-    );
-    assert_eq!(
-        refused.map(drop).map_err(|error| shukuzo_core::error::report(&error)),
-        Err(shukuzo_core::error::report(&StoreError::InvalidBlock {
-            hash: history.headers[2].hash()
-        }))
-    );
-    assert_eq!(store.info().finalized_number, history.headers[0].number);
 }
 
 /// The SDK's import of `history`'s block `index` with its state over its parent's, or only its

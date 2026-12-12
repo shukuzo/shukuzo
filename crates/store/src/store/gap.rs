@@ -17,13 +17,8 @@ use crate::file::{Chain, Kind, Storage};
 use crate::store::KEY_LOOKUP;
 use crate::{Store, StoreError};
 
-/// A layout reproducing `header`'s extrinsics root, trying the parent's matched layout first.
-/// Both layouts match short values; the parent code's version is unavailable below a warp target.
-pub(crate) fn version(
-    header: &Header,
-    body: &[Vec<u8>],
-    first: StateVersion,
-) -> Result<StateVersion, StoreError> {
+/// The lowest layout that reproduces `header`'s extrinsics root, version 0 first.
+pub(crate) fn version(header: &Header, body: &[Vec<u8>]) -> Result<StateVersion, StoreError> {
     for extrinsic in body {
         let mut payload = extrinsic.as_slice();
         let length = match Compact::<u32>::decode(&mut payload) {
@@ -34,47 +29,45 @@ pub(crate) fn version(
             return Err(StoreError::MalformedBody);
         }
     }
-    matching_version(header, body, first)
+    matching_version(header, body)
+}
+
+/// The layout a body is kept under on every path: the lowest reproducing its extrinsics root,
+/// which `checked` reproduces. Both layouts give one root when every extrinsic is shorter than the
+/// value node threshold, so such a body is version 0, and any other body is `checked`.
+pub(crate) fn layout(extrinsics: &[impl AsRef<[u8]>], checked: StateVersion) -> StateVersion {
+    let short = extrinsics.iter().all(|extrinsic| {
+        u32::try_from(extrinsic.as_ref().len())
+            .is_ok_and(|length| length < sp_storage::TRIE_VALUE_NODE_THRESHOLD)
+    });
+    if short { StateVersion::V0 } else { checked }
 }
 
 fn matching_version(
     header: &Header,
     body: &[impl AsRef<[u8]>],
-    first: StateVersion,
 ) -> Result<StateVersion, StoreError> {
-    let other = match first {
-        StateVersion::V0 => StateVersion::V1,
-        StateVersion::V1 => StateVersion::V0,
-    };
-    let mut found = None;
-    for version in [first, other] {
-        let root = match version {
-            StateVersion::V0 => LayoutV0::<BlakeTwo256>::ordered_trie_root(body),
-            StateVersion::V1 => LayoutV1::<BlakeTwo256>::ordered_trie_root(body),
-        };
-        if root == header.extrinsics_root {
-            return Ok(version);
-        }
-        let _ = found.get_or_insert(root);
+    let found = LayoutV0::<BlakeTwo256>::ordered_trie_root(body);
+    if found == header.extrinsics_root {
+        return Ok(StateVersion::V0);
     }
-    Err(StoreError::ExtrinsicsRootMismatch {
-        block: header.number,
-        found: found.expect("both layouts computed a root"),
-    })
+    // reason: a body kept under version 0 has one root in both layouts, the one just compared.
+    if layout(body, StateVersion::V1) == StateVersion::V1
+        && LayoutV1::<BlakeTwo256>::ordered_trie_root(body) == header.extrinsics_root
+    {
+        return Ok(StateVersion::V1);
+    }
+    Err(StoreError::ExtrinsicsRootMismatch { block: header.number, found })
 }
 
-/// The layout reproducing `header`'s extrinsics root over `encoded`, a body as the network encodes
-/// it, whose extrinsics are slices of it.
-pub(crate) fn opaque_version(
-    header: &Header,
-    encoded: &[u8],
-    first: StateVersion,
-) -> Result<StateVersion, StoreError> {
+/// The lowest layout reproducing `header`'s extrinsics root over `encoded`, a body as the network
+/// encodes it, whose extrinsics are slices of it.
+pub(crate) fn opaque_version(header: &Header, encoded: &[u8]) -> Result<StateVersion, StoreError> {
     let mut extrinsics = Vec::new();
     for extrinsic in crate::block::extrinsics(encoded, || StoreError::MalformedBody)? {
         extrinsics.push(extrinsic?.0);
     }
-    matching_version(header, &extrinsics, first)
+    matching_version(header, &extrinsics)
 }
 
 /// An authenticated ancestor: its header and its body under the state version
@@ -198,8 +191,7 @@ impl Ancestry {
         if &header != self.origin.header() {
             return Err(StoreError::ParentMismatch { block: header.number });
         }
-        let first = self.store.chain().code().version().extrinsics_root_state_version();
-        let matching = version(&header, &body, first)?;
+        let matching = version(&header, &body)?;
         let mut checked = self.store.checked_ancestors(&header, blocks)?;
         self.blocks.push(Ancestor { hash: header.hash(), header, body: Some((matching, body)) });
         self.blocks.append(&mut checked);
@@ -396,12 +388,11 @@ impl Store {
     ) -> Result<Vec<Ancestor>, StoreError> {
         let floor = self.window().floor().max(1);
         let mut child = (lowest.number, lowest.parent_hash);
-        let mut first = self.chain().code().version().extrinsics_root_state_version();
         let mut blocks: Vec<_> = blocks
             .map(|(header, body)| Ancestor {
                 hash: header.hash(),
                 header,
-                body: Some((first, body)),
+                body: Some((StateVersion::V0, body)),
             })
             .collect();
         let mut length = 0;
@@ -423,11 +414,10 @@ impl Store {
             child = (number, header.parent_hash);
         }
         blocks.truncate(length);
-        for ancestor in blocks.iter_mut().rev() {
+        for ancestor in &mut blocks {
             // reason: each collected ancestor starts with a body and is visited once.
             let (matched, extrinsics) = ancestor.body.as_mut().expect("new ancestor has a body");
-            *matched = version(&ancestor.header, extrinsics, first)?;
-            first = *matched;
+            *matched = version(&ancestor.header, extrinsics)?;
             if ancestor.header.number < floor {
                 ancestor.body = None;
             }
@@ -1246,14 +1236,138 @@ mod tests {
         .unwrap();
         assert_eq!(allocations, [0, 1]);
         assert_eq!(checked.len(), headers.len());
-        let version = store.chain().code().version().extrinsics_root_state_version();
         for (ancestor, expected) in checked.iter().zip(&headers) {
             assert_eq!(&ancestor.header, expected);
             assert_eq!(ancestor.hash, expected.hash());
             let (matched, body) = ancestor.body.as_ref().unwrap();
-            assert_eq!(*matched, version);
+            assert_eq!(*matched, StateVersion::V0);
             assert_eq!(body, &Vec::<Vec<u8>>::new(), "ancestor {:?}", ancestor.hash);
         }
+    }
+
+    #[test]
+    fn ancestor_layout_is_the_lowest_matching_one_at_any_batch_edge() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let short = vec![vec![7u8; 8].encode()];
+        let long = vec![vec![7u8; 64].encode()];
+        let parent = chain.headers.last().unwrap();
+        let mut low = shukuzo_test_support::history::child(parent, parent.state_root);
+        low.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&long);
+        let mut high = shukuzo_test_support::history::child(&low, low.state_root);
+        high.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&short);
+        let origin = shukuzo_test_support::history::child(&high, high.state_root);
+        let tags = |lowest: &shukuzo_core::block::Header,
+                    blocks: Vec<(shukuzo_core::block::Header, Vec<Vec<u8>>)>| {
+            let checked = store.checked_ancestors(lowest, blocks.into_iter()).unwrap();
+            checked.into_iter().map(|ancestor| ancestor.body.unwrap().0).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tags(&origin, vec![(high.clone(), short.clone()), (low.clone(), long.clone())]),
+            [StateVersion::V0, StateVersion::V1],
+            "a short body above a version 1 body keeps version 0"
+        );
+        assert_eq!(tags(&origin, vec![(high.clone(), short)]), [StateVersion::V0]);
+        assert_eq!(tags(&high, vec![(low, long)]), [StateVersion::V1]);
+    }
+
+    /// A short body under a runtime whose extrinsics root is in layout 1 is kept under layout 0,
+    /// and closes to one row through the history cursor's commit, the SDK client's import and
+    /// backfill.
+    #[test]
+    fn a_short_body_closes_alike_on_every_path() {
+        let code = shukuzo_test_support::runtime::metadata_code(
+            1,
+            2,
+            shukuzo_test_support::runtime::empty_metadata(),
+        );
+        let chain = Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+        let root = chain.headers[0].clone();
+        let extrinsic = vec![7_u8; 8].encode();
+        let body = vec![sp_runtime::OpaqueExtrinsic::from_bytes(&extrinsic).unwrap()];
+        let mut block = shukuzo_test_support::history::child(&root, root.state_root);
+        block.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root([&extrinsic]);
+        let top = shukuzo_test_support::history::child(&block, block.state_root);
+        let closed = |store: &Store| {
+            let published = store.core.published.load();
+            let (_, record) = published
+                .published
+                .catalogue
+                .iter()
+                .find(|((kind, _), record)| {
+                    matches!(
+                        kind,
+                        crate::file::Kind::Storage(crate::file::Storage::Changes(
+                            shukuzo_core::merkle::Entry::Extrinsics
+                        ))
+                    ) && record.record().range.blocks().contains(&block.number)
+                })
+                .unwrap();
+            let file = store.core.directory.join(record.record().file.name());
+            let (_, _, rows) = crate::close::tests::native(&std::fs::read(file).unwrap());
+            rows.into_iter().find(|row| row.block == block.number).unwrap().payload().to_vec()
+        };
+
+        let committing = shukuzo_test_utils::directory::scratch();
+        let committed = chain.open(committing.path(), None);
+        let (_, runtime) = committed.state().unwrap().execution_version().unwrap();
+        assert_eq!(runtime, StateVersion::V1);
+        for (header, body) in
+            [(&block, body.encode()), (&top, shukuzo_test_support::history::empty_body())]
+        {
+            let finalized = committed
+                .authority_set()
+                .advance(core::slice::from_ref(header), Some(&chain.justify(header)))
+                .unwrap()
+                .unwrap();
+            let (main, children) = (Vec::new(), Vec::new());
+            crate::testing::commit(&committed, header.clone(), main, children, body, &finalized)
+                .unwrap();
+            committed.close_all().unwrap();
+        }
+
+        let importing = shukuzo_test_utils::directory::scratch();
+        let imported = chain.open(importing.path(), None);
+        for (header, body) in [(&block, body), (&top, Vec::new())] {
+            crate::store::tests::import(&imported, header, Vec::new(), body, NewBlockState::Best)
+                .unwrap();
+        }
+        {
+            let _import = imported.import_lock().write();
+            let blocks = [&block, &top];
+            crate::store::tests::finalize(&imported, &blocks, chain.justify(&top), Vec::new())
+                .unwrap();
+        }
+        imported.close_all().unwrap();
+
+        let backfilling = shukuzo_test_utils::directory::scratch();
+        let backfilled = crate::store::tests::open(
+            backfilling.path(),
+            &sdk_forks(chain.chain().extension().hard_forks()),
+        );
+        let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
+            header: header.clone(),
+            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
+                &mut chain.justify(header).as_slice(),
+            )
+            .unwrap(),
+        };
+        backfilled.warp(&[fragment(&root), fragment(&top)]).unwrap();
+        let mut operation = backfilled.begin_operation().unwrap();
+        let _ = operation.reset_storage(chain.storage(), StateVersion::V1).unwrap();
+        operation
+            .set_block_data(top.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+            .unwrap();
+        backfilled.commit_operation(operation).unwrap();
+        let mut ancestry = backfilled.ancestry(root.number).unwrap();
+        ancestry.push(vec![(block.clone(), vec![extrinsic]), (root, Vec::new())]).unwrap();
+        let _ = ancestry.record().unwrap();
+
+        let row = closed(&committed);
+        assert_eq!(row[0], 1, "the body is kept under layout 0");
+        assert_eq!(closed(&imported), row);
+        assert_eq!(closed(&backfilled), row);
     }
 
     #[test]
@@ -1536,18 +1650,16 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let _ = store
+        store
             .commit(
-                crate::Candidate {
-                    changes: crate::Unfinalized::new(
-                        header.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
+                crate::Materialized::received(
+                    &store.state().unwrap(),
+                    header.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
             .unwrap();
@@ -1587,18 +1699,16 @@ mod tests {
                 .advance(core::slice::from_ref(&header), Some(&proof))
                 .unwrap()
                 .unwrap();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            Vec::new(),
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -1643,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn ancestors_try_the_parents_body_version_first() {
+    fn ancestor_bodies_take_the_lowest_layout() {
         let chain = Signed::bootstrapped(vec![(
             None,
             vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
@@ -1654,10 +1764,7 @@ mod tests {
         let mut parent = shukuzo_test_support::history::child(root, root.state_root);
         let mut v0 = parent.clone();
         v0.extrinsics_root = sp_trie::LayoutV0::<BlakeTwo256>::ordered_trie_root([&bytes]);
-        assert_eq!(
-            crate::store::gap::version(&v0, &body, StateVersion::V1).unwrap(),
-            StateVersion::V0
-        );
+        assert_eq!(crate::store::gap::version(&v0, &body).unwrap(), StateVersion::V0);
         parent.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root([&bytes]);
         let child = shukuzo_test_support::history::child(&parent, parent.state_root);
         let target = shukuzo_test_support::history::child(&child, child.state_root);
@@ -1809,7 +1916,7 @@ mod tests {
         header.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&body);
         let malformed = vec![vec![12, 1]];
         header.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&malformed);
-        let error = crate::store::gap::version(&header, &malformed, StateVersion::V1).unwrap_err();
+        let error = crate::store::gap::version(&header, &malformed).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Source);
         assert!(matches!(error, crate::StoreError::MalformedBody), "{error:?}");
     }

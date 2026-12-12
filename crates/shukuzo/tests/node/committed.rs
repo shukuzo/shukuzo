@@ -14,12 +14,11 @@ use sc_consensus_grandpa::GrandpaJustification;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_sql::session::{Head, Session};
-use shukuzo_store::{BlockTrie, Store, Unfinalized};
+use shukuzo_store::{BlockTrie, Store};
 use shukuzo_test_support::recorded::{Changes, Tries};
 use shukuzo_test_support::slice;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::Pair as _;
-use sp_core::traits::CallContext;
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
 use sp_storage::{ChildInfo, StateVersion};
@@ -106,32 +105,16 @@ fn commit(
     mut changes: Changes,
 ) -> Result<(), shukuzo_store::StoreError> {
     let _import = store.import_lock().write();
-    let (state_version, extrinsics_version) = {
-        let selected = store.state()?.code(CallContext::Onchain)?;
-        let version = selected.code().version();
-        (version.state_version(), version.extrinsics_root_state_version())
-    };
     let main = changes.remove(&None).into_iter().flatten().collect();
     let children = changes
         .into_iter()
         // reason: the main trie's rows were removed, so every remaining trie is a child.
         .map(|(child, rows)| (child.expect("child trie"), rows))
         .collect();
-    store
-        .commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    finalized.header().clone(),
-                    main,
-                    children,
-                    state_version,
-                ),
-                body: body.encode(),
-                version: extrinsics_version,
-            },
-            finalized,
-        )
-        .map(drop)
+    let state = store.state()?;
+    let block =
+        shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)?;
+    store.commit(block, body.encode(), finalized)
 }
 
 /// The slice built at `blocks_per_file`: its first state bootstrapped under the declared test

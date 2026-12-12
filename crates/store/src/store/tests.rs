@@ -232,13 +232,11 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
 fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
     let finalized = authority.advance(slice::from_ref(header), None).unwrap().unwrap();
     let _import_guard = store.import_lock().write();
-    let _ = store
+    store
         .commit(
-            Candidate {
-                changes: Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V1,
-            },
+            Materialized::received(&store.state().unwrap(), header.clone(), Vec::new(), Vec::new())
+                .unwrap(),
+            shukuzo_test_support::history::empty_body(),
             &finalized,
         )
         .unwrap();
@@ -339,7 +337,6 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _, TrieDBBuilder};
 
-use crate::Unfinalized;
 use crate::chain::tests::chain;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
@@ -1943,6 +1940,62 @@ fn contradictory_checkpoint_refuses_before_recovery() {
     assert!(removed(&seeded), "an accepted open keeps disposable work");
 }
 
+/// A commit at the trusted checkpoint without the checkpoint's justification refuses
+/// `MissingJustification` and leaves the head; with a verified one it commits.
+#[test]
+fn a_commit_at_the_checkpoint_needs_its_justification() {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+    let genesis = generated::genesis();
+    let mut checkpoint = shukuzo_test_support::history::child(&genesis, genesis.state_root);
+    checkpoint
+        .digest
+        .push(scheduled_change(&sp_consensus_grandpa::AuthorityPair::from_seed(&[11; 32])));
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&generated::document(&[(genesis.hash(), 0)])).unwrap();
+    document["grandpaWarpSyncCheckpoint"] = serde_json::json!({
+        "finalizedBlockHeader": format!("0x{}", hex::encode(checkpoint.encode())),
+        "grandpaAuthoritySet": format!("0x{}", hex::encode((0_u64, vec![(key.public(), 1_u64)]).encode())),
+    });
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (chain, storage) = chain_of(&document);
+    let store = open_arc(directory.path(), Arc::new(chain));
+    let first = store.authority_set().advance(slice::from_ref(&genesis), None).unwrap().unwrap();
+    crate::testing::bootstrap(
+        &store,
+        storage.top.into_iter().map(|(key, value)| Row {
+            child: None,
+            key,
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value },
+        }),
+        &first,
+    );
+    let commit = |finalized: &Finalized| {
+        crate::testing::commit(
+            &store,
+            checkpoint.clone(),
+            Vec::new(),
+            Vec::new(),
+            shukuzo_test_support::history::empty_body(),
+            finalized,
+        )
+    };
+    let unjustified = Finalized::retained(&checkpoint, &checkpoint.hash(), None, None).unwrap();
+    let error = commit(&unjustified).unwrap_err();
+    assert!(matches!(error, StoreError::MissingJustification { block: 1 }), "{error:?}");
+    assert_eq!(store.head(), Some((0, genesis.hash())));
+    let proof = shukuzo_test_support::justification::justification(
+        &checkpoint,
+        slice::from_ref(&key),
+        1,
+        0,
+    )
+    .encode();
+    let finalized =
+        store.authority_set().advance(slice::from_ref(&checkpoint), Some(&proof)).unwrap().unwrap();
+    commit(&finalized).unwrap();
+    assert_eq!(store.head(), Some((1, checkpoint.hash())));
+}
+
 pub(crate) fn merkle_from_trie(
     db: &MemoryDB<BlakeTwo256>,
     root: &H256,
@@ -2592,19 +2645,20 @@ fn finalization_keeps_head_readers() {
     assert!(old.child_storage_hash(&child_a, b"absent").unwrap().is_none());
     assert!(!old.exists_child_storage(&child_a, b"absent").unwrap());
     let other = store.state().unwrap();
-    let _ = {
+    {
         let _import_guard = store.import_lock().write();
         store.commit(
-            Candidate {
-                changes: Unfinalized::new(
+            Materialized::new(
+                &store.state().unwrap(),
+                crate::Unfinalized::new(
                     second.clone(),
                     changes,
                     vec![(Vec::from(child_a.storage_key()), child_changes)],
                     StateVersion::V1,
                 ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V0,
-            },
+            )
+            .unwrap(),
+            shukuzo_test_support::history::empty_body(),
             &second_finalized,
         )
     }
@@ -2695,16 +2749,14 @@ fn head_names_a_point_of_the_publication_readers_read() {
         let committing = scope.spawn(|| {
             let _import_guard = store.import_lock().write();
             store.commit(
-                Candidate {
-                    changes: Unfinalized::new(
-                        second.clone(),
-                        changes,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V0,
-                },
+                Materialized::received(
+                    &store.state().unwrap(),
+                    second.clone(),
+                    changes,
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &second_finalized,
             )
         });
@@ -2724,7 +2776,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
             store.finalized(Some(&sp_runtime::generic::BlockId::Number(head))).unwrap().is_some()
         );
         drop(reader);
-        let _ = committing.join().unwrap().unwrap();
+        committing.join().unwrap().unwrap();
     });
     let (head, hash) = store.head().unwrap();
     assert_eq!((head, hash), (second.number, second.hash()));
@@ -2734,8 +2786,9 @@ fn head_names_a_point_of_the_publication_readers_read() {
     );
 }
 
+/// A commit of a file range's last block waits until the range before it is closed.
 #[test]
-fn commit_refuses_unclosed_boundary() {
+fn commit_waits_for_the_range_before_to_close() {
     let (_, template) = finality::tests::history(4095);
     let mut first = template[0].header().clone();
     first.number = 8;
@@ -2751,41 +2804,22 @@ fn commit_refuses_unclosed_boundary() {
     finality::tests::bootstrap(&store, &states, 0);
     assert_eq!(store.boundary().unwrap(), Some(8..=8));
     assert_eq!(store.close().unwrap(), Some(8..=8));
-    let _ = commit_empty(&store, &states[1]).unwrap();
+    crate::testing::commit_empty(&store, &states[1]).unwrap();
     assert_eq!(store.close().unwrap(), Some(9..=9));
     let (last, between) = states[2..].split_last().unwrap();
     for finalized in between {
-        let _ = commit_empty(&store, finalized).unwrap();
+        crate::testing::commit_empty(&store, finalized).unwrap();
         let closing = store.closing.lock();
         while store.drain(&closing, None).unwrap() {}
     }
     assert_eq!(store.boundary().unwrap(), Some(10..=31));
-    let head = store.head();
-    let refused = commit_empty(&store, last).err().unwrap();
-    assert_eq!(refused.kind(), crate::ErrorKind::Request);
-    assert!(
-        matches!(refused, StoreError::InvalidBlock { hash } if hash == last.header().hash()),
-        "{refused}"
-    );
-    assert_eq!(store.head(), head);
-    assert_eq!(store.close().unwrap(), Some(10..=31));
-    let _ = commit_empty(&store, last).unwrap();
+    std::thread::scope(|scope| {
+        let committing = scope.spawn(|| crate::testing::commit_empty(&store, last));
+        assert_eq!(store.close().unwrap(), Some(10..=31));
+        committing.join().unwrap().unwrap();
+    });
+    assert_eq!(store.head(), Some((last.header().number, last.hash())));
     assert_eq!(store.close().unwrap(), Some(32..=63));
-}
-
-/// Commits the block `finalized` names, with no rows and no extrinsics.
-fn commit_empty(store: &Store, finalized: &Finalized) -> Result<Proven, StoreError> {
-    let block =
-        Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
-    let _import_guard = store.import_lock.write();
-    store.commit(
-        Candidate {
-            changes: block,
-            body: parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32)),
-            version: StateVersion::V1,
-        },
-        finalized,
-    )
 }
 
 fn bootstrap_rows() -> (
@@ -3501,6 +3535,7 @@ fn storage_root_matches_delta_trie_root() {
                     taken: (Vec::new(), Vec::new()),
                     lost: Vec::new(),
                     head: None,
+                    rewritten: false,
                 };
                 let merkle = computed
                     .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))

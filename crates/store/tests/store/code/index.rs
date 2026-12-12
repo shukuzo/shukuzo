@@ -287,7 +287,7 @@ fn index_membership_is_derived_from_state() {
         (StateVersion::V1, Vec::new()),
         (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice)))), body(None)]),
         (StateVersion::V1, Vec::new()),
-        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
         (StateVersion::V1, Vec::new()),
     ];
     let states = crate::code::after_bootstrap(&states);
@@ -297,15 +297,7 @@ fn index_membership_is_derived_from_state() {
     let bodies = crate::code::bodies_through_file_range(&bodies, first);
     let (_directory, store, headers, mut authority, _document) =
         history_with_bodies(&states, first, json!({}), &bodies);
-    advance_body(
-        &store,
-        &mut authority,
-        &headers[1],
-        &states[0],
-        &states[1],
-        bodies[1].0,
-        &bodies[1].1,
-    );
+    advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
     let proven = verify::merkle_values(
         vec![(headers[1].clone(), store.state().unwrap().merkle().unwrap().clone())],
         authority.head().unwrap(),
@@ -336,7 +328,6 @@ fn index_membership_is_derived_from_state() {
             &headers[index],
             &states[index - 1],
             &states[index],
-            bodies[index].0,
             &bodies[index].1,
         );
     }
@@ -384,7 +375,7 @@ fn index_closing_uses_its_sources() {
         (StateVersion::V1, Vec::new()),
         (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
         (StateVersion::V1, Vec::new()),
-        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
     ];
     let (directory, store, headers, mut authority, document) =
         history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
@@ -516,7 +507,7 @@ fn derived_changes_survive_reopen() {
                 vec![body(Some(MultiAddress::Id(AccountId32::new(alice)))), body(None)],
             ),
             (StateVersion::V1, Vec::new()),
-            (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+            (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
         ];
         // reason: history begins after the bootstrap block, so 27 bootstraps the state 28
         // keeps.
@@ -526,15 +517,7 @@ fn derived_changes_survive_reopen() {
         let (directory, store, all_headers, mut authority, document) =
             history_keeping(&all, 27, json!({}), &all_bodies, |_| Pruning::default());
         let headers = &all_headers[1..];
-        advance_body(
-            &store,
-            &mut authority,
-            &headers[0],
-            &all[0],
-            &states[0],
-            bodies[0].0,
-            &bodies[0].1,
-        );
+        advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
         drop(store);
         let reopen = || crate::code::open(directory.path(), &document, None);
         let store = reopen();
@@ -646,7 +629,7 @@ fn derived_changes_skip_bodies_without_a_signed_account() {
             let states = [state.clone(), state];
             let bodies = [
                 (StateVersion::V1, Vec::new()),
-                (StateVersion::V1, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
+                (StateVersion::V0, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
             ];
             // reason: history begins after the bootstrap block, so 29 bootstraps the state 30
             // keeps.
@@ -656,27 +639,11 @@ fn derived_changes_skip_bodies_without_a_signed_account() {
             let (directory, store, all_headers, mut authority, document) =
                 history_keeping(&all, 29, json!({}), &all_bodies, |_| Pruning::default());
             let headers = &all_headers[1..];
-            advance_body(
-                &store,
-                &mut authority,
-                &headers[0],
-                &all[0],
-                &states[0],
-                bodies[0].0,
-                &bodies[0].1,
-            );
+            advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
             drop(store);
             let store = crate::code::open(directory.path(), &document, None);
             close_snapshots(&store);
-            advance_body(
-                &store,
-                &mut authority,
-                &headers[1],
-                &states[0],
-                &states[1],
-                bodies[1].0,
-                &bodies[1].1,
-            );
+            advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
             drop(store);
             let store = crate::code::open(directory.path(), &document, None);
             let closed = {
@@ -757,7 +724,6 @@ fn index_sources_survive_pruning() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
         }
@@ -836,7 +802,6 @@ fn index_sources_survive_pruning() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
         }
@@ -880,7 +845,6 @@ fn index_sources_survive_pruning() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
         }
@@ -1034,7 +998,6 @@ fn runtime_sources_close_pruning() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
         }
@@ -1081,7 +1044,6 @@ fn runtime_sources_close_pruning() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
         }
@@ -1216,7 +1178,7 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
             let states = [state.clone(), state];
             let bodies = [
                 (StateVersion::V1, Vec::new()),
-                (StateVersion::V1, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
+                (StateVersion::V0, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
             ];
             // reason: history begins after the bootstrap block, so 29 bootstraps the state 30
             // keeps.
@@ -1226,25 +1188,9 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
             let (_directory, store, all_headers, mut authority, _document) =
                 history_with_bodies(&all, 29, json!({}), &all_bodies);
             let headers = &all_headers[1..];
-            advance_body(
-                &store,
-                &mut authority,
-                &headers[0],
-                &all[0],
-                &states[0],
-                bodies[0].0,
-                &bodies[0].1,
-            );
+            advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
             close_snapshots(&store);
-            advance_body(
-                &store,
-                &mut authority,
-                &headers[1],
-                &states[0],
-                &states[1],
-                bodies[1].0,
-                &bodies[1].1,
-            );
+            advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
             {
                 let _closing = store.import_lock().upgradable_read();
                 assert_eq!(store.close().unwrap(), Some(31..=31), "by index {by_index}");
@@ -1283,7 +1229,7 @@ fn finalized_raw_address_signer_closes_with_its_index_row() {
     let body =
         extrinsics.iter().map(|encoded| OpaqueExtrinsic::from_bytes(encoded).unwrap()).collect();
     let bodies =
-        [(StateVersion::V1, Vec::new()), (StateVersion::V1, Vec::new()), (StateVersion::V1, body)];
+        [(StateVersion::V1, Vec::new()), (StateVersion::V1, Vec::new()), (StateVersion::V0, body)];
     let (_directory, store, headers, mut authority, _document) =
         history_with_bodies(&states, 29, json!({}), &bodies);
     for at in 1..states.len() {
@@ -1293,7 +1239,6 @@ fn finalized_raw_address_signer_closes_with_its_index_row() {
             &headers[at],
             &states[at - 1],
             &states[at],
-            bodies[at].0,
             &bodies[at].1,
         );
         if at == 1 {
@@ -1537,7 +1482,7 @@ fn withheld() -> Opened {
     let bodies = [
         (StateVersion::V1, Vec::new()),
         (StateVersion::V1, Vec::new()),
-        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(ALICE))))]),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(ALICE))))]),
         (StateVersion::V1, Vec::new()),
     ];
     let (source_directory, source, headers, mut authority, _document) =
@@ -1549,7 +1494,6 @@ fn withheld() -> Opened {
             &headers[at],
             &states[at - 1],
             &states[at],
-            bodies[at].0,
             &bodies[at].1,
         );
     }
@@ -1577,7 +1521,7 @@ fn index_membership_is_derived_with_raw_bodies() {
         {
             let signed = address.is_some();
             let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
-            let bodies = [(StateVersion::V1, Vec::new()), (StateVersion::V1, vec![body(address)])];
+            let bodies = [(StateVersion::V1, Vec::new()), (StateVersion::V0, vec![body(address)])];
             let first = crate::code::first_before_file_end(bodies.len());
             let states = crate::code::through_file_range(&[state.clone(), state], first);
             let bodies = crate::code::bodies_through_file_range(&bodies, first);
@@ -1617,7 +1561,7 @@ fn index_sources_in_interval_proof() {
     let states = [initial, next.clone(), next];
     let bodies = [
         (StateVersion::V1, Vec::new()),
-        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
         (StateVersion::V1, Vec::new()),
     ];
     let Entry::Index(account) = index() else { unreachable!() };

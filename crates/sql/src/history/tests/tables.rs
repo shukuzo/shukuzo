@@ -2172,9 +2172,12 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
     let mut moved = pallet("Visible", meta_type::<bool>());
     moved.storage.as_mut().unwrap().prefix = "Moved";
     let after = code(vec![moved]);
+    // reason: the runtime of state 1 answers for its version only, so it has no metadata.
+    let version = shukuzo_test_support::runtime::version("bare", 1, 1, &[("Core", 4)]);
+    let bare = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
     let states = vec![
         BTreeMap::from([(CODE.to_vec(), before.clone()), (old.clone(), 7_u32.encode())]),
-        BTreeMap::from([(old.clone(), 8_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), bare), (old.clone(), 8_u32.encode())]),
         BTreeMap::from([(CODE.to_vec(), after.clone()), (old, 8_u32.encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (new, true.encode())]),
     ];

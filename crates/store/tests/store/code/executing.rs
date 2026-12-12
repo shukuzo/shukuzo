@@ -14,9 +14,8 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{Store, StoreError, Unfinalized};
+use shukuzo_store::{Store, StoreError};
 use sp_core::traits::CallContext;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
 use crate::code::{advance_through, history};
@@ -112,16 +111,14 @@ fn history_begins_after_the_bootstrap_block() {
             .collect();
         let _import = store.import_lock().write();
         store.commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    headers[index].clone(),
-                    changes,
-                    Vec::new(),
-                    StateVersion::V1,
-                ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V1,
-            },
+            shukuzo_store::Materialized::received(
+                &store.state().unwrap(),
+                headers[index].clone(),
+                changes,
+                Vec::new(),
+            )
+            .unwrap(),
+            shukuzo_test_support::history::empty_body(),
             finalized,
         )
     };
@@ -149,7 +146,7 @@ fn history_begins_after_the_bootstrap_block() {
     assert_eq!(store.boundary().unwrap(), None);
     assert_eq!(close(&store), None);
     // History begins at 4094 with every entry's snapshot, typed by the bootstrap state's `:code`.
-    let _ = commit(1, &point).unwrap();
+    commit(1, &point).unwrap();
     assert_eq!(store.boundary().unwrap(), Some(4094..=4094));
     assert_eq!(close(&store), Some(4094..=4094));
     assert!(pinned(file::Storage::Snapshot(code.clone()), 4094));
@@ -157,7 +154,7 @@ fn history_begins_after_the_bootstrap_block() {
     assert!(!pinned(file::Storage::Changes(Entry::Extrinsics), 4094));
     // The first range keeps the merkle values, body and every entry's changes from 4094, so
     // state 4093 and each state after it replay from the bootstrap snapshots.
-    let _ = commit(2, &last).unwrap();
+    commit(2, &last).unwrap();
     assert_eq!(close(&store), Some(4095..=4095));
     assert!(pinned(file::Storage::Changes(Entry::Extrinsics), 4094));
     let _ = store.pin(&Kind::Chain(file::Chain::Merkle), 4094).unwrap();

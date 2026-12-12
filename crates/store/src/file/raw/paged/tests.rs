@@ -16,8 +16,8 @@ use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
     ARRAY_INDEX, ARRAY_PAGE, ARRAY_ROW, ARRAYS, Array, ArrayIndex, At, Cached, Choice, Counts,
-    DICTIONARY_FROM, Descriptor, INDEX, Layout, Maxima, PAGE, PAGES, PageIndex, PageRow, Pages,
-    Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
+    DICTIONARY_FROM, Descriptor, INDEX, Keys, Layout, Maxima, PAGE, PAGES, PageIndex, PageRow,
+    Pages, Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
 };
 use crate::file::raw::tests::{ENCODE_BYTES, reads};
 use crate::file::raw::{DECODE_BYTES, Encoder, PayloadKind, Row, storage};
@@ -184,9 +184,9 @@ fn region(
 }
 
 /// Where the dictionary [`written`] wrote after the region starts, if the region binds one.
-fn dictionary_at(descriptor: &Descriptor) -> Option<u64> {
+fn dictionary_at(descriptor: &Descriptor) -> Option<Keys> {
     if descriptor.dictionary.0 != 0 {
-        Some(descriptor.sections.iter().map(|section| section.0).sum())
+        Some(Keys::At(descriptor.sections.iter().map(|section| section.0).sum()))
     } else {
         None
     }
@@ -419,6 +419,43 @@ fn cached_long_header_pages_keep_their_checked_header() {
         cache.clear();
         assert_eq!(read(7), 1, "an evicted page is checked again");
     }
+}
+
+/// A long header is bounded by the descriptor's `maxima.header`, which the open charges: pages
+/// summing past it are malformed, and a maximum past the budget is refused before the open reads
+/// the file.
+#[test]
+fn long_header_is_bounded_by_its_charged_maximum() {
+    let key = vec![5_u8; 36];
+    let versions = 20_000_u32;
+    let model = Model::from([(
+        key.clone(),
+        (0..versions)
+            .map(|block| (block, Some(StorageBytes::inline(block.to_le_bytes().repeat(8)))))
+            .collect(),
+    )]);
+    let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: versions - 1 });
+    assert!(usize::try_from(descriptor.maxima.header).unwrap() > PAGE);
+    let opened = |file: &std::fs::File, descriptor: Descriptor| {
+        Pages::open(
+            crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
+            0,
+            descriptor,
+            None,
+            BUDGET,
+            None,
+        )
+    };
+    let mut short = descriptor.clone();
+    short.maxima.header -= 1;
+    let mut pages = opened(&file, short).unwrap();
+    refuses(pages.version(&key, 7), StoreError::MalformedPage);
+
+    let mut long = descriptor;
+    long.maxima.header = u64::try_from(BUDGET).unwrap();
+    file.set_len(0).unwrap();
+    let error = opened(&file, long).err().expect("a long header past the budget");
+    assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
 }
 
 /// The run of a key written once is read with its stored value: on a Runs page, a long run's

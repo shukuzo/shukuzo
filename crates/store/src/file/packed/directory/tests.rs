@@ -9,7 +9,7 @@ impl Region {
 
     pub(crate) fn rows(&self) -> u64 {
         match &self.format {
-            Format::Paged { descriptor } => descriptor.rows(),
+            Format::Paged { descriptor } => descriptor.counts.rows,
             Format::Dictionary { domain: _, sections: _ } => 0,
         }
     }

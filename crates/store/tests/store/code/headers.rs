@@ -194,7 +194,6 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 &headers[point],
                 &states[point - 1],
                 &states[point],
-                bodies[point].0,
                 &bodies[point].1,
             );
         }
@@ -221,15 +220,7 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 expected
             );
             assert_eq!(crate::code::close(&store).unwrap(), Some(4094..=4095));
-            advance_body(
-                &store,
-                &mut authority,
-                &headers[4],
-                &states[3],
-                &states[4],
-                bodies[4].0,
-                &bodies[4].1,
-            );
+            advance_body(&store, &mut authority, &headers[4], &states[3], &states[4], &bodies[4].1);
             for _ in 0..2 {
                 assert_eq!(
                     captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(),

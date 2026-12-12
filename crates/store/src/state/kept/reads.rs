@@ -145,18 +145,16 @@ pub(crate) mod tests {
             let finalized =
                 authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            delta,
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        delta,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();

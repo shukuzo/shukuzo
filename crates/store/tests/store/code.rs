@@ -19,7 +19,7 @@ use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{ErrorKind, Store, StoreError, Unfinalized, code, verify};
+use shukuzo_store::{ErrorKind, Materialized, Store, StoreError, code, verify};
 use shukuzo_test_support::runtime::{executor, metadata_code, module, version};
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
@@ -453,7 +453,7 @@ fn advance(
     before: &BTreeMap<Vec<u8>, Vec<u8>>,
     after: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) {
-    advance_body(store, authority, header, before, after, StateVersion::V1, &[]);
+    advance_body(store, authority, header, before, after, &[]);
 }
 
 fn advance_body(
@@ -462,11 +462,10 @@ fn advance_body(
     header: &Header,
     before: &BTreeMap<Vec<u8>, Vec<u8>>,
     after: &BTreeMap<Vec<u8>, Vec<u8>>,
-    version: StateVersion,
     extrinsics: &[OpaqueExtrinsic],
 ) {
     let finalized = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
-    commit_body(store, &finalized, header, before, after, version, extrinsics);
+    commit_body(store, &finalized, header, before, after, extrinsics);
 }
 
 fn commit_body(
@@ -475,10 +474,9 @@ fn commit_body(
     header: &Header,
     before: &BTreeMap<Vec<u8>, Vec<u8>>,
     after: &BTreeMap<Vec<u8>, Vec<u8>>,
-    version: StateVersion,
     extrinsics: &[OpaqueExtrinsic],
 ) {
-    attempt(store, finalized, header, before, after, version, extrinsics).unwrap();
+    attempt(store, finalized, header, before, after, extrinsics).unwrap();
 }
 
 /// Closes what `store` has finalized, then commits the change from `before` to `after` at
@@ -489,7 +487,6 @@ fn attempt(
     header: &Header,
     before: &BTreeMap<Vec<u8>, Vec<u8>>,
     after: &BTreeMap<Vec<u8>, Vec<u8>>,
-    version: StateVersion,
     extrinsics: &[OpaqueExtrinsic],
 ) -> Result<(), StoreError> {
     let changes = shukuzo_test_support::history::changes(before, after);
@@ -499,12 +496,9 @@ fn attempt(
     }
     .unwrap();
     let _import = store.import_lock().write();
-    let _ = store.commit(
-        shukuzo_store::Candidate {
-            changes: Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1),
-            body: extrinsics.encode(),
-            version,
-        },
+    store.commit(
+        Materialized::received(&store.state()?, header.clone(), changes, Vec::new())?,
+        extrinsics.encode(),
         finalized,
     )?;
     Ok(())
@@ -627,15 +621,7 @@ fn advance_bodies_through(
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
 ) {
     for at in 1..states.len() {
-        advance_body(
-            store,
-            authority,
-            &headers[at],
-            &states[at - 1],
-            &states[at],
-            bodies[at].0,
-            &bodies[at].1,
-        );
+        advance_body(store, authority, &headers[at], &states[at - 1], &states[at], &bodies[at].1);
     }
 }
 
@@ -706,7 +692,6 @@ fn bootstrapped_from(
                 &headers[index],
                 &states[index - 1],
                 &states[index],
-                bodies[index].0,
                 &bodies[index].1,
             );
         } else {
@@ -716,7 +701,6 @@ fn bootstrapped_from(
                 &headers[index],
                 &states[index - 1],
                 &states[index],
-                bodies[index].0,
                 &bodies[index].1,
             );
         }
@@ -984,20 +968,10 @@ fn materialized_changes_require_their_parent() {
     let _import = store.import_lock().write();
     let before = store.head();
     for attempt in 0..2 {
-        let changes = Unfinalized::new(
-            headers[2].clone(),
-            vec![(b"b".to_vec(), Some(vec![2]))],
-            Vec::new(),
-            StateVersion::V1,
-        );
-        let result = store.commit(
-            shukuzo_store::Candidate {
-                changes,
-                body: Compact(0_u32).encode(),
-                version: StateVersion::V1,
-            },
-            &finalized,
-        );
+        let main = vec![(b"b".to_vec(), Some(vec![2]))];
+        let result =
+            Materialized::received(&store.state().unwrap(), headers[2].clone(), main, Vec::new())
+                .and_then(|block| store.commit(block, Compact(0_u32).encode(), &finalized));
         assert!(
             matches!(result, Err(ref error) if error.kind() == ErrorKind::Source),
             "attempt={attempt}: {result:?}"
@@ -1007,23 +981,12 @@ fn materialized_changes_require_their_parent() {
         assert_eq!(state.storage(b"a").unwrap(), Some(vec![1]));
         assert_eq!(state.storage(b"b").unwrap(), None);
     }
-    let changes = Unfinalized::new(
-        headers[2].clone(),
-        vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(vec![2]))],
-        Vec::new(),
-        StateVersion::V1,
-    );
+    let main = vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(vec![2]))];
     assert_eq!(parent.storage(b"a").unwrap(), None);
-    let _ = store
-        .commit(
-            shukuzo_store::Candidate {
-                changes,
-                body: Compact(0_u32).encode(),
-                version: StateVersion::V1,
-            },
-            &finalized,
-        )
-        .unwrap();
+    let block =
+        Materialized::received(&store.state().unwrap(), headers[2].clone(), main, Vec::new())
+            .unwrap();
+    store.commit(block, Compact(0_u32).encode(), &finalized).unwrap();
     let state = store.state().unwrap();
     assert_eq!(state.storage(b"a").unwrap(), None);
     assert_eq!(state.storage(b"b").unwrap(), Some(vec![2]));
@@ -1095,8 +1058,27 @@ fn code_selection_pinned() {
         let stored = BTreeMap::from([(CODE.to_vec(), candidate.clone())]);
         let states =
             [stored.clone(), stored.clone(), BTreeMap::from([(CODE.to_vec(), different)]), stored];
-        let (_directory, store, headers, mut authority, document) =
-            history(&states, from - 1, declarations);
+        // reason: the substitute executes the block after its own, which writes `:code` in the
+        // state version the substitute declares.
+        let layout = substitute.version().state_version();
+        let headers = shukuzo_test_support::history::headers(
+            from - 1,
+            H256::zero(),
+            states.iter().enumerate().map(|(index, state)| {
+                let version = if index == 2 { layout } else { StateVersion::V1 };
+                let pairs = state.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                let body = BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1);
+                (BlakeTwo256::trie_root(pairs, version), body)
+            }),
+        );
+        let (_directory, store, headers, mut authority, document) = history_from_headers(
+            &states,
+            headers,
+            declarations,
+            json!([]),
+            |_| Pruning::default(),
+            hard_forks,
+        );
         let mut expected = [Vec::new(), Vec::new()];
         for (index, state) in states.iter().enumerate() {
             if index > 0 {
@@ -1208,8 +1190,7 @@ fn code_selection_errors_are_exact() {
         ];
         let (_directory, store, headers, mut authority, _) = history(&states, 0, json!({}));
         let finalized = authority.advance(&headers[1..], None).unwrap().unwrap();
-        let refused =
-            attempt(&store, &finalized, &headers[1], &states[0], &states[1], StateVersion::V1, &[]);
+        let refused = attempt(&store, &finalized, &headers[1], &states[0], &states[1], &[]);
         assert!(matches!(refused, Err(ref error) if error.kind() == ErrorKind::Source));
     }
     let states = vec![
@@ -2687,16 +2668,8 @@ fn typed_declaration_errors_are_exact() {
             // reason: code this binary cannot prepare is refused by the commit of the block that
             // sets it, before any closing.
             let finalized = authority.advance(&headers[1..2], None).unwrap().unwrap();
-            let error = attempt(
-                &store,
-                &finalized,
-                &headers[1],
-                &states[0],
-                &states[1],
-                StateVersion::V1,
-                &[],
-            )
-            .unwrap_err();
+            let error =
+                attempt(&store, &finalized, &headers[1], &states[0], &states[1], &[]).unwrap_err();
             assert!(error.kind() == ErrorKind::Source, "{error}");
             continue;
         }

@@ -14,7 +14,7 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::proof::Proof;
 use shukuzo_store::proof::kind::Kind;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, StoreError, Unfinalized, proof};
+use shukuzo_store::{ErrorKind, Store, StoreError, proof};
 use shukuzo_test_support::justification;
 use shukuzo_test_support::runtime::{executor, metadata_code, storage_metadata};
 use sp_consensus_grandpa::AuthorityPair;
@@ -136,7 +136,14 @@ fn closed() -> Closed {
             digest: Default::default(),
         };
         headers.push(header);
-        changes.push((delta, child_delta));
+        // reason: the rows are exact, so each block carries its child's new root.
+        let prefixed = child.prefixed_storage_key();
+        let mut rows = delta;
+        rows.push((
+            prefixed.to_vec(),
+            sp_state_machine::Backend::storage(&sdk, &prefixed).unwrap(),
+        ));
+        changes.push((rows, child_delta));
         let _ = expected.insert(number, (value, child_value));
     }
     document["shukuzo"]["hardForks"] = json!([
@@ -228,18 +235,16 @@ fn closed() -> Closed {
         store.close_all().unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            delta,
-                            vec![(child.storage_key().to_vec(), child_delta)],
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    shukuzo_store::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        delta,
+                        vec![(child.storage_key().to_vec(), child_delta)],
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized[&block],
                 )
                 .unwrap();

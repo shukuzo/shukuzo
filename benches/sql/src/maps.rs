@@ -17,18 +17,17 @@ use frame_metadata::v14;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::BATCH_BYTES;
 use shukuzo_store::schema::Storage;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,18 +149,16 @@ fn build(
     for ((header, changes), finalized) in headers[1..].iter().zip(changes).zip(finalized) {
         store.close_all().unwrap();
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        header.clone(),
-                        changes,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: body.clone(),
-                    version: StateVersion::V1,
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    header.clone(),
+                    changes,
+                    Vec::new(),
+                )
+                .unwrap(),
+                body.clone(),
                 &finalized,
             )
             .unwrap();

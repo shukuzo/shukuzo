@@ -49,6 +49,10 @@ pub(crate) struct TrieUpdate {
     pub lost: Vec<(Vec<u8>, H256)>,
     /// The tries of the updated state, where the update was computed over its parent's in memory.
     pub head: Option<Head>,
+    /// Whether the update's rows differ from the requested ones: a child's root row replaced or
+    /// added, a row that changes nothing dropped, or a removal derived, of a key the trie took or
+    /// of a lost child's rows.
+    pub rewritten: bool,
 }
 
 /// Each removed absent key's row index with the key whose value its removal took: trie-db 0.30
@@ -111,7 +115,7 @@ impl TrieUpdate {
         for (((child, rows), old), child_taken) in
             self.children.iter_mut().zip(children).zip(children_taken)
         {
-            transition(
+            self.rewritten |= transition(
                 rows,
                 PriorRows { old, taken: child_taken },
                 version,
@@ -119,6 +123,7 @@ impl TrieUpdate {
             )?;
         }
         self.children.retain(|(_, rows)| !rows.is_empty());
+        self.rewritten |= !self.lost.is_empty();
         for (child, root) in &self.lost {
             let rows = lost(read, &ChildInfo::new_default(child), root, &mut self.transaction)?;
             let mut removed = Vec::with_capacity(rows.len());
@@ -129,7 +134,7 @@ impl TrieUpdate {
             self.children.push((child.clone(), removed));
         }
         self.children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        transition(
+        self.rewritten |= transition(
             &mut self.main,
             PriorRows { old: main, taken },
             version,
@@ -308,6 +313,7 @@ impl TrieUpdate {
             taken: (Vec::new(), Vec::new()),
             lost: Vec::new(),
             head,
+            rewritten: false,
         }
     }
 
@@ -370,6 +376,7 @@ impl TrieUpdate {
             taken: _,
             lost: _,
             head: _,
+            rewritten: _,
         } = self;
         // reason: a count-0 record is no node of the previous trie, and memory-db keeps its
         // payload where a later removal would record none (a hashed value rewritten alike, then
@@ -417,8 +424,7 @@ impl TrieUpdate {
                 ));
             }
         }
-        main.extend(roots);
-        normalize(&mut main, core::mem::swap);
+        let rewritten = rooted(&mut main, roots);
         let (root, old, taken) =
             difference(&mut nodes, &[], &previous, &previous_main, previous_old, &main, version)?;
         check_child_roots(&main, &old, &kept_children)?;
@@ -433,6 +439,7 @@ impl TrieUpdate {
             taken: (taken, captured_taken),
             lost,
             head: None,
+            rewritten,
         })
     }
 
@@ -455,6 +462,7 @@ impl TrieUpdate {
             taken: _,
             lost: _,
             head,
+            rewritten: _,
         } = self;
         let Some(head) = head else { return Err(StoreError::MissingRecord) };
         let mut tries = (*head.children).clone();
@@ -492,8 +500,7 @@ impl TrieUpdate {
                 roots.push((info.prefixed_storage_key().into_inner(), root));
             }
         }
-        main.extend(roots);
-        normalize(&mut main, core::mem::swap);
+        let rewritten = rooted(&mut main, roots);
         let (next, old, taken) = continued(
             &head.main,
             &previous_main,
@@ -516,6 +523,7 @@ impl TrieUpdate {
             taken: (taken, captured_taken),
             lost,
             head: Some(Head { main: next, children: std::sync::Arc::new(tries) }),
+            rewritten,
         })
     }
 }
@@ -538,6 +546,19 @@ fn stored_root<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> +
         Some(bytes) => child_root(&bytes),
         None => Ok(EMPTY_TRIE_ROOT),
     }
+}
+
+/// Joins the child root rows `roots` to the normalized `main`: whether that replaces or adds a row.
+fn rooted(main: &mut StorageCollection, roots: StorageCollection) -> bool {
+    let rewritten = roots.iter().any(|(key, root)| {
+        main.binary_search_by(|(row, _)| row.cmp(key))
+            .ok()
+            .and_then(|at| main.get(at))
+            .is_none_or(|(_, value)| value != root)
+    });
+    main.extend(roots);
+    normalize(main, core::mem::swap);
+    rewritten
 }
 
 /// Checks that each child root row of `main` names, as its old value, the root the row now holds.
@@ -1115,12 +1136,13 @@ struct PriorRows {
 /// The rows follow the state the trie committed: a taken value's key is a removed row, and the
 /// removed absent key is unchanged.
 /// A captured absence is an element; a missing capture refuses before any changes are written.
+/// Returns whether a requested row was dropped or a removal derived.
 fn transition(
     rows: &mut StorageCollection,
     captured: PriorRows,
     version: StateVersion,
     changed: &mut impl FnMut(&[u8], bool, Option<&[u8]>),
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let PriorRows { old, taken } = captured;
     if old.len() != rows.len() {
         return Err(StoreError::MissingRecord);
@@ -1135,9 +1157,11 @@ fn transition(
         }
     }
     let mut kept = Vec::with_capacity(rows.len() + below.len());
+    let mut rewritten = !below.is_empty();
     // reason: `held` has one form per old value, and the check above made those as many as the rows.
     for ((key, value), was) in core::mem::take(rows).into_iter().zip(held) {
         if same(was.as_ref(), value.as_deref(), version) {
+            rewritten = true;
             continue;
         }
         changed(&key, was.is_some(), value.as_deref());
@@ -1151,7 +1175,7 @@ fn transition(
         kept.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     }
     *rows = kept;
-    Ok(())
+    Ok(rewritten)
 }
 
 #[cfg(test)]

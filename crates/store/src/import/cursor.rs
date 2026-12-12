@@ -1842,16 +1842,20 @@ mod tests {
         lengths
     }
 
-    /// Two rows whose keys and payloads come to the pass's limit fill a delivery.
+    /// The bytes of each of two rows of one 32-byte key whose payloads, beside the key a pass
+    /// holds once after its 4-byte length, come to the pass's limit.
+    const FILLING_ROW: usize = (super::BATCH_BYTES + 32 - 4) / 2;
+
+    /// Two rows whose key and payloads come to the pass's limit fill a delivery.
     #[test]
     fn a_delivery_at_its_bytes_takes_no_more() {
-        assert_eq!(first_delivery(super::BATCH_BYTES / 2), 2);
+        assert_eq!(first_delivery(FILLING_ROW), 2);
     }
 
     /// Two rows past the pass's limit leave the second for the next delivery.
     #[test]
     fn a_delivery_past_its_bytes_leaves_the_last_row() {
-        assert_eq!(first_delivery(super::BATCH_BYTES / 2 + 1), 1);
+        assert_eq!(first_delivery(FILLING_ROW + 1), 1);
     }
 
     /// The rows of the first delivery from four rows whose keys and payloads each take `bytes`.

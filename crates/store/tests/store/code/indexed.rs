@@ -7,8 +7,8 @@ use parity_scale_codec::Encode;
 use scale_info::{TypeInfo, meta_type};
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::Store;
 use shukuzo_store::file::Kind;
-use shukuzo_store::{Store, Unfinalized};
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
@@ -309,28 +309,7 @@ fn indexed_empty_values_are_distinct() {
     let states = crate::code::through_file_range(&states, first);
     let (_directory, source, headers, mut authority, document) = history(&states, first, json!({}));
     for index in 1..states.len() {
-        if [2, 9].contains(&index) {
-            let finalized = authority.advance(&headers[index..index + 1], None).unwrap().unwrap();
-            let _ = {
-                let _import = source.import_lock().write();
-                source.commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            headers[index].clone(),
-                            vec![(key.to_vec(), Some(states[index][key.as_slice()].clone()))],
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
-                    &finalized,
-                )
-            }
-            .unwrap();
-        } else {
-            advance(&source, &mut authority, &headers[index], &states[index - 1], &states[index]);
-        }
+        advance(&source, &mut authority, &headers[index], &states[index - 1], &states[index]);
     }
     let snapshots = crate::code::bootstrap_snapshots(&source, &key, first);
     let snapshot = &snapshots[1];

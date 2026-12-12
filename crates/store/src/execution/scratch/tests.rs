@@ -739,13 +739,14 @@ fn scratch_restart_keeps_refcounts_and_mixed_representation() {
         .unwrap()
         .unwrap();
     let _import = store.import_lock().write();
-    let _ = store
+    store
         .commit(
-            crate::Candidate {
-                changes: crate::Unfinalized::new(header.clone(), main, children, StateVersion::V0),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V0,
-            },
+            crate::Materialized::new(
+                &store.state().unwrap(),
+                crate::Unfinalized::new(header.clone(), main, children, StateVersion::V0),
+            )
+            .unwrap(),
+            shukuzo_test_support::history::empty_body(),
             &finalized,
         )
         .unwrap();

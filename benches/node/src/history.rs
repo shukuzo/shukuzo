@@ -11,10 +11,10 @@ use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Block;
 use shukuzo_node::{execution, service};
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{generated, history, spec};
 use shukuzo_test_utils::bench::bench;
@@ -118,21 +118,19 @@ pub(crate) fn run() {
                     )
                     .unwrap();
             } else {
-                let _ = store
+                store
                     .commit(
-                        shukuzo_store::Candidate {
-                            changes: Unfinalized::new(
-                                header.clone(),
-                                vec![(
-                                    b"executed".to_vec(),
-                                    Some(header.number.to_le_bytes().to_vec()),
-                                )],
-                                Vec::new(),
-                                StateVersion::V1,
-                            ),
-                            body: history::empty_body(),
-                            version: StateVersion::V1,
-                        },
+                        shukuzo_store::Materialized::received(
+                            &store.state().unwrap(),
+                            header.clone(),
+                            vec![(
+                                b"executed".to_vec(),
+                                Some(header.number.to_le_bytes().to_vec()),
+                            )],
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                        history::empty_body(),
                         &finalized,
                     )
                     .unwrap();

@@ -596,7 +596,7 @@ fn bootstrapped<const N: usize>(
                 LayoutV1::<BlakeTwo256>::trie_root(state),
                 BlakeTwo256::ordered_trie_root(
                     bodies[index].iter().map(Encode::encode).collect(),
-                    StateVersion::V1,
+                    StateVersion::V0,
                 ),
             )
         }),
@@ -635,19 +635,15 @@ fn bootstrapped<const N: usize>(
             );
             assert_eq!(tests::close(&store), Some(4092..=4092));
         } else {
-            let mut writes: BTreeMap<_, _> =
-                states[index - 1].keys().map(|key| (key.clone(), None)).collect();
-            writes.extend(
-                states[index].iter().map(|(key, value)| (key.clone(), Some(value.clone()))),
-            );
+            let writes = shukuzo_test_support::history::changes(&states[index - 1], &states[index]);
             // reason: a file range's last block commits once every complete range before it closed.
             if store.chain().is_file_range_end(header.number) {
                 while tests::close(&store).is_some() {}
             }
-            let _ = shukuzo_store::testing::commit(
+            shukuzo_store::testing::commit(
                 &store,
                 header.clone(),
-                writes.into_iter().collect(),
+                writes,
                 Vec::new(),
                 bodies[index].encode(),
                 &finalized,
@@ -731,7 +727,7 @@ pub(crate) fn peer(
             authority.advance(core::slice::from_ref(&headers[index]), None).unwrap().unwrap();
         while close(&store).is_some() {}
         let writes = shukuzo_test_support::history::changes(&states[index - 1], &states[index]);
-        let _ = shukuzo_store::testing::commit(
+        shukuzo_store::testing::commit(
             &store,
             headers[index].clone(),
             writes,

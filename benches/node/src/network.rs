@@ -9,9 +9,9 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_executor::Executor;
 use shukuzo_node::{cli, service};
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::bench::bench;
@@ -266,26 +266,24 @@ fn build(
                 )
                 .unwrap();
         } else {
-            let _ = store
+            store
                 .commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            writes(header.number, codes, key, value).collect(),
-                            child
-                                .map(|child| {
-                                    (
-                                        child.storage_key().to_vec(),
-                                        writes(header.number, None, key, child_value).collect(),
-                                    )
-                                })
-                                .into_iter()
-                                .collect(),
-                            StateVersion::V1,
-                        ),
-                        body: body.encode(),
-                        version: StateVersion::V1,
-                    },
+                    shukuzo_store::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        writes(header.number, codes, key, value).collect(),
+                        child
+                            .map(|child| {
+                                (
+                                    child.storage_key().to_vec(),
+                                    writes(header.number, None, key, child_value).collect(),
+                                )
+                            })
+                            .into_iter()
+                            .collect(),
+                    )
+                    .unwrap(),
+                    body.encode(),
                     &finalized,
                 )
                 .unwrap();

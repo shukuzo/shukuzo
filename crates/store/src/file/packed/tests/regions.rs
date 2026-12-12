@@ -594,7 +594,7 @@ fn empty_snapshots_close_to_one_empty_region() {
             store.chain().blocks_per_file(),
         )
         .unwrap();
-        assert_eq!(reader.descriptor().rows(), 0, "empty snapshot {kind:?}");
+        assert_eq!(reader.descriptor().counts.rows, 0, "empty snapshot {kind:?}");
         let rows = KeyRows::new(reader, 0..=0, None);
         assert!(read_rows(rows).unwrap().is_empty(), "{kind:?}");
     }

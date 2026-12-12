@@ -373,12 +373,10 @@ fn declared_sources_load_no_recorded_code() {
         codes: [runtime(1, "Stored"), runtime(2, "Second"), runtime(3, "Substituted")],
         substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(substitute))}),
     };
-    let code = |number| {
-        Some(match number {
-            0..10 => 0,
-            10..20 => 1,
-            _ => 2,
-        })
+    let code = |number| match number {
+        0..10 => 0,
+        10..20 => 1,
+        _ => 2,
     };
     let (_directory, store, codes) = coded(input, code, &[], |_| None, 40, None, 32);
     let head = store.authority_set().head().unwrap().clone();
@@ -480,7 +478,7 @@ fn alternating_from_with_blocks_per_file(
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Vec<u8>; 2]) {
     coded(
         Input::kept(first),
-        |number| Some(upgrades.iter().filter(|upgrade| **upgrade <= number).count() % 2),
+        |number| upgrades.iter().filter(|upgrade| **upgrade <= number).count() % 2,
         &[],
         |_| None,
         head,
@@ -508,12 +506,12 @@ impl Input<2> {
     }
 }
 
-/// A store over `first..=head` whose `:code` at each block is the runtime `code` names, or
-/// none, and whose heap pages are the value `heap_pages` names, or none, committed and closed
+/// A store over `first..=head` whose `:code` at each block is the runtime `code` names, and
+/// whose heap pages are the value `heap_pages` names, or none, committed and closed
 /// block by block; each `rewritten` block writes its unchanged code again, which leaves no row.
 fn coded<const N: usize>(
     input: Input<N>,
-    code: impl Fn(u32) -> Option<usize>,
+    code: impl Fn(u32) -> usize,
     rewritten: &[u32],
     heap_pages: impl Fn(u32) -> Option<Vec<u8>>,
     head: u32,
@@ -523,9 +521,7 @@ fn coded<const N: usize>(
     let Input { first, codes, substitutes } = input;
     let state = |number: u32| {
         let mut state = BTreeMap::from([(b"raw".to_vec(), number.encode())]);
-        if let Some(code) = code(number) {
-            let _ = state.insert(CODE.to_vec(), codes[code].clone());
-        }
+        let _ = state.insert(CODE.to_vec(), codes[code(number)].clone());
         if let Some(pages) = heap_pages(number) {
             let _ = state.insert(HEAP_PAGES.to_vec(), pages);
         }
@@ -601,20 +597,16 @@ fn coded<const N: usize>(
                     .map(|key| (key.clone(), None)),
             )
             .collect();
-        let _ = {
+        {
             let _import = store.import_lock().write();
 
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(
-                        header.clone(),
-                        changes,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
+                crate::Materialized::new(
+                    &store.state().unwrap(),
+                    Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized[index],
             )
         }
@@ -624,21 +616,17 @@ fn coded<const N: usize>(
     (directory, store, codes)
 }
 
-/// Each written `:code` version keeps the identity its commit recorded: present, deleted, then
-/// present again within one closed range, and closing decodes no payload of a file it has just
-/// written.
+/// Each written `:code` version keeps the identity its commit recorded: an upgrade and its revert
+/// within one closed range, and closing decodes no payload of a file it has just written.
 #[test]
 fn closing_hashes_written_code_without_reading_it_back() {
     let blocks_per_file = 32;
-    let (deleted, restored, head) = (blocks_per_file / 4, blocks_per_file / 2, blocks_per_file + 4);
+    let (upgraded, reverted, head) =
+        (blocks_per_file / 4, blocks_per_file / 2, blocks_per_file + 4);
     let (_watch, written) = crate::file::raw::tests::watch_written();
     let (_directory, store, codes) = coded(
         Input::kept(0),
-        |number| match number {
-            number if number < deleted => Some(0),
-            number if number < restored => None,
-            _ => Some(1),
-        },
+        |number| usize::from((upgraded..reverted).contains(&number)),
         &[],
         |_| None,
         head,
@@ -652,9 +640,9 @@ fn closing_hashes_written_code_without_reading_it_back() {
     assert_eq!(
         hashes(&capture),
         [
-            (0..=deleted - 1, Some(crate::code::history::hash(&codes[0]))),
-            (deleted..=restored - 1, None),
-            (restored..=head, Some(crate::code::history::hash(&codes[1]))),
+            (0..=upgraded - 1, Some(crate::code::history::hash(&codes[0]))),
+            (upgraded..=reverted - 1, Some(crate::code::history::hash(&codes[1]))),
+            (reverted..=head, Some(crate::code::history::hash(&codes[0]))),
         ]
     );
 }
@@ -1337,30 +1325,29 @@ fn code_sources_leave_with_pruned_blocks() {
 }
 
 /// `:code` identities are their own derived family, not a section of key history: reopening reads
-/// no `:code` value back and keeps an upgrade, its revert, an absence and the code's return exact,
-/// beside each closed `:code` snapshot's own row; an identical rewrite records no identity. Blocks
+/// no `:code` value back and keeps each upgrade and revert exact, beside each closed `:code` snapshot's own row; an identical rewrite records no identity. Blocks
 /// pruning then drops every row only pruned sources named, and a reopen keeps the rest.
 #[test]
 fn code_identities_survive_reopen_and_pruning() {
     let (blocks_per_file, head, window) = (32, 200, 20);
     // reason: five writes through 95 exceed four times the one live `:code` key, so closing
-    // snapshots `:code` at 95, below the window's kept index history, and pruning drops the writes
-    // before that snapshot.
-    let writes = [
-        (0, Some(0)),
-        (40, Some(1)),
-        (48, Some(0)),
-        (56, Some(1)),
-        (72, Some(0)),
-        (80, Some(1)),
-        (104, None),
-        (120, Some(0)),
-        (136, Some(1)),
-        (176, Some(0)),
-    ];
+    // snapshots `:code` at 95, below the window, and pruning drops the writes before that snapshot.
+    // The runtimes declare no index, whose history from block 0 would keep its typing's code.
+    let writes =
+        [(0, 0), (40, 1), (48, 0), (56, 1), (72, 0), (80, 1), (120, 0), (136, 1), (176, 0)];
     let rewritten = [180, 184];
     let (directory, store, codes) = coded(
-        Input::kept(0),
+        Input {
+            first: 0,
+            codes: [1, 2].map(|version| {
+                shukuzo_test_support::runtime::metadata_code(
+                    version,
+                    1,
+                    shukuzo_test_support::runtime::empty_metadata(),
+                )
+            }),
+            substitutes: serde_json::json!({}),
+        },
         |number| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1,
         &rewritten,
         |_| None,
@@ -1369,7 +1356,7 @@ fn code_identities_survive_reopen_and_pruning() {
         blocks_per_file,
     );
     let identified = codes.each_ref().map(|code| crate::code::history::hash(code));
-    let changes = writes.map(|(block, code)| (block, code.map(|code| identified[code])));
+    let changes = writes.map(|(block, code)| (block, Some(identified[code])));
     let mut identities = changes.to_vec();
     // reason: closing names each `:code` snapshot it writes at its block.
     let snapshots = store
@@ -1566,7 +1553,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
     let value =
         |number: u32| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1.clone();
     let (directory, store, _codes) =
-        coded(Input::kept(0), |_| Some(0), &[], value, head, Some(window), blocks_per_file);
+        coded(Input::kept(0), |_| 0, &[], value, head, Some(window), blocks_per_file);
     let identity = |bytes: &Option<Vec<u8>>| bytes.as_deref().and_then(HeapPages::identity);
     let written = writes.iter().map(|(block, bytes)| (*block, identity(bytes))).collect::<Vec<_>>();
     let rows = |store: &Arc<Store>| {

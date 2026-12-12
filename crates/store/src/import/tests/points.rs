@@ -773,18 +773,16 @@ fn point_reads_below_the_finalized_head_stay_at_their_block() {
             .unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            changes,
-                            Vec::new(),
-                            sp_storage::StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: sp_storage::StateVersion::V0,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        changes,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();

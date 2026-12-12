@@ -676,19 +676,6 @@ impl BlockTrie {
         }))
     }
 
-    /// The state after `blocks` over this state, which no publication need hold: their held
-    /// parts are made here.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn above(self, blocks: &[&Materialized]) -> Result<Self, StoreError> {
-        let _ = self.following(blocks)?;
-        let mut branch = Arc::clone(self.flat().branch());
-        for block in blocks {
-            branch =
-                Arc::new(branch.child(&block.hash, &block.changes, block.overlay.head().cloned()));
-        }
-        Ok(self.extended(blocks, branch))
-    }
-
     /// The state after `blocks` over this state, the last of which `held` holds.
     pub(crate) fn held_above(
         self,

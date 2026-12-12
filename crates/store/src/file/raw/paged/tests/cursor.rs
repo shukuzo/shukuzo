@@ -101,8 +101,8 @@ fn key_reads_charge_each_payload_before_allocating_it() {
     assert!(rows.required().unwrap().is_none());
 }
 
-/// The block-order workspace a caller charges before the first `required` bounds the rows one
-/// pass builds, every version of a key included, and `required`, which builds the pass, stays
+/// The block-order workspace a caller charges before the first `next_bytes` bounds the rows one
+/// pass builds, every version of a key included, and `next_bytes`, which builds the pass, stays
 /// within it; a refused read builds no row. A point read refuses a row's allowance below its
 /// key and payload before it builds the value.
 #[test]
@@ -120,7 +120,8 @@ fn block_order_passes_build_values_within_their_charged_workspace() {
     let mut rows = block_ordered(&file, &descriptor, None, Direction::Forward);
     let workspace = rows.block_scan_bytes().unwrap();
     assert!(workspace >= count as usize * value, "{workspace}");
-    let (required, peak) = allocated(|| rows.required().unwrap().unwrap());
+    let (next, peak) = allocated(|| rows.next_bytes(&|| false).unwrap().unwrap());
+    let required = workspace + next;
     assert!(peak <= workspace, "building a pass peaked at {peak} of {workspace}");
     let (short, refused) = allocated(|| rows.read(workspace - 1).unwrap_err());
     assert_eq!(short.kind(), ErrorKind::Exhausted);
@@ -444,7 +445,8 @@ fn reverse_single_block_reads_decode_each_page_once() {
         let mut found = Vec::new();
         let mut decodes = 0;
         let mut reads = 0;
-        while let Some(required) = rows.required().unwrap() {
+        while let Some(next) = rows.next_bytes(&|| false).unwrap() {
+            let required = rows.block_scan_bytes().unwrap() + next;
             found.extend(rows.read(required + 256).unwrap().unwrap());
             reads += 1;
             if handed {
@@ -644,9 +646,10 @@ fn prefixed_reads_resume_without_decoding_completed_pages() {
         if let Some((block, last)) = &progress {
             rows.seek_after(*block, last);
         }
-        let Some(required) = rows.required().unwrap() else {
+        let Some(next) = rows.next_bytes(&|| false).unwrap() else {
             break;
         };
+        let required = rows.block_scan_bytes().unwrap() + next;
         let page = rows.read(required + (2 << 10)).unwrap().unwrap();
         let delivered = page.last().map(|row| (row.block, row.key().to_vec()));
         assert_eq!(rows.take_scanned(), delivered);

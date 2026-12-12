@@ -197,7 +197,9 @@ impl RowReader for crate::file::raw::paged::rows::KeyRows<'_> {
 
 impl RowReader for crate::file::raw::paged::rows::BlockRows<'_> {
     fn next_size(&mut self) -> Result<Option<usize>, crate::StoreError> {
-        Self::required(self)
+        let workspace = self.block_scan_bytes()?;
+        let next = self.next_bytes(&|| false)?;
+        Ok(next.map(|bytes| workspace + bytes))
     }
 
     fn next_page(

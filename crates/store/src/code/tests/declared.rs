@@ -113,15 +113,10 @@ pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
     ((3, String::new(), String::new(), block), held.encode())
 }
 
-/// The row of the code selected from state `block`: `code`, or none whose metadata is read.
-pub(crate) fn selected(block: u32, code: Option<&[u8]>) -> Row {
-    let held = match code {
-        Some(code) => Held::Typed {
-            declared: Some(([0; 32], BlakeTwo256::hash(code).0)),
-            retained: Vec::new(),
-        },
-        None => Held::Untyped,
-    };
+/// The row of `code`, selected from state `block`.
+pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
+    let declared = Some(([0; 32], BlakeTwo256::hash(code).0));
+    let held = Held::Typed { declared, retained: Vec::new() };
     ((0, String::new(), String::new(), block), held.encode())
 }
 
@@ -133,8 +128,8 @@ struct Coded {
     replacing: Vec<Vec<u8>>,
 }
 
-/// A store whose state import and finalized blocks record three codes in turn and no code over
-/// states 24 to 31, with no code replacing them.
+/// A store whose state import and finalized blocks record three codes in turn, with no code
+/// replacing them.
 fn upgraded() -> Coded {
     let (narrow, wide) = (meta_type::<u32>(), meta_type::<u64>());
     let input = Input {
@@ -149,10 +144,9 @@ fn upgraded() -> Coded {
     let (directory, store, codes) = coded(
         input,
         |number| match number {
-            0..8 => Some(0),
-            8..16 => Some(1),
-            24..32 => None,
-            _ => Some(2),
+            0..8 => 0,
+            8..16 => 1,
+            _ => 2,
         },
         &[],
         |_| None,
@@ -180,9 +174,9 @@ fn replaced() -> Coded {
     let (directory, store, codes) = coded(
         input,
         |number| match number {
-            0..10 => Some(0),
-            10..20 => Some(1),
-            _ => Some(2),
+            0..10 => 0,
+            10..20 => 1,
+            _ => 2,
         },
         &[],
         |_| None,
@@ -196,7 +190,7 @@ fn replaced() -> Coded {
 /// The state import and each finalized block write, with the code they record, a row for
 /// each name the selected runtime declares otherwise than the one before: none for a name
 /// declared alike, one where its type or its prefix changes, the prefix no runtime declares any
-/// more retained, and the states without code as unknown.
+/// more retained.
 #[test]
 fn recorded_codes_write_their_declarations() {
     let Coded { directory: _directory, store, codes, replacing: _ } = upgraded();
@@ -204,11 +198,9 @@ fn recorded_codes_write_their_declarations() {
     assert_eq!(
         rows(&store),
         [
-            selected(0, Some(first)),
-            selected(8, Some(second)),
-            selected(16, Some(third)),
-            selected(24, None),
-            selected(32, Some(third)),
+            selected(0, first),
+            selected(8, second),
+            selected(16, third),
             row("Changed", 0, Some(("Old", first)), &[]),
             row("Changed", 8, Some(("Old", second)), &[]),
             row("Changed", 16, Some(("New", third)), &["Old"]),
@@ -295,13 +287,13 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         substitutes: serde_json::json!({}),
     };
     let (_directory, store, codes) =
-        coded(input, |number| Some(usize::from(number >= 8)), &[], |_| None, 16, None, 1024);
+        coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
     let [first, second] = codes.each_ref().map(Vec::as_slice);
     assert_eq!(
         rows(&store),
         [
-            selected(0, Some(first)),
-            selected(8, Some(second)),
+            selected(0, first),
+            selected(8, second),
             variant(1, "Changed", 0, first),
             variant(1, "Changed", 8, second),
             variant(1, "Kept", 0, first),
@@ -323,10 +315,10 @@ fn replaced_codes_declare_from_the_state_they_are_selected_at() {
     assert_eq!(
         rows(&store),
         [
-            selected(0, Some(codes[0].as_slice())),
-            selected(10, Some(codes[1].as_slice())),
-            selected(20, Some(codes[2].as_slice())),
-            selected(30, Some(substitute)),
+            selected(0, codes[0].as_slice()),
+            selected(10, codes[1].as_slice()),
+            selected(20, codes[2].as_slice()),
+            selected(30, substitute),
             row("Second", 10, Some(("Old", codes[1].as_slice())), &[]),
             row("Second", 20, None, &["Old"]),
             row("Stored", 0, Some(("Old", codes[0].as_slice())), &[]),
@@ -349,7 +341,7 @@ fn forgetting(
     let writes = [(0, 0), (8, 1), (16, 0), (24, 1), (40, 2), (48, 1), (136, 2)];
     coded(
         input,
-        |number| Some(writes[writes.partition_point(|(block, _)| *block <= number) - 1].1),
+        |number| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1,
         &[],
         |_| None,
         200,

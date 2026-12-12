@@ -517,11 +517,13 @@ fn closing_writer_propagates_empty_file_output_failure() {
     let bytes = std::fs::read(complete.path()).unwrap();
     assert!(bytes.len() > 4 && bytes.len() <= 64 << 10);
     // reason: the writer's own output is one region read through its directory's descriptor.
-    let reader = raw::Pages::from_checked_region(
+    let reader = raw::Pages::open(
         file::Input::Shared(Arc::new(complete.reopen().unwrap())),
-        &facts.region,
+        facts.region.base(),
+        facts.region.descriptor().unwrap().clone(),
         None,
         64 << 20,
+        None,
     )
     .unwrap();
     assert_eq!(

@@ -15,12 +15,12 @@ use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::BATCH_BYTES;
-use shukuzo_store::{Store, Unfinalized, file};
+use shukuzo_store::{Store, file};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::traits::BlakeTwo256;
+use sp_storage::ChildInfo;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
-use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::{memory, small};
@@ -168,13 +168,16 @@ pub(crate) fn build(count: u32, child: bool) -> Built {
         let (main, children) =
             if child { (Vec::new(), vec![(CHILD.to_vec(), writes)]) } else { (writes, Vec::new()) };
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(header.clone(), main, children, StateVersion::V1),
-                    body: body.clone(),
-                    version: StateVersion::V1,
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    header.clone(),
+                    main,
+                    children,
+                )
+                .unwrap(),
+                body.clone(),
                 &finalized,
             )
             .unwrap();

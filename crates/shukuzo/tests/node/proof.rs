@@ -359,12 +359,15 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         (Vec::new(), vec![(child.storage_key().to_vec(), vec![(key.clone(), Some(vec![10]))])]),
         (vec![(key.clone(), Some(vec![8]))], Vec::new()),
     ];
+    let prefixed = child.prefixed_storage_key();
+    let mut roots = Vec::new();
     for (main, children) in &writes {
         sdk.insert(
             core::iter::once((None, main.clone()))
                 .chain(children.iter().map(|(_, changes)| (Some(child.clone()), changes.clone()))),
             StateVersion::V1,
         );
+        roots.push(sp_state_machine::Backend::storage(&sdk, &prefixed).unwrap());
         headers.push(history::child(headers.last().unwrap(), *sdk.root()));
     }
     let forks = headers
@@ -407,18 +410,15 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     let rows = shukuzo_store::genesis::rows(storage, StateVersion::V1);
     shukuzo_store::testing::bootstrap(&store, rows, &finalized[0]);
     store.close_all().unwrap();
-    for (index, (main, children)) in writes.into_iter().enumerate() {
+    for (index, ((mut main, children), value)) in writes.into_iter().zip(roots).enumerate() {
+        // reason: the rows are exact, so a block that changes the child carries its new root.
+        if !children.is_empty() {
+            main.push((prefixed.to_vec(), value));
+        }
         let header = headers[index + 1].clone();
         let body = history::empty_body();
-        let _ = shukuzo_store::testing::commit(
-            &store,
-            header,
-            main,
-            children,
-            body,
-            &finalized[index + 1],
-        )
-        .unwrap();
+        shukuzo_store::testing::commit(&store, header, main, children, body, &finalized[index + 1])
+            .unwrap();
         if index == 0 {
             store.close_all().unwrap();
         }

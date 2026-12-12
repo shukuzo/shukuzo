@@ -171,12 +171,6 @@ pub(crate) fn native(
         });
         shukuzo_store::testing::bootstrap(&store, rows, &finalized);
         store.close_all().unwrap();
-        let (state_version, body_version) = {
-            let state = store.state().unwrap();
-            let selected = state.code(sp_core::traits::CallContext::Onchain).unwrap();
-            let version = selected.code().version();
-            (version.state_version(), version.extrinsics_root_state_version())
-        };
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Item");
         let mut state =
             BTreeMap::from([(prefix.to_vec(), value(first, generated.headers[0].number))]);
@@ -188,18 +182,16 @@ pub(crate) fn native(
                 authorities.advance(core::slice::from_ref(header), None).unwrap().unwrap();
             {
                 let _import = store.import_lock().write();
-                let _ = store
+                store
                     .commit(
-                        shukuzo_store::Candidate {
-                            changes: shukuzo_store::Unfinalized::new(
-                                header.clone(),
-                                changes,
-                                Vec::new(),
-                                state_version,
-                            ),
-                            body: history::empty_body(),
-                            version: body_version,
-                        },
+                        shukuzo_store::Materialized::received(
+                            &store.state().unwrap(),
+                            header.clone(),
+                            changes,
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                        history::empty_body(),
                         &finalized,
                     )
                     .unwrap();

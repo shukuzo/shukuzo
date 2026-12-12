@@ -120,11 +120,13 @@ fn store_images_survive_power_loss() {
     let source = shukuzo_test_utils::directory::scratch();
     let mut power = PowerLoss::new(source.path());
     let reached = Arc::new(AtomicU32::new(recovery.headers[0].number));
+    let durable = Arc::new(AtomicU32::new(recovery.headers[0].number));
     let outcomes = Arc::new(Mutex::new(BTreeMap::new()));
     let seen = Arc::new(Mutex::new(Sites::new()));
     let capture: Observer = {
-        let (disk, reached, seen, outcomes, recovery, reference) = (
+        let (disk, durable, reached, seen, outcomes, recovery, reference) = (
             Arc::clone(&power.disk),
+            Arc::clone(&durable),
             Arc::clone(&reached),
             Arc::clone(&seen),
             Arc::clone(&outcomes),
@@ -157,6 +159,7 @@ fn store_images_survive_power_loss() {
                     &restored.path().join("store"),
                     cut.seed,
                     cut.random,
+                    durable.load(Ordering::SeqCst),
                     reached.load(Ordering::SeqCst),
                 );
                 assert!(outcomes.lock().insert(cut.seed, result).is_none());
@@ -173,6 +176,9 @@ fn store_images_survive_power_loss() {
         for index in 0..recovery.changes.len() {
             reached.store(recovery.headers[index + 1].number, Ordering::SeqCst);
             step(&recovery, store, index).unwrap();
+            if !store.core.unflushed.load(Ordering::SeqCst) {
+                durable.store(recovery.headers[index + 1].number, Ordering::SeqCst);
+            }
         }
         assert_eq!(power.calls(), reference.calls, "recording changed the import sync schedule");
     }));
@@ -801,18 +807,16 @@ fn history(
             .unwrap();
         {
             let _import = source.import_lock().write();
-            let _ = source
+            source
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V0,
-                    },
+                    crate::Materialized::received(
+                        &source.state().unwrap(),
+                        header.clone(),
+                        vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -824,7 +828,8 @@ fn history(
     if held < headers.last().unwrap().number {
         assert!(source.overlay.read().active.is_some(), "finality has an active tail");
     }
-    assert!(!source.core.unflushed.load(Ordering::SeqCst));
+    // reason: the last block lies inside a segment, so its commit stays unflushed.
+    assert_eq!(source.core.unflushed.load(Ordering::SeqCst), held < headers.last().unwrap().number);
     let _ = source.prune().unwrap();
     let opened: Vec<_> = rows(&source)
         .into_iter()
@@ -1155,18 +1160,16 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
             .unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V0,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -1185,6 +1188,11 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
             .count(),
         0
     );
+    // reason: the last blocks lie inside a segment; the store holds them durably.
+    {
+        let _writing = store.core.writing.lock();
+        store.core.flush().unwrap();
+    }
     store
 }
 

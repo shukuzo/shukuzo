@@ -186,6 +186,13 @@ pub enum StoreError {
     },
     /// A block number does not fit 32 bits.
     BlockNumberOverflow,
+    /// The rows a received `block` changes pass the `bound` a replay holds them within.
+    BlockTooLarge {
+        /// The block.
+        block: u32,
+        /// The bound, in bytes.
+        bound: usize,
+    },
     /// The store keeps files of `stored` blocks, another length than the one requested.
     BlocksPerFileMismatch {
         /// Blocks per file the store keeps.
@@ -288,6 +295,12 @@ pub enum StoreError {
     GenesisMismatch {
         /// The genesis hash found.
         found: H256,
+    },
+    /// The rows received for `block` are not its state difference: canonicalizing them rewrites
+    /// a row.
+    InexactBlock {
+        /// The block number.
+        block: u32,
     },
     /// A memory budget refused the request.
     InsufficientMemory,
@@ -747,7 +760,8 @@ impl StoreError {
             Self::AuthoritySetExpired { block: _, set: _ } | Self::StoreClosed { cause: _ } => {
                 ErrorKind::Ended
             }
-            Self::ChangesTooLarge
+            Self::BlockTooLarge { block: _, bound: _ }
+            | Self::ChangesTooLarge
             | Self::ColumnTooLarge
             | Self::CountOverflow
             | Self::InsufficientMemory
@@ -827,6 +841,7 @@ impl StoreError {
             | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::GenesisMismatch { found: _ }
+            | Self::InexactBlock { block: _ }
             | Self::InvalidAliases
             | Self::InvalidAuthorities
             | Self::InvalidAuthorityChanges
@@ -982,6 +997,9 @@ impl StoreError {
             }
             Self::BranchBelowCommitted(branch) => fmt::Display::fmt(branch, out),
             Self::BlockNumberOverflow => out.write_str("block number overflows"),
+            Self::BlockTooLarge { block, bound } => {
+                write!(out, "the rows received for block {block} pass the replay bound of {bound} bytes")
+            }
             Self::BlocksPerFileMismatch { stored } => {
                 write!(
                     out,
@@ -1052,6 +1070,9 @@ impl StoreError {
             Self::FileLengthMismatch { file } => write!(out, "kept file {} has another length than catalogued", file.name()),
             Self::GenesisMismatch { found } => {
                 write!(out, "genesis {found:#x} differs from the chain's")
+            }
+            Self::InexactBlock { block } => {
+                write!(out, "block {block}'s received rows are not its state difference")
             }
             Self::InsufficientMemory => out.write_str("memory budget refused the request"),
             Self::MemoryAdmission(_) => out.write_str("caller refused a memory reservation"),
@@ -1362,6 +1383,7 @@ impl error::Error for StoreError {
             | Self::BindingMismatch
             | Self::BlockHashMismatch { block: _, found: _ }
             | Self::BlockNumberOverflow
+            | Self::BlockTooLarge { block: _, bound: _ }
             | Self::BlocksPerFileMismatch { stored: _ }
             | Self::BranchBelowCommitted(_)
             | Self::CatalogueMismatch
@@ -1385,6 +1407,7 @@ impl error::Error for StoreError {
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileLengthMismatch { file: _ }
             | Self::GenesisMismatch { found: _ }
+            | Self::InexactBlock { block: _ }
             | Self::InsufficientMemory
             | Self::InvalidAliases
             | Self::InvalidAuthorities

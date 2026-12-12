@@ -1673,7 +1673,7 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
                 LayoutV1::<BlakeTwo256>::trie_root(state),
                 BlakeTwo256::ordered_trie_root(
                     body.iter().map(Encode::encode).collect(),
-                    StateVersion::V1,
+                    StateVersion::V0,
                 ),
             )
         }),

@@ -25,9 +25,9 @@ use shukuzo_node::service;
 use shukuzo_node::service::Service;
 use shukuzo_sql::ParamValues;
 use shukuzo_sql::session::{Head, Session};
+use shukuzo_store::Store;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::{generated, history, runtime, spec};
 use shukuzo_test_utils::vectors::protected;
 use shukuzo_test_utils::wait;
@@ -301,7 +301,17 @@ fn commit_source(
         genesis_storage: _,
     } = history;
     let base = history.base;
-    let version = history.version;
+    // reason: the rows are the exact transitions: the target's carry its child's new root, and
+    // the following `:code` write changes a row only where it changes the value's layout.
+    let key = child.prefixed_storage_key();
+    let root = sp_state_machine::Backend::storage(&history.following_state, &key).unwrap();
+    let mut changes = history.changes.clone();
+    changes[0].1.push((key.into_inner(), root));
+    let rewritten = if base == history.version {
+        Vec::new()
+    } else {
+        vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])]
+    };
     let source_directory = shukuzo_test_utils::directory::scratch();
     let source = history.open(source_directory.path());
     shukuzo_test_support::commit_history!(
@@ -309,12 +319,8 @@ fn commit_source(
         [parent, target, following],
         fragments.iter().map(|fragment| &fragment.justification).collect::<Vec<_>>(),
         shukuzo_test_support::rows!(shukuzo_store, sdk, core::slice::from_ref(child), base),
-        [
-            (history.changes.clone(), version),
-            (vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])], version)
-        ],
-        Unfinalized::new,
-        shukuzo_store::Candidate
+        [changes, rewritten],
+        shukuzo_store::Materialized::received
     );
     (source_directory, source)
 }
@@ -2797,8 +2803,7 @@ fn series_store<const N: usize>(
             let main = state.into_iter().map(|(key, value)| (key, Some(value))).collect();
             let header = header.clone();
             let body = history::empty_body();
-            let _ = shukuzo_store::testing::commit(&store, header, main, Vec::new(), body, &at)
-                .unwrap();
+            shukuzo_store::testing::commit(&store, header, main, Vec::new(), body, &at).unwrap();
         }
     }
     (directory, store, headers)

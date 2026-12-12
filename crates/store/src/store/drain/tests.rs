@@ -226,18 +226,19 @@ fn unmerged_segments_preserve_selected_history() {
         };
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
+                    crate::Materialized::new(
+                        &store.state().unwrap(),
+                        crate::Unfinalized::new(
                             header.clone(),
                             main,
                             child_changes,
                             StateVersion::V1,
                         ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V0,
-                    },
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -513,11 +514,11 @@ impl History {
         finalized: &crate::finality::Finalized,
     ) {
         let _import = self.store.import_lock().write();
-        let _ = self
-            .store
+        self.store
             .commit(
-                crate::Candidate {
-                    changes: crate::Unfinalized::new(
+                crate::Materialized::new(
+                    &self.store.state().unwrap(),
+                    crate::Unfinalized::new(
                         finalized.header().clone(),
                         main,
                         children
@@ -526,9 +527,9 @@ impl History {
                             .collect(),
                         StateVersion::V1,
                     ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V0,
-                },
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 finalized,
             )
             .unwrap();

@@ -9,7 +9,7 @@ use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::{Unfinalized, prepare};
+use shukuzo_store::{Materialized, prepare};
 use shukuzo_test_support::history;
 use shukuzo_test_utils::bench::bench;
 use sp_blockchain::HeaderBackend as _;
@@ -194,20 +194,8 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
                 backend
             })
             .collect();
-        let blocks: Vec<_> = (0..=CALLS)
-            .map(|_| shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    inputs.finalized[at + 1].header().clone(),
-                    inputs.changes[at].clone(),
-                    Vec::new(),
-                    StateVersion::V1,
-                ),
-                body: history::empty_body(),
-                version: StateVersion::V1,
-            })
-            .collect();
         let changes: Vec<_> = (0..=CALLS).map(|_| inputs.changes[at].clone()).collect();
-        prepared.push((native, sdk, blocks, changes));
+        prepared.push((native, sdk, changes.clone(), changes));
     });
     let (native, sdk, blocks, changes) = prepared.pop().unwrap();
     drop(prepared);
@@ -217,13 +205,17 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
         &format!("commit a finalized archive block changing {changed} keys {place}"),
         CALLS,
         || {
-            let (held, block) = awaiting.next().unwrap();
+            let (held, main) = awaiting.next().unwrap();
             let _import = held.store.import_lock().write();
-            let proven = held.store.commit(block, finalized).unwrap();
-            assert_eq!(proven.first().0.root(), finalized.header().state_root);
-            proven
+            let state = held.store.state().unwrap();
+            let header = finalized.header().clone();
+            let block = Materialized::received(&state, header, main, Vec::new()).unwrap();
+            held.store.commit(block, history::empty_body(), finalized).unwrap();
         },
     );
+    for held in &native {
+        assert_eq!(held.store.state().unwrap().root(), &finalized.header().state_root);
+    }
     let mut awaiting = sdk.iter().zip(changes);
     bench(
         &format!("update and finalize {changed} keys through the SDK memory handler {place}"),

@@ -11,11 +11,10 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{Randomness, Store, Unfinalized};
+use shukuzo_store::{Randomness, Store};
 use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::traits::CallContext;
 use sp_storage::ChildInfo;
 use sp_storage::well_known_keys::CODE;
 use std::sync::Arc;
@@ -144,34 +143,15 @@ fn verified(headers: Vec<shukuzo_test_support::spec::Header>, last: Finalized) -
 /// Commits `finalized`'s header with its recorded encoded `body` and `changes`.
 fn commit(store: &Store, finalized: &Finalized, body: Vec<u8>, mut changes: Changes) {
     let _import = store.import_lock().write();
-    let (state_version, extrinsics_version) = {
-        let selected = store
-            .state()
-            .expect("the store has a state")
-            .code(CallContext::Onchain)
-            .expect("the state holds runtime code");
-        let version = selected.code().version();
-        (version.state_version(), version.extrinsics_root_state_version())
-    };
     let main = changes.remove(&None).into_iter().flatten().collect();
     let children = changes
         .into_iter()
         // reason: the main trie's rows were removed, so every remaining trie is a child.
         .map(|(child, rows)| (child.expect("child trie"), rows))
         .collect();
-    let _ = store
-        .commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    finalized.header().clone(),
-                    main,
-                    children,
-                    state_version,
-                ),
-                body,
-                version: extrinsics_version,
-            },
-            finalized,
-        )
-        .expect("a recorded block commits");
+    let state = store.state().expect("the store has a state");
+    let block =
+        shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)
+            .expect("a recorded block materializes");
+    store.commit(block, body, finalized).expect("a recorded block commits");
 }

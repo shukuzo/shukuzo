@@ -24,13 +24,12 @@ use shukuzo_test_support::runtime::{embedded, metadata_code, trapping, version};
 use shukuzo_test_support::{history, spec};
 use shukuzo_test_utils::directory::Scratch;
 
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::BTreeMap;
@@ -166,20 +165,17 @@ fn setup_keeping_blocks_per_file(
     if bootstrap == 1 {
         assert_eq!(tests::close(&store), Some(first - 1..=first - 1));
         let finalized = authority.advance(&headers[1..2], None).unwrap().unwrap();
-        let version = store.chain().code().version();
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        headers[1].clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: history::empty_body(),
-                    version: version.extrinsics_root_state_version(),
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    headers[1].clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                history::empty_body(),
                 &finalized,
             )
             .unwrap();
@@ -204,9 +200,8 @@ pub(crate) fn append(
     let finalized = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
     let _ = tests::close(store);
     let body = history::empty_body();
-    let _ =
-        shukuzo_store::testing::commit(store, header.clone(), writes, Vec::new(), body, &finalized)
-            .unwrap();
+    shukuzo_store::testing::commit(store, header.clone(), writes, Vec::new(), body, &finalized)
+        .unwrap();
 }
 
 pub(crate) fn append_remaining(

@@ -13,7 +13,7 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized, prepare};
+use shukuzo_store::{Materialized, Store, prepare};
 use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_support::slice::Slice;
@@ -28,12 +28,10 @@ use std::sync::Arc;
 
 pub(crate) const CACHE_BYTES: u64 = 256 << 20;
 
-/// A store holding the slice's first state, and the state and extrinsics root versions of the
-/// slice's runtime.
+/// A store holding the slice's first state, and the state version of the slice's runtime.
 pub(crate) struct Bootstrapped {
     pub store: Arc<Store>,
     state_version: StateVersion,
-    extrinsics_version: StateVersion,
     _directory: Scratch,
 }
 
@@ -42,13 +40,6 @@ pub(crate) struct Block {
     pub finalized: Finalized,
     body: Vec<OpaqueExtrinsic>,
     changes: Changes,
-}
-
-/// A block as the store commits it: its changes over its parent, its encoded body with its
-/// extrinsics root's state version, and its finality.
-pub(crate) struct Archived {
-    block: shukuzo_store::Candidate,
-    finalized: Finalized,
 }
 
 /// A block as a following node imports it: its header, recorded body and changes, and the
@@ -79,8 +70,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
     let executor = shukuzo_test_support::runtime::executor();
     let code = shukuzo_store::runtime::Code::new(&slice.state[&None][CODE], &executor).unwrap();
     let version = code.version();
-    let (state_version, extrinsics_version) =
-        (version.state_version(), version.extrinsics_root_state_version());
+    let state_version = version.state_version();
     let document =
         slice.document(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"));
     let chain = Request::new(&document, &executor, NonZeroU32::new(64), None);
@@ -143,8 +133,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
             changes: changes.clone(),
         })
         .collect();
-    let bootstrapped =
-        Bootstrapped { store, state_version, extrinsics_version, _directory: directory };
+    let bootstrapped = Bootstrapped { store, state_version, _directory: directory };
     (bootstrapped, blocks)
 }
 
@@ -181,23 +170,12 @@ impl Bootstrapped {
     /// Commits `block`'s header, body and changes, whose root and body the store verifies, as one
     /// finality batch of its own.
     pub(crate) fn commit(&self, block: Block) {
-        let Archived { block: changes, finalized } = self.archived(block);
-        let _import = self.store.import_lock().write();
-        let _ = self.store.commit(changes, &finalized).unwrap();
-    }
-
-    /// `block` as the store commits it.
-    fn archived(&self, block: Block) -> Archived {
         let (main, children) = Block::split(block.changes);
         let header = block.finalized.header().clone();
-        Archived {
-            block: shukuzo_store::Candidate {
-                changes: Unfinalized::new(header, main, children, self.state_version),
-                body: block.body.encode(),
-                version: self.extrinsics_version,
-            },
-            finalized: block.finalized,
-        }
+        let _import = self.store.import_lock().write();
+        let state = self.store.state().unwrap();
+        let received = Materialized::received(&state, header, main, children).unwrap();
+        self.store.commit(received, block.body.encode(), &block.finalized).unwrap();
     }
 
     /// Imports `block` as a following node imports it, then finalizes it in an operation of its

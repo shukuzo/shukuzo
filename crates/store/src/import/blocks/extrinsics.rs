@@ -174,11 +174,13 @@ mod tests {
                 if iteration % 2 != 0 { Direction::Reverse } else { Direction::Forward };
             let block = if direction == Direction::Reverse { 2 } else { 1 };
             let _reader = budget.charge(file::READ_BYTES).unwrap();
-            let reader = file::raw::Pages::from_checked_region(
+            let reader = file::raw::Pages::open(
                 file::Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
-                &region,
+                region.base(),
+                region.descriptor().unwrap().clone(),
                 None,
                 file::READ_BYTES,
+                None,
             )
             .unwrap();
             let input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, direction);
@@ -245,11 +247,13 @@ mod tests {
             BYTES,
         )
         .unwrap();
-        let reader = file::raw::Pages::from_checked_region(
+        let reader = file::raw::Pages::open(
             file::Input::Shared(std::sync::Arc::new(output)),
-            &region,
+            region.base(),
+            region.descriptor().unwrap().clone(),
             None,
             file::READ_BYTES,
+            None,
         )
         .unwrap();
         let workspace = reader.row_required().unwrap();
@@ -307,11 +311,13 @@ mod tests {
             )
             .unwrap();
             let _reader = budget.charge(file::READ_BYTES).unwrap();
-            let reader = file::raw::Pages::from_checked_region(
+            let reader = file::raw::Pages::open(
                 file::Input::Shared(std::sync::Arc::new(output)),
-                &region,
+                region.base(),
+                region.descriptor().unwrap().clone(),
                 None,
                 file::READ_BYTES,
+                None,
             )
             .unwrap();
             let input = file::raw::paged::rows::BlockRows::new(

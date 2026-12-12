@@ -684,7 +684,6 @@ impl Directory {
     }
 
     /// Visits descriptors from the opened directory, checking page CRCs on read.
-    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn visit(
         &mut self,
         file: &File,
@@ -698,7 +697,6 @@ impl Directory {
         self.visit_page(file, self.footer.root, Depth::ROOT, &mut charge, &mut visit)
     }
 
-    #[cfg(any(test, feature = "testing"))]
     fn visit_page(
         &mut self,
         file: &File,

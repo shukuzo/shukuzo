@@ -8,7 +8,7 @@ use crate::file::packed::{
     Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole,
 };
 use crate::file::raw::paged::rows::KeyRows;
-use crate::file::raw::paged::{Sink, Source};
+use crate::file::raw::paged::{Keys, Sink, Source};
 use crate::file::raw::{Claim, Pages, PayloadKind, Reads, Row, body, checksum, storage, u32le};
 use crate::file::{Domain, Input, Range};
 use crate::tests::{allocated, read_rows};
@@ -106,6 +106,17 @@ fn footer(fields: impl Encode) -> Vec<u8> {
 /// A packed file over `domain` whose payload is empty and whose directory is one leaf of
 /// `records`.
 fn one_leaf(domain: Domain, records: &[Vec<u8>]) -> Vec<u8> {
+    leaf_file(BINDING, &[], domain, records)
+}
+
+/// A packed file over `domain` of `binding`, then `payload`, then a directory of one leaf of
+/// `records`.
+pub(crate) fn leaf_file(
+    binding: &[u8],
+    payload: &[u8],
+    domain: Domain,
+    records: &[Vec<u8>],
+) -> Vec<u8> {
     let mut leaf = vec![0_u8];
     leaf.extend((records.len() as u32).to_le_bytes());
     for record in records {
@@ -113,11 +124,12 @@ fn one_leaf(domain: Domain, records: &[Vec<u8>]) -> Vec<u8> {
         leaf.extend(record);
     }
     let largest = records.iter().map(Vec::len).max().unwrap() as u32;
-    let mut bytes = BINDING.to_vec();
+    let mut bytes = binding.to_vec();
+    bytes.extend(payload);
     bytes.extend(&leaf);
     bytes.extend(footer((
-        (domain, (BINDING.len() as u64, checksum(BINDING))),
-        (0_u64, leaf.len() as u64, records.len() as u64, largest),
+        (domain, (binding.len() as u64, checksum(binding))),
+        (payload.len() as u64, leaf.len() as u64, records.len() as u64, largest),
         (0_u64, leaf.len() as u32, checksum(&leaf), 1_u8),
     )));
     bytes
@@ -946,7 +958,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
             .unwrap();
         let (claim, _, finished) = writer.finish().unwrap();
         let mut reader = finished.reader(&facts.region).unwrap();
-        assert_eq!(reader.descriptor().rows(), rows.len() as u64, "{:?}", key.role);
+        assert_eq!(reader.descriptor().counts.rows, rows.len() as u64, "{:?}", key.role);
         assert_eq!(
             facts.region.descriptor().unwrap().counts.arrays,
             u64::from(arrays == Arrays::Formed),
@@ -957,11 +969,13 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         let mut directory =
             Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
         let found = directory.get(&output, &key).unwrap().unwrap();
-        let mut reopened = Pages::from_checked_region(
+        let mut reopened = Pages::open(
             Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
-            &found,
+            found.base(),
+            found.descriptor().unwrap().clone(),
             None,
             BUDGET,
+            None,
         )
         .unwrap();
         assert_eq!(counted(&mut reopened), expected, "{:?}", key.role);
@@ -1160,11 +1174,13 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
     let dictionary_at = Some(regions[0].base());
     for (region, expected) in regions[1..].iter().zip(&sources) {
         assert_eq!(region.descriptor().unwrap().dictionary, *binding);
-        let reader = Pages::from_checked_region(
+        let reader = Pages::open(
             Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
-            region,
-            dictionary_at,
+            region.base(),
+            region.descriptor().unwrap().clone(),
+            dictionary_at.map(Keys::At),
             BUDGET,
+            None,
         )
         .unwrap();
         assert_eq!(read_rows(KeyRows::new(reader, 1..=1, None)).unwrap(), *expected);

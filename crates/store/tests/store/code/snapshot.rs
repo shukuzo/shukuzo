@@ -107,7 +107,6 @@ fn snapshot_counts_logical_writes() {
                 &headers[at],
                 &states[at - 1],
                 &states[at],
-                bodies[at].0,
                 &bodies[at].1,
             );
             let number = headers[at].number;

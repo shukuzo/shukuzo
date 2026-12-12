@@ -1458,20 +1458,17 @@ async fn history_preserves_child_tries() {
             let changes = all_child[index - 1]
                 .iter()
                 .map(|(key, before)| {
-                    let after = &all_child[index][key];
-                    let mut rows: BTreeMap<_, _> =
-                        before.keys().map(|key| (key.clone(), None)).collect();
-                    rows.extend(
-                        after.iter().map(|(key, value)| (key.clone(), Some(value.clone()))),
-                    );
-                    rows.retain(|key, value| value.as_ref() != before.get(key));
-                    (key.clone(), rows.into_iter().collect())
+                    (
+                        key.clone(),
+                        shukuzo_test_support::history::changes(before, &all_child[index][key]),
+                    )
                 })
+                .filter(|(_, rows)| !rows.is_empty())
                 .collect();
-            let _ = shukuzo_store::testing::commit(
+            shukuzo_store::testing::commit(
                 &store,
                 header.clone(),
-                if index == 1 { Vec::new() } else { vec![(b"same".to_vec(), Some(vec![4]))] },
+                shukuzo_test_support::history::changes(&all_states[index - 1], &all_states[index]),
                 changes,
                 shukuzo_test_support::history::empty_body(),
                 &finalized,

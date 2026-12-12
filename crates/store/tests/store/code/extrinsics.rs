@@ -199,7 +199,6 @@ fn typed_body_reads_follow_execution_metadata() {
             &headers[index],
             &states[index - 1],
             &states[index],
-            bodies[index].0,
             &bodies[index].1,
         );
         merkle.push((headers[index].clone(), source.state().unwrap().merkle().unwrap().clone()));
@@ -507,7 +506,6 @@ fn typed_body_read_rejects_invalid_extrinsic() {
             &headers[index],
             &states[index - 1],
             &states[index],
-            bodies[index].0,
             &bodies[index].1,
         );
     }
@@ -560,7 +558,6 @@ fn extrinsic_files_cross_execution_schema_ranges() {
             &headers[index],
             &states[index - 1],
             &states[index],
-            bodies[index].0,
             &bodies[index].1,
         );
     }
@@ -676,7 +673,6 @@ fn extrinsic_read_shape_follows_metadata_version() {
                 &headers[index],
                 &states[index - 1],
                 &states[index],
-                bodies[index].0,
                 &bodies[index].1,
             );
         }

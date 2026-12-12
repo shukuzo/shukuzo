@@ -1533,18 +1533,16 @@ fn merkle_replacement_preserves_one_block_predecessor() {
         let finalized = authority.advance(&headers[index..=index], None).unwrap().unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            headers[index].clone(),
-                            vec![(b"a".to_vec(), Some(values[index].to_vec()))],
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V1,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        headers[index].clone(),
+                        vec![(b"a".to_vec(), Some(values[index].to_vec()))],
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();
@@ -2946,18 +2944,16 @@ fn historical_values_survive_two_file_ranges() {
             .unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            changes,
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V0,
-                    },
+                    crate::Materialized::received(
+                        &store.state().unwrap(),
+                        header.clone(),
+                        changes,
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();

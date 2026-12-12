@@ -13,13 +13,13 @@ use shukuzo_node::cli::stop;
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Cause, End, Store, Unfinalized};
+use shukuzo_store::{Cause, End, Store};
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::Pair as _;
-use sp_storage::{StateVersion, Storage};
+use sp_storage::Storage;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
@@ -107,18 +107,16 @@ pub(crate) fn run() {
                     )
                     .unwrap();
             } else {
-                let _ = store
+                store
                     .commit(
-                        shukuzo_store::Candidate {
-                            changes: Unfinalized::new(
-                                header.clone(),
-                                Vec::new(),
-                                Vec::new(),
-                                StateVersion::V1,
-                            ),
-                            body: history::empty_body(),
-                            version: StateVersion::V1,
-                        },
+                        shukuzo_store::Materialized::received(
+                            &store.state().unwrap(),
+                            header.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                        .unwrap(),
+                        history::empty_body(),
                         &finalized,
                     )
                     .unwrap();

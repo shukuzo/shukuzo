@@ -17,7 +17,7 @@ use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::chain::tests::chain;
-use crate::{Store, StoreError, Unfinalized};
+use crate::{Store, StoreError};
 
 /// Blocks after the bootstrap, three before a file boundary: the history crosses it and ends more
 /// than the eight-block pruning window of the fault tests past it, so pruning drops the first range.
@@ -208,17 +208,19 @@ impl Recovery {
     fn commit(&self, store: &Store, index: usize) -> Result<(), StoreError> {
         let (top, children, version) = &self.changes[index];
         let _import = store.import_lock().write();
-        let _ = store.commit(
-            crate::Candidate {
-                changes: Unfinalized::new(
+        // reason: the fixture's blocks alternate state versions and remove absent keys, as the
+        // client path that shares them may; only the crate's canonicalizing build keeps them.
+        store.commit(
+            crate::Materialized::new(
+                &store.state()?,
+                crate::Unfinalized::new(
                     self.headers[index + 1].clone(),
                     top.clone(),
                     vec![(self.child.storage_key().to_vec(), children.clone())],
                     *version,
                 ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V0,
-            },
+            )?,
+            shukuzo_test_support::history::empty_body(),
             &self.finalized[index + 1],
         )?;
         Ok(())
@@ -408,7 +410,7 @@ mod tests {
         let _ = pruning.join().unwrap().unwrap();
     }
     #[test]
-    fn each_finality_batch_flushes() {
+    fn a_completed_batch_recovers_to_its_last_flush() {
         let recovery = Recovery::new();
         let last = recovery.changes.len();
         let reference = shukuzo_test_utils::directory::scratch();
@@ -430,17 +432,22 @@ mod tests {
         let live = recovery.open(directory.path()).unwrap();
         recovery.bootstrap(&live).unwrap();
         recover(&recovery, &power, 0, &expected);
-        recovery.import(&live, 0, last, |_, index| {
-            recover(&recovery, &power, index, &expected);
+        let mut flushed = 0;
+        recovery.import(&live, 0, last, |store, index| {
+            if !store.core.unflushed.load(Ordering::SeqCst) {
+                flushed = index;
+            }
+            recover(&recovery, &power, flushed, &expected);
         });
     }
 
-    /// Reopens only the synchronized bytes at a completed batch, with and without torn
-    /// unpublished output. The still-open store has had no opportunity to flush on drop.
+    /// Reopens only the synchronized bytes after a batch, with and without torn unpublished
+    /// output, at the batch `flushed` last flushed. The still-open store has had no opportunity
+    /// to flush on drop.
     fn recover(
         recovery: &Recovery,
         power: &crate::store::tests::PowerLoss,
-        completed: usize,
+        flushed: usize,
         expected: &BTreeMap<usize, Vec<Vec<u8>>>,
     ) {
         let first = recovery.headers[0].number as usize;
@@ -459,10 +466,10 @@ mod tests {
             assert!(!unwritten.exists());
             Recovery::settle(&store).unwrap();
             let head = store.head().unwrap().0 as usize - first;
-            assert_eq!(head, completed, "completed finality regressed");
-            assert_eq!(snapshot(&store), expected[&head], "batch {completed}, end {end:?}");
+            assert_eq!(head, flushed, "flushed finality regressed");
+            assert_eq!(snapshot(&store), expected[&head], "batch {flushed}, end {end:?}");
             recovery.import(&store, head, last, |_, _| {});
-            assert_eq!(snapshot(&store), expected[&last], "batch {completed}, end {end:?}");
+            assert_eq!(snapshot(&store), expected[&last], "batch {flushed}, end {end:?}");
         }
     }
 
@@ -603,8 +610,9 @@ mod tests {
                 None,
                 crate::generation::Direction::Forward,
             )?;
-            while let Some(required) = rows.required()? {
-                drop(rows.read(required)?);
+            let workspace = rows.block_scan_bytes()?;
+            while let Some(next) = rows.next_bytes(&|| false)? {
+                drop(rows.read(workspace.saturating_add(next))?);
             }
             Ok(())
         };

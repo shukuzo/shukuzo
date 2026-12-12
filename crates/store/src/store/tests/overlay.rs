@@ -127,28 +127,26 @@ fn head_read_merges_pending_writes() {
     for index in 0..2 {
         let finalized =
             authority.advance(core::slice::from_ref(&headers[index + 1]), None).unwrap().unwrap();
-        let block = || {
-            let mut block = Unfinalized::new(
-                headers[index + 1].clone(),
-                top[index].clone(),
-                vec![(child.storage_key().to_vec(), children[index].clone())],
-                versions[index],
-            );
-            block.changes[0].1.as_mut().unwrap().reserve(1024);
-            block
-        };
-        let _ = {
+        let mut block = Unfinalized::new(
+            headers[index + 1].clone(),
+            top[index].clone(),
+            vec![(child.storage_key().to_vec(), children[index].clone())],
+            versions[index],
+        );
+        block.changes[0].1.as_mut().unwrap().reserve(1024);
+        // reason: the block writes a value its parent holds, which only the crate's
+        // canonicalizing build keeps, under each block's own state version.
+        let block = crate::Materialized::new(&store.state().unwrap(), block).unwrap();
+        {
             let _import = store.import_lock().write();
-            store.commit(
-                crate::Candidate {
-                    changes: block(),
-                    body: parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32)),
-                    version: StateVersion::V0,
-                },
-                &finalized,
-            )
+            store
+                .commit(
+                    block,
+                    parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32)),
+                    &finalized,
+                )
+                .unwrap();
         }
-        .unwrap();
 
         let state = store.state().unwrap();
         assert_eq!(state.merkle().unwrap().root(), headers[index + 1].state_root);

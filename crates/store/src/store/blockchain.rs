@@ -973,24 +973,17 @@ mod tests {
 
     #[test]
     fn finality_header_backend_failure_keeps_its_class() {
+        use crate::ErrorKind;
         use crate::store::KEY_LOOKUP;
-        use crate::{ErrorKind, Unfinalized};
         use sp_core::H256;
-        use sp_storage::StateVersion;
 
         let signed = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = signed.open(directory.path(), None);
         let parent = &signed.headers[0];
         let (left, writes) = signed.child(&store, parent, (b"left", vec![1]), &[]);
-        import(
-            &store,
-            &left,
-            writes.clone(),
-            Vec::new(),
-            sc_client_api::backend::NewBlockState::Best,
-        )
-        .unwrap();
+        import(&store, &left, writes, Vec::new(), sc_client_api::backend::NewBlockState::Best)
+            .unwrap();
         let (right, right_writes) = signed.child(&store, parent, (b"right", vec![2]), &[]);
         import(
             &store,
@@ -1003,11 +996,6 @@ mod tests {
         let (tip, tip_writes) = signed.child(&store, &right, (b"tip", vec![3]), &[]);
         import(&store, &tip, tip_writes, Vec::new(), sc_client_api::backend::NewBlockState::Best)
             .unwrap();
-        let finalized = store
-            .authority_set()
-            .advance(core::slice::from_ref(&left), Some(&signed.justify(&left)))
-            .unwrap()
-            .unwrap();
         let mut metadata = CachedHeaderMetadata::from(&tip);
         metadata.parent = H256::repeat_byte(99);
         store.insert_header_metadata(tip.hash(), metadata);
@@ -1016,17 +1004,7 @@ mod tests {
         write.commit().unwrap();
         // reason: the table is deleted outside a store commit, so reads see it once published.
         store.core.install(store.core.opened(store.core.facts()).unwrap());
-        let _import = store.import_lock().write();
-        let error = store
-            .commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(left, writes, Vec::new(), StateVersion::V1),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V0,
-                },
-                &finalized,
-            )
-            .unwrap_err();
+        let error = finalize(&store, &[&left], signed.justify(&left), Vec::new()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend, "{}", shukuzo_core::error::report(&error));
     }
 

@@ -711,6 +711,7 @@ impl Reference {
         path: &Path,
         seed: u64,
         mut random: SplitMix64,
+        durable: u32,
         reached: u32,
     ) -> (SplitMix64, bool) {
         let expected = &self.expected;
@@ -737,10 +738,10 @@ impl Reference {
             }
         };
         settle(&store).unwrap();
-        // A cut during the current finality operation can lose only that operation.
+        // A cut can lose only the commits after the last flush.
         assert!(
-            head <= reached && reached - head <= 1,
-            "seed {seed}: recovered {head}, reached {reached}"
+            durable <= head && head <= reached,
+            "seed {seed}: recovered {head}, durable {durable}, reached {reached}"
         );
         let lost = head < reached;
         assert_snapshot(&snapshot(&store), &expected[&head], seed);
@@ -765,8 +766,9 @@ impl Reference {
                 None,
                 crate::generation::Direction::Forward,
             )?;
-            while let Some(required) = rows.required()? {
-                drop(rows.read(required)?);
+            let workspace = rows.block_scan_bytes()?;
+            while let Some(next) = rows.next_bytes(&|| false)? {
+                drop(rows.read(workspace.saturating_add(next))?);
             }
             Ok(())
         });
@@ -825,8 +827,9 @@ impl Reference {
                 None,
                 crate::generation::Direction::Forward,
             )?;
-            while let Some(required) = rows.required()? {
-                drop(rows.read(required)?);
+            let workspace = rows.block_scan_bytes()?;
+            while let Some(next) = rows.next_bytes(&|| false)? {
+                drop(rows.read(workspace.saturating_add(next))?);
             }
             Ok(())
         };

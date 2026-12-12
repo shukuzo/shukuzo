@@ -114,6 +114,7 @@ pub mod proof;
 pub(crate) mod prune;
 /// The pruning a store keeps: which storage entries and how many finalized blocks.
 pub mod pruning;
+pub mod replay;
 /// Runtime code, its metadata and calls into it through the SDK executor.
 pub mod runtime;
 /// Arrow schemas derived from runtime metadata.
@@ -135,16 +136,13 @@ pub use crate::state::diff::TransitionKeys;
 pub use crate::state::versions::Versions;
 // plainstyle-allow(imports): `RowSource` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::state::{BlockTrie, FlatStorage, Rows};
-#[cfg(any(test, feature = "testing"))]
-pub use crate::store::Candidate;
 pub use crate::store::gap::{Ancestry, Settlement, Window};
-// plainstyle-allow(imports): `Candidate` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::store::{
     Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, BlockTimeOrder,
     BlockTimes, Budgets, Cause, Changed, Checked, Closed, End, Holding, ImportHold, Opening,
     Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
-pub use crate::unfinalized::{UNFINALIZED_BLOCKS, Unfinalized};
+pub use crate::unfinalized::{Materialized, UNFINALIZED_BLOCKS, Unfinalized};
 pub use foldhash::quality::SeedableRandomState;
 
 /// Verification of SDK storage proofs at finalized states.

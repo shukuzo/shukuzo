@@ -368,10 +368,10 @@ pub fn storage(
 }
 
 /// Bootstraps and closes the first authenticated header, then commits its following transitions,
-/// each a `$candidate` whose changes `$unfinalized` builds.
+/// each materialized over its parent by `$materialize`.
 #[macro_export]
 macro_rules! commit_history {
-    ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $unfinalized:expr, $candidate:path) => {{
+    ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $materialize:expr) => {{
         let headers = $headers;
         let justifications = $justifications;
         let mut authority = $store.authority_set();
@@ -384,7 +384,7 @@ macro_rules! commit_history {
             .unwrap();
         $store.bootstrap($rows.into_iter(), &finalized, None).unwrap();
         $store.close_all().unwrap();
-        for ((header, justification), (changes, version)) in
+        for ((header, justification), changes) in
             headers[1..].iter().zip(&justifications[1..]).zip($transitions)
         {
             let finalized = authority
@@ -401,17 +401,9 @@ macro_rules! commit_history {
                     Some(child) => children.push((child.storage_key().to_vec(), changes)),
                 }
             }
-            type Candidate = $candidate;
-            $store
-                .commit(
-                    Candidate {
-                        changes: ($unfinalized)((*header).clone(), main, children, version),
-                        body: $crate::history::empty_body(),
-                        version,
-                    },
-                    &finalized,
-                )
-                .unwrap();
+            let state = $store.state().unwrap();
+            let block = ($materialize)(&state, (*header).clone(), main, children).unwrap();
+            $store.commit(block, $crate::history::empty_body(), &finalized).unwrap();
         }
     }};
 }

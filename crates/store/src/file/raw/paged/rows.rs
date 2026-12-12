@@ -1,15 +1,19 @@
 //! Key- and block-order rows over a paged region.
 //!
-//! Key order walks runs. Block order delivers in passes: each walks the runs whose pages' block
-//! spans can hold the next rows and keeps the next rows in block order, keys and payloads
-//! copied, within `BATCH_ROWS` and `BATCH_BYTES`.
+//! Key order walks runs. Block order delivers in passes: each reads once the pages whose block
+//! spans can hold the next rows and keeps the next rows, each run's key once and the payloads
+//! beside it in one arena, within `BATCH_ROWS` and `BATCH_BYTES` or the reader's budget, then
+//! counts them into block order.
 
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, mem};
 
 use crate::StoreError;
-use crate::file::raw::paged::{At, Loaded, Pages, ROWS, SEGMENT, Version, native_len};
+use crate::file::raw::paged::{
+    ARRAY_PAGE, At, Descriptor, Loaded, PAGE, Pages, ROWS, SEGMENT, Version, chunk, native_len,
+    widen,
+};
 use crate::file::raw::{Reads, Row, StorageRow, Workspace, length, size};
 use crate::generation::Direction;
 
@@ -30,92 +34,156 @@ struct Keyed {
     next: Option<Next>,
 }
 
-/// Rows one block-order pass keeps at most.
+/// Rows one block-order pass of a query keeps at most.
 pub(crate) const BATCH_ROWS: usize = 1 << 14;
-/// Key and payload bytes one block-order pass keeps at most; a larger row is kept alone.
+/// Key and payload bytes one block-order pass of a query keeps at most; a larger row is kept
+/// alone.
 pub(crate) const BATCH_BYTES: usize = 2 << 20;
 
-/// A version's place in block delivery order, each word complemented in reverse, so the next row
-/// is least.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Delivery {
-    /// The version's block.
+/// One row a block-order pass keeps: its block, the arena offsets of its run's key and of its
+/// native payload, and the payload's length.
+#[derive(Clone, Copy)]
+struct Kept {
     block: u32,
-    /// The page its run starts on.
-    page: u32,
-    /// Its run on that page.
-    run: u32,
+    key: u32,
+    payload: u32,
+    len: u32,
 }
 
-/// One version a block-order pass keeps: its key and native payload, and its place in delivery
-/// order.
-struct Selected {
-    order: Delivery,
-    block: u32,
-    key: usize,
-    row: Vec<u8>,
+const _: () = assert!(size_of::<Kept>() == 4 * size_of::<u32>(), "a kept row is four words");
+
+/// What a kept row holds beside its key and payload: its entry and its place in delivery order.
+const ENTRY: usize = size_of::<Kept>() + size_of::<u32>();
+/// The length word before each run's key in the arena.
+const KEY_LEN: usize = size_of::<u32>();
+
+/// An arena offset; a pass's arena stays within 32-bit offsets.
+fn offset(at: usize) -> u32 {
+    u32::try_from(at).expect("a pass's arena and rows stay within 32-bit offsets")
 }
 
-const _: () = assert!(
-    size_of::<Selected>()
-        == size_of::<Delivery>() + size_of::<u32>() + size_of::<usize>() + size_of::<Vec<u8>>(),
-    "a selected row has no padding beyond its fields"
-);
-
-impl Selected {
-    fn key(&self) -> &[u8] {
-        self.row.split_at_checked(self.key).expect("a selected row holds its key").0
-    }
-
-    fn payload(&self) -> &[u8] {
-        self.row.split_at_checked(self.key).expect("a selected row holds its key").1
-    }
-}
-
-impl PartialEq for Selected {
-    fn eq(&self, other: &Self) -> bool {
-        self.order == other.order
-    }
-}
-
-impl Eq for Selected {}
-
-impl PartialOrd for Selected {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Selected {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.order.cmp(&other.order)
-    }
+/// The key of the run whose length word starts at `at` in `arena`.
+fn key_at(arena: &[u8], at: u32) -> &[u8] {
+    let at = widen(at);
+    let len = widen(u32::from_le_bytes(chunk(arena, at)));
+    arena.get(at + KEY_LEN..).and_then(|key| key.get(..len)).expect("a kept run holds its key")
 }
 
 /// Block-order progress: the last delivered or sought (block, key), and the current pass's rows
-/// in delivery order with how many were delivered. It owns no file or pruning identity.
+/// with how many were delivered. It owns no file or pruning identity.
 #[derive(Default)]
 pub(crate) struct BlockScan {
     started: bool,
     after: Option<(u32, Vec<u8>)>,
-    batch: Vec<Selected>,
+    /// The pass's rows in the order the walk met them.
+    kept: Vec<Kept>,
+    /// Each kept run's key after its length word, then the run's kept payloads.
+    arena: Vec<u8>,
+    /// The kept rows in delivery order.
+    order: Vec<u32>,
+    /// Per block of the pass, its kept rows, then where they start in `order`.
+    counts: Vec<u32>,
     minor: usize,
     /// Whether the current pass kept every row after `after`.
     last: bool,
 }
 
-/// One block-order pass while it fills: the blocks it can deliver, the rows it keeps and the
-/// least order it dropped, which every kept row precedes and after which no row is kept.
-struct Pass<'active> {
+impl BlockScan {
+    fn get(&self, index: u32) -> Kept {
+        *self.kept.get(widen(index)).expect("a pass orders only the rows it keeps")
+    }
+
+    fn key(&self, kept: Kept) -> &[u8] {
+        key_at(&self.arena, kept.key)
+    }
+
+    fn payload(&self, kept: Kept) -> &[u8] {
+        let at = widen(kept.payload);
+        self.arena.get(at..at + widen(kept.len)).expect("a kept row holds its payload")
+    }
+
+    /// Orders the kept rows into `order`: by their block's rank in `window`, then in the order
+    /// the walk met them, reversed in reverse.
+    fn sort(&mut self, window: Window) {
+        self.counts.clear();
+        self.counts.resize(window.ranks(), 0);
+        for kept in &self.kept {
+            *self
+                .counts
+                .get_mut(widen(window.rank(kept.block)))
+                .expect("a kept row is in its pass") += 1;
+        }
+        let mut total = 0;
+        for count in &mut self.counts {
+            total += mem::replace(count, total);
+        }
+        self.order.clear();
+        self.order.resize(self.kept.len(), 0);
+        for (index, kept) in self.kept.iter().enumerate() {
+            let start = self
+                .counts
+                .get_mut(widen(window.rank(kept.block)))
+                .expect("a kept row is in its pass");
+            *self.order.get_mut(widen(*start)).expect("a block's rows fit its place") =
+                offset(index);
+            *start += 1;
+        }
+        // Each count now ends its block's rows.
+        if window.reverse {
+            let mut from = 0;
+            for &end in &self.counts {
+                self.order
+                    .get_mut(from..widen(end))
+                    .expect("a block's rows fit its place")
+                    .reverse();
+                from = widen(end);
+            }
+        }
+    }
+}
+
+/// The blocks a block-order pass can deliver, and the direction it delivers them in.
+#[derive(Clone, Copy)]
+struct Window {
     reverse: bool,
-    capacity: usize,
-    limit: usize,
     start: u32,
     end: u32,
-    after: Option<(u32, Vec<u8>)>,
-    kept: std::collections::BinaryHeap<Selected>,
-    bytes: usize,
-    cut: Option<Delivery>,
+}
+
+impl Window {
+    /// The place of `block` among the window's blocks in delivery order.
+    const fn rank(self, block: u32) -> u32 {
+        if self.reverse { self.end - block } else { block - self.start }
+    }
+
+    /// How many blocks the window holds.
+    fn ranks(self) -> usize {
+        match self.end.checked_sub(self.start) {
+            Some(span) => widen(span) + 1,
+            None => 0,
+        }
+    }
+
+    /// The place in delivery order of the row met `index`th of `met` at `rank`: by rank, then in
+    /// the order the walk met the rows, reversed in reverse.
+    const fn place(self, rank: u32, index: usize, met: usize) -> (u32, usize) {
+        (rank, if self.reverse { met - index } else { index })
+    }
+}
+
+/// One block-order pass while it fills: the blocks it can deliver, the rows it keeps within its
+/// room, and the rank of its cut. The walk meets runs in key order, so a row it meets later and
+/// keeps lies before the cut's block, or in reverse no further than that block.
+struct Pass<'active> {
+    window: Window,
+    capacity: usize,
+    limit: usize,
+    scan: BlockScan,
+    /// The arena offset of the current run's key, once the pass keeps a row of it.
+    head: Option<u32>,
+    /// The highest rank the pass keeps.
+    top: u32,
+    cut: Option<u32>,
     counted: Option<Counting<'active>>,
 }
 
@@ -141,10 +209,99 @@ impl Counting<'_> {
 }
 
 impl Pass<'_> {
-    /// The block of a delivery order.
-    fn block_of(&self, order: Delivery) -> u32 {
-        if self.reverse { !order.block } else { order.block }
+    /// Whether a row the walk meets now at `rank` lies past the cut.
+    fn excludes(&self, rank: u32) -> bool {
+        self.cut.is_some_and(|cut| rank > cut || (rank == cut && !self.window.reverse))
     }
+
+    /// The blocks a row the walk meets now can be kept in, or none.
+    fn bounds(&self) -> Option<(u32, u32)> {
+        let Window { reverse, start, end } = self.window;
+        match self.cut {
+            Some(cut) if reverse => Some((end - cut, end)),
+            Some(cut) => cut.checked_sub(1).map(|last| (start, start + last)),
+            None => Some((start, end)),
+        }
+    }
+
+    /// Cuts the pass where the rows before the cut, which it keeps, leave a quarter of its room
+    /// and room for the row of `need` bytes at `rank` the walk meets now, should that row
+    /// precede the cut. Each kept row counts its run's key, so the count bounds what they hold;
+    /// a first row that precedes the row met now is kept whatever its size.
+    fn shrink(&mut self, rank: u32, need: usize) {
+        let window = self.window;
+        self.scan.sort(window);
+        let rows = self.capacity.saturating_sub((self.capacity / 4).max(1));
+        let bytes = self.limit.saturating_sub(need.max(self.limit / 4));
+        // The walk meets the row it holds now last.
+        let met = self.scan.kept.len();
+        let row = window.place(rank, met, met);
+        let mut held = 0;
+        let mut stop = row;
+        for (count, &index) in self.scan.order.iter().enumerate() {
+            let kept = self.scan.get(index);
+            let at = window.place(window.rank(kept.block), widen(index), met);
+            let size = widen(kept.len) + KEY_LEN + self.scan.key(kept).len();
+            let first = count == 0 && at < row;
+            if !first && (count >= rows || held + size > bytes) {
+                stop = at;
+                break;
+            }
+            held += size;
+        }
+        self.cut = Some(stop.0);
+        self.compact(stop, met);
+    }
+
+    /// Keeps the rows before `stop` in delivery order of the `met` kept, moving their keys and
+    /// payloads down the arena in the order the walk met them.
+    fn compact(&mut self, stop: (u32, usize), met: usize) {
+        let window = self.window;
+        let head = self.head.take();
+        let mut write = 0;
+        let mut length = 0;
+        let mut run = None;
+        self.top = 0;
+        for index in 0..met {
+            let kept = self.scan.get(offset(index));
+            let at = window.place(window.rank(kept.block), index, met);
+            if at >= stop {
+                continue;
+            }
+            let key = match run {
+                Some((from, to)) if from == kept.key => to,
+                Some(_) | None => {
+                    let to = offset(write);
+                    let len = KEY_LEN + self.scan.key(kept).len();
+                    write = move_within(&mut self.scan.arena, widen(kept.key), len, write);
+                    if head == Some(kept.key) {
+                        self.head = Some(to);
+                    }
+                    run = Some((kept.key, to));
+                    to
+                }
+            };
+            let payload = offset(write);
+            write = move_within(&mut self.scan.arena, widen(kept.payload), widen(kept.len), write);
+            *self.scan.kept.get_mut(length).expect("a kept row moves no later") =
+                Kept { block: kept.block, key, payload, len: kept.len };
+            length += 1;
+            self.top = self.top.max(at.0);
+        }
+        self.scan.kept.truncate(length);
+        self.scan.arena.truncate(write);
+    }
+}
+
+/// Moves the `len` bytes at `from` in `arena` to `to`, at most `from`, and returns where they end.
+fn move_within(arena: &mut [u8], from: usize, len: usize, to: usize) -> usize {
+    assert!(to <= from && from + len <= arena.len(), "a kept row moves down within the arena");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the assertion above keeps the source and the destination within the arena"
+    )]
+    arena.copy_within(from..from + len, to);
+    to + len
 }
 
 /// Key-ordered rows, with each key's versions in block order.
@@ -173,6 +330,7 @@ pub struct BlockRows<'file> {
     reverse: bool,
     scanned: Option<(u32, Vec<u8>)>,
     chrono: BlockScan,
+    bound: PassBound,
 }
 
 impl fmt::Debug for BlockRows<'_> {
@@ -219,35 +377,87 @@ fn exhausted(_: std::collections::TryReserveError) -> StoreError {
     StoreError::OutOfMemory
 }
 
-/// The rows one pass of `pages` keeps at most, the key and payload bytes they keep at most (a
-/// larger row is kept alone), and the largest row.
-fn batch(pages: &Pages<'_>) -> Result<(usize, usize, usize), StoreError> {
-    let rows = size(pages.descriptor().rows())?;
-    let maxima = &pages.descriptor().maxima;
-    let kind = pages.descriptor().kind;
-    let row = size(u64::from(maxima.key) + native_len(kind, u64::from(maxima.value)))?;
-    let bytes = rows.saturating_mul(row).min(BATCH_BYTES);
-    Ok((rows.min(BATCH_ROWS), bytes, row))
+/// What bounds a block-order pass.
+#[derive(Debug, Clone, Copy)]
+enum PassBound {
+    /// A query's batch, `BATCH_ROWS` and `BATCH_BYTES`.
+    Batch,
+    /// What the budget the reader was opened with leaves beside the reader, its entries taking
+    /// their rows' share of what a pass of every row holds.
+    Budget,
 }
 
-/// What one block-order pass holds: its entries with its kept rows, which with the row it builds
-/// beside them stay within the pass's byte bound or are that one row alone, its own position, the
-/// last delivered row's key, and the read's.
-fn pass_size(pages: &Pages<'_>) -> Result<usize, StoreError> {
-    let (rows, bytes, row) = batch(pages)?;
-    let key = size(u64::from(pages.descriptor().maxima.key))?;
-    let total = rows
-        .checked_mul(size_of::<Selected>())
-        .and_then(|entries| entries.checked_add(bytes.max(row)))
-        .and_then(|kept| kept.checked_add(key))
-        .and_then(|kept| kept.checked_add(key));
-    let Some(total) = total else { return Err(StoreError::InvalidOrder) };
-    Ok(total)
+/// What a block-order pass over a region is sized from.
+struct Parts {
+    /// The region's rows, at most 32-bit many.
+    rows: usize,
+    /// Its largest row's arena bytes.
+    row: usize,
+    /// What a pass holds whatever its rows: its two keys and its per-block counts.
+    fixed: usize,
+    /// The arena bytes a pass of every row holds, estimated from the decoded pages, each run's
+    /// key and each row's payload head.
+    all: usize,
+}
+
+/// What a block-order pass over a region with `descriptor` is sized from.
+fn parts(descriptor: &Descriptor) -> Result<Parts, StoreError> {
+    let Descriptor { kind, domain, counts, maxima, dictionary: _, sections: _ } = descriptor;
+    let key = KEY_LEN + widen(maxima.key);
+    let row = widen(length(key + size(native_len(*kind, u64::from(maxima.value)))?)?);
+    let blocks = widen(domain.last - domain.first) + 1;
+    let fixed = 2 * widen(maxima.key) + blocks * size_of::<u32>();
+    let head = size(native_len(*kind, 1))?.saturating_sub(1);
+    let rows = size(counts.rows)?;
+    let all = size(counts.pages)?
+        .saturating_mul(PAGE)
+        .saturating_add(size(counts.array_pages)?.saturating_mul(ARRAY_PAGE))
+        .saturating_add(size(counts.runs)?.saturating_mul(key))
+        .saturating_add(rows.saturating_mul(head));
+    Ok(Parts { rows: rows.min(widen(u32::MAX)), row, fixed, all })
+}
+
+/// A block-order pass's room within `bound`: the rows it keeps at most, the arena bytes of their
+/// keys and payloads, never below its largest row's, and what it holds beside them.
+fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), StoreError> {
+    let Parts { rows, row, fixed, all } = parts(pages.descriptor())?;
+    let (capacity, arena) = match bound {
+        PassBound::Batch => (rows.min(BATCH_ROWS), all.min(BATCH_BYTES).max(row)),
+        PassBound::Budget => {
+            let held = pages.row_required()?.checked_add(fixed + row);
+            let Some(spare) = held.and_then(|held| pages.budget.checked_sub(held)) else {
+                return Err(StoreError::InsufficientMemory);
+            };
+            let capacity = rows.min((spare / ENTRY.saturating_add(all / rows.max(1))).max(1));
+            let Some(left) = spare.checked_sub(capacity * ENTRY) else {
+                return Err(StoreError::InsufficientMemory);
+            };
+            (capacity, row + left)
+        }
+    };
+    Ok((capacity, arena.min(widen(u32::MAX)), fixed))
+}
+
+/// What a budgeted block-order reader of a region with `descriptor` holds at least, its reader
+/// beside a pass of one row, and what a pass of every row adds by the descriptor's estimate.
+pub(crate) fn budget_need(descriptor: &Descriptor) -> Result<(usize, usize), StoreError> {
+    let Parts { rows, row, fixed, all } = parts(descriptor)?;
+    let Some(least) = size(descriptor.row_workspace()?)?.checked_add(fixed + row + ENTRY) else {
+        return Err(StoreError::InsufficientMemory);
+    };
+    Ok((least, rows.saturating_mul(ENTRY).saturating_add(all)))
+}
+
+/// What one block-order pass holds: its entries and arena, its per-block counts, the last
+/// delivered row's key and the read's.
+fn pass_size(pages: &Pages<'_>, bound: PassBound) -> Result<usize, StoreError> {
+    let (rows, arena, fixed) = batch(pages, bound)?;
+    Ok(rows * ENTRY + arena + fixed)
 }
 
 /// A pass beside the reader that fills it, for a caller whose one allowance holds both.
-fn scan_bytes(pages: &Pages<'_>) -> Result<usize, StoreError> {
-    let Some(total) = pages.row_required()?.checked_add(pass_size(pages)?) else {
+fn scan_bytes(pages: &Pages<'_>, bound: PassBound) -> Result<usize, StoreError> {
+    let Some(total) = pages.row_required()?.checked_add(pass_size(pages, bound)?) else {
         return Err(StoreError::InvalidOrder);
     };
     Ok(total)
@@ -265,8 +475,8 @@ impl Pages<'_> {
             .checked_add(maximum)
             .and_then(|bytes| bytes.checked_add(size_of::<Row>()));
         let Some(page) = page else { return Err(StoreError::InvalidOrder) };
-        let chronological =
-            u64::try_from(scan_bytes(self)?).expect("a workspace size fits 64 bits");
+        let chronological = u64::try_from(scan_bytes(self, PassBound::Batch)?)
+            .expect("a workspace size fits 64 bits");
         Ok(crate::file::raw::RowBounds { maximum, page, chronological })
     }
 }
@@ -690,7 +900,16 @@ impl<'file> BlockRows<'file> {
             reverse: direction == Direction::Reverse,
             scanned: None,
             chrono: BlockScan::default(),
+            bound: PassBound::Batch,
         }
+    }
+
+    /// Rows of `blocks` in block order whose passes hold what the budget `pages` were opened with
+    /// leaves beside the reader, so a region whose rows fit it is read once.
+    pub(crate) fn budgeted(pages: Pages<'file>, blocks: RangeInclusive<u32>) -> Self {
+        let mut rows = Self::new(pages, blocks, None, Direction::Forward);
+        rows.bound = PassBound::Budget;
+        rows
     }
 
     pub(crate) fn reads(&self) -> &Reads {
@@ -712,19 +931,12 @@ impl<'file> BlockRows<'file> {
 
     /// What a pass holds, where another charge holds the reader.
     pub(crate) fn pass_bytes(&self) -> Result<usize, StoreError> {
-        pass_size(&self.pages)
+        pass_size(&self.pages, self.bound)
     }
 
     /// What a pass and the reader hold, where the caller's allowance is their only charge.
     pub(crate) fn block_scan_bytes(&self) -> Result<usize, StoreError> {
-        scan_bytes(&self.pages)
-    }
-
-    /// Bytes the next page needs, or `None` when the cursor is exhausted.
-    pub fn required(&mut self) -> Result<Option<usize>, StoreError> {
-        let Some(selected) = self.next_entry()? else { return Ok(None) };
-        let bytes = u64::try_from(selected.row.len()).expect("a row length fits 64 bits");
-        row_bytes(self.block_scan_bytes()?, bytes).map(Some)
+        scan_bytes(&self.pages, self.bound)
     }
 
     /// Bytes the next row and its slot take beside its pass, or `None` when cancelled or
@@ -736,7 +948,8 @@ impl<'file> BlockRows<'file> {
         if cancelled() {
             return Ok(None);
         }
-        Ok(self.next_entry()?.map(|selected| selected.row.len() + size_of::<Row>()))
+        let next = self.next_entry()?;
+        Ok(next.map(|kept| self.chrono.key(kept).len() + widen(kept.len) + size_of::<Row>()))
     }
 
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
@@ -756,46 +969,36 @@ impl<'file> BlockRows<'file> {
         self.read_block::<R>(output).map(Some)
     }
 
-    /// Keeps the next rows in block order after `after`: the least within the pass's bounds. A
-    /// pass reads one segment at a time from the one holding `after`, until it is full: the pages
-    /// whose block spans meet the segment, and of each entry there its array in the segment, the
-    /// only array page it reads, or else its inline versions.
+    /// Keeps the next rows in block order after `after` within the pass's room, and orders them.
     fn fill(&mut self) -> Result<(), StoreError> {
-        self.chrono.started = true;
-        let (capacity, limit, _) = batch(&self.pages)?;
-        let reverse = self.reverse;
+        let (capacity, limit, _) = batch(&self.pages, self.bound)?;
         let domain = self.pages.descriptor().domain;
-        let after = self.chrono.after.take();
+        let mut scan = mem::take(&mut self.chrono);
+        scan.started = true;
         // The blocks a pass can deliver: the cursor's within the region, from `after` on.
         let (mut start, mut end) =
             ((*self.blocks.start()).max(domain.first), (*self.blocks.end()).min(domain.last));
-        if let Some((block, _)) = &after {
-            if reverse {
+        if let Some((block, _)) = &scan.after {
+            if self.reverse {
                 end = end.min(*block);
             } else {
                 start = start.max(*block);
             }
         }
-        let mut kept = mem::take(&mut self.chrono.batch);
-        kept.clear();
-        kept.try_reserve_exact(capacity).map_err(exhausted)?;
-        let mut pass = Pass {
-            reverse,
-            capacity,
-            limit,
-            start,
-            end,
-            after,
-            kept: std::collections::BinaryHeap::from(kept),
-            bytes: 0,
-            cut: None,
-            counted: None,
-        };
+        let window = Window { reverse: self.reverse, start, end };
+        scan.kept.clear();
+        scan.arena.clear();
+        scan.kept.try_reserve_exact(capacity).map_err(exhausted)?;
+        scan.order.try_reserve_exact(capacity).map_err(exhausted)?;
+        scan.counts.try_reserve_exact(window.ranks()).map_err(exhausted)?;
+        scan.arena.try_reserve_exact(limit).map_err(exhausted)?;
+        let mut pass =
+            Pass { window, capacity, limit, scan, head: None, top: 0, cut: None, counted: None };
         self.walk::<false>(&mut pass)?;
-        self.chrono.batch = pass.kept.into_sorted_vec();
-        self.chrono.minor = 0;
-        self.chrono.last = pass.cut.is_none();
-        self.chrono.after = pass.after;
+        pass.scan.sort(window);
+        pass.scan.minor = 0;
+        pass.scan.last = pass.cut.is_none();
+        self.chrono = pass.scan;
         Ok(())
     }
 
@@ -809,14 +1012,16 @@ impl<'file> BlockRows<'file> {
         }
         let domain = self.pages.descriptor().domain;
         let mut pass = Pass {
-            reverse: self.reverse,
+            window: Window {
+                reverse: self.reverse,
+                start: (*self.blocks.start()).max(domain.first),
+                end: (*self.blocks.end()).min(domain.last),
+            },
             capacity: 0,
             limit: 0,
-            start: (*self.blocks.start()).max(domain.first),
-            end: (*self.blocks.end()).min(domain.last),
-            after: None,
-            kept: std::collections::BinaryHeap::new(),
-            bytes: 0,
+            scan: BlockScan::default(),
+            head: None,
+            top: 0,
             cut: None,
             counted: Some(Counting { count: 0, exact, active }),
         };
@@ -824,53 +1029,12 @@ impl<'file> BlockRows<'file> {
         Ok(pass.counted.expect("a checked pass keeps its count").count)
     }
 
+    /// Reads once each page whose block span meets the pass's blocks before its cut, and keeps
+    /// the rows of its runs that the pass has room for.
     fn walk<const COUNT: bool>(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
-        let (start, end, reverse) = (pass.start, pass.end, pass.reverse);
-        let mut segment = if start > end {
-            None
-        } else if reverse {
-            Some(end / SEGMENT)
-        } else {
-            Some(start / SEGMENT)
-        };
-        while let Some(current) = segment {
-            self.fill_segment::<COUNT>(pass, current)?;
-            let (from, to) = (current * SEGMENT, current * SEGMENT + (SEGMENT - 1));
-            // A full pass ends at its cut; later segments hold only rows after it.
-            segment = match (pass.cut, reverse) {
-                (Some(_), _) => None,
-                (None, false) => {
-                    if to < end {
-                        Some(current + 1)
-                    } else {
-                        None
-                    }
-                }
-                (None, true) => {
-                    if from > start {
-                        Some(current - 1)
-                    } else {
-                        None
-                    }
-                }
-            };
-        }
-        Ok(())
-    }
-
-    /// Keeps the rows of every run of one segment that the pass has room for.
-    fn fill_segment<const COUNT: bool>(
-        &mut self,
-        pass: &mut Pass<'_>,
-        current: u32,
-    ) -> Result<(), StoreError> {
-        let first = self.pages.descriptor().domain.first;
-        let (from, to) = (current * SEGMENT, current * SEGMENT + (SEGMENT - 1));
-        // The segment's index among the region's, which names its arrays.
-        let relative = current - first / SEGMENT;
         let index = self.pages.index();
         let mut page = match self.prefix.as_deref() {
-            _ if index.len() == 0 => None,
+            _ if index.len() == 0 || pass.window.start > pass.window.end => None,
             Some(prefix) if self.pages.past(&Bound::Included(prefix)) => None,
             // A prefix before the first fence, the region's first key, starts at the first
             // page.
@@ -887,16 +1051,7 @@ impl<'file> BlockRows<'file> {
             }
             let fences = self.pages.index();
             page = fences.next_fenced(at);
-            // The blocks a kept row can still be in: the pass's within the segment, before
-            // the cut.
-            let (mut low, mut high) = (pass.start.max(from), pass.end.min(to));
-            if let Some(cut) = pass.cut {
-                if pass.reverse {
-                    low = low.max(pass.block_of(cut));
-                } else {
-                    high = high.min(pass.block_of(cut));
-                }
-            }
+            let Some((low, high)) = pass.bounds() else { break };
             let (min, max) = fences.blocks(at);
             if max < low || min > high {
                 continue;
@@ -916,64 +1071,78 @@ impl<'file> BlockRows<'file> {
                     Some(prefix) if !loaded.key().starts_with(prefix) => continue,
                     Some(_) | None => {}
                 }
-                self.keep_run::<COUNT>(pass, loaded, relative, from, low, high)?;
+                self.keep_run::<COUNT>(pass, loaded)?;
             }
         }
         Ok(())
     }
 
-    /// Keeps the versions of one run inside the blocks `low` to `high` of segment `relative`
-    /// that begins at block `from`, in delivery order, until the pass is full.
+    /// Keeps the versions of one run within the pass: its inline versions, then its array in
+    /// each segment the pass's blocks meet. An entry with an array in a segment holds no inline
+    /// version there.
     fn keep_run<const COUNT: bool>(
         &mut self,
         pass: &mut Pass<'_>,
         mut loaded: Loaded,
-        relative: u32,
-        from: u32,
-        low: u32,
-        high: u32,
     ) -> Result<(), StoreError> {
         if COUNT && pass.counted.as_ref().is_some_and(|counted| counted.excludes(loaded.key())) {
             return Ok(());
         }
-        let first = self.pages.descriptor().domain.first;
-        // An entry with an array in the segment holds no inline version there.
-        let array = loaded.arrays.iter().position(|array| array.place.segment == relative);
-        if let Some(array) = array {
+        pass.head = None;
+        let domain = self.pages.descriptor().domain;
+        let Some((start, end)) = pass.bounds() else { return Ok(()) };
+        self.keep_versions::<COUNT>(pass, &loaded, None, domain.first, start, end)?;
+        for array in 0..loaded.arrays.len() {
+            let from = super::segment_start(domain, loaded.array(array).place.segment);
+            let Some((low, high)) = pass.bounds() else { break };
+            let (first, last) = (low.max(from), high.min(from + (SEGMENT - 1)));
+            if first > last {
+                continue;
+            }
             self.pages.resolve_one(&mut loaded, array).map_err(|error| self.pages.error(error))?;
+            self.keep_versions::<COUNT>(pass, &loaded, Some(array), from, first, last)?;
         }
+        Ok(())
+    }
+
+    /// Keeps the versions of `loaded`'s inline run, or of its array `array`, whose blocks count
+    /// from `base` and lie inside `low` to `high`, in delivery order, until the pass is full.
+    fn keep_versions<const COUNT: bool>(
+        &mut self,
+        pass: &mut Pass<'_>,
+        loaded: &Loaded,
+        array: Option<usize>,
+        base: u32,
+        low: u32,
+        high: u32,
+    ) -> Result<(), StoreError> {
         let key = loaded.key();
         let versions = match array {
             Some(array) => size(u64::from(loaded.resolved(array).layout.versions()))?,
             None => loaded.header.count(),
         };
-        let base = if array.is_some() { from } else { first };
         // The first version in delivery order at or past `low` (`high` in reverse).
-        let lower = first_version(&loaded, array, base, versions, |block| {
-            if pass.reverse { block <= high } else { block < low }
+        let lower = first_version(loaded, array, base, versions, |block| {
+            if pass.window.reverse { block <= high } else { block < low }
         });
-        let mut order = if pass.reverse { 0..lower } else { lower..versions };
+        let mut order = if pass.window.reverse { 0..lower } else { lower..versions };
         // The side of the last delivered key on which rows of its block are still to come.
-        let onward = if pass.reverse { Ordering::Less } else { Ordering::Greater };
+        let onward = if pass.window.reverse { Ordering::Less } else { Ordering::Greater };
         loop {
-            let version = if pass.reverse { order.next_back() } else { order.next() };
+            let version = if pass.window.reverse { order.next_back() } else { order.next() };
             let Some(version) = version else { break };
-            let block = block_at(&loaded, array, base, version);
+            let block = block_at(loaded, array, base, version);
             if block < low || block > high {
                 break;
             }
-            if let Some((after, last)) = &pass.after
+            if let Some((after, last)) = &pass.scan.after
                 && block == *after
                 && key.cmp(last.as_slice()) != onward
             {
                 continue;
             }
-            let place = if pass.reverse {
-                Delivery { block: !block, page: !loaded.at.page, run: !loaded.at.run }
-            } else {
-                Delivery { block, page: loaded.at.page, run: loaded.at.run }
-            };
-            if pass.cut.is_some_and(|cut| place >= cut) {
+            let rank = pass.window.rank(block);
+            if pass.excludes(rank) {
                 break;
             }
             if COUNT {
@@ -981,65 +1150,90 @@ impl<'file> BlockRows<'file> {
                 continue;
             }
             let version = version_of(array, version);
-            let length = size(native_len(self.pages.descriptor().kind, loaded.len(version)))?;
-            let cost = key.len() + length;
-            // The rows after this one leave the pass before its row is built, until it
-            // fits beside those left or is kept alone; a full pass whose last row
-            // precedes it ends here.
-            while let Some(worst) = pass.kept.peek()
-                && (pass.kept.len() == pass.capacity || pass.bytes + cost > pass.limit)
+            let len = size(native_len(self.pages.descriptor().kind, loaded.len(version)))?;
+            // The rows after a cut leave the pass before this row is built, until it fits beside
+            // those left or is kept alone; a full pass whose rows all precede it ends here. A
+            // shrink can drop the run's key, so its need is counted again each time.
+            while !pass.scan.kept.is_empty()
+                && (pass.scan.kept.len() >= pass.capacity
+                    || pass.scan.arena.len()
+                        + len
+                        + if pass.head.is_none() { KEY_LEN + key.len() } else { 0 }
+                        > pass.limit)
             {
-                if worst.order < place {
-                    pass.cut = Some(place);
+                if rank > pass.top || (rank == pass.top && !pass.window.reverse) {
+                    pass.cut = Some(rank);
                     return Ok(());
                 }
-                // reason: the heap holds the row just peeked.
-                let dropped = pass.kept.pop().expect("the heap holds the row just peeked");
-                pass.bytes -= dropped.row.len();
-                pass.cut = Some(match pass.cut {
-                    Some(cut) => cut.min(dropped.order),
-                    None => dropped.order,
-                });
+                pass.shrink(rank, len + KEY_LEN + key.len());
+                if pass.excludes(rank) {
+                    return Ok(());
+                }
             }
-            let mut row = Vec::new();
-            row.try_reserve_exact(cost).map_err(exhausted)?;
-            row.extend_from_slice(key);
-            self.pages.native_into(&loaded, version, &mut row)?;
-            pass.bytes += row.len();
-            pass.kept.push(Selected { order: place, block, key: key.len(), row });
+            let arena = &mut pass.scan.arena;
+            let run = match pass.head {
+                Some(run) => run,
+                None => {
+                    let run = offset(arena.len());
+                    arena.extend(length(key.len())?.to_le_bytes());
+                    arena.extend_from_slice(key);
+                    pass.head = Some(run);
+                    run
+                }
+            };
+            let payload = arena.len();
+            self.pages.native_into(loaded, version, arena)?;
+            let stored = offset(arena.len() - payload);
+            pass.scan.kept.push(Kept { block, key: run, payload: offset(payload), len: stored });
+            pass.top = pass.top.max(rank);
         }
         Ok(())
     }
 
     /// The next row in block order, filling the next pass once the current one is delivered.
-    fn next_entry(&mut self) -> Result<Option<&Selected>, StoreError> {
+    fn next_entry(&mut self) -> Result<Option<Kept>, StoreError> {
         if self.blocks.is_empty() {
             return Ok(None);
         }
-        if self.chrono.minor == self.chrono.batch.len() {
+        if self.chrono.minor == self.chrono.order.len() {
             if self.chrono.started && self.chrono.last {
                 return Ok(None);
             }
-            if let Some(delivered) = self.chrono.batch.last() {
-                self.chrono.after = Some((delivered.block, Vec::from(delivered.key())));
+            if let Some(&delivered) = self.chrono.order.last() {
+                let delivered = self.chrono.get(delivered);
+                self.chrono.after = Some((delivered.block, Vec::from(self.chrono.key(delivered))));
             }
             self.fill()?;
         }
-        Ok(self.chrono.batch.get(self.chrono.minor))
+        Ok(self.chrono.order.get(self.chrono.minor).map(|index| self.chrono.get(*index)))
     }
 
     /// The next selected block.
     pub(crate) fn block(&mut self) -> Result<Option<u32>, StoreError> {
-        Ok(self.next_entry()?.map(|selected| selected.block))
+        Ok(self.next_entry()?.map(|kept| kept.block))
     }
 
     /// Resumes block-order delivery after the logical position (block, key).
     pub(crate) fn seek_after(&mut self, block: u32, key: &[u8]) {
         self.chrono.after = Some((block, Vec::from(key)));
-        self.chrono.batch.clear();
+        self.chrono.order.clear();
         self.chrono.minor = 0;
         self.chrono.last = false;
         self.chrono.started = false;
+    }
+
+    /// Visits the rows of block `number`, the next in block order, each as its key and native
+    /// payload.
+    pub(crate) fn visit_block(
+        &mut self,
+        number: u32,
+        receive: &mut impl FnMut(&[u8], &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        while let Some(kept) = self.next_entry()?.filter(|kept| kept.block == number) {
+            receive(self.chrono.key(kept), self.chrono.payload(kept))?;
+            self.chrono.minor += 1;
+        }
+        Ok(())
     }
 
     /// Visits the pass's next rows, at most `limit`, as versions of the region's payload kind.
@@ -1050,43 +1244,47 @@ impl<'file> BlockRows<'file> {
         receive: &mut crate::import::cursor::Receive<'_>,
     ) -> Result<(), StoreError> {
         let kind = self.pages.descriptor().kind;
-        let start = self.chrono.minor;
-        let end = start.saturating_add(limit).min(self.chrono.batch.len());
-        let selected = self.chrono.batch.get(start..end).ok_or(StoreError::MalformedPage)?;
-        let count = selected.len();
-        let Some(last) = selected.last() else { return Err(StoreError::MalformedPage) };
+        let scan = &self.chrono;
+        let start = scan.minor;
+        let end = start.saturating_add(limit).min(scan.order.len());
+        let selected = scan.order.get(start..end).ok_or(StoreError::MalformedPage)?;
+        let Some(&last) = selected.last() else { return Err(StoreError::MalformedPage) };
+        let last = scan.get(last);
         let mut rows = selected
             .iter()
-            .filter(|row| exact.is_none_or(|key| key == row.key()))
-            .map(|row| crate::file::Version::native(kind, row.key(), row.block, row.payload()));
-        let read = if start == 0 { self.chrono.batch.len() } else { 0 };
+            .map(|index| scan.get(*index))
+            .filter(|kept| exact.is_none_or(|key| key == scan.key(*kept)))
+            .map(|kept| {
+                crate::file::Version::native(kind, scan.key(kept), kept.block, scan.payload(kept))
+            });
+        let read = if start == 0 { scan.order.len() } else { 0 };
         receive(&mut rows, read)?;
-        self.scanned = Some((last.block, Vec::from(last.key())));
-        self.chrono.minor = start + count;
+        self.scanned = Some((last.block, Vec::from(scan.key(last))));
+        self.chrono.minor = end;
         Ok(())
     }
 
-    /// Reads the next rows, which past the first stay within `output_bytes` with their slots.
+    /// Reads the next rows of one pass, which past the first stay within `output_bytes` with
+    /// their slots.
     pub(crate) fn read_block<R: StorageRow>(
         &mut self,
         output_bytes: usize,
     ) -> Result<Vec<R>, StoreError> {
         let mut rows = Vec::new();
         let mut used = 0_usize;
-        while rows.len() < ROWS {
-            if self.next_entry()?.is_none() {
-                break;
-            }
-            let selected =
-                self.chrono.batch.get(self.chrono.minor).expect("next_entry found a selected row");
-            let bytes = selected.row.len() + size_of::<R>();
+        let mut last = None;
+        // A read ends with its pass, whose arena holds the last row's key.
+        while rows.len() < ROWS && (rows.is_empty() || self.chrono.minor < self.chrono.order.len())
+        {
+            let Some(kept) = self.next_entry()? else { break };
+            let (key, payload) = (self.chrono.key(kept), self.chrono.payload(kept));
+            let bytes = key.len() + payload.len() + size_of::<R>();
             if !rows.is_empty() && used + bytes > output_bytes {
                 break;
             }
-            let payload = selected.payload();
             let row = R::filled(
-                selected.key(),
-                selected.block,
+                key,
+                kept.block,
                 payload.len(),
                 output_bytes.saturating_sub(used),
                 |out| {
@@ -1094,18 +1292,17 @@ impl<'file> BlockRows<'file> {
                     Ok(())
                 },
             )?;
-            self.scanned = None;
-            let mut key = Vec::new();
-            key.try_reserve_exact(row.key().len()).map_err(exhausted)?;
-            key.extend_from_slice(row.key());
-            self.scanned = Some((selected.block, key));
             used += bytes;
             rows.push(row);
             self.chrono.minor += 1;
+            last = Some(kept);
         }
-        if rows.is_empty() {
-            return Err(StoreError::MalformedPage);
-        }
+        let Some(last) = last else { return Err(StoreError::MalformedPage) };
+        self.scanned = None;
+        let mut key = Vec::new();
+        key.try_reserve_exact(self.chrono.key(last).len()).map_err(exhausted)?;
+        key.extend_from_slice(self.chrono.key(last));
+        self.scanned = Some((last.block, key));
         Ok(rows)
     }
 }
@@ -1137,7 +1334,7 @@ mod tests {
             self.pages.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
                 + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()
                 + self.pages.last.iter().map(|(_, page)| page.len()).sum::<usize>()
-                + self.pages.last_array.iter().map(|(_, page)| page.len()).sum::<usize>()
+                + self.pages.last_array.iter().flatten().map(|(_, page)| page.len()).sum::<usize>()
                 + self.keyed.run.iter().map(|run| run.held.len()).sum::<usize>()
         }
     }

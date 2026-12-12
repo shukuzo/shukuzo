@@ -26,7 +26,7 @@ use crate::chain::Request;
 use crate::file::{File, Kind, Storage};
 use crate::pruning::Pruning;
 use crate::store::FILES;
-use crate::{ErrorKind, Store, StoreError, Unfinalized};
+use crate::{ErrorKind, Store, StoreError};
 
 /// A runtime's call enum: one pallet's calls at that pallet's index.
 #[derive(TypeInfo)]
@@ -227,7 +227,7 @@ pub(crate) fn history_with_child_values(
                 LayoutV1::<BlakeTwo256>::trie_root(state),
                 BlakeTwo256::ordered_trie_root(
                     bodies[index].iter().map(Encode::encode).collect(),
-                    StateVersion::V1,
+                    StateVersion::V0,
                 ),
             )
         }),
@@ -297,29 +297,27 @@ pub(crate) fn history_with_child_values(
     for index in 1..5 {
         let changes = shukuzo_test_support::history::changes(&states[index - 1], &states[index]);
         let finalized = authority.advance(&headers[index..=index], None).unwrap().unwrap();
-        let _ = {
+        {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(
-                        headers[index].clone(),
-                        changes,
-                        if children[index] == children[index - 1] {
-                            Vec::new()
-                        } else {
+                crate::Materialized::received(
+                    &store.state().unwrap(),
+                    headers[index].clone(),
+                    changes,
+                    if children[index] == children[index - 1] {
+                        Vec::new()
+                    } else {
+                        vec![(
+                            child.storage_key().to_vec(),
                             vec![(
-                                child.storage_key().to_vec(),
-                                vec![(
-                                    b"key".to_vec(),
-                                    children[index].get(b"key".as_slice()).cloned(),
-                                )],
-                            )]
-                        },
-                        StateVersion::V1,
-                    ),
-                    body: bodies[index].encode(),
-                    version: StateVersion::V1,
-                },
+                                b"key".to_vec(),
+                                children[index].get(b"key".as_slice()).cloned(),
+                            )],
+                        )]
+                    },
+                )
+                .unwrap(),
+                bodies[index].encode(),
                 &finalized,
             )
         }

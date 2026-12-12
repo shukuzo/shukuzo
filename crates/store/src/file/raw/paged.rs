@@ -291,10 +291,6 @@ impl Descriptor {
         self.domain
     }
 
-    pub(crate) fn rows(&self) -> u64 {
-        self.counts.rows
-    }
-
     /// The region-relative start of `section`.
     fn start(&self, section: usize) -> u64 {
         self.sections.iter().take(section).map(|section| section.0).sum()
@@ -311,12 +307,19 @@ impl Descriptor {
         add(self.row_workspace()?, assembled(u64::from(self.maxima.value)))
     }
 
+    /// What the region's Keys dictionary holds, its bytes and its prepared form, which every
+    /// region of the file binding it shares.
+    pub(crate) fn dictionary_bytes(&self) -> Result<u64, StoreError> {
+        add(shared_bytes(self.dictionary.0)?, prepared_bytes(self.dictionary.0))
+    }
+
     /// The workspace of a read that copies a value into the row it fills, page by page: the
     /// `PageIndex`, `ArrayIndex` and dictionary it holds, shared with the store cache, the decoder
     /// dictionary prepared from it and its decompression context, a missed
     /// page's compressed and decoded bytes and its runs' headers, a long header, which a reader
-    /// assembles from its pages, and with arrays, an entry's arrays, the `ArrayIndex` offsets, a
-    /// missed array page and an array's assembled value.
+    /// assembles from its pages, and with arrays, an entry's arrays, the `ArrayIndex` offsets, the
+    /// last array page of each segment holding one, a missed array page or an array's assembled
+    /// value beside them.
     pub(crate) fn row_workspace(&self) -> Result<u64, StoreError> {
         let page = wide(PAGE);
         let runs = shared_bytes(
@@ -330,18 +333,21 @@ impl Descriptor {
                     self.counts.array_pages.saturating_mul(8),
                 )?,
                 add(
-                    add(frame_bytes(wide(ARRAY_PAGE))?, 2 * wide(ARRAY_PAGE))?,
-                    u64::from(segments(self.domain)).saturating_mul(wide(size_of::<Array>())),
+                    add(
+                        frame_bytes(wide(ARRAY_PAGE))?,
+                        (self.counts.array_pages.min(u64::from(segments(self.domain))) + 1)
+                            .saturating_mul(wide(ARRAY_PAGE)),
+                    )?,
+                    u64::from(segments(self.domain)).saturating_mul(wide(
+                        size_of::<Array>() + size_of::<Option<(usize, Arc<[u8]>)>>(),
+                    )),
                 )?,
             )?,
         };
         add(
             add(
-                add(shared_bytes(self.dictionary.0)?, shared_bytes(self.sections[INDEX].0)?)?,
-                add(
-                    frame_bytes(page)?,
-                    wide(crate::file::raw::DECODE_BYTES) + prepared_bytes(self.dictionary.0),
-                )?,
+                add(self.dictionary_bytes()?, shared_bytes(self.sections[INDEX].0)?)?,
+                add(frame_bytes(page)?, wide(crate::file::raw::DECODE_BYTES))?,
             )?,
             add(add(add(page, runs)?, arrays)?, assembled(self.maxima.header))?,
         )
@@ -1480,8 +1486,9 @@ pub(crate) struct Pages<'file> {
     budget: usize,
     /// The page decoded last, so consecutive reads of one page decode it once.
     last: Option<(usize, Frame)>,
-    /// The array page decoded last.
-    last_array: Option<(usize, Arc<[u8]>)>,
+    /// The array page decoded last in each segment, by segment once one is read. A walk in key
+    /// order reaches a segment's arrays in slot order, so it decodes each array page once.
+    last_array: Vec<Option<(usize, Arc<[u8]>)>>,
     /// The stored frame of the page being decoded, its buffer kept across misses.
     frame: Vec<u8>,
     reads: Reads,
@@ -1679,6 +1686,15 @@ fn read_page_index(
     Ok(bytes)
 }
 
+/// Where a region's reader takes its file's Keys dictionary from.
+pub(crate) enum Keys {
+    /// The file's Keys dictionary section, which starts at this offset.
+    At(u64),
+    /// The dictionary a reader of another of the file's regions prepared, from a section of
+    /// `bound` length and CRC32C.
+    Prepared { bound: (u64, u32), prepared: Arc<zstd::zstd_safe::DDict<'static>> },
+}
+
 /// What opening a region reads: its `PageIndex`, its `ArrayIndex` and prepared dictionary when it
 /// has them, and the reads that took.
 struct Opened {
@@ -1690,17 +1706,20 @@ struct Opened {
 
 impl<'file> Pages<'file> {
     /// Opens the region at `base` that `descriptor` declares, whose file's Keys dictionary
-    /// starts at `dictionary` when the descriptor binds one: its `PageIndex`, `ArrayIndex` and
+    /// `dictionary` gives when the descriptor binds one: its `PageIndex`, `ArrayIndex` and
     /// dictionary come from the store's cache when `cached` names one, else from the file,
     /// checked against their CRCs.
     pub(crate) fn open(
         file: crate::file::Input<'file>,
         base: u64,
         descriptor: Descriptor,
-        dictionary: Option<u64>,
+        dictionary: Option<Keys>,
         budget: usize,
         cached: Option<Cached>,
     ) -> Result<Self, StoreError> {
+        if size(descriptor.row_workspace()?)? > budget {
+            return Err(StoreError::InsufficientMemory);
+        }
         Self::opened(file, base, descriptor, dictionary, budget, cached, None)
     }
 
@@ -1711,7 +1730,7 @@ impl<'file> Pages<'file> {
         file: &crate::file::Input<'_>,
         base: u64,
         descriptor: &Descriptor,
-        dictionary: Option<u64>,
+        dictionary: Option<Keys>,
         budget: usize,
         cached: Option<&Cached>,
         kept: Option<&crate::pin::CheckedRegion>,
@@ -1776,13 +1795,16 @@ impl<'file> Pages<'file> {
         };
         let dictionary = match (descriptor.dictionary, dictionary) {
             ((0, _), None) => None,
-            ((length @ 1.., crc), Some(at)) => Some(read_dictionary(
+            ((length @ 1.., crc), Some(Keys::At(at))) => Some(read_dictionary(
                 file,
                 cached,
                 &Section { at, length, crc },
                 Reading { charge: &mut charge, reads: &mut reads },
             )?),
-            ((0, _), Some(_)) | ((1.., _), None) => {
+            (binding, Some(Keys::Prepared { bound, prepared })) if binding == bound => {
+                Some(prepared)
+            }
+            (_, None | Some(Keys::Prepared { bound: _, prepared: _ })) | ((0, _), Some(_)) => {
                 return Err(StoreError::MalformedPage);
             }
         };
@@ -1796,7 +1818,7 @@ impl<'file> Pages<'file> {
         file: crate::file::Input<'file>,
         base: u64,
         descriptor: Descriptor,
-        dictionary: Option<u64>,
+        dictionary: Option<Keys>,
         budget: usize,
         cached: Option<Cached>,
         kept: Option<&crate::pin::CheckedRegion>,
@@ -1816,7 +1838,7 @@ impl<'file> Pages<'file> {
                     decoder: None,
                     budget,
                     last: None,
-                    last_array: None,
+                    last_array: Vec::new(),
                     frame: Vec::new(),
                     reads: opened.reads,
                     written: None,
@@ -1846,23 +1868,11 @@ impl<'file> Pages<'file> {
             file,
             region.region().base(),
             region.region().descriptor()?.clone(),
-            dictionary,
+            dictionary.map(Keys::At),
             budget,
             Some(Cached { file: *identity, cache, checked: Some(checked) }),
             Some(region),
         )
-    }
-
-    /// A reader of `region` of a file outside the store's cache, whose file's Keys dictionary
-    /// starts at `dictionary` when the region binds one.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn from_checked_region(
-        file: crate::file::Input<'file>,
-        region: &crate::file::packed::Region,
-        dictionary: Option<u64>,
-        budget: usize,
-    ) -> Result<Self, StoreError> {
-        Self::open(file, region.base(), region.descriptor()?.clone(), dictionary, budget, None)
     }
 
     /// Marks this reader as the one the writer returned over the region it just wrote.
@@ -1911,6 +1921,13 @@ impl<'file> Pages<'file> {
         ranges
     }
 
+    /// The file's Keys dictionary as this reader prepared it, for readers of the file's other
+    /// regions.
+    pub(crate) fn keys(&self) -> Option<Keys> {
+        let prepared = self.dictionary.as_ref()?;
+        Some(Keys::Prepared { bound: self.descriptor.dictionary, prepared: Arc::clone(prepared) })
+    }
+
     pub(crate) fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
@@ -1922,7 +1939,7 @@ impl<'file> Pages<'file> {
     pub(crate) fn release_workspace(mut self) -> Self {
         self.decoder = None;
         self.last = None;
-        self.last_array = None;
+        self.last_array = Vec::new();
         self.frame = Vec::new();
         self
     }
@@ -2099,7 +2116,8 @@ impl<'file> Pages<'file> {
 
     /// The whole long header that starts on page `page`. The `PageIndex`'s decoded lengths bound
     /// it before a page of it is decoded. Each page is decoded into its place in the bytes, so
-    /// beside them only one page's frame is live.
+    /// beside them only one page's frame is live. The open checked `maxima.header` within the
+    /// budget.
     fn long_header(&mut self, page: usize) -> Result<Arc<[u8]>, StoreError> {
         let more = (page + 1..self.index.len())
             .take_while(|&next| self.index.part(next) == Part::More)
@@ -2169,12 +2187,13 @@ impl<'file> Pages<'file> {
 
     /// Decoded array page `page`, compressed without a dictionary.
     fn array_page(&mut self, page: usize) -> Result<Arc<[u8]>, StoreError> {
-        if let Some((last, bytes)) = &self.last_array
+        let Some(arrays) = self.arrays.as_ref() else { return Err(slot_error()) };
+        let segment = widen(arrays.segment(page));
+        if let Some(Some((last, bytes))) = self.last_array.get(segment)
             && *last == page
         {
             return Ok(Arc::clone(bytes));
         }
-        let Some(arrays) = self.arrays.as_ref() else { return Err(slot_error()) };
         let start = arrays.offsets.get(page).expect("an array page has an offset");
         let at = add(add(self.base, self.descriptor.start(ARRAYS))?, *start)?;
         let (length, decoded, crc) = (arrays.len_of(page), arrays.decoded(page), arrays.crc(page));
@@ -2194,7 +2213,13 @@ impl<'file> Pages<'file> {
                 frame.payload().0
             }
         };
-        self.last_array = Some((page, Arc::clone(&bytes)));
+        if self.last_array.is_empty() {
+            self.last_array.resize(widen(segments(self.descriptor.domain)), None);
+        }
+        // reason: the checked `ArrayIndex` names segments of the region only.
+        let last =
+            self.last_array.get_mut(segment).expect("an array page's segment is the region's");
+        *last = Some((page, Arc::clone(&bytes)));
         Ok(bytes)
     }
 

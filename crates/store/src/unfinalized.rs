@@ -61,28 +61,6 @@ impl Unfinalized {
         let (changes, children) = crate::nodes::update::normalized(changes, children);
         Self { header, changes, children, version }
     }
-
-    /// The block's update over its parent's `state`, its rows the state difference. The root of
-    /// each supplied child group, an empty one included, replaces or joins the block's child-root
-    /// row, as the SDK's `full_storage_root` computes it. The parent's merkle values are not read,
-    /// so a block held above others costs the same as one above the finalized head.
-    ///
-    /// The caller owns this logical input. On error it drops the block, so child-root rows added
-    /// before a later refusal cannot escape their operation.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn materialize(
-        &mut self,
-        state: &BlockTrie,
-    ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        state
-            .compute_root(
-                None,
-                core::mem::take(&mut self.changes),
-                core::mem::take(&mut self.children),
-                self.version,
-            )?
-            .canonicalized(self.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
-    }
 }
 
 /// `rows` in key order with one row per key, `merge` folding each later row of a key into the
@@ -183,7 +161,7 @@ pub(crate) type MerkleRow = (Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>);
     clippy::field_scoped_visibility_modifiers,
     reason = "the held block's parts are read by other modules of the store"
 )]
-pub(crate) struct Materialized {
+pub struct Materialized {
     /// Its authenticated parent runtime declared no Ethereum API and the header has no Ethereum digest.
     pub(crate) before_ethereum: bool,
     pub(crate) header: Header,
@@ -195,6 +173,12 @@ pub(crate) struct Materialized {
     pub(crate) changes: Arc<Changes>,
     /// The code identity of the block's state: its own `:code` write, else its parent's.
     pub(crate) code: Option<H256>,
+}
+
+impl core::fmt::Debug for Materialized {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Materialized").field("number", &self.header.number).finish_non_exhaustive()
+    }
 }
 
 impl Materialized {
@@ -248,16 +232,46 @@ impl Materialized {
     /// state, so they are dropped, and the rows a block keeps are those a state diff gives,
     /// whichever client wrote them. Its handle owns the update's tries.
     pub(crate) fn new(state: &BlockTrie, mut block: Unfinalized) -> Result<Self, StoreError> {
-        let update = state
+        let update = Self::canonical(state, &mut block)?;
+        let hash = block.header.hash();
+        Self::build(state, block.header, &hash, block.version, update)
+    }
+
+    /// `header`'s rows as their source recorded them, materialized over its parent `state`: refused
+    /// unless the root is the header's and canonicalizing keeps every row as received. The state
+    /// version is the parent runtime's.
+    pub fn received(
+        state: &BlockTrie,
+        header: Header,
+        main: StorageCollection,
+        children: ChildStorageCollection,
+    ) -> Result<Self, StoreError> {
+        let (version, _) = state.execution_version()?;
+        let mut block = Unfinalized::new(header, main, children, version);
+        let update = Self::canonical(state, &mut block)?;
+        if update.rewritten {
+            return Err(StoreError::InexactBlock { block: block.header.number });
+        }
+        let hash = block.header.hash();
+        Self::build(state, block.header, &hash, version, update)
+    }
+
+    /// `block`'s update over its parent's `state`: the root computed over its supplied changes,
+    /// which then keep only the transition. The root of each supplied child group, an empty one
+    /// included, replaces or joins the block's child-root row, as the SDK's `full_storage_root`
+    /// computes it.
+    fn canonical(
+        state: &BlockTrie,
+        block: &mut Unfinalized,
+    ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
+        state
             .compute_root(
                 None,
                 core::mem::take(&mut block.changes),
                 core::mem::take(&mut block.children),
                 block.version,
             )?
-            .canonicalized(block.version, &|hash, prefix| state.flat().node(None, hash, &prefix))?;
-        let hash = block.header.hash();
-        Self::build(state, block.header, &hash, block.version, update)
+            .canonicalized(block.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
     }
 
     /// `header` built from the update `result` prepared over `state`, canonicalized.
@@ -327,7 +341,7 @@ pub(crate) struct Imported {
     )]
     pub(crate) body: Option<Arc<Vec<u8>>>,
     pub(crate) justifications: Option<Justifications>,
-    /// Its materialized changes with the state version of its extrinsics root; `None` for a block
+    /// Its materialized changes with the layout its body is kept under; `None` for a block
     /// imported without state.
     pub(crate) state: Option<(Arc<Materialized>, StateVersion)>,
     /// Its place in import order, which keys its row and orders its parent's children.
@@ -437,11 +451,7 @@ impl TreeUpdate {
                 Some(body) => {
                     let version = match &block.state {
                         Some((_, version)) => *version,
-                        None => crate::store::gap::opaque_version(
-                            &block.header,
-                            body,
-                            StateVersion::V0,
-                        )?,
+                        None => crate::store::gap::opaque_version(&block.header, body)?,
                     };
                     Some((version, body.as_slice()))
                 }
@@ -1015,8 +1025,10 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    mod received;
     mod root_payload;
 
+    use crate::state::tests::above;
     use crate::state::{BlockTrie, hashed};
     impl crate::unfinalized::Tree {
         /// The handles of the blocks the tree keeps, unfinalized or displaced, each owning the
@@ -1066,7 +1078,7 @@ mod tests {
     /// `block`'s merkle values: its merkle delta over `state`, its parent, applied to the parent's.
     fn values(block: &mut Unfinalized, state: &BlockTrie) -> shukuzo_core::merkle::MerkleValues {
         let version = block.version;
-        let updated = block.materialize(state).unwrap();
+        let updated = Materialized::canonical(state, block).unwrap();
         let delta = updated.delta(version, state.flat()).unwrap();
         (block.changes, block.children) = (updated.main, updated.children);
         crate::state::successor(state.merkle().unwrap(), delta).unwrap()
@@ -1461,7 +1473,7 @@ mod tests {
                             extrinsics_root: H256::zero(),
                             digest: Default::default(),
                         };
-                        let parent = store.state().unwrap().above(&[&held]).unwrap();
+                        let parent = above(store.state().unwrap(), &[&held]).unwrap();
                         let context = format!("{base:?} {block:?} {requested:?} seed {seed}");
                         let result = Materialized::new(
                             &parent,
@@ -1613,7 +1625,7 @@ mod tests {
                             requested,
                         );
                         assert_eq!(*after.root(), expected, "{context}");
-                        let state = store.state().unwrap().above(&[&held, &case]).unwrap();
+                        let state = above(store.state().unwrap(), &[&held, &case]).unwrap();
                         assert_eq!(state.merkle().unwrap().root(), expected, "{context}");
                         for (key, _) in &main {
                             assert_eq!(state.storage(key).unwrap(), after.storage(key).unwrap());
@@ -1903,7 +1915,7 @@ mod tests {
                     .collect(),
                 version,
             );
-            let updated = block.materialize(&state).unwrap();
+            let updated = Materialized::canonical(&state, &mut block).unwrap();
             let delta = updated.delta(version, state.flat()).unwrap();
             let merkle = crate::state::successor(state.merkle().unwrap(), delta).unwrap();
             assert_eq!(merkle.root(), *after.root(), "{version:?}");
@@ -2002,7 +2014,7 @@ mod tests {
             );
             let state = store.state().unwrap();
             let held = Materialized::new(&state, block).unwrap();
-            let executed = state.above(&[&held]).unwrap();
+            let executed = above(state, &[&held]).unwrap();
             assert_eq!(executed.merkle().unwrap().root(), *sdk.root());
             let read = |hash: &H256, prefix: Prefix<'_>| executed.flat().node(None, hash, &prefix);
             let overlay = Delta::over(read, crate::SeedableRandomState::fixed());
@@ -2072,7 +2084,7 @@ mod tests {
             let block =
                 Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1);
             let held = Materialized::new(&state, block).unwrap();
-            state = state.above(&[&held]).unwrap();
+            state = above(state, &[&held]).unwrap();
             sdk.insert(vec![(None, changes)], StateVersion::V1);
             parent = header;
         }
@@ -2239,7 +2251,7 @@ mod tests {
             StateVersion::V1,
         );
         let held = Materialized::new(&state, block).unwrap();
-        assert_eq!(state.above(&[&held]).unwrap().merkle().unwrap().root(), *sdk.root());
+        assert_eq!(above(state, &[&held]).unwrap().merkle().unwrap().root(), *sdk.root());
         assert!(held.changes.main().is_empty());
         assert_eq!(held.changes.children_len(), 0);
     }

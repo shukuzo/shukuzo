@@ -1136,7 +1136,17 @@ impl Store {
                         Materialized::new(parent, unfinalized)
                     }
                 };
-                Some((Arc::new(self.admitted(header.number, built)?), extrinsics))
+                let layout = match &body {
+                    Some(body) => {
+                        let slices: Result<Vec<_>, _> =
+                            crate::block::extrinsics(body, || StoreError::MalformedBody)?
+                                .map(|extrinsic| extrinsic.map(|(slice, _)| slice))
+                                .collect();
+                        crate::store::gap::layout(&slices?, extrinsics)
+                    }
+                    None => extrinsics,
+                };
+                Some((Arc::new(self.admitted(header.number, built)?), layout))
             }
             (Some(_), None) => {
                 return Err(StoreError::InvalidBlock { hash });
@@ -1434,7 +1444,10 @@ impl Store {
     /// to close it, or ends with that task's failure. It waits holding only the import lock, which
     /// neither closing nor any writer queued for the closing slot takes, so the order import,
     /// closing, files has no exception.
-    fn until_closable(&self, blocks: &crate::store::Finalization) -> Result<(), StoreError> {
+    pub(crate) fn until_closable(
+        &self,
+        blocks: &crate::store::Finalization,
+    ) -> Result<(), StoreError> {
         if core::iter::once(&blocks.last)
             .chain(blocks.prefix.iter())
             .any(|step| self.chain.is_file_range_end(step.finalized.header().number))
@@ -1802,8 +1815,7 @@ impl Store {
         let hash = header.hash();
         let body = body
             .map(|body| {
-                crate::store::gap::opaque_version(&header, &body, StateVersion::V0)
-                    .map(|version| (version, body))
+                crate::store::gap::opaque_version(&header, &body).map(|version| (version, body))
             })
             .transpose()?;
         let kept = self.justifications(hash)?;
@@ -3417,18 +3429,16 @@ pub(crate) mod tests {
                     .unwrap();
                 {
                     let _import = store.import_lock().write();
-                    let _ = store
+                    store
                         .commit(
-                            crate::Candidate {
-                                changes: Unfinalized::new(
-                                    header.clone(),
-                                    Vec::new(),
-                                    Vec::new(),
-                                    StateVersion::V1,
-                                ),
-                                body: shukuzo_test_support::history::empty_body(),
-                                version: StateVersion::V0,
-                            },
+                            Materialized::received(
+                                &store.state().unwrap(),
+                                header.clone(),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                            .unwrap(),
+                            shukuzo_test_support::history::empty_body(),
                             &finalized,
                         )
                         .unwrap();
@@ -3558,6 +3568,44 @@ pub(crate) mod tests {
                     "completion without new work issues no transaction or synchronization"
                 );
             }
+        }
+    }
+
+    /// A commit inside a segment leaves the store unflushed, and the segment's last commit flushes
+    /// it.
+    #[test]
+    fn a_commit_flushes_only_at_the_end_of_its_segment() {
+        let mut signed = Signed::new();
+        signed.blocks_per_file = 4096;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = signed.open(directory.path(), None);
+        let writes = &store.core.writes;
+        let mut parent = signed.headers[0].clone();
+        let last = crate::store::SEGMENT_BLOCKS - 1;
+        for (number, flushed) in [(last - 1, 0), (last, 1)] {
+            let (header, changes) =
+                signed.child(&store, &parent, (b"segment", number.encode()), &[]);
+            let finalized = store
+                .authority_set()
+                .advance(core::slice::from_ref(&header), Some(&signed.justify(&header)))
+                .unwrap()
+                .unwrap();
+            let before = (writes.unflushed.get(), writes.flushed.get());
+            crate::testing::commit(
+                &store,
+                header.clone(),
+                changes,
+                Vec::new(),
+                shukuzo_test_support::history::empty_body(),
+                &finalized,
+            )
+            .unwrap();
+            assert_eq!(
+                (writes.unflushed.get() - before.0, writes.flushed.get() - before.1),
+                (1 - flushed, flushed),
+                "block {number}"
+            );
+            parent = header;
         }
     }
 
@@ -6777,16 +6825,14 @@ pub(crate) mod tests {
             .advance(core::slice::from_ref(&header), Some(&chain.justify(&header)))
             .unwrap()
             .unwrap();
-        let block = Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1);
         let encoded = body.encode();
         let (result, counts) = crate::tests::allocations_of_each(sizes, || {
             let _import = store.import_lock().write();
-            store.commit(
-                crate::Candidate { changes: block, body: encoded, version: StateVersion::V0 },
-                &finalized,
-            )
+            let block =
+                Materialized::received(&store.state()?, header.clone(), changes, Vec::new())?;
+            store.commit(block, encoded, &finalized)
         });
-        let _ = result.unwrap();
+        result.unwrap();
         assert_eq!(counts, [0, 0, 0]);
         let read = store.core.db.begin_read().unwrap();
         let kept = read.open_table(crate::block::BODIES).unwrap();

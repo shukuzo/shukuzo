@@ -23,7 +23,7 @@ use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, V
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
-use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, Unfinalized, genesis};
+use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, genesis};
 use shukuzo_test_utils::allocations::Counting;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -535,18 +535,16 @@ fn hard_fork_above_head_adopted_at_open() {
     .unwrap();
     {
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        next.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    next.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
             .unwrap();

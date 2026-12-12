@@ -14,7 +14,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, Unfinalized, genesis};
+use shukuzo_store::{ErrorKind, Store, genesis};
 use shukuzo_test_support::spec;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -219,20 +219,17 @@ fn bootstrap_is_first_snapshot() {
                       block: &shukuzo_core::block::Header,
                       authority: &mut shukuzo_store::finality::AuthoritySet| {
             let finalized = authority.advance(core::slice::from_ref(block), None).unwrap().unwrap();
-            let version = store.chain().code().version();
             let _import = store.import_lock().write();
-            let _ = store
+            store
                 .commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            block.clone(),
-                            Vec::new(),
-                            Vec::new(),
-                            version.state_version(),
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: version.extrinsics_root_state_version(),
-                    },
+                    shukuzo_store::Materialized::received(
+                        &store.state().unwrap(),
+                        block.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                    shukuzo_test_support::history::empty_body(),
                     &finalized,
                 )
                 .unwrap();

@@ -10,10 +10,9 @@ use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{Store, Unfinalized};
+use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::slice;
 use shukuzo_test_utils::bench::bench;
-use sp_core::traits::CallContext;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
 use sp_storage::well_known_keys::CODE;
@@ -76,24 +75,12 @@ pub(crate) fn run() {
     {
         store.close_all().unwrap();
         let _import = store.import_lock().write();
-        let (state_version, extrinsics_version) = {
-            let selected = store.state().unwrap().code(CallContext::Onchain).unwrap();
-            let version = selected.code().version();
-            (version.state_version(), version.extrinsics_root_state_version())
-        };
         let main = changes.remove(&None).into_iter().flatten().collect();
         let children = changes.into_iter().map(|(child, rows)| (child.unwrap(), rows)).collect();
-        let unfinalized = Unfinalized::new(block.header.clone(), main, children, state_version);
-        let _ = store
-            .commit(
-                shukuzo_store::Candidate {
-                    changes: unfinalized,
-                    body: block.body.encode(),
-                    version: extrinsics_version,
-                },
-                finalized,
-            )
-            .unwrap();
+        let state = store.state().unwrap();
+        let received =
+            Materialized::received(&state, block.header.clone(), main, children).unwrap();
+        store.commit(received, block.body.encode(), finalized).unwrap();
     }
 
     let [parent, header] = &headers[justified - 1..] else {

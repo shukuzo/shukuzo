@@ -8,12 +8,11 @@ use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
+use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::BTreeMap;
@@ -105,17 +104,11 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         store.close_all().expect("a complete range closes");
         let writes = writes.into_iter().map(|(key, value)| (key, Some(value)));
         let _import = store.import_lock().write();
-        let unfinalized =
-            Unfinalized::new(header.clone(), writes.collect(), Vec::new(), StateVersion::V1);
-        let _ = store
-            .commit(
-                shukuzo_store::Candidate {
-                    changes: unfinalized,
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
-                &finalized,
-            )
+        let state = store.state().expect("the head state opens");
+        let block = Materialized::received(&state, header.clone(), writes.collect(), Vec::new())
+            .expect("the block materializes");
+        store
+            .commit(block, shukuzo_test_support::history::empty_body(), &finalized)
             .expect("the block commits");
     }
     (directory, store, headers)

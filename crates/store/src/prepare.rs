@@ -354,6 +354,7 @@ mod tests {
             taken: (Vec::new(), Vec::new()),
             lost: Vec::new(),
             head: None,
+            rewritten: false,
         }
     }
 

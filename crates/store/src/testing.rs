@@ -6,11 +6,9 @@ use std::sync::Arc;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::block::Header;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
-use sp_storage::StateVersion;
 
 use crate::finality::Finalized;
 use crate::pruning::Pruning;
-use crate::verify::Proven;
 use crate::{Row, Store, StoreError};
 
 pub use crate::store::testing::{
@@ -44,8 +42,7 @@ pub fn bootstrap(store: &Store, rows: impl IntoIterator<Item = Row>, finalized: 
     let _ = store.bootstrap(rows, finalized, None).expect("the test store bootstraps");
 }
 
-/// Commits `header` with `main` and `children` and `body` at state and extrinsics version 1,
-/// holding the import lock.
+/// Commits `header` with `main` and `children` as received and `body`, holding the import lock.
 pub fn commit(
     store: &Store,
     header: Header,
@@ -53,16 +50,16 @@ pub fn commit(
     children: ChildStorageCollection,
     body: Vec<u8>,
     finalized: &Finalized,
-) -> Result<Proven, StoreError> {
+) -> Result<(), StoreError> {
     let _import = store.import_lock().write();
-    let changes = crate::Unfinalized::new(header, main, children, StateVersion::V1);
-    store.commit(crate::Candidate { changes, body, version: StateVersion::V1 }, finalized)
+    let block = crate::Materialized::received(&store.state()?, header, main, children)?;
+    store.commit(block, body, finalized)
 }
 
 /// Commits `finalized`'s header with no changes and an empty body, as [`commit`] does.
 pub fn commit_empty(store: &Store, finalized: &Finalized) -> Result<(), StoreError> {
     let (header, body) = (finalized.header().clone(), Compact(0_u32).encode());
-    commit(store, header, Vec::new(), Vec::new(), body, finalized).map(drop)
+    commit(store, header, Vec::new(), Vec::new(), body, finalized)
 }
 
 /// Waits for the store to end and reports the cause to the test.

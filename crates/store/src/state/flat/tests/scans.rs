@@ -4,6 +4,7 @@
 
 use crate::state::BlockTrie;
 use crate::state::flat::tests::reads::{N, Writes, commit, value};
+use crate::state::tests::above;
 use crate::store::drain::tests::{History, drain_frozen};
 use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
@@ -458,7 +459,7 @@ fn materialize_over(
         sp_storage::StateVersion::V1,
     );
     let materialized = crate::unfinalized::Materialized::new(&parent_state, unfinalized).unwrap();
-    (parent_state.above(&[&materialized]).unwrap(), sdk)
+    (above(parent_state, &[&materialized]).unwrap(), sdk)
 }
 
 /// Asserts that at a state with a head trie, a dead child trie with unapplied removals returns

@@ -12,7 +12,7 @@ use super::{
     trie,
 };
 use crate::StoreError;
-use crate::file::packed::{Directory, RegionKey, RegionRole};
+use crate::file::packed::{RegionKey, RegionRole};
 
 /// Writes rows for cross-crate test construction.
 pub fn write_test(
@@ -155,10 +155,9 @@ fn read_rows_test<Seekable: io::Read + io::Seek>(
     charge.grow(workspace)?;
     let mut output = Vec::new();
     loop {
-        let Some(required) = rows.required()? else { break };
-        let page_bytes = required - workspace;
+        let Some(page_bytes) = rows.next_bytes(&|| false)? else { break };
         charge.grow(page_bytes)?;
-        let Some(page) = rows.read(required)? else { break };
+        let Some(page) = rows.read(workspace + page_bytes)? else { break };
         charge.grow(
             3 * page.len() * size_of::<Row>() + page.iter().map(Row::capacity).sum::<usize>(),
         )?;
@@ -168,9 +167,6 @@ fn read_rows_test<Seekable: io::Read + io::Seek>(
     charge.shrink(workspace);
     Ok(ReadFile { kind, range, rows: output, charge })
 }
-
-/// The bytes of the footer checksum that ends a file.
-const CRC_BYTES: usize = 4;
 
 /// Parses the native declaration only after the caller authenticated the complete file bytes.
 pub(crate) fn native(
@@ -184,7 +180,7 @@ pub(crate) fn native(
 }
 
 pub(crate) fn native_at(
-    mut input: fs::File,
+    input: fs::File,
     identity: &File,
     chain: &H256,
     charge: &mut shukuzo_core::memory::Charge,
@@ -195,22 +191,15 @@ pub(crate) fn native_at(
         Some(budget) => budget.remaining(),
         None => usize::MAX,
     };
-    let _ = io::Seek::seek(&mut input, io::SeekFrom::End(-4)).map_err(StoreError::Read)?;
-    let mut checksum = [0; CRC_BYTES];
-    io::Read::read_exact(&mut input, &mut checksum).map_err(StoreError::Read)?;
-    let crc = u32::from_le_bytes(checksum);
-    let (mut directory, binding) = Directory::declared(&input, identity, crc, allowance)?;
-    let declared = packed::Binding::read(&binding, chain, blocks_per_file)?;
-    if directory.footer.domain != declared.domain() {
-        return Err(StoreError::BindingMismatch);
-    }
+    let (mut directory, declared, crc) =
+        crate::replay::declared(&input, identity, chain, blocks_per_file, allowance)?;
     let mut selected = None;
     let mut dictionary = None;
     let mut catalogued: u32 = 0;
     directory.visit(&input, |region| {
         let key = region.key();
         let Some(kind) = catalogue_kind(key, &declared.range) else {
-            dictionary = Some(region.base());
+            dictionary = Some(raw::paged::Keys::At(region.base()));
             return Ok(());
         };
         catalogued += 1;
@@ -237,11 +226,13 @@ pub(crate) fn native_at(
     );
     let Some((region, kind, range)) = selected else { return Err(StoreError::MissingRegion) };
     charge.grow(READ_BYTES.max(region.read_bytes()?))?;
-    let mut reader = raw::Pages::from_checked_region(
+    let mut reader = raw::Pages::open(
         Input::Shared(Arc::new(input)),
-        &region,
+        region.base(),
+        region.descriptor()?.clone(),
         dictionary,
         allowance,
+        None,
     )?;
     reader.add_reads(&directory.reads);
     Ok((reader, (kind, range, crc)))

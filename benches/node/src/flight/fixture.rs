@@ -5,11 +5,10 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Candidate, SeedableRandomState, Store, Unfinalized};
+use shukuzo_store::{SeedableRandomState, Store};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::BTreeMap;
@@ -18,7 +17,6 @@ use std::sync::Arc;
 const KEYS: u32 = 10_000;
 const LAST: u32 = 64;
 const WRITES: u32 = 16;
-const VERSION: StateVersion = StateVersion::V1;
 
 fn key(index: u32) -> Vec<u8> {
     [&[0x41; 32][..], &index.to_be_bytes()].concat()
@@ -88,13 +86,16 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
         let header = finalized.header();
         let main = writes(header.number).map(|(key, value)| (key, Some(value))).collect();
         let _import = store.import_lock().write();
-        let _ = store
+        store
             .commit(
-                Candidate {
-                    changes: Unfinalized::new(header.clone(), main, Vec::new(), VERSION),
-                    body: body.clone(),
-                    version: VERSION,
-                },
+                shukuzo_store::Materialized::received(
+                    &store.state().unwrap(),
+                    header.clone(),
+                    main,
+                    Vec::new(),
+                )
+                .unwrap(),
+                body.clone(),
                 &finalized,
             )
             .unwrap();

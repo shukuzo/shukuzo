@@ -5,10 +5,8 @@ use core::ops::RangeInclusive;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{MerkleValues, StorageBytes};
 use sp_core::H256;
-#[cfg(any(test, feature = "testing"))]
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
-#[cfg(any(test, feature = "testing"))]
 use sp_trie::TrieConfiguration as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -107,18 +105,18 @@ impl Proven {
 pub mod read;
 
 /// Checks `encoded`, a body as the network encodes it, against `finalized`'s extrinsics root in
-/// `version`'s layout, over slices of `encoded`.
-#[cfg(any(test, feature = "testing"))]
+/// `version`'s layout, over slices of `encoded`, and returns the layout the body is kept under.
 pub(crate) fn body(
     encoded: &[u8],
     finalized: &Finalized,
     version: sp_storage::StateVersion,
-) -> Result<(), StoreError> {
+) -> Result<sp_storage::StateVersion, StoreError> {
     let extrinsics: Result<Vec<_>, _> =
         crate::block::extrinsics(encoded, || StoreError::MalformedBody)?
             .map(|extrinsic| extrinsic.map(|(slice, _)| slice))
             .collect();
     let extrinsics = extrinsics?;
+    let layout = crate::store::gap::layout(&extrinsics, version);
     let actual = match version {
         sp_storage::StateVersion::V0 => {
             sp_trie::LayoutV0::<BlakeTwo256>::ordered_trie_root(extrinsics)
@@ -131,7 +129,7 @@ pub(crate) fn body(
     if actual != header.extrinsics_root {
         return Err(StoreError::ExtrinsicsRootMismatch { block: header.number, found: actual });
     }
-    Ok(())
+    Ok(layout)
 }
 
 /// Authenticates `rows` ending at `finalized` through their parent links, then their roots.

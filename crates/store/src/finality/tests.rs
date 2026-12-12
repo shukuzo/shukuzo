@@ -22,7 +22,7 @@ use crate::chain::tests::chain;
 use crate::finality::{AuthoritySet, Finalized, WarpSyncFragment, check_consensus_versions};
 use crate::pruning::Pruning;
 use crate::store::FILES;
-use crate::{ErrorKind, Store, StoreError, Unfinalized};
+use crate::{ErrorKind, Store, StoreError};
 
 /// The authority set for the SDK's hard forks, the type the test chain documents carry.
 pub(crate) fn authority_set(
@@ -437,25 +437,12 @@ pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
 
 pub(crate) fn append(store: &Store, states: &[Finalized]) {
     for finalized in states {
-        let block =
-            Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
         let _ = {
             let _closing = store.import_lock().upgradable_read();
             store.close()
         }
         .unwrap();
-        let _ = {
-            let _import = store.import_lock().write();
-            store.commit(
-                crate::Candidate {
-                    changes: block,
-                    body: Encode::encode(&parity_scale_codec::Compact(0_u32)),
-                    version: StateVersion::V1,
-                },
-                finalized,
-            )
-        }
-        .unwrap();
+        crate::testing::commit_empty(store, finalized).unwrap();
     }
 }
 
@@ -505,10 +492,20 @@ fn authority_set_persists_across_open() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut store = open(directory.path(), &forks);
     bootstrap(&store, &states, 0);
+    let aux = |store: &Store| {
+        use crate::finality::record::{
+            BABE_EPOCH_CHANGES, BABE_EPOCH_CHANGES_VERSION, GRANDPA_AUTHORITY_SET,
+        };
+        [GRANDPA_AUTHORITY_SET, BABE_EPOCH_CHANGES, BABE_EPOCH_CHANGES_VERSION]
+            .map(|key| sc_client_api::backend::AuxStore::get_aux(store, key).unwrap())
+    };
+    let bootstrapped = aux(&store);
+    assert!(bootstrapped[0].is_some());
     let mut first = 1;
     for end in [4077, 4082, 4085, 4088, 4092, 4093, 4094, 4095] {
         let last = (end - 4072) as usize;
         append(&store, &states[first..=last]);
+        assert_eq!(aux(&store), bootstrapped, "commits write no consensus aux through {end}");
         let expected = store.authority_set();
         assert_eq!(
             expected.set_id(),

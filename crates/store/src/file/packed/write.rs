@@ -6,7 +6,7 @@ use crate::file::packed::directory::{
     DIRECTORY_CHILD_BYTES, DIRECTORY_PAGE, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer,
     Format, REGION_DESCRIPTOR_BYTES, Region, RegionKey, RegionRole,
 };
-use crate::file::raw::paged::{Compression, Pages};
+use crate::file::raw::paged::{Compression, Keys, Pages};
 use crate::file::raw::{Claim, PayloadKind, Reads, add, checksum, length, reserve, size};
 use parity_scale_codec::Encode as _;
 use std::fs::File;
@@ -450,7 +450,7 @@ impl Finished {
             descriptor.clone(),
             match descriptor.dictionary.0 {
                 0 => None,
-                _ => self.dictionary,
+                _ => self.dictionary.map(Keys::At),
             },
             budget,
             None,

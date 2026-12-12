@@ -138,7 +138,7 @@ fn missing_old_capture_is_not_authenticated_absence() {
         .is_err_and(|error| matches!(error, crate::StoreError::MissingRecord))
     );
     assert_eq!(rows.len(), 1);
-    transition(
+    let rewritten = transition(
         &mut rows,
         PriorRows { old: vec![None], taken: Vec::new() },
         StateVersion::V1,
@@ -146,6 +146,7 @@ fn missing_old_capture_is_not_authenticated_absence() {
     )
     .unwrap();
     assert_eq!(rows, []);
+    assert!(rewritten, "the dropped removal is a rewrite");
 }
 
 #[test]
@@ -167,13 +168,14 @@ fn transition_drops_rows_that_write_the_held_form_again() {
     ];
     let mut kept = rows.clone();
     let mut changes = Vec::new();
-    transition(
+    let rewritten = transition(
         &mut kept,
         PriorRows { old, taken: Vec::new() },
         StateVersion::V1,
         &mut |key, was, value| changes.push((key.to_vec(), was, value.map(<[u8]>::to_vec))),
     )
     .unwrap();
+    assert!(rewritten, "the dropped rows are a rewrite");
     assert_eq!(kept, rows[1..4]);
     assert_eq!(
         changes,
@@ -1184,6 +1186,7 @@ fn compare<
         taken: continued.taken.clone(),
         lost: continued.lost.clone(),
         head: None,
+        rewritten: continued.rewritten,
     };
     assert_eq!(continued.root, direct.root, "continued root");
     assert!(continued.main == direct.main, "continued rows");
@@ -1191,6 +1194,7 @@ fn compare<
     assert!(continued.old == direct.old, "continued old values");
     assert_eq!(continued.taken, direct.taken, "continued taken values");
     assert_eq!(continued.lost, direct.lost, "continued lost children");
+    assert_eq!(continued.rewritten, direct.rewritten, "continued rewrite record");
     assert_eq!(records(&continued), records(&direct), "continued records");
     let (continued, direct) =
         (continued.canonicalized(version, read)?, direct.canonicalized(version, read)?);

@@ -2031,7 +2031,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
                 LayoutV1::<BlakeTwo256>::trie_root(state),
                 BlakeTwo256::ordered_trie_root(
                     bodies.iter().map(Encode::encode).collect(),
-                    StateVersion::V1,
+                    StateVersion::V0,
                 ),
             )
         }),
@@ -2096,19 +2096,17 @@ fn closing_and_kept_file_index_rows_are_equal() {
     for at in 1..states.len() {
         let finalized = authority.advance(&headers[at..=at], None).unwrap().unwrap();
 
-        let _ = {
+        {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: crate::Unfinalized::new(
-                        headers[at].clone(),
-                        shukuzo_test_support::history::changes(&states[at - 1], &states[at]),
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: bodies[at].encode(),
-                    version: StateVersion::V1,
-                },
+                crate::Materialized::received(
+                    &store.state().unwrap(),
+                    headers[at].clone(),
+                    shukuzo_test_support::history::changes(&states[at - 1], &states[at]),
+                    Vec::new(),
+                )
+                .unwrap(),
+                bodies[at].encode(),
                 &finalized,
             )
         }

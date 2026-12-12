@@ -356,9 +356,10 @@ fn read_all(
         None,
         crate::generation::Direction::Forward,
     );
+    let workspace = rows.block_scan_bytes()?;
     let mut read = Vec::new();
-    while let Some(required) = rows.required()? {
-        let Some(page) = rows.read(required)? else { break };
+    while let Some(next) = rows.next_bytes(&|| false)? {
+        let Some(page) = rows.read(workspace.saturating_add(next))? else { break };
         read.extend(page);
     }
     Ok(read)

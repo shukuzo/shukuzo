@@ -2,6 +2,7 @@
 //! its state, shared by the store's tree while the block is held and by every reader's chain.
 
 use crate::Store;
+use crate::state::tests::above;
 use crate::state::{BlockTrie, OverlayEvent};
 use crate::store::backend::tests::{Signed, update_storage};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
@@ -353,12 +354,10 @@ fn removal_leaves_its_tries_with_its_readers() {
     let published = store.core.published.load_full();
     let held: Vec<_> = captured.iter().map(|block| &*block.state.as_ref().unwrap().0).collect();
     let lease = store.core.lease(published.published.committed.unwrap().number());
-    let state = store
-        .head_state(&published, crate::store::Hold::Read(lease))
-        .unwrap()
-        .above(&held)
-        .unwrap()
-        .uncached();
+    let state =
+        above(store.head_state(&published, crate::store::Hold::Read(lease)).unwrap(), &held)
+            .unwrap()
+            .uncached();
     assert_eq!(read(&state, &child), expected);
     drop(state);
     super::finalize(&store, &[&best], chain.justify(&best), Vec::new()).unwrap();

@@ -123,6 +123,17 @@ fn flat_row(
     })
 }
 
+/// The state after `blocks` over `state`, which no publication need hold: their held parts are
+/// made here.
+pub(crate) fn above(state: BlockTrie, blocks: &[&Materialized]) -> Result<BlockTrie, StoreError> {
+    let _ = state.following(blocks)?;
+    let mut branch = Arc::clone(state.flat().branch());
+    for block in blocks {
+        branch = Arc::new(branch.child(&block.hash, &block.changes, block.overlay.head().cloned()));
+    }
+    Ok(state.extended(blocks, branch))
+}
+
 /// Rebuilds the merkle values of a main trie's flat state.
 pub(crate) fn merkle(
     trie: &flat::Trie<'_, flat::MainKey>,
@@ -292,7 +303,7 @@ fn opening_a_held_state_hashes_no_header() {
         Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
     )
     .unwrap();
-    let (opened, peak) = crate::tests::allocated(|| state.above(&[&held]));
+    let (opened, peak) = crate::tests::allocated(|| above(state, &[&held]));
     assert_eq!(*opened.unwrap().root(), header.state_root);
     assert!(peak < 1 << 20, "the opening allocated {peak} bytes, a header's encoding");
 }
@@ -431,7 +442,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         )
         // reason: the keeper supplies the SDK-computed root for these exact changes.
         .expect("native584 materialized transition");
-        state = state.above(&[&held]).unwrap();
+        state = above(state, &[&held]).unwrap();
         let import_header = Header {
             number: finalizing_previous.number + 1,
             parent_hash: finalizing_previous.hash(),
@@ -945,16 +956,17 @@ fn sdk_iteration_survives_commit() {
         |store: &Store, header: &Header, changes: &[(Vec<u8>, Option<Vec<u8>>)], finalized| {
             let _import = store.import_lock().write();
             store.commit(
-                crate::Candidate {
-                    changes: Unfinalized::new(
+                Materialized::new(
+                    &store.state().unwrap(),
+                    Unfinalized::new(
                         header.clone(),
                         changes.to_vec(),
                         vec![(child.storage_key().to_vec(), changes.to_vec())],
                         StateVersion::V1,
                     ),
-                    body: shukuzo_test_support::history::empty_body(),
-                    version: StateVersion::V1,
-                },
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
                 &finalized,
             )
         };
@@ -962,7 +974,7 @@ fn sdk_iteration_survives_commit() {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(1..=1));
     }
-    let _ = commit(&store, &headers[1], &blocks[1], finalized.next().unwrap()).unwrap();
+    commit(&store, &headers[1], &blocks[1], finalized.next().unwrap()).unwrap();
     {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(2..=2));
@@ -993,22 +1005,25 @@ fn sdk_iteration_survives_commit() {
     let child_key = child.clone();
     let _ = std::thread::spawn(move || {
         let _import = committing.import_lock().write();
-        done.send(committing.commit(
-            crate::Candidate {
-                changes: Unfinalized::new(
-                    header,
-                    changes.clone(),
-                    vec![(child_key.storage_key().to_vec(), changes)],
-                    StateVersion::V1,
-                ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V1,
-            },
-            &last,
-        ))
+        done.send(
+            committing.commit(
+                Materialized::new(
+                    &committing.state().unwrap(),
+                    Unfinalized::new(
+                        header,
+                        changes.clone(),
+                        vec![(child_key.storage_key().to_vec(), changes)],
+                        StateVersion::V1,
+                    ),
+                )
+                .unwrap(),
+                shukuzo_test_support::history::empty_body(),
+                &last,
+            ),
+        )
         .unwrap();
     });
-    let _ = committed
+    committed
         .recv_timeout(Duration::from_secs(10))
         .expect("the import commit waits for a paused storage iteration")
         .unwrap();
@@ -1246,11 +1261,12 @@ fn unfinalized_merge_matches_ext() {
     let finalized = authority.advance(core::slice::from_ref(&second), None).unwrap().unwrap();
     let (top_changes, child_changes): (Vec<_>, Vec<_>) =
         finalized_changes.into_iter().partition(|(child, _)| child.is_none());
-    let _ = {
+    {
         let _import = store.import_lock().write();
         store.commit(
-            crate::Candidate {
-                changes: Unfinalized::new(
+            Materialized::new(
+                &store.state().unwrap(),
+                Unfinalized::new(
                     second.clone(),
                     top_changes.into_iter().flat_map(|(_, changes)| changes).collect(),
                     child_changes
@@ -1259,9 +1275,9 @@ fn unfinalized_merge_matches_ext() {
                         .collect(),
                     StateVersion::V0,
                 ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V0,
-            },
+            )
+            .unwrap(),
+            shukuzo_test_support::history::empty_body(),
             &finalized,
         )
     }
@@ -1294,18 +1310,16 @@ fn unfinalized_merge_matches_ext() {
         let parent_header = header.clone();
         let parent_reference: sp_state_machine::InMemoryBackend<BlakeTwo256> = reference.clone();
         let ancestors = chain(parent);
-        let state = store
-            .state()
-            .unwrap()
-            .above(
-                &blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| ancestors.contains(index))
-                    .map(|(_, block)| block)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
+        let state = above(
+            store.state().unwrap(),
+            &blocks
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| ancestors.contains(index))
+                .map(|(_, block)| block)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         let expected = execute(&parent_reference, &children, salt, version);
         let actual = execute(&state, &children, salt, version);
         assert_eq!(
@@ -1351,18 +1365,16 @@ fn unfinalized_merge_matches_ext() {
     }));
     for (index, reference) in references.iter().enumerate() {
         let ancestors = chain(Some(index));
-        let state = store
-            .state()
-            .unwrap()
-            .above(
-                &blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| ancestors.contains(index))
-                    .map(|(_, block)| block)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
+        let state = above(
+            store.state().unwrap(),
+            &blocks
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| ancestors.contains(index))
+                .map(|(_, block)| block)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert_eq!(state.merkle().unwrap().root(), *reference.root(), "block {index}");
         let keys = core::iter::once(None)
             .chain(children.iter().cloned().map(Some))
@@ -1375,7 +1387,7 @@ fn unfinalized_merge_matches_ext() {
             .collect::<BTreeMap<_, BTreeSet<_>>>();
         compare(&state, reference, &children, &keys);
     }
-    let _ = store.state().unwrap().above(&[&blocks[3]]).unwrap_err();
+    let _ = above(store.state().unwrap(), &[&blocks[3]]).unwrap_err();
 }
 
 fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payload)>, u64) {
