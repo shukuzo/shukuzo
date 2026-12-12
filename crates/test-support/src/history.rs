@@ -11,6 +11,16 @@ pub fn empty_body() -> Vec<u8> {
     parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32))
 }
 
+/// `bytes` bytes that do not compress, distinct for each `seed`.
+pub fn noise(seed: u32, bytes: usize) -> Vec<u8> {
+    (0_u32..)
+        .flat_map(|chunk| {
+            sp_core::hashing::blake2_256(&[seed.to_le_bytes(), chunk.to_le_bytes()].concat())
+        })
+        .take(bytes)
+        .collect()
+}
+
 /// Block `number` over `parent`, whose state root is `state_root`.
 pub fn header(number: u32, parent: H256, state_root: H256) -> Header {
     Header {

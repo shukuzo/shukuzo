@@ -8,6 +8,7 @@ pub mod cli;
 mod closing;
 pub mod execution;
 pub mod flight;
+mod history;
 mod informant;
 pub mod listener;
 mod pool;

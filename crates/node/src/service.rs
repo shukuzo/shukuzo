@@ -960,6 +960,24 @@ fn new_full(
         }
         .boxed(),
     );
+    let history =
+        crate::history::protocol(&store.chain().genesis_hash(), config.chain_spec.fork_id());
+    let (history_config, history_requests) = crate::history::config(history.clone(), peer_places);
+    net_config.add_request_response_protocol(history_config);
+    // reason: an answer reads its file bytes from disk.
+    spawn.spawn_blocking(
+        "history-request-handler",
+        Some("networking"),
+        crate::history::serve(Arc::clone(&store), history_requests).boxed(),
+    );
+    if let Some(ranges) = store.history_files() {
+        let blocks_per_file = store.chain().blocks_per_file();
+        crate::cli::logging::event::Serving::History {
+            from: ranges.start() * blocks_per_file,
+            to: ranges.end() * blocks_per_file + (blocks_per_file - 1),
+        }
+        .emit();
+    }
     let strategy = sc_service::build_polkadot_syncing_strategy(
         config.protocol_id(),
         config.chain_spec.fork_id(),
@@ -1030,6 +1048,11 @@ fn new_full(
             metrics_registry: registry.as_ref(),
             metrics,
         })?;
+    // reason: a warping store holds no history from genesis when it starts.
+    if !warping {
+        crate::history::provide(&store, &*network, &history)
+            .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+    }
     // reason: the client notifies no import of initial sync (SDK `client.rs:589-593`), so the SDK
     // network future (`lib.rs:223-228`) leaves sync's handshake at its first best block; sync
     // announces each best block a store commit moves to here.

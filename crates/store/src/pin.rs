@@ -2,6 +2,7 @@ use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, io};
@@ -419,6 +420,11 @@ impl<'publication> Pin<'publication> {
     }
     pub(crate) fn declared_range(&self) -> &crate::file::Range {
         &self.binding.range
+    }
+
+    /// Fills `into` with the file's bytes from `at`.
+    pub fn read_at(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        self.identity.input()?.read_exact_at(into, at).map_err(StoreError::Read)
     }
 
     /// Keeps the file beyond the publication this pin may borrow.

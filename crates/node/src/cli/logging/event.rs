@@ -182,6 +182,18 @@ pub enum Serving<'text> {
     Public {
         addresses: &'text str,
     },
+    /// The blocks whose changes the node serves to peers that ask, from the first block of its
+    /// first whole file range to the last block of its last.
+    History {
+        from: u32,
+        to: u32,
+    },
+    /// The first changes file a peer asks for whose length, 4 GiB or more, does not fit the
+    /// answer's `u32`: the node answers that range as not held.
+    Unserved {
+        range: u32,
+        bytes: u64,
+    },
 }
 
 impl Serving<'_> {
@@ -214,6 +226,12 @@ impl Serving<'_> {
                     proxy = "required",
                     "Public"
                 );
+            }
+            Self::History { from, to } => {
+                tracing::info!(target: "shukuzo::serve", from = *from, to = *to, "History")
+            }
+            Self::Unserved { range, bytes } => {
+                tracing::warn!(target: "shukuzo::serve", range = *range, bytes = *bytes, "Unserved")
             }
         }
     }

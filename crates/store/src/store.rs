@@ -363,6 +363,31 @@ impl<'published> FileCatalogue<'published> {
         Err(StoreError::MissingHistory { block: key.1 })
     }
 
+    /// A row naming the changes file of file range `range`, held whole and visible to this
+    /// reader. Every changes row of one range names the same packed file, so the first is it.
+    fn changes_file(
+        &self,
+        chain: &Chain,
+        range: u32,
+    ) -> Option<(&'published Kind, &'published pin::Kept)> {
+        let blocks = chain.changes_range(range)?;
+        let first = *blocks.start();
+        let declared = file::Range::Changes(blocks);
+        for kind in self.changes_kinds() {
+            if let Ok(row) = self.row(&(kind.clone(), first))
+                && row.record().range == declared
+            {
+                return Some((kind, row));
+            }
+        }
+        None
+    }
+
+    /// The kinds whose rows are changes files.
+    fn changes_kinds(&self) -> impl Iterator<Item = &'published Kind> {
+        self.rows.kinds().filter(|kind| changes(kind))
+    }
+
     /// The latest visible snapshot at or below the requested point.
     pub(crate) fn first_visible<R: core::ops::RangeBounds<u32>>(
         &self,
@@ -389,6 +414,11 @@ impl<'published> FileCatalogue<'published> {
         };
         latest.map(|(key, held)| import::history::point::Catalogued { key, held })
     }
+}
+
+/// Whether `kind` is a main or child changes kind: the rows that name a range's changes file.
+fn changes(kind: &Kind) -> bool {
+    matches!(kind, Kind::Storage(storage) if crate::point::keyed(storage))
 }
 
 /// The finalized block's merkle values with the block and root they were checked against.
@@ -5867,6 +5897,37 @@ impl Store {
     pub fn first_history_point(&self) -> Result<u32, StoreError> {
         let published = self.core.published.load();
         metadata_row(published.metadata()?, FIRST)?.ok_or(StoreError::MissingHead)
+    }
+
+    /// The changes file this store holds whole for file range `range`, as peers are served it.
+    pub fn history_file(&self, range: u32) -> Option<pin::Pin<'static>> {
+        let published = self.core.published.load();
+        let catalogue = published.public_catalogue();
+        let (kind, row) = catalogue.changes_file(self.chain(), range)?;
+        Some(row.held(&self.chain().genesis_hash(), kind).owned())
+    }
+
+    /// The first and last file ranges for which [`Self::history_file`] holds a file.
+    pub fn history_files(&self) -> Option<RangeInclusive<u32>> {
+        let published = self.core.published.load();
+        let catalogue = published.public_catalogue();
+        let rows = catalogue.candidates();
+        let blocks_per_file = self.chain().blocks_per_file();
+        let low = catalogue
+            .changes_kinds()
+            .filter_map(|kind| rows.first_public(kind, ..))
+            .map(|((_, first), _)| first / blocks_per_file)
+            .min()?;
+        let high = catalogue
+            .changes_kinds()
+            .filter_map(|kind| rows.last_public(kind, ..))
+            .map(|((_, first), _)| first / blocks_per_file)
+            .max()?;
+        let first =
+            (low..=high).find(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
+        let last =
+            (first..=high).rfind(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
+        Some(first..=last)
     }
 
     /// Recovers a pinned changes proof from the imported files.

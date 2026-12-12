@@ -266,6 +266,8 @@ fn every_event_states_its_fields() {
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
         event::Network::Connected { peers: 1, ms: None }.emit();
         event::Network::Live { best: 11, finalized: 9 }.emit();
+        event::Serving::History { from: 0, to: 9_691_135 }.emit();
+        event::Serving::Unserved { range: 2, bytes: 4_294_967_296 }.emit();
         event::Warp::Proof { block: 9, ms: 4800 }.emit();
         event::Warp::State { bytes: 3_435_973_837, ms: 343_000 }.emit();
         event::Blocks::Imported { block: 12, hash: "0x8c1f", finalized: 10 }.emit();
@@ -307,6 +309,8 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",
             " INFO shukuzo::sync: Live best=11 finalized=9",
+            " INFO shukuzo::serve: History from=0 to=9691135",
+            " WARN shukuzo::serve: Unserved range=2 bytes=4294967296",
             " INFO shukuzo::sync: Warp phase=\"finality proofs verified\" block=9 ms=4800",
             " INFO shukuzo::sync: Warp phase=\"state imported\" bytes=3435973837 ms=343000",
             " INFO shukuzo::import: Imported block=12 hash=\"0x8c1f\" finalized=10",

@@ -63,6 +63,7 @@ use substrate_prometheus_endpoint::Registry;
 
 mod authorities;
 mod refusal;
+mod serving;
 
 pub(crate) fn aura_input(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (Header, Vec<u8>) {
     let root = BlakeTwo256::trie_root(rows.clone(), StateVersion::V1);

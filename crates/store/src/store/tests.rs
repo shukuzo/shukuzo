@@ -1,6 +1,7 @@
 mod faults;
 pub(crate) mod finalization;
 mod format;
+mod history;
 mod overlay;
 pub(crate) mod recovery;
 mod writes;

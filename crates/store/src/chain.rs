@@ -805,4 +805,11 @@ impl Chain {
     pub fn is_file_range_end(&self, number: u32) -> bool {
         number % self.blocks_per_file() == self.blocks_per_file() - 1
     }
+
+    /// The blocks whose changes file range `range` closes, or none past `u32`. Range 0 starts at
+    /// block 1: block 0's state is the genesis snapshot.
+    pub fn changes_range(&self, range: u32) -> Option<core::ops::RangeInclusive<u32>> {
+        let first = range.checked_mul(self.blocks_per_file())?;
+        Some(first.max(1)..=first.checked_add(self.blocks_per_file() - 1)?)
+    }
 }
