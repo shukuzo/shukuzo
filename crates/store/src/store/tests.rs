@@ -331,7 +331,8 @@ use core::sync::atomic::AtomicUsize;
 
 use hash_db::HashDB as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Key, RawRow};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Key};
 use shukuzo_test_support::{generated, spec};
 use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -3108,7 +3109,8 @@ fn materialize_resolves_by_hash() {
                     key: vec![2; 32],
                     value: StorageBytes::hashed(vec![9 + u8::try_from(index).unwrap(); 64]),
                 }];
-                let root = shukuzo_core::merkle::rebuild(&mut expected, &child_rows).unwrap();
+                let root =
+                    shukuzo_core::merkle::testing::rebuild(&mut expected, &child_rows).unwrap();
                 child_roots.push(root);
                 rows.push(RawRow {
                     key: Vec::from(child.prefixed_storage_key().as_slice()),
@@ -3126,7 +3128,7 @@ fn materialize_resolves_by_hash() {
                 }
             }
             rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-            let root = shukuzo_core::merkle::rebuild(&mut expected, &rows).unwrap();
+            let root = shukuzo_core::merkle::testing::rebuild(&mut expected, &rows).unwrap();
             let merkle = {
                 let mut table =
                     crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
@@ -3382,7 +3384,7 @@ fn storage_root_matches_delta_trie_root() {
         RawRow { key: Vec::from(b"b"), value: StorageBytes::inline(vec![6; 64]) },
     ];
     let mut expected = MemoryDB::<BlakeTwo256>::default();
-    let child_root = shukuzo_core::merkle::rebuild(&mut expected, &child_rows).unwrap();
+    let child_root = shukuzo_core::merkle::testing::rebuild(&mut expected, &child_rows).unwrap();
     let mut top = vec![
         RawRow { key: Vec::from(b":code"), value: StorageBytes::inline(vec![1; 64]) },
         RawRow { key: first.clone(), value: StorageBytes::hashed(vec![2; 64]) },
@@ -3394,7 +3396,7 @@ fn storage_root_matches_delta_trie_root() {
         },
     ];
     top.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let root = shukuzo_core::merkle::rebuild(&mut expected, &top).unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(&mut expected, &top).unwrap();
     let rows: Vec<_> = top
         .iter()
         .map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| Row {

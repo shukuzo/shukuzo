@@ -167,7 +167,7 @@ fn raw_extrinsics_preserve() {
         assert_eq!(&decoded, body);
         let mut trie = rows
             .into_iter()
-            .map(|(index, _, hashed, bytes)| shukuzo_core::merkle::RawRow {
+            .map(|(index, _, hashed, bytes)| shukuzo_core::merkle::testing::RawRow {
                 key: LayoutV1::<BlakeTwo256>::encode_index(*index),
                 value: StorageBytes { hashed: *hashed, bytes: bytes.clone() },
             })
@@ -175,7 +175,7 @@ fn raw_extrinsics_preserve() {
         trie.sort_unstable_by(|first, second| first.key.cmp(&second.key));
         let mut nodes = MemoryDB::<BlakeTwo256>::default();
         assert_eq!(
-            shukuzo_core::merkle::rebuild(&mut nodes, &trie).unwrap(),
+            shukuzo_core::merkle::testing::rebuild(&mut nodes, &trie).unwrap(),
             BlakeTwo256::ordered_trie_root(body.iter().map(Encode::encode).collect(), *version)
         );
     }

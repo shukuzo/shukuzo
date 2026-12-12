@@ -8,7 +8,8 @@ use std::{fs, thread};
 
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
-use shukuzo_core::merkle::{Entry, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::{runtime, spec};
 use sp_core::H256;
 use sp_state_machine::Backend as _;
@@ -94,9 +95,11 @@ fn header(number: u32) -> shukuzo_core::block::Header {
     use sp_runtime::traits::{BlakeTwo256, Hash as _};
     let rows = [CODE, b"a", b"b"]
         .map(|key| RawRow { key: key.to_vec(), value: StorageBytes::inline(value(key)) });
-    let root =
-        shukuzo_core::merkle::rebuild(&mut sp_trie::MemoryDB::<BlakeTwo256>::default(), &rows)
-            .unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(
+        &mut sp_trie::MemoryDB::<BlakeTwo256>::default(),
+        &rows,
+    )
+    .unwrap();
     shukuzo_core::block::Header {
         number,
         parent_hash: H256::zero(),

@@ -3,15 +3,23 @@ use std::alloc::System;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use parity_scale_codec::Encode as _;
 use shukuzo_test_utils::allocations::{self, Counting};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::{StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder, TrieDBMutBuilder};
 use trie_db::node::{Node, Value};
-use trie_db::{NibbleSlice, NodeCodec as _, TrieDBNodeIterator, TrieMut as _};
+use trie_db::{
+    NibbleSlice, NodeCodec as _, Trie as _, TrieConfiguration as _, TrieDBNodeIterator,
+    TrieMut as _,
+};
 
-use crate::merkle::{self, EMPTY_TRIE_ROOT, Element, Entry, Key, MerkleValues, Row, StorageBytes};
+use crate::error::ErrorKind;
+use crate::merkle::testing::RawRow;
+use crate::merkle::{
+    self, EMPTY_TRIE_ROOT, Element, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes,
+};
 
 type Changes = Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>;
 
@@ -571,5 +579,232 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
             );
         }
         parent = next;
+    }
+}
+
+#[test]
+fn two_phase_rebuild_reproduces_mixed_roots() {
+    // Values at the threshold: 33 bytes are hashed under LayoutV1 and 32 bytes are inline under both.
+    for keys in
+        [[b"changed".as_slice(), b"kept".as_slice(), b"short".as_slice()], [b"a", b"ab", b"abc"]]
+    {
+        let values = [
+            (keys[0].to_vec(), vec![7; 33]),
+            (keys[1].to_vec(), vec![8; 128]),
+            (keys[2].to_vec(), vec![9; 32]),
+        ];
+        let v0 = sp_trie::LayoutV0::<BlakeTwo256>::trie_root(
+            values.iter().map(|(key, value)| (key, value)),
+        );
+        let v1 = LayoutV1::<BlakeTwo256>::trie_root(values.iter().map(|(key, value)| (key, value)));
+        let mut db = MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+        let mut mixed = H256::default();
+        {
+            let mut trie =
+                TrieDBMutBuilder::<sp_trie::LayoutV0<BlakeTwo256>>::new(&mut db, &mut mixed)
+                    .build();
+            for (key, value) in &values {
+                let _ = trie.insert(key, value).unwrap();
+            }
+        }
+        {
+            let mut trie =
+                TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::from_existing(&mut db, &mut mixed)
+                    .build();
+            let _ = trie.insert(&values[0].0, &values[0].1).unwrap();
+        }
+        assert_ne!(v0, v1);
+        assert_ne!(v0, mixed);
+        assert_ne!(v1, mixed);
+        for (flags, expected) in
+            [([false, false, false], v0), ([true, true, false], v1), ([true, false, false], mixed)]
+        {
+            let rows = values
+                .iter()
+                .zip(flags)
+                .map(|((key, value), hashed)| RawRow {
+                    key: key.clone(),
+                    value: StorageBytes { hashed, bytes: value.clone() },
+                })
+                .collect::<Vec<_>>();
+            let mut actual =
+                MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+            let root = merkle::testing::rebuild(&mut actual, &rows).unwrap();
+            assert_eq!(root, expected);
+            let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&actual, &root).build();
+            for (key, value) in &values {
+                assert_eq!(trie.get(key).unwrap().as_ref(), Some(value));
+            }
+        }
+    }
+    let mut db = MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+    assert_eq!(merkle::testing::rebuild(&mut db, &[]).unwrap(), EMPTY_TRIE_ROOT);
+}
+
+#[test]
+fn whole_entry_rebuild_matches_sdk() {
+    fn nodes(mut db: MemoryDB<BlakeTwo256>) -> BTreeMap<H256, Vec<u8>> {
+        db.drain()
+            .into_iter()
+            .filter(|(_, (_, count))| *count > 0)
+            .map(|(hash, (node, _))| (hash, node))
+            .collect()
+    }
+
+    fn sdk(db: &mut dyn hash_db::HashDB<BlakeTwo256, Vec<u8>>, rows: &[RawRow]) -> H256 {
+        let mut root = H256::default();
+        {
+            let mut trie =
+                TrieDBMutBuilder::<sp_trie::LayoutV0<BlakeTwo256>>::new(db, &mut root).build();
+            for RawRow { key, value: StorageBytes { hashed, bytes: value } } in rows {
+                if !hashed {
+                    let _ = trie.insert(key, value).unwrap();
+                }
+            }
+        }
+        {
+            let mut trie =
+                TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::from_existing(db, &mut root).build();
+            for RawRow { key, value: StorageBytes { hashed, bytes: value } } in rows {
+                if *hashed {
+                    let _ = trie.insert(key, value).unwrap();
+                }
+            }
+        }
+        root
+    }
+
+    for seed in 0u32..64 {
+        let mut rows = BTreeMap::new();
+        for index in 0..seed * 8 {
+            let bytes = BlakeTwo256::hash(&(seed, index).encode());
+            let bytes = bytes.as_bytes();
+            // Keys over four byte values share prefixes, so branches carry values too.
+            let key = bytes[4..4 + usize::from(bytes[0] % 6)]
+                .iter()
+                .map(|byte| byte % 4)
+                .collect::<Vec<_>>();
+            let length = match bytes[1] % 4 {
+                0 => 32,
+                1 => 33,
+                _ => usize::from(bytes[2] % 80),
+            };
+            let _ = rows.insert(key, vec![bytes[3]; length]);
+        }
+        for layout in 0..3 {
+            let rows = rows
+                .iter()
+                .map(|(key, value)| {
+                    let hashed = match layout {
+                        0 => false,
+                        1 => value.len() >= 33,
+                        _ => value.first().is_some_and(|byte| byte % 2 == 0),
+                    };
+                    RawRow {
+                        key: key.clone(),
+                        value: StorageBytes { hashed, bytes: value.clone() },
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut expected =
+                MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+            let root = sdk(&mut expected, &rows);
+            let expected = (root, nodes(expected));
+            // A database that answers no read: one pass over the rows reads no node back.
+            let mut actual = Missing(MemoryDB::<BlakeTwo256>::new(
+                sp_trie::NodeCodec::<BlakeTwo256>::empty_node(),
+            ));
+            let root = merkle::testing::rebuild(&mut actual, &rows).unwrap();
+            assert_eq!((root, nodes(actual.0)), expected, "seed {seed}, layout {layout}");
+        }
+    }
+
+    // Full-key value prefixes differ from a leaf or value-bearing branch's own node prefix.
+    let rows = vec![
+        RawRow { key: Vec::new(), value: StorageBytes::hashed(vec![1; 33]) },
+        RawRow { key: b"a".to_vec(), value: StorageBytes::inline(vec![2; 80]) },
+        RawRow { key: b"aa".to_vec(), value: StorageBytes::hashed(vec![3; 128]) },
+        RawRow { key: b"ab".to_vec(), value: StorageBytes::hashed(Vec::new()) },
+        RawRow { key: b"b".to_vec(), value: StorageBytes::hashed(vec![4; 32]) },
+        RawRow { key: b"ba".to_vec(), value: StorageBytes::hashed(vec![5; 33]) },
+        RawRow { key: b"bb".to_vec(), value: StorageBytes::inline(vec![6; 33]) },
+    ];
+    let mut no_reads =
+        Missing(MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node()));
+    let root = merkle::testing::rebuild(&mut no_reads, &rows).unwrap();
+    let mut expected =
+        MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+    let expected_root = sdk(&mut expected, &rows);
+    assert_eq!((root, nodes(no_reads.0)), (expected_root, nodes(expected)));
+    let mut expected = sp_trie::PrefixedMemoryDB::<BlakeTwo256>::default();
+    let root = sdk(&mut expected, &rows);
+    let mut actual = sp_trie::PrefixedMemoryDB::<BlakeTwo256>::default();
+    assert_eq!(merkle::testing::rebuild(&mut actual, &rows).unwrap(), root);
+    {
+        let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&actual, &root).build();
+        for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
+            assert_eq!(trie.get(key).unwrap().as_ref(), Some(value));
+        }
+    }
+    let expected = expected
+        .drain()
+        .into_iter()
+        .filter(|(_, (_, count))| *count > 0)
+        .map(|(key, (value, _))| (key, value))
+        .collect::<BTreeMap<_, _>>();
+    let actual = actual
+        .drain()
+        .into_iter()
+        .filter(|(_, (_, count))| *count > 0)
+        .map(|(key, (value, _))| (key, value))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(actual, expected);
+}
+
+struct Missing(MemoryDB<BlakeTwo256>);
+
+impl hash_db::AsHashDB<BlakeTwo256, Vec<u8>> for Missing {
+    fn as_hash_db(&self) -> &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> {
+        self
+    }
+    fn as_hash_db_mut(&mut self) -> &mut dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> {
+        self
+    }
+}
+
+impl hash_db::HashDB<BlakeTwo256, Vec<u8>> for Missing {
+    fn get(&self, _key: &H256, _prefix: hash_db::Prefix<'_>) -> Option<Vec<u8>> {
+        None
+    }
+    fn contains(&self, _key: &H256, _prefix: hash_db::Prefix<'_>) -> bool {
+        false
+    }
+    fn insert(&mut self, prefix: hash_db::Prefix<'_>, value: &[u8]) -> H256 {
+        self.0.insert(prefix, value)
+    }
+    fn emplace(&mut self, key: H256, prefix: hash_db::Prefix<'_>, value: Vec<u8>) {
+        self.0.emplace(key, prefix, value);
+    }
+    fn remove(&mut self, key: &H256, prefix: hash_db::Prefix<'_>) {
+        self.0.remove(key, prefix);
+    }
+}
+
+#[test]
+fn rebuild_refuses_unordered_rows() {
+    for rows in [
+        vec![
+            RawRow { key: b"b".to_vec(), value: StorageBytes::inline(vec![2]) },
+            RawRow { key: b"a".to_vec(), value: StorageBytes::inline(vec![1]) },
+        ],
+        vec![
+            RawRow { key: b"a".to_vec(), value: StorageBytes::inline(vec![1]) },
+            RawRow { key: b"a".to_vec(), value: StorageBytes::inline(vec![2]) },
+        ],
+    ] {
+        let mut db = MemoryDB::<BlakeTwo256>::new(sp_trie::NodeCodec::<BlakeTwo256>::empty_node());
+        let error = merkle::testing::rebuild(&mut db, &rows).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert_eq!(error, MerkleError::InvalidOrder { index: 1 });
     }
 }

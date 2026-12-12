@@ -29,6 +29,10 @@ scale-bits = { workspace = true }
 parking_lot.workspace = true
 event-listener.workspace = true
 
+[features]
+# The trie rebuild that tests and benches build expected tries with.
+testing = []
+
 [dev-dependencies]
 scale-decode = { workspace = true }
 shukuzo-test-utils.workspace = true

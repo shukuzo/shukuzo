@@ -1,6 +1,7 @@
 use crate::Store;
 use crate::file::{Kind, Storage};
-use shukuzo_core::merkle::{Entry, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_utils::directory::scratch;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
@@ -76,7 +77,7 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                 if !child {
                     return state.clone();
                 }
-                let root = shukuzo_core::merkle::rebuild(
+                let root = shukuzo_core::merkle::testing::rebuild(
                     &mut MemoryDB::<BlakeTwo256>::default(),
                     &state
                         .iter()

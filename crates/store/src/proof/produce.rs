@@ -543,20 +543,22 @@ pub(crate) fn commitments(
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     }
     let first = *blocks.start();
-    let (mut previous, mut held) =
-        crate::state::kept::merkle(publication, first, admit.budget(), chain)?;
-    let values = previous.encode();
-    admit.grow(values.len())?;
-    let mut changes = Vec::new();
-    for number in first + 1..=*blocks.end() {
-        let (next, retained) =
-            crate::state::kept::merkle(publication, number, admit.budget(), chain)?;
-        let change = previous.changes(&next)?.encode();
-        admit.grow(change.len())?;
-        changes.push(change);
-        (previous, held) = (next, retained);
-    }
-    drop(held);
+    let budget = admit.budget().cloned();
+    let (mut values, mut changes) = (Vec::new(), Vec::new());
+    crate::state::kept::values(publication, blocks, chain, budget.as_ref(), |previous, next| {
+        match previous {
+            Some(previous) => {
+                let change = previous.changes(next)?.encode();
+                admit.grow(change.len())?;
+                changes.push(change);
+            }
+            None => {
+                values = next.encode();
+                admit.grow(values.len())?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(kind::Merkle { first, values, changes })
 }
 

@@ -160,14 +160,6 @@ impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sy
     pub(crate) fn over(read: F, hasher: crate::SeedableRandomState) -> Self {
         Self::new(read, hasher)
     }
-
-    /// The node the trie wrote at `hash`.
-    pub(crate) fn node(&self, hash: &H256) -> Option<Vec<u8>> {
-        self.nodes
-            .raw(hash, hash_db::EMPTY_PREFIX)
-            .map(|(node, _)| node.clone())
-            .filter(|node| !node.is_empty())
-    }
 }
 
 impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync>

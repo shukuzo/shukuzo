@@ -1,5 +1,6 @@
 use hash_db::{AsHashDB as _, EMPTY_PREFIX, HashDB as _};
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::{LayoutV1, MemoryDB, TrieConfiguration as _};
 
@@ -59,7 +60,7 @@ fn one_byte_key_update_matches_sdk() {
 #[test]
 fn delta_never_writes_shared_cache() {
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::rebuild(
+    let root = shukuzo_core::merkle::testing::rebuild(
         &mut nodes,
         &[RawRow { key: b"key".to_vec(), value: StorageBytes::inline(b"old".to_vec()) }],
     )
@@ -284,7 +285,8 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     );
     let updated = nodes.result(result).unwrap();
     assert_eq!(updated, expected);
-    assert_eq!(nodes.node(&updated).map(|node| BlakeTwo256::hash(&node)), Some(updated));
+    let node = nodes.nodes.raw(&updated, EMPTY_PREFIX).map(|(node, _)| BlakeTwo256::hash(node));
+    assert_eq!(node, Some(updated));
 }
 
 /// A delta continuing an earlier delta's table holds what one delta doing both writes holds,

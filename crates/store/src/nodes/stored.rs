@@ -159,44 +159,38 @@ impl<F: FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, Sto
 
 /// The encoding of `visited`, a node the visitor emitted, with its value in its stored form:
 /// inline, or where its tag says hashed, under the hash `hashed` gives from the node's partial
-/// key and the value. None for the empty node, which has no value.
+/// key and the value. None where the visitor's bytes are already the stored form: the empty node
+/// and a branch without a value.
 pub(crate) fn restore<'visited>(
     visited: &'visited [u8],
     hashed: impl FnOnce(NibbleSlice<'visited>, &'visited [u8]) -> H256,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let node = Codec::decode(visited).map_err(shukuzo_core::merkle::MerkleError::from)?;
     let (partial, children, tagged) = match node {
-        Node::Leaf(partial, Value::Inline(tagged)) => (partial, None, Some(tagged)),
-        Node::NibbledBranch(partial, children, value) => {
-            let tagged = match value {
-                Some(Value::Inline(tagged)) => Some(tagged),
-                None => None,
-                // reason: the V0 visitor never makes a hashed placeholder.
-                Some(Value::Node(_)) => unreachable!("SDK V0 hashed placeholder"),
-            };
+        Node::Leaf(partial, Value::Inline(tagged)) => (partial, None, tagged),
+        Node::NibbledBranch(partial, children, Some(Value::Inline(tagged))) => {
             (partial, Some(children), tagged)
         }
-        Node::Empty => return Ok(None),
+        // reason: the V0 visitor never makes a hashed placeholder.
+        Node::NibbledBranch(_, _, Some(Value::Node(_))) => {
+            unreachable!("SDK V0 hashed placeholder")
+        }
+        Node::Empty | Node::NibbledBranch(_, _, None) => return Ok(None),
         // reason: trie_visit with the Substrate V0 layout emits only the variants above.
         Node::Leaf(_, Value::Node(_)) | Node::Extension(..) | Node::Branch(..) => {
             unreachable!("SDK V0 node")
         }
     };
-    let value = match tagged {
-        Some(tagged) => {
-            // reason: `visit` reads only tagged values.
-            let (&tag, value) = tagged.split_first().expect("a tagged value starts with its tag");
-            Some(match tag {
-                0 => Form::Inline(value),
-                _ => Form::Hashed(hashed(partial, value)),
-            })
+    // reason: `visit` reads only tagged values.
+    let (&tag, value) = tagged.split_first().expect("a tagged value starts with its tag");
+    let hash;
+    let stored = match tag {
+        0 => Value::Inline(value),
+        _ => {
+            hash = hashed(partial, value);
+            Value::Node(hash.as_bytes())
         }
-        None => None,
     };
-    let stored = value.as_ref().map(|value| match value {
-        Form::Inline(bytes) => Value::Inline(bytes),
-        Form::Hashed(hash) => Value::Node(hash.as_bytes()),
-    });
     let encoded = match children {
         Some(children) => {
             let mut references = [None; CHILDREN];
@@ -211,15 +205,10 @@ pub(crate) fn restore<'visited>(
                 partial.right_iter(),
                 partial.len(),
                 references.iter(),
-                stored,
+                Some(stored),
             )
         }
-        // reason: a leaf emitted by trie_visit always carries its row's value.
-        None => Codec::leaf_node(
-            partial.right_iter(),
-            partial.len(),
-            stored.expect("a leaf the visitor emits has a value"),
-        ),
+        None => Codec::leaf_node(partial.right_iter(), partial.len(), stored),
     };
     Ok(Some(encoded))
 }

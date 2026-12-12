@@ -2,7 +2,8 @@ use core::assert_matches;
 use core::cell::RefCell;
 
 use hash_db::{HashDB, HashDBRef, Prefix};
-use shukuzo_core::merkle::{RawRow, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::testing::RawRow;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
@@ -35,7 +36,7 @@ fn child_keyspace_prefix_is_ambiguous() {
     let top_value = vec![3; 64];
     let child_value = vec![4; 64];
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
-    let child_root = shukuzo_core::merkle::rebuild(
+    let child_root = shukuzo_core::merkle::testing::rebuild(
         &mut nodes,
         &[RawRow { key: child_key.to_vec(), value: StorageBytes::hashed(child_value.clone()) }],
     )
@@ -49,7 +50,7 @@ fn child_keyspace_prefix_is_ambiguous() {
         },
     ];
     top_rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let top_root = shukuzo_core::merkle::rebuild(&mut nodes, &top_rows).unwrap();
+    let top_root = shukuzo_core::merkle::testing::rebuild(&mut nodes, &top_rows).unwrap();
     let requests = Requests { nodes, values: RefCell::new(Vec::new()) };
     assert_eq!(
         sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
@@ -91,7 +92,7 @@ fn merkle_materializes_top_nodes() {
         RawRow { key: b"b".to_vec(), value: StorageBytes::hashed(vec![2; 64]) },
     ];
     let mut expected = MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::rebuild(&mut expected, &rows).unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(&mut expected, &rows).unwrap();
     let merkle = shukuzo_core::merkle::MerkleValues::new(vec![
         shukuzo_core::merkle::Row {
             entry: shukuzo_core::merkle::Entry::of(b"a").into_owned(),
@@ -136,7 +137,7 @@ fn short_key_can_be_branch_value() {
         RawRow { key: vec![b'a'; 40], value: StorageBytes::hashed(vec![2; 64]) },
     ];
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::rebuild(&mut nodes, &rows).unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(&mut nodes, &rows).unwrap();
     let encoded = HashDB::get(&nodes, &root, hash_db::EMPTY_PREFIX).unwrap();
     assert!(matches!(
         sp_trie::NodeCodec::<BlakeTwo256>::decode(&encoded).unwrap(),

@@ -25,7 +25,7 @@ scale-decode.workspace = true
 scale-info = { workspace = true, features = ["decode", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
-shukuzo-core = { path = "../../crates/core" }
+shukuzo-core = { path = "../../crates/core", features = ["testing"] }
 shukuzo-test-utils.workspace = true
 sp-core.workspace = true
 sp-crypto-hashing.workspace = true

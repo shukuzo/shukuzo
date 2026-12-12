@@ -339,7 +339,8 @@ mod tests {
     use std::path::Path;
 
     use redb::{ReadableDatabase as _, TableDefinition, TableHandle as _};
-    use shukuzo_core::merkle::{RawRow, StorageBytes};
+    use shukuzo_core::merkle::StorageBytes;
+    use shukuzo_core::merkle::testing::RawRow;
     use sp_runtime::traits::BlakeTwo256;
     use sp_storage::ChildInfo;
 
@@ -438,7 +439,7 @@ mod tests {
                 let child_rows =
                     if child.storage_key() == b"a0" { &[][..] } else { child_rows.as_slice() };
                 let mut nodes = sp_trie::MemoryDB::<BlakeTwo256>::default();
-                let root = shukuzo_core::merkle::rebuild(&mut nodes, child_rows).unwrap();
+                let root = shukuzo_core::merkle::testing::rebuild(&mut nodes, child_rows).unwrap();
                 flat::tests::set(
                     state,
                     &child.prefixed_storage_key().as_slice(),

@@ -5,9 +5,11 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
+use hash_db::{EMPTY_PREFIX, HashDB as _};
 use redb::{AccessGuard, ReadableTable as _, ReadableTableMetadata as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_test_support::{rows, spec};
 use sp_core::Pair as _;
 use sp_io::MultiRemovalResults;
@@ -144,7 +146,7 @@ pub(crate) fn merkle(
                 }) {
                     group.push(following?.row);
                 }
-                let root = merkle::rebuild(&mut db, &group)?;
+                let root = merkle::testing::rebuild(&mut db, &group)?;
                 // reason: rebuild stores every group's root, whose full keys share its entry.
                 let node =
                     db.get(&root, EMPTY_PREFIX).expect("a rebuild stores every group's root");
@@ -206,7 +208,7 @@ fn bootstrap_merkle_matches_full_rebuild() {
             })
             .collect();
         let mut reference = MemoryDB::<BlakeTwo256>::default();
-        let root = merkle::rebuild(&mut reference, &rows).unwrap();
+        let root = merkle::testing::rebuild(&mut reference, &rows).unwrap();
         if layout < 2 {
             assert_eq!(
                 root,
@@ -807,7 +809,7 @@ fn cache_miss_rebuilds_path() {
         .collect();
     let mut sorted = relative.clone();
     sorted.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let root = merkle::rebuild(&mut reference, &sorted).unwrap();
+    let root = merkle::testing::rebuild(&mut reference, &sorted).unwrap();
     let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&reference, &root).build();
     for depth in 1..=3 {
         let (path, hash, encoded) = TrieDBNodeIterator::new(&trie)

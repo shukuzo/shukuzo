@@ -1,50 +1,21 @@
-//! Uniform trie rebuilding and entry insertions, removals and replacements across parent sizes,
-//! beside the SDK's trie builder and delta root on the same keys and values.
+//! Entry insertions, removals and replacements across parent sizes, beside the SDK's delta root
+//! on the same keys and values.
 
 use crate::merkle::{delta, key, sdk_root};
 use core::hint::black_box;
-use shukuzo_core::merkle::{Entry, MerkleValues, RawRow, StorageBytes, rebuild};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::StateVersion;
-use sp_trie::{LayoutV0, LayoutV1, MemoryDB};
+use sp_trie::{LayoutV1, MemoryDB};
 use std::collections::BTreeMap;
 use trie_db::{TrieBuilder, TrieLayout, trie_visit};
 
 const WORK: usize = 4096;
 
 pub(crate) fn run() {
-    for version in [StateVersion::V0, StateVersion::V1] {
-        for bytes in [8, 64] {
-            for count in [1, 16, 256] {
-                let mut rows: Vec<_> = (0..count)
-                    .map(|index| RawRow {
-                        key: key(index),
-                        value: StorageBytes {
-                            hashed: version == StateVersion::V1,
-                            bytes: vec![1; bytes],
-                        },
-                    })
-                    .collect();
-                rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-                let ours = || {
-                    let mut nodes = MemoryDB::<BlakeTwo256>::default();
-                    let root = rebuild(&mut nodes, &rows).unwrap();
-                    (root, nodes)
-                };
-                let sdk = || match version {
-                    StateVersion::V0 => build::<LayoutV0<BlakeTwo256>>(&rows),
-                    StateVersion::V1 => build::<LayoutV1<BlakeTwo256>>(&rows),
-                };
-                assert_eq!(ours().0, sdk().0);
-                let name = format!("{count} trie rows of {bytes} bytes in {version:?}");
-                let iterations = (WORK / count) as u32;
-                bench(&format!("rebuild {name}"), iterations, ours);
-                bench(&format!("build {name} with trie-db"), iterations, sdk);
-            }
-        }
-    }
     for count in [16, 256, WORK] {
         updates(count);
     }

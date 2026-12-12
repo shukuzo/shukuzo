@@ -11,7 +11,8 @@ use redb::{
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use scale_info::meta_type;
 use shukuzo_core::block::Header;
-use shukuzo_core::merkle::{Entry, MerkleValues, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
@@ -448,7 +449,7 @@ fn values(number: u32, first: Option<&[u8]>) -> Vec<RawRow> {
 }
 fn merkle(rows: &[RawRow]) -> MerkleValues {
     let mut nodes = sp_trie::MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::rebuild(&mut nodes, rows).unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(&mut nodes, rows).unwrap();
     let entries = rows
         .iter()
         .map(|row| crate::store::tests::entry_key(&row.key))

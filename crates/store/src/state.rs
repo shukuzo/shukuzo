@@ -8,17 +8,14 @@ pub(crate) mod tries;
 pub(crate) mod versions;
 
 use crate::nodes::head::Source as _;
-use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use hash_db::{EMPTY_PREFIX, HashDB as _, Prefix};
+use hash_db::Prefix;
 use shukuzo_core::error::report;
 use shukuzo_core::merkle;
-use shukuzo_core::merkle::{
-    Element, Entry, Key, MerkleValues, RawRow, StorageBytes, closest_descendant,
-};
+use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, StorageBytes, closest_descendant};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
@@ -33,7 +30,6 @@ use crate::chain::Chain;
 use crate::changes::Changes;
 use crate::code::Selection;
 use crate::nodes::SharedCache;
-use crate::nodes::delta::Delta;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
@@ -388,20 +384,6 @@ fn nibbles(prefix: &Prefix<'_>) -> usize {
     prefix.0.len() * 2 + usize::from(prefix.1.is_some())
 }
 
-/// Where `key` lies against the keys below the node at `prefix`: before, below or after them.
-fn below(key: &[u8], prefix: &Prefix<'_>) -> Ordering {
-    let bytes = key.iter().take(prefix.0.len()).cmp(prefix.0.iter());
-    if bytes != Ordering::Equal {
-        return bytes;
-    }
-    match (prefix.1, key.get(prefix.0.len())) {
-        _ if key.len() < prefix.0.len() => Ordering::Less,
-        (None, _) => Ordering::Equal,
-        (Some(_), None) => Ordering::Less,
-        (Some(nibble), Some(byte)) => (byte & 0xF0).cmp(&nibble),
-    }
-}
-
 /// `row` with the first `base` bytes of its key removed.
 fn without_base(row: StoragePair, base: usize) -> Result<StoredRow, StoreError> {
     let (mut key, value) = row?;
@@ -411,28 +393,6 @@ fn without_base(row: StoragePair, base: usize) -> Result<StoredRow, StoreError> 
     )]
     let _ = key.drain(..base);
     Ok(StoredRow { key, value })
-}
-
-/// The nodes of the subtrie `depth` nibbles below its trie's root, rebuilt from its rows keyed
-/// below that trie's root: every node below it is the standalone trie's, and its own node is that
-/// trie's root repositioned.
-fn subtrie(
-    rows: &[RawRow],
-    depth: usize,
-    hasher: crate::SeedableRandomState,
-) -> Result<crate::nodes::Table, StoreError> {
-    let mut nodes = Delta::over(|_: &H256, _| Ok(None), hasher);
-    let result = merkle::rebuild(&mut nodes, rows).map_err(StoreError::from);
-    let root = nodes.finish(result)?;
-    if depth > 0 && !rows.is_empty() {
-        // reason: rebuild stores the root it returns.
-        let encoded = nodes.node(&root).expect("a rebuild stores the root it returns");
-        let positioned = merkle::reposition(&encoded, depth)?;
-        nodes.remove(&root, EMPTY_PREFIX);
-        let _ = nodes.insert(EMPTY_PREFIX, &positioned);
-    }
-    nodes.finish(Ok(()))?;
-    Ok(nodes.into_table())
 }
 
 pub(crate) fn node_bounds(prefix: &Prefix<'_>) -> (Vec<u8>, Bound<Vec<u8>>) {
@@ -987,7 +947,7 @@ impl FlatStorage {
                 return Ok(Some(value));
             }
             return match child {
-                Some(child) => self.child_historical_node(child, hash, &position),
+                Some(child) => self.rebuilt(Some(child), hash, &position, 0),
                 None => self.historical_node(hash, prefix),
             };
         };
@@ -1027,69 +987,60 @@ impl FlatStorage {
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let merkle = self.held()?;
-        for element in merkle.elements() {
-            if let Element::Short { key: _, hashed: true, value } = element
-                && value.as_ref() == hash.as_bytes()
-            {
-                return self.layered(
-                    self.layers(&self.branch),
-                    Some(merkle),
-                    None,
-                    element.key(),
-                    &mut |stored| Ok(stored.map(|stored| stored.bytes.into_owned())),
-                );
+        let entry = Entry::of(prefix.0);
+        let element = merkle.position(entry.bytes()).and_then(|index| merkle.elements().get(index));
+        // reason: trie-db reads a value node under its whole key.
+        if let Some(Element::Short { key, hashed: true, value }) = element
+            && value.as_ref() == hash.as_bytes()
+        {
+            return self.layered(
+                self.layers(&self.branch),
+                Some(merkle),
+                None,
+                key,
+                &mut |stored| Ok(stored.map(|stored| stored.bytes.into_owned())),
+            );
+        }
+        // reason: only prefixes shorter than an entry id, outside the child prefix, name nodes
+        // above the elements.
+        if let Key::Short(_) = entry {
+            let nodes = crate::nodes::materialize(merkle, *self.cache.hasher())?;
+            let value = crate::nodes::get(&nodes, hash);
+            self.cache.consolidate(nodes);
+            if value.is_some() {
+                return Ok(value);
             }
         }
-        // reason: a complete FRAME prefix selects its subtree, whose ancestors end above it.
-        let selected = prefix.0.first_chunk::<32>().and_then(|key| merkle.position(key));
-        let entries = match selected {
-            Some(index) => {
-                merkle.elements().get(index..=index).expect("a merkle position names an element")
-            }
-            None => {
-                let nodes = crate::nodes::materialize(merkle, *self.cache.hasher())?;
-                let value = crate::nodes::get(&nodes, hash);
-                self.cache.consolidate(nodes);
-                if value.is_some() {
-                    return Ok(value);
-                }
-                merkle.elements()
-            }
-        };
-        let entry = Entry::of(prefix.0);
-        for element in entries {
-            let matches_hash = match element {
-                Element::Prefix { id: _, node: _ } | Element::ChildRoots { node: _ } => false,
-                Element::Short { key: _, hashed, value } => {
-                    *hashed && value.as_ref() == hash.as_bytes()
-                }
-            };
-            if !matches_hash && entry != Entry::of(element.key()) {
-                continue;
-            }
-            // reason: a miss names its node's position; only the rows below it rebuild that node.
-            let short = matches!(Entry::of(element.key()), Key::Short(_));
-            let (start, end) = if short {
-                (Vec::from(element.key()), Bound::Included(Vec::from(element.key())))
-            } else {
-                node_bounds(prefix)
-            };
-            let base = if short { 0 } else { element.key().len() };
-            let rows = self
-                .rows_of(
-                    None,
-                    &(Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice)),
-                    &self.branch,
-                )?
-                .map(|row| without_base(row, base));
-            let depth = if short { 0 } else { nibbles(prefix) - 2 * base };
-            if let Some(value) =
-                crate::nodes::read::rebuild(hash, depth, rows, Some(&self.cache))?.1
-            {
-                return Ok(Some(value));
-            }
+        if let Some(
+            element @ (Element::Prefix { id: _, node: _ } | Element::ChildRoots { node: _ }),
+        ) = element
+            && let Some(value) = self.rebuilt(None, hash, prefix, element.key().len())?
+        {
+            return Ok(Some(value));
         }
         self.keyspaced_node(merkle, hash, prefix)
+    }
+
+    /// The node at `hash` and `prefix` in `child`, or in the main trie if absent, rebuilt from
+    /// the rows below `prefix` with their first `base` bytes, their element's key, left out.
+    fn rebuilt(
+        &self,
+        child: Option<&ChildInfo>,
+        hash: &H256,
+        prefix: &Prefix<'_>,
+        base: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        // reason: a miss names its node's position; only the rows below it rebuild that node.
+        let (start, end) = node_bounds(prefix);
+        let rows = self
+            .rows_of(
+                child,
+                &(Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice)),
+                &self.branch,
+            )?
+            .map(|row| without_base(row, base));
+        let depth = nibbles(prefix) - 2 * base;
+        Ok(crate::nodes::read::rebuild(hash, depth, rows, Some(&self.cache))?.1)
     }
 
     /// The node at `hash` and `prefix` in the child trie of whichever SDK keyspace begins
@@ -1116,39 +1067,11 @@ impl FlatStorage {
             if !root {
                 continue;
             }
-            if let Some(value) = self.child_historical_node(&child, hash, &(relative, prefix.1))? {
+            if let Some(value) = self.rebuilt(Some(&child), hash, &(relative, prefix.1), 0)? {
                 return Ok(Some(value));
             }
         }
         Ok(None)
-    }
-
-    fn child_historical_node(
-        &self,
-        child: &ChildInfo,
-        hash: &H256,
-        prefix: &Prefix<'_>,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut rows = Vec::new();
-        let listed = self.rows_of(
-            Some(child),
-            &(Bound::Included(prefix.0), Bound::Unbounded),
-            &self.branch,
-        )?;
-        for row in listed {
-            let (key, StorageBytes { hashed, bytes: value }) = row?;
-            match below(&key, prefix) {
-                Ordering::Less => {}
-                Ordering::Greater => break,
-                Ordering::Equal => {
-                    rows.push(RawRow { key, value: StorageBytes { hashed, bytes: value } })
-                }
-            }
-        }
-        let nodes = subtrie(&rows, nibbles(prefix), *self.cache.hasher())?;
-        let value = crate::nodes::get(&nodes, hash);
-        self.cache.consolidate(nodes);
-        Ok(value)
     }
 
     pub(crate) fn closest_merkle_value<

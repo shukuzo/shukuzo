@@ -1509,7 +1509,6 @@ pub(crate) fn merkle(
 ) -> Result<(MerkleValues, Charge), StoreError> {
     let published = publication.at(at)?;
     let mut charge = crate::import::charge(budget, 0)?;
-    let mut base = Vec::new();
     let mut values = Vec::new();
     let Some(source) = merkle_source(&published.published, at) else {
         return Err(StoreError::MissingHistory { block: at });
@@ -1518,34 +1517,28 @@ pub(crate) fn merkle(
         let kind = Kind::Chain(file::Chain::Merkle);
         let boundary = file::domain(&kind, &record.record().range).first;
         let pin = record.held(chain, &kind);
-        read_merkle(&pin, boundary, None, &mut base, &mut charge)?;
-        read_merkle(&pin, at, Some(boundary), &mut values, &mut charge)?;
-    } else {
-        for element in published.published.drained_merkle.elements() {
-            replace(&mut base, element.key(), Some(&element.value()), &mut charge)?;
+        let mut base = Vec::new();
+        read_merkle(&pin, boundary..=boundary, &mut base, &mut charge)?;
+        read_merkle(&pin, boundary + 1..=at, &mut values, &mut charge)?;
+        let base = canonical_base(base, &mut charge)?;
+        return merkle_values(&base, values, charge);
+    }
+    for (_, span, journal) in &published.sources {
+        if *span.start() > at {
+            break;
         }
-        for (_, span, journal) in &published.sources {
-            if *span.start() > at {
-                break;
-            }
-            let changed = journal.payloads.iter().take_while(|changes| changes.number() <= at);
-            for crate::changes::MerkleRow { key, value } in
-                changed.flat_map(|changes| changes.merkle_rows())
-            {
-                replace(&mut values, key, value.as_ref(), &mut charge)?;
-            }
+        let changed = journal.changes().iter().take_while(|changes| changes.number() <= at);
+        for crate::changes::MerkleRow { key, value } in
+            changed.flat_map(|changes| changes.merkle_rows())
+        {
+            replace(&mut values, key, value.as_ref(), &mut charge)?;
         }
     }
-    merkle_values(base, values, charge)
+    merkle_values(&published.published.drained_merkle, values, charge)
 }
 
-/// The merkle values of `base`, the canonical snapshot, with `values`' changes applied, charged
-/// to `charge`.
-fn merkle_values(
-    base: Versions,
-    values: Versions,
-    mut charge: Charge,
-) -> Result<(MerkleValues, Charge), StoreError> {
+/// The canonical snapshot of a Merkle file's positioned rows `base`, charged to `charge`.
+fn canonical_base(base: Versions, charge: &mut Charge) -> Result<MerkleValues, StoreError> {
     charge.grow(base.len() * size_of::<(Key<Vec<u8>>, bool, Vec<u8>)>())?;
     let mut rows = Vec::with_capacity(base.len());
     for (key, value) in base {
@@ -1554,23 +1547,132 @@ fn merkle_values(
         let entry = Entry::of(&key).into_owned();
         rows.push(Row { entry, value: datum });
     }
-    let canonical = crate::verify::canonical(rows, &mut charge)?;
+    crate::verify::canonical(rows, charge)
+}
+
+/// The merkle values of `base` with `values`' changes applied, charged to `charge`.
+fn merkle_values(
+    base: &MerkleValues,
+    values: Versions,
+    mut charge: Charge,
+) -> Result<(MerkleValues, Charge), StoreError> {
     charge.grow(values.len() * size_of::<(Key<Vec<u8>>, Option<StorageBytes<Vec<u8>>>)>())?;
     let mut changes = Vec::with_capacity(values.len());
     for (key, value) in values {
         charge.grow(key.len())?;
         changes.push((Entry::of(&key).into_owned(), value));
     }
-    let merkle_values = crate::verify::apply(&canonical, changes, &mut charge)?;
-    drop(canonical);
+    let merkle_values = crate::verify::apply(base, changes, &mut charge)?;
     let _ = crate::verify::root(&merkle_values, &mut charge)?;
-    let retained = crate::verify::retained(merkle_values.elements())?;
+    retain(&merkle_values, &mut charge)?;
+    Ok((merkle_values, charge))
+}
+
+/// Leaves `charge` holding what `values` retain.
+fn retain(values: &MerkleValues, charge: &mut Charge) -> Result<(), StoreError> {
+    let retained = crate::verify::retained(values.elements())?;
     if retained > charge.bytes() {
         charge.grow(retained - charge.bytes())?;
     } else {
         charge.shrink(charge.bytes() - retained);
     }
-    Ok((merkle_values, charge))
+    Ok(())
+}
+
+/// Hands `each` the merkle values of every block of `blocks` in block order, each after the
+/// block's before it: the first block's, and a block's a Merkle file holds as its snapshot,
+/// reconstructed in full; every other block's derived from the block before by its own change
+/// rows, read in one forward pass over each file it lies in, or from the journals above the
+/// drained block. Each block's values are released once the next block's are handed over.
+pub(crate) fn values(
+    publication: &Publication,
+    blocks: core::ops::RangeInclusive<u32>,
+    chain: &H256,
+    budget: Option<&Arc<Budget>>,
+    mut each: impl FnMut(Option<&MerkleValues>, &MerkleValues) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (first, last) = blocks.into_inner();
+    let committed = publication.at(last)?;
+    let mut current = merkle(publication, first, budget, chain)?;
+    each(None, &current.0)?;
+    // reason: the drain writes a block's Merkle rows into a file in the transaction that
+    // advances the drained block past it, so every block up to it lies in a file.
+    let filed = last.min(committed.published.drained());
+    let mut number = first + 1;
+    while number <= filed {
+        let Some(record) = holding::merkle_file(&committed.published, number) else {
+            return Err(StoreError::MissingHistory { block: number });
+        };
+        // reason: a snapshot's rows at its block are its values, positioned, not changes.
+        number = if let file::Range::Snapshot(_) = record.record().range {
+            let next = merkle(publication, number, budget, chain)?;
+            each(Some(&current.0), &next.0)?;
+            current = next;
+            number + 1
+        } else {
+            let end = filed.min(*record.record().range.blocks().end());
+            let pin = record.held(chain, &Kind::Chain(file::Chain::Merkle));
+            filed_values(&pin, number..=end, budget, &mut current, &mut each)?;
+            end + 1
+        };
+    }
+    let journals = committed.sources.iter().flat_map(|(_, _, journal)| journal.changes());
+    let above = journals.skip_while(|changes| changes.number() < number);
+    for changes in above.take_while(|changes| changes.number() <= last) {
+        advance(&mut current, changes.merkle_delta(), budget, &mut each)?;
+    }
+    Ok(())
+}
+
+/// Hands `each` the values of every block of `blocks`, which lie past the boundary of the Merkle
+/// file `pin` holds, derived from `current` by the change rows of one forward pass.
+fn filed_values(
+    pin: &crate::pin::Pin<'_>,
+    blocks: core::ops::RangeInclusive<u32>,
+    budget: Option<&Arc<Budget>>,
+    current: &mut (MerkleValues, Charge),
+    each: &mut impl FnMut(Option<&MerkleValues>, &MerkleValues) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (mut number, end) = blocks.into_inner();
+    let allowance = pin.block_allowance()?;
+    let _scan_guard = crate::import::charge(budget, allowance)?;
+    let mut rows =
+        pin.scan_blocks(allowance, number..=end, None, crate::generation::Direction::Forward)?;
+    let mut delta = Vec::new();
+    let mut charge = crate::import::charge(budget, 0)?;
+    while let Some(page) = rows.read(allowance)? {
+        for row in page {
+            for _ in number..row.block {
+                advance(current, core::mem::take(&mut delta), budget, each)?;
+                charge.shrink(charge.bytes());
+            }
+            number = row.block;
+            charge.grow(row.key().len())?;
+            let value = owned(file::storage(row.payload())?.as_ref(), &mut charge)?;
+            delta.push((Entry::of(row.key()).into_owned(), value));
+        }
+    }
+    for _ in number..=end {
+        advance(current, core::mem::take(&mut delta), budget, each)?;
+        charge.shrink(charge.bytes());
+    }
+    Ok(())
+}
+
+/// Hands `each` the values `delta`, a block's change rows, derives from `current`, which they
+/// then replace.
+fn advance(
+    current: &mut (MerkleValues, Charge),
+    delta: crate::unfinalized::MerkleDelta,
+    budget: Option<&Arc<Budget>>,
+    each: &mut impl FnMut(Option<&MerkleValues>, &MerkleValues) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut charge = crate::import::charge(budget, 0)?;
+    let next = crate::verify::apply(&current.0, delta, &mut charge)?;
+    retain(&next, &mut charge)?;
+    each(Some(&current.0), &next)?;
+    *current = (next, charge);
+    Ok(())
 }
 
 fn replace(
@@ -1620,11 +1722,10 @@ fn replace(
     Ok(())
 }
 
-/// Each entry's merkle value at `at` and after `after`, from the merkle chain file `pin` holds.
+/// Each entry's latest merkle value in `blocks`, from the merkle chain file `pin` holds.
 fn read_merkle(
     pin: &crate::pin::Pin<'_>,
-    at: u32,
-    after: Option<u32>,
+    blocks: core::ops::RangeInclusive<u32>,
     values: &mut Versions,
     charge: &mut Charge,
 ) -> Result<(), StoreError> {
@@ -1633,17 +1734,15 @@ fn read_merkle(
     let _working_guard = crate::import::charge(charge.budget(), workspace)?;
     let mut rows = file::raw::paged::rows::KeyRows::new(
         pin.opened(&region, opening, workspace)?,
-        0..=at,
+        blocks,
         None,
     );
     rows.latest();
     while let Some(required) = rows.required()? {
         let _row_guard = crate::import::charge(charge.budget(), required)?;
         for row in rows.read(required)?.into_iter().flatten() {
-            if after.is_none_or(|after| row.block > after) {
-                let value = file::storage(row.payload())?;
-                replace(values, row.key(), value.as_ref(), charge)?;
-            }
+            let value = file::storage(row.payload())?;
+            replace(values, row.key(), value.as_ref(), charge)?;
         }
     }
     Ok(())
@@ -2059,7 +2158,7 @@ pub(crate) mod tests {
         let budget = Arc::new(Budget::new(2 * workspace + file::READ_BYTES).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let mut values = Vec::new();
-        read_merkle(&held(), 2, Some(0), &mut values, &mut charge).unwrap();
+        read_merkle(&held(), 1..=2, &mut values, &mut charge).unwrap();
         assert_eq!(values, vec![(b"a".to_vec(), Some(StorageBytes::inline(b"later".to_vec())))]);
     }
 

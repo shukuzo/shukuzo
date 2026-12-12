@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use either::Either;
 use parity_scale_codec::Encode as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
+use sp_core::Pair as _;
 
 use crate::file;
 use crate::proof::kind::Kind;
@@ -16,7 +18,6 @@ type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
 fn interval_proof_workspace_is_independent_of_block_count() {
     use crate::proof::produce::{commitments, interval};
     use crate::state::kept::Publication;
-    use sc_client_api::backend::{Backend as _, TrieCacheContext};
 
     let writes = (0..256).map(|index| (key(index), Some(vec![index as u8; 64]))).collect();
     let mut history = History::new(32, vec![(None, writes)]);
@@ -127,6 +128,198 @@ fn an_interval_commits_to_exactly_its_blocks() {
         // and the files named differ with the chain each store holds and its file length.
         assert_eq!(carried[0], carried[1], "{blocks:?}");
     }
+}
+
+/// The Merkle commitments of `blocks` built from each block's own values in turn.
+fn per_block(
+    store: &crate::Store,
+    blocks: core::ops::RangeInclusive<u32>,
+) -> (u32, Vec<u8>, Vec<Vec<u8>>) {
+    let publication = crate::state::kept::Publication::current(store.core());
+    let chain = store.chain().genesis_hash();
+    let at = |number| crate::state::kept::merkle(&publication, number, None, &chain).unwrap().0;
+    let mut previous = at(*blocks.start());
+    let values = previous.encode();
+    let changes = (blocks.start() + 1..=*blocks.end())
+        .map(|number| {
+            let next = at(number);
+            let change = previous.changes(&next).unwrap().encode();
+            previous = next;
+            change
+        })
+        .collect();
+    (*blocks.start(), values, changes)
+}
+
+/// `merkle` holds the per-block commitments of `blocks`, which derive `expected`.
+fn per_block_derives(
+    store: &crate::Store,
+    merkle: &crate::proof::kind::Merkle,
+    blocks: core::ops::RangeInclusive<u32>,
+    expected: &[MerkleValues],
+) {
+    assert_eq!(
+        (merkle.first, merkle.values.clone(), merkle.changes.clone()),
+        per_block(store, blocks.clone()),
+        "{blocks:?}"
+    );
+    derives(merkle, expected);
+}
+
+/// The interval proof of `entries` over `blocks` verifies to exactly those blocks, and its
+/// Merkle commitments are the per-block ones and derive `expected`, each block's values.
+fn proves(
+    store: &crate::Store,
+    blocks: core::ops::RangeInclusive<u32>,
+    entries: &BTreeSet<Entry>,
+    expected: &[MerkleValues],
+) {
+    let proof = super::interval(store, blocks.clone(), entries, None).unwrap();
+    let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+    per_block_derives(store, merkle, blocks.clone(), expected);
+    let Either::Right(proven) =
+        proof.verify(store.chain(), &crate::store::tests::budget()).unwrap()
+    else {
+        panic!("interval proof")
+    };
+    assert!(proven.blocks().iter().map(|(_, at)| at.header().number).eq(blocks), "proven blocks");
+}
+
+/// Merkle commitments inside one changes file, across two, from one into a drained segment,
+/// ending at the drained block, across it into the journals and wholly in them are what each
+/// block's own values give, and the intervals over closed files prove them.
+#[test]
+fn an_interval_across_the_drained_block_derives_every_block() {
+    let writes = (0..64).map(|index| (key(index), Some(vec![index as u8; 64]))).collect();
+    let mut history = History::new(32, vec![(None, writes)]);
+    let commit = |history: &mut History, number: u32| {
+        let value = (!number.is_multiple_of(5)).then(|| vec![number as u8; 64]);
+        let _ = history.commit(vec![(key(number % 64), value)], Vec::new());
+    };
+    for number in 32..=127 {
+        history.store.close_all().unwrap();
+        commit(&mut history, number);
+    }
+    for number in 128..=131 {
+        commit(&mut history, number);
+    }
+    while history.store.core().facts().drained() < 131 {
+        crate::store::tests::drain(&history.store);
+    }
+    assert_eq!(history.store.core().facts().drained(), 131);
+    for number in 132..=139 {
+        commit(&mut history, number);
+    }
+    let expected = history
+        .states
+        .iter()
+        .map(|(header, sdk)| {
+            let state = history.store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
+            let values = state.merkle().unwrap();
+            assert_eq!(values.root(), *sdk.root());
+            values.clone()
+        })
+        .collect::<Vec<_>>();
+    let entries = BTreeSet::from([Entry::Main(Entry::of(&key(0)).into_owned())]);
+    let publication = crate::state::kept::Publication::current(history.store.core());
+    for blocks in [40..=50, 60..=70, 90..=100, 127..=131, 128..=134, 132..=139] {
+        let expected = &expected[*blocks.start() as usize - 31..=*blocks.end() as usize - 31];
+        let merkle = super::commitments(
+            &publication,
+            &history.store.chain().genesis_hash(),
+            blocks.clone(),
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
+        per_block_derives(&history.store, &merkle, blocks.clone(), expected);
+        // reason: an interval names the closed files, which end where closing last drained.
+        if *blocks.end() <= 95 {
+            proves(&history.store, blocks, &entries, expected);
+        }
+    }
+}
+
+/// An interval from an executed block below the warp target, whose Merkle file is a snapshot
+/// there, to the block above it commits to what each block's own values give, with that block
+/// first in the journals and then drained into its segment.
+#[test]
+fn an_interval_across_a_snapshot_merkle_file_derives_every_block() {
+    use sp_storage::StateVersion;
+    use sp_trie::TrieConfiguration as _;
+
+    let (key, written, later): (&[u8], _, _) = (b"joined", [5_u8; 40], [6_u8; 40]);
+    let (_directory, store, execution, headers, mut storage) =
+        crate::execution::tests::warped_window_with(None, Some((key, &written)));
+    let mut run = crate::execution::Run::new(std::sync::Arc::clone(&execution), 1 << 20).unwrap();
+    run.apply_raw(
+        headers[3].hash(),
+        crate::execution::tests::written_changes(&execution, &headers[2], key, &written),
+        StateVersion::V1,
+    )
+    .unwrap();
+    run.record().unwrap();
+    assert_eq!(store.validated().unwrap(), Some(3));
+    let _ = storage.top.insert(key.to_vec(), later.to_vec());
+    let root = sp_trie::LayoutV1::<sp_runtime::traits::BlakeTwo256>::trie_root(storage.top.clone());
+    let header = shukuzo_test_support::history::child(&headers[4], root);
+    let signer =
+        sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
+    let proof = shukuzo_test_support::justification::justification(&header, &[signer], 1, 0);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, headers[4].hash()).unwrap();
+    operation.update_storage(vec![(key.to_vec(), Some(later.to_vec()))], Vec::new()).unwrap();
+    operation
+        .set_block_data(
+            header.clone(),
+            Some(Vec::new()),
+            None,
+            Some(sp_runtime::Justifications::from((
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                proof.encode(),
+            ))),
+            sc_client_api::backend::NewBlockState::Final,
+        )
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    store.close_all().unwrap();
+    let ranges = || -> Vec<_> {
+        let merkle = file::Kind::Chain(file::Chain::Merkle);
+        let published = store.core().published.load_full();
+        published
+            .published
+            .catalogue
+            .range(&merkle, ..)
+            .map(|(_, kept)| kept.record().range.clone())
+            .collect()
+    };
+    let filed = ranges();
+    assert!(filed.contains(&file::Range::Snapshot(4)), "the warp target's file: {filed:?}");
+    assert!(store.core().facts().drained() < 5, "the last block lies in the journals");
+    assert!(
+        filed.iter().any(|range| *range != file::Range::Snapshot(4) && range.blocks().contains(&3)),
+        "the executed block's own file: {filed:?}"
+    );
+    let expected: Vec<_> = [&headers[3], &headers[4], &header]
+        .into_iter()
+        .map(|header| {
+            let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
+            assert_eq!(state.merkle().unwrap().root(), header.state_root);
+            state.merkle().unwrap().clone()
+        })
+        .collect();
+    assert_ne!(expected[1], expected[2]);
+    let entries = BTreeSet::from([Entry::Main(Entry::of(key).into_owned())]);
+    proves(&store, 3..=5, &entries, &expected);
+    while store.core().facts().drained() < 5 {
+        crate::store::tests::drain(&store);
+    }
+    store.close_all().unwrap();
+    let drained = ranges();
+    assert!(
+        drained.contains(&file::Range::Segment(5..=5)),
+        "the block above the warp target in its segment: {drained:?}"
+    );
+    proves(&store, 3..=5, &entries, &expected);
 }
 
 /// `merkle` holds the first of `expected` and changes that derive each later one in turn.
@@ -332,7 +525,6 @@ fn interval_proof_path_opens_each_block_file_once() {
 #[test]
 fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
     use sp_consensus_grandpa::{AuthorityPair, ConsensusLog, ScheduledChange};
-    use sp_core::Pair as _;
 
     // The hard fork's block, below the first file; a block's offset is its distance from it.
     const FORK: u32 = crate::store::SEGMENT_BLOCKS - 1;

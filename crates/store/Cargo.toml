@@ -61,7 +61,7 @@ tempfile = { workspace = true }
 
 [features]
 # The test support other packages share.
-testing = []
+testing = ["shukuzo-core/testing"]
 
 [dev-dependencies]
 # Every test target reads the test support, so a plain `cargo test` runs them all.

@@ -1,20 +1,20 @@
-//! Trie node movement, frontier materialization and mixed value representations beside the
-//! same codec operations, complete SDK node output and two-pass SDK construction.
+//! Trie node movement and frontier materialization beside the same codec operations and complete
+//! SDK node output.
 
 use crate::merkle::key;
+use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{
-    self, Entry, Key, MerkleValues, RawRow, StorageBytes, closest_descendant, descendant_depths,
-    rebuild, reposition,
+    self, Entry, Key, MerkleValues, StorageBytes, closest_descendant, descendant_depths, reposition,
 };
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_trie::{LayoutV0, LayoutV1, NodeCodec, PrefixedMemoryDB, TrieDBMutBuilder};
+use sp_trie::{LayoutV0, LayoutV1, NodeCodec, PrefixedMemoryDB};
 use std::collections::BTreeMap;
 use trie_db::node::{Node, Value};
 use trie_db::{
     ChildReference, MerkleValue, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode as _,
-    TrieBuilder, TrieMut as _, TrieRoot, trie_visit,
+    TrieBuilder, TrieRoot, trie_visit,
 };
 
 type Nodes = PrefixedMemoryDB<BlakeTwo256>;
@@ -38,7 +38,6 @@ pub(crate) fn run() {
             }
         }
     }
-    mixed();
 }
 
 fn movement() {
@@ -233,54 +232,4 @@ fn build(rows: &[RawRow]) -> (H256, Nodes) {
 
 fn live(mut nodes: Nodes) -> BTreeMap<Vec<u8>, (Vec<u8>, i32)> {
     nodes.drain().into_iter().filter(|(_, (_, count))| *count > 0).collect()
-}
-
-fn mixed() {
-    for (nested, place) in [(false, "separate"), (true, "nested")] {
-        for bytes in [33, 4096] {
-            for count in [2, 16, 256] {
-                let mut rows: Vec<RawRow> = (0..count)
-                    .map(|index| {
-                        let key = if nested { vec![b'a'; index + 1] } else { key(index) };
-                        RawRow {
-                            key,
-                            value: StorageBytes {
-                                hashed: index % 2 == 0,
-                                bytes: vec![index as u8; bytes],
-                            },
-                        }
-                    })
-                    .collect();
-                rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-                let ours = || {
-                    let mut nodes = Nodes::default();
-                    let root = rebuild(&mut nodes, &rows).unwrap();
-                    (root, nodes)
-                };
-                let sdk = || {
-                    let (mut root, mut nodes) = build(&rows);
-                    {
-                        let mut trie = TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::from_existing(
-                            &mut nodes, &mut root,
-                        )
-                        .build();
-                        for RawRow { key, value: StorageBytes { hashed, bytes: value } } in &rows {
-                            if *hashed {
-                                let _ = trie.insert(key, value).unwrap();
-                            }
-                        }
-                    }
-                    (root, nodes)
-                };
-                let (root, nodes) = ours();
-                let (expected, reference) = sdk();
-                assert_eq!(root, expected);
-                assert_eq!(live(nodes), live(reference));
-                let name = format!("{count} mixed trie rows of {bytes} bytes with {place} keys");
-                let iterations = (WORK / count) as u32;
-                bench(&format!("rebuild {name}"), iterations, ours);
-                bench(&format!("build {name} in two SDK passes"), iterations, sdk);
-            }
-        }
-    }
 }

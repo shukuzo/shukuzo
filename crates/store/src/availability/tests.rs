@@ -8,7 +8,8 @@ use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
-use shukuzo_core::merkle::{self, Entry, Key, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
 use sp_blockchain::HeaderBackend as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
@@ -305,7 +306,7 @@ fn seed_from(
     state: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) {
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
-    let root = merkle::rebuild(
+    let root = merkle::testing::rebuild(
         &mut nodes,
         &state
             .iter()
@@ -650,7 +651,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
         .map(|number| ([number.to_be_bytes().as_slice(), &[0; 28]].concat(), vec![1]))
         .collect();
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
-    let root = merkle::rebuild(
+    let root = merkle::testing::rebuild(
         &mut nodes,
         &state
             .iter()

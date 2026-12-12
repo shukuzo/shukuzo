@@ -11,7 +11,8 @@ use hash_db::{AsHashDB, EMPTY_PREFIX, HashDB, Prefix};
 use parity_scale_codec::DecodeAll;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle;
-use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, RawRow, StorageBytes};
+use shukuzo_core::merkle::testing::RawRow;
+use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, StorageBytes};
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::vectors::protected;
 use sp_core::H256;
@@ -72,7 +73,7 @@ fn element(
             },
         ),
         Key::Prefix(_) | Key::ChildRoots => (!rows.is_empty()).then(|| {
-            let root = merkle::rebuild(db, &rows).unwrap();
+            let root = merkle::testing::rebuild(db, &rows).unwrap();
             StorageBytes::inline(db.get(&root, EMPTY_PREFIX).unwrap())
         }),
     }
@@ -111,7 +112,7 @@ pub(crate) fn run() {
         .iter()
         .map(|(key, value)| RawRow { key: key.clone(), value: StorageBytes::hashed(value.clone()) })
         .collect();
-    let parent_root = merkle::rebuild(&mut nodes, &raw).unwrap();
+    let parent_root = merkle::testing::rebuild(&mut nodes, &raw).unwrap();
     assert_eq!(parent_root, parent.root());
 
     let rows = &changes[0][&None];

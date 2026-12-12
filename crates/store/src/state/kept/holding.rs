@@ -209,13 +209,18 @@ pub(crate) fn merkle_source(published: &Published, at: u32) -> Option<MerkleSour
     if flat_available(published, at) {
         return Some(MerkleSource::Flat);
     }
+    merkle_file(published, at).map(MerkleSource::File)
+}
+
+/// The Merkle file whose blocks include `at`: the nearest at or before it.
+pub(crate) fn merkle_file(published: &Published, at: u32) -> Option<&crate::pin::Kept> {
     let kind = Kind::Chain(file::Chain::Merkle);
     // reason: a merkle file answers only its own blocks, as for single values.
     published
         .catalogue
         .nearest(&kind, ..=at, Direction::Reverse)
         .filter(|(_, record)| *record.record().range.blocks().end() >= at)
-        .map(|(_, record)| MerkleSource::File(record))
+        .map(|(_, record)| record)
 }
 
 pub(crate) fn flat_available(published: &Published, block: u32) -> bool {

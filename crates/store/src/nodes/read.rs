@@ -45,13 +45,15 @@ impl Read<'_> {
         visited: Vec<u8>,
         position: Position,
     ) -> Result<ChildReference<H256>, StoreError> {
-        let encoded = match stored::restore(&visited, |_, value| self.keep(Vec::from(value)))? {
-            Some(restored) if position == Position::Root && self.depth > 0 => {
+        let restored =
+            stored::restore(&visited, |_, value| self.keep(Vec::from(value)))?.unwrap_or(visited);
+        // reason: the empty root has no partial to move, and `reposition` refuses it.
+        let encoded =
+            if position == Position::Root && self.depth > 0 && restored != Codec::empty_node() {
                 shukuzo_core::merkle::reposition(&restored, self.depth)?
-            }
-            Some(restored) => restored,
-            None => visited,
-        };
+            } else {
+                restored
+            };
         // reason: as the SDK's TrieRoot, a parent embeds a node shorter than a hash, so no read
         // asks for it by hash.
         if let Some(inline) = stored::inline(&encoded, position) {
@@ -70,7 +72,7 @@ pub(crate) fn rebuild(
     cache: Option<&crate::nodes::SharedCache>,
 ) -> Result<(H256, Option<Vec<u8>>), StoreError> {
     let mut rows = rows.fuse();
-    let first = rows.next().map(tagged).transpose()?;
+    let first = rows.next().transpose()?;
     let second = match first {
         Some(_) => rows.next(),
         // reason: the visitor's empty input emits the empty root.
@@ -83,7 +85,7 @@ pub(crate) fn rebuild(
         found: None,
     };
     let input = match (first, second) {
-        (Some((key, mut bytes)), None) => {
+        (Some(StoredRow { key, value: StorageBytes { hashed, bytes } }), None) => {
             // reason: one row's trie is one leaf, which the SDK's visitor encodes by itself
             // (iter_build.rs:307-325); encoding it at its depth needs neither the visitor's
             // depth stack nor a re-encoding of its partial.
@@ -91,15 +93,8 @@ pub(crate) fn rebuild(
                 return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
             }
             let partial = NibbleSlice::new_offset(&key, depth);
-            // reason: every visitor input starts with the explicit representation byte.
-            assert_ne!(bytes, Vec::<u8>::new());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the assertion above leaves a first byte to remove"
-            )]
-            let tag = bytes.remove(0);
             let hash;
-            let value = if tag == 1 {
+            let value = if hashed {
                 hash = read.keep(bytes);
                 Value::Node(hash.as_bytes())
             } else {
@@ -110,8 +105,7 @@ pub(crate) fn rebuild(
             return Ok((root, read.found));
         }
         (first, second) => {
-            let rest = second.into_iter().chain(rows).map(tagged);
-            first.into_iter().map(Ok).chain(rest)
+            first.map(Ok).into_iter().chain(second.into_iter().chain(rows)).map(tagged)
         }
     };
     let root = stored::visit(input, |_, visited, position| read.node(visited, position))?;

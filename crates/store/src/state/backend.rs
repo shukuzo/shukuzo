@@ -3074,6 +3074,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// States below the drain prove present and absent keys of every entry kind as the SDK does
+    /// over the same pairs: short keys with hashed and inline values, a short key that begins
+    /// longer ones, a map under one 32-byte prefix, and a default child trie with its root.
+    #[test]
+    fn historical_proofs_match_the_sdk_for_every_entry_kind() {
+        let child = ChildInfo::new_default(b"entry kinds");
+        let map = |index: u32| {
+            [[0xA5; 32].as_slice(), &sp_crypto_hashing::blake2_128(&index.to_le_bytes())].concat()
+        };
+        let mut main: StorageCollection = vec![
+            (b"hashed".to_vec(), Some(vec![1; 64])),
+            (b"inline".to_vec(), Some(vec![2; 4])),
+            (b"stem".to_vec(), Some(vec![3; 40])),
+            (b"stem-a".to_vec(), Some(vec![4; 4])),
+            (b"stem-b".to_vec(), Some(vec![5; 64])),
+        ];
+        main.extend((0..300).map(|index| {
+            (map(index), Some(vec![index as u8; if index % 2 == 0 { 64 } else { 4 }]))
+        }));
+        let children: StorageCollection = vec![
+            (b"hashed".to_vec(), Some(vec![6; 64])),
+            (b"inline".to_vec(), Some(vec![7; 4])),
+            (vec![0x33; 40], Some(vec![8; 40])),
+        ];
+        let chain = crate::store::tests::Signed::bootstrapped(vec![
+            (None, main.clone()),
+            (Some(child.clone()), children.clone()),
+        ]);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        sdk.insert(
+            [
+                (
+                    None,
+                    chain
+                        .storage()
+                        .top
+                        .into_iter()
+                        .map(|(key, value)| (key, Some(value)))
+                        .collect(),
+                ),
+                (Some(child.clone()), children.clone()),
+            ],
+            StateVersion::V1,
+        );
+        assert_eq!(sdk.root(), &chain.headers[0].state_root);
+        let (header, changes) =
+            chain.child(&store, &chain.headers[0], (b"inline", vec![9; 64]), &[]);
+        let mut next = sdk.clone();
+        next.insert([(None, changes.clone())], StateVersion::V1);
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
+        let (last, changes) = chain.child(&store, &header, (b"stem", vec![9; 4]), &[]);
+        crate::store::tests::import(&store, &last, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
+        crate::store::tests::finalize(&store, &[&header, &last], chain.justify(&last), Vec::new())
+            .unwrap();
+        crate::store::tests::drain(&store);
+        store.close_all().unwrap();
+        assert!(store.core().published.load().published.drained() > header.number);
+        let mut keys: BTreeSet<_> = main.into_iter().map(|(key, _)| key).collect();
+        let _ = keys.insert(child.prefixed_storage_key().into_inner());
+        let (keys, child_keys) =
+            (probes(&keys), probes(&children.into_iter().map(|(key, _)| key).collect()));
+        for (header, sdk) in [(&chain.headers[0], &sdk), (&header, &next)] {
+            let state = state_at(&store, header.hash());
+            crate::nodes::tests::clear(store.nodes());
+            assert_eq!(state.as_trie_backend().root(), sdk.root());
+            assert_eq!(
+                prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
+                prove_read_on_trie_backend(sdk, &keys).unwrap(),
+                "main trie at {}",
+                header.number
+            );
+            assert_eq!(
+                prove_child_read_on_trie_backend(state.as_trie_backend(), &child, &child_keys)
+                    .unwrap(),
+                prove_child_read_on_trie_backend(sdk, &child, &child_keys).unwrap(),
+                "child trie at {}",
+                header.number
+            );
+        }
+    }
+
     #[test]
     fn concurrent_proofs_survive_cache_eviction() {
         for capacity in [0, 1, 64 << 20] {

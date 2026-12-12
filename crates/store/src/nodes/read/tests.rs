@@ -5,7 +5,8 @@ use crate::StoreError;
 use crate::nodes::read::{self, Read};
 use crate::nodes::stored::StoredRow;
 use hash_db::EMPTY_PREFIX;
-use shukuzo_core::merkle::{RawRow, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::testing::RawRow;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::MemoryDB;
@@ -26,7 +27,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
     ];
     for rows in cases {
         let mut reference = MemoryDB::<BlakeTwo256>::default();
-        let root = shukuzo_core::merkle::rebuild(&mut reference, &rows).unwrap();
+        let root = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
         let input =
             rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
                 Ok(StoredRow {
@@ -59,7 +60,8 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
             let selected = selected.cloned().collect::<Vec<_>>();
             if !selected.is_empty() {
                 let mut reference = MemoryDB::<BlakeTwo256>::default();
-                let root = shukuzo_core::merkle::rebuild(&mut reference, &selected).unwrap();
+                let root =
+                    shukuzo_core::merkle::testing::rebuild(&mut reference, &selected).unwrap();
                 let encoded = &reference.raw(&root, EMPTY_PREFIX).unwrap().0;
                 let expected = shukuzo_core::merkle::reposition(encoded, 3).unwrap();
                 let input = selected.iter().map(
@@ -117,7 +119,7 @@ fn rebuilt_nodes_cache_only_hashed_nodes() {
         RawRow { key: b"mz".to_vec(), value: StorageBytes::inline(vec![7; 2]) },
     ];
     let mut reference = MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::rebuild(&mut reference, &rows).unwrap();
+    let root = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
     let cache = crate::nodes::SharedCache::new(64 << 20, crate::SeedableRandomState::fixed());
     let input = rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
         Ok(StoredRow {
@@ -153,7 +155,7 @@ fn streaming_single_long_key_rebuilds_its_leaf() {
     let key = vec![7; 64 << 10];
     let value = vec![9; 64];
     let mut reference = MemoryDB::<BlakeTwo256>::default();
-    let expected = shukuzo_core::merkle::rebuild(
+    let expected = shukuzo_core::merkle::testing::rebuild(
         &mut reference,
         &[RawRow { key: key.clone(), value: StorageBytes::hashed(value.clone()) }],
     )
@@ -174,7 +176,7 @@ fn streaming_branch_value_chain_rebuilds() {
         })
         .collect::<Vec<_>>();
     let mut reference = MemoryDB::<BlakeTwo256>::default();
-    let expected = shukuzo_core::merkle::rebuild(&mut reference, &rows).unwrap();
+    let expected = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
     let input =
         rows.into_iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
             Ok(StoredRow { key, value: StorageBytes { hashed, bytes: value } })
