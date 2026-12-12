@@ -1,5 +1,5 @@
 use crate::history::tests;
-use crate::history::tests::bodies::{Call, EventRecord, Ledger, metadata};
+use crate::history::tests::bodies::{self, Call, EventRecord, Ledger, metadata};
 use crate::history::tests::{closed, runtimes};
 use crate::session::{Head, Session};
 use arrow::array::AsArray as _;
@@ -1245,9 +1245,8 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 .await
                 .unwrap_err();
             assert_eq!(
-                shukuzo_core::error::report(&error),
-                "history\ncaused by\nExternal error: extrinsic does not decode: the signed address \
-                 does not name an account"
+                crate::error::wording(&error),
+                "history: extrinsic does not decode: the signed address does not name an account"
             );
             let positions = tests::rows(
                 &mut session,
@@ -1261,6 +1260,73 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
             assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
         }
     }
+}
+
+/// A signer's extrinsics read through the index across runtimes whose signatures have other
+/// members, in a statement that reads no signature.
+#[tokio::test]
+async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
+    #[derive(Encode, TypeInfo)]
+    struct Narrow {
+        first: [u8; 32],
+        second: [u8; 32],
+    }
+    #[derive(Encode, TypeInfo)]
+    struct Wide {
+        first: [u8; 32],
+        second: [u8; 16],
+        third: [u8; 16],
+    }
+    fn body<Signature: Encode>(signature: Signature) -> OpaqueExtrinsic {
+        let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([3; 32]));
+        let mut bytes = Preamble::Signed(account, signature, ()).encode();
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    }
+    let code = |spec, signature| {
+        let map = |name| v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: meta_type::<AccountId32>(),
+                value: meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        };
+        let address = meta_type::<MultiAddress<AccountId32, u32>>();
+        let maps = vec![map("First"), map("Second")];
+        metadata_code(spec, 1, bodies::signing::<Ledger, Call>(address, signature, maps).into())
+    };
+    // reason: block n is typed by the code of state n-1, so the narrow signature types block
+    // 4094 and the wide one block 4095.
+    let narrow = BTreeMap::from([(CODE.to_vec(), code(1, meta_type::<Narrow>()))]);
+    let wide = BTreeMap::from([(CODE.to_vec(), code(2, meta_type::<Wide>()))]);
+    let (_directory, store, _, _) = tests::imported(
+        vec![narrow, wide.clone(), wide],
+        [
+            Vec::new(),
+            vec![body(Narrow { first: [9; 32], second: [9; 32] })],
+            vec![body(Wide { first: [9; 32], second: [9; 16], third: [9; 16] })],
+        ],
+        None,
+        &[],
+        &[],
+        false,
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, index, call.pallet FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'
+            ORDER BY block, index",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
+    let pallets = rows.column(2).as_string_view();
+    assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
 }
 
 #[tokio::test]

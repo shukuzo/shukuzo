@@ -62,7 +62,7 @@ impl Shape {
 
 fn exhausted() -> DataFusionError {
     DataFusionError::ResourcesExhausted(format!(
-        "SQL planning exceeds {MAX_WORK} weighted node occurrences"
+        "statement is too large: its expressions and relations, each counted twice for every level of subquery around it, come to more than {MAX_WORK}; write fewer of them or nest them less"
     ))
 }
 
@@ -123,7 +123,7 @@ impl Planning {
         match Shape::plan(plan) {
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 Err(DataFusionError::ResourcesExhausted(format!(
-                    "SQL planning exceeds {MAX_WORK} weighted node occurrences; statement admitted {}",
+                    "statement is too large once planned: its plan's operators and expressions, each counted twice for every level of subquery around it, come to more than {MAX_WORK}, from {} as written; read fewer relations or branches in one statement",
                     self.admitted.work()
                 )))
             }

@@ -266,6 +266,19 @@ pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
     ))
 }
 
+/// `schema` for a read at one block, where the row that answers an absent key with its declared
+/// value is of no write: `block` is nullable.
+pub(crate) fn unwritten(schema: &SchemaRef) -> SchemaRef {
+    let fields = schema.fields().iter().map(|field| match field.name().as_str() {
+        "block" => Arc::new(field.as_ref().clone().with_nullable(true)),
+        _ => Arc::clone(field),
+    });
+    Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields.collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ))
+}
+
 /// `batch` with each column cast to its field in the view `schema`.
 pub(crate) fn view(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let mut columns = Vec::with_capacity(batch.num_columns());

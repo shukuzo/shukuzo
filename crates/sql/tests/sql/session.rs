@@ -1,5 +1,6 @@
 use crate::support::chain;
 use arrow::array::RecordBatchReader as _;
+use arrow::error::ArrowError;
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
 use shukuzo_core::block::Header;
@@ -208,6 +209,58 @@ async fn session_statement_refusals_pin_exact_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_reads_in_the_words_of_its_statement() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &finalized);
+    let head = Head::new(store);
+    let (statements, expected): (Vec<_>, Vec<_>) = [
+        ("SELECT * FROM missing_table", "table 'missing_table' not found"),
+        ("SELECT nope FROM blocks WHERE number = 100", "column 'nope' not found"),
+        (
+            "SELECT number, count(*) AS number FROM blocks WHERE number = 100 GROUP BY number",
+            "the output has the column blocks.number and another column named number; give one \
+             of them another name with AS",
+        ),
+        ("SELECT 1 +", "sql parser error: Expected: an expression, found: EOF"),
+        ("SELECT 1 / 0", "Divide by zero error"),
+        (
+            "SELECT count(*) FROM blocks WHERE number >= 100 \
+             AND CAST(number AS BIGINT UNSIGNED) / 1000000000. > 0.0000000999",
+            "1",
+        ),
+    ]
+    .into_iter()
+    .unzip();
+    let mut answers = Vec::new();
+    for sql in statements {
+        let session = Session::new(&head, finalized.clone(), 64 << 20).await.unwrap();
+        let read = match session.execute(sql, ParamValues::List(Vec::new())).await {
+            Ok(reader) => {
+                tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+                    .await
+                    .unwrap()
+                    .map_err(|error| {
+                        let ArrowError::ExternalError(worded) = error else {
+                            panic!("a reader's failure carries its wording: {error}")
+                        };
+                        format!("{worded}")
+                    })
+            }
+            Err(error) => Err(shukuzo_sql::wording(&error)),
+        };
+        answers.push(match read {
+            Ok(batches) => {
+                ScalarValue::try_from_array(batches[0].column(0), 0).unwrap().to_string()
+            }
+            Err(worded) => worded,
+        });
+    }
+    assert_eq!(answers, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_returns_status_with_native_fields() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
@@ -253,7 +306,21 @@ async fn decimal_division_streams() {
     // A quotient keeps max(16, s1 + 4, s2) fraction digits, as Postgres's numeric division does
     // for a quotient of weight zero, so a balance in rao divided by 1e9 keeps all nine decimals.
     let tao = "218.4546098130000000";
-    for (statement, expected) in [
+    let parameter = || vec![ScalarAndMetadata::new(ScalarValue::UInt64(Some(7_500_000_000)), None)];
+    for (statement, parameters, expected) in [
+        // A quotient divided again has four more digits, and a dividend of 76 digits has room
+        // for none beyond Arrow's four, or for as many as 76 digits hold.
+        ("SELECT CAST(5 AS BIGINT) / 1e9 / 1e9 AS value", Vec::new(), "0.00000000000000000500"),
+        ("SELECT CAST(7 AS DECIMAL(76, 0)) / 2e0 AS value", Vec::new(), "3.5000"),
+        ("SELECT CAST(7 AS DECIMAL(70, 0)) / 2e0 AS value", Vec::new(), "3.500000"),
+        // A parameter has no type until its value is bound, after the quotient was typed.
+        ("SELECT $1 / 1e9 AS value", parameter(), "7.5000"),
+        ("SELECT abs($1) / 1e9 AS value", parameter(), "7.5000"),
+        ("SELECT CAST($1 AS BIGINT UNSIGNED) / 1e9 AS value", parameter(), "7.5000000000000000"),
+    ]
+    .into_iter()
+    .chain(
+        [
         ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000000000000000"),
         ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000000000000000"),
         ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000000050000000"),
@@ -282,12 +349,14 @@ async fn decimal_division_streams() {
             "SELECT x / 1e9 AS value FROM (VALUES (CAST(218454609813 AS BIGINT UNSIGNED))) AS t(x)",
             tao,
         ),
-    ] {
+        ]
+        .map(|(statement, expected)| (statement, Vec::new(), expected)),
+    ) {
         let sql = statement.replace("FREE", "(CAST(number AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session =
             Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
         let reader = session
-            .execute(&sql, ParamValues::List(Vec::new()))
+            .execute(&sql, ParamValues::List(parameters))
             .await
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();

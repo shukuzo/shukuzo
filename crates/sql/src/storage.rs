@@ -159,7 +159,7 @@ pub(crate) fn point_shape(
 ) -> Result<Arc<Aligned>> {
     let own = [(block, own.spec, Arc::clone(&own.storage))];
     let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
-    Ok(Arc::new(alignment::columns(
+    let columns = alignment::columns(
         statement,
         name,
         &(block..=block),
@@ -167,7 +167,24 @@ pub(crate) fn point_shape(
         &own,
         &own,
         &arguments::Columns::default(),
-    )?))
+    )?;
+    Ok(Arc::new(columns.at_one_block()))
+}
+
+/// The columns of a read of `name` at any one block through `last`, each used column typed by
+/// every declaration of `chain`.
+pub(crate) fn chain_shape(
+    statement: &Statement,
+    name: &TableReference,
+    last: u32,
+    chain: &[Arc<Declaration>],
+    columns: &arguments::Columns,
+) -> Result<Arc<Aligned>> {
+    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
+    let blocks = 0..=last;
+    let aligned =
+        alignment::columns(Some(statement), name, &blocks, &chain, &chain, &chain, columns)?;
+    Ok(Arc::new(aligned.at_one_block()))
 }
 
 pub(crate) fn table(

@@ -1,5 +1,6 @@
 use crate::arguments;
 use crate::call::Executor;
+use crate::session::discovery;
 use crate::tables::{Function, PreparedCall, PreparedStatement};
 use core::pin::Pin;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
@@ -65,7 +66,7 @@ pub(crate) async fn statement(
     let mut registered = Vec::new();
     if state.config().information_schema() {
         for function in arguments::functions(executor) {
-            let name = function.name();
+            let name = function.name;
             let original = state.deregister_udtf(name)?;
             state.register_udtf(
                 name,
@@ -76,7 +77,7 @@ pub(crate) async fn statement(
     }
     let calls =
         state.config().get_extension::<Calls>().expect("each session registers a relation planner");
-    let calls = calls.bind(prepared.calls);
+    let calls = calls.bind(prepared.calls, arguments::executed(executor));
     let plan = state.statement_to_plan(statement).await;
     drop(calls);
     for (name, original) in registered {
@@ -152,11 +153,23 @@ impl AnalyzerRule for Rewrite {
 
 /// Prepared table calls of the statement that currently owns this session.
 #[derive(Debug, Default)]
-pub(crate) struct Calls(parking_lot::Mutex<Option<Arc<[PreparedCall]>>>);
+pub(crate) struct Calls(parking_lot::Mutex<Option<Bound>>);
+
+/// What the statement being planned brings: its calls, and the functions its session executes
+/// in the runtime.
+#[derive(Debug)]
+struct Bound {
+    calls: Arc<[PreparedCall]>,
+    executed: &'static [arguments::Function],
+}
 
 impl Calls {
-    fn bind(&self, calls: Arc<[PreparedCall]>) -> BoundCalls<'_> {
-        *self.0.lock() = Some(calls);
+    fn bind(
+        &self,
+        calls: Arc<[PreparedCall]>,
+        executed: &'static [arguments::Function],
+    ) -> BoundCalls<'_> {
+        *self.0.lock() = Some(Bound { calls, executed });
         BoundCalls(self)
     }
 }
@@ -186,14 +199,25 @@ impl RelationPlanner for Calls {
             } else {
                 return Ok(RelationPlanning::Original(Box::new(relation)));
             };
-        let calls = self.0.lock();
-        let Some(call) = calls.as_deref().and_then(|calls| {
-            calls.iter().find(|call| call.locations.contains(&name.span().start))
+        let statement = self.0.lock();
+        let Some(call) = statement.as_ref().and_then(|bound| {
+            bound.calls.iter().find(|call| call.locations.contains(&name.span().start))
         }) else {
             if arguments::named_table(&relation).is_some_and(|table| table.version.is_some()) {
                 return Err(DataFusionError::Plan(format!(
                     "versioned relation {name} cannot be used in subqueries inside bound constants"
                 )));
+            }
+            if let Some(bound) = statement.as_ref()
+                && !function
+                && let Some(plan) = discovery::described(
+                    &context.object_name_to_table_reference(name.clone())?,
+                    context.context_provider(),
+                    bound.executed,
+                )?
+            {
+                let planned = PlannedRelation::new(plan, alias.cloned());
+                return Ok(RelationPlanning::Planned(Box::new(planned)));
             }
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };

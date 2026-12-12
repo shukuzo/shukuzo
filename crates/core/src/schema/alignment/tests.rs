@@ -433,6 +433,28 @@ fn enum_declaration(prefix: &str, count: u8, identity: u8) -> Declaration {
 }
 
 #[test]
+fn a_literal_text_names_a_variant_that_carries_no_value() {
+    let declaration = enum_declaration("A", 3, 1);
+    let mut charge = Charge::default();
+    let names = StringArray::from(vec![Some("A2"), Some("B0"), None]);
+    assert_eq!(declaration.native_literal(&names, 0, &mut charge).unwrap(), Some(vec![2]));
+    assert_eq!(declaration.native_literal(&names, 1, &mut charge).unwrap(), None);
+    assert_eq!(declaration.native_literal(&names, 2, &mut charge).unwrap(), None);
+    let valued = declare::<Result<u8, bool>>(1, false);
+    let ok = StringArray::from(vec!["Ok"]);
+    assert_eq!(valued.native_literal(&ok, 0, &mut charge).unwrap(), None);
+}
+
+#[test]
+fn a_literal_gives_an_option_its_value_or_null() {
+    let declaration = declare::<Option<u8>>(1, false);
+    let mut charge = Charge::default();
+    let values = UInt8Array::from(vec![Some(7), None]);
+    assert_eq!(declaration.native_literal(&values, 0, &mut charge).unwrap(), Some(vec![1, 7]));
+    assert_eq!(declaration.native_literal(&values, 1, &mut charge).unwrap(), Some(vec![0]));
+}
+
+#[test]
 fn range_positional_projection_aligns_one_position_and_checks_arity() {
     let declarations = [declare::<(u16, u8)>(1, false), declare::<(u32, bool)>(2, false)];
     let mut charge = Charge::default();

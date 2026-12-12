@@ -28,6 +28,12 @@ impl Aligned {
         Arc::clone(&self.fields)
     }
 
+    /// These columns for a read at one block, as [`crate::table::unwritten`] has them.
+    pub(crate) fn at_one_block(mut self) -> Self {
+        self.fields = crate::table::unwritten(&self.fields);
+        self
+    }
+
     pub(crate) fn project(
         &self,
         batch: RecordBatch,
@@ -392,7 +398,8 @@ pub(crate) fn bodies(
     let mut extensions = BTreeMap::new();
     for component in components {
         if !columns.uses(component.name()) {
-            output.push(component.as_ref().clone());
+            // reason: a component the statement cannot read has no type its runtimes share.
+            output.push(arrow::datatypes::Field::new(component.name(), DataType::Null, true));
             continue;
         }
         let mut field = component.as_ref().clone();
@@ -615,6 +622,9 @@ fn body_value(
     };
     let source = array.as_struct();
     aligned_struct(source, target, charge, |member, charge| {
+        if member.data_type() == &DataType::Null {
+            return nulls(member, source.len(), charge);
+        }
         match (source.column_by_name(member.name()), domains.get(member.name())) {
             (Some(value), _) if member.name() == "extensions" => {
                 extension_values(value, member, extensions, charge)

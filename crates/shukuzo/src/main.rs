@@ -136,7 +136,7 @@ impl fmt::Display for CommandError {
             Self::Configuration(source) => fmt::Display::fmt(source, f),
             Self::Connect { uri, source: _ } => write!(f, "connect to Flight SQL at {uri}"),
             Self::Edit(source) => fmt::Display::fmt(source, f),
-            Self::Execute(source) => fmt::Display::fmt(source, f),
+            Self::Execute(source) => f.write_str(&shukuzo_sql::wording(source)),
             Self::Flight(FlightError::Tonic(status)) => f.write_str(status.message()),
             Self::Flight(source) => fmt::Display::fmt(source, f),
             Self::InvalidUri(source) => fmt::Display::fmt(source, f),
@@ -172,7 +172,6 @@ impl error::Error for CommandError {
             Self::Configuration(source) => error::Error::source(source),
             Self::Connect { uri: _, source } => error::Error::source(source),
             Self::Edit(source) => error::Error::source(source),
-            Self::Execute(source) => error::Error::source(&**source),
             Self::Flight(FlightError::Tonic(status)) => error::Error::source(&**status),
             Self::Flight(source) => error::Error::source(source),
             Self::InvalidUri(source) => error::Error::source(source),
@@ -191,7 +190,9 @@ impl error::Error for CommandError {
             Self::Service(source) => error::Error::source(&**source),
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
-            Self::MissingHead
+            // reason: a statement's wording holds its causes.
+            Self::Execute(_)
+            | Self::MissingHead
             | Self::MissingTicket
             | Self::ServingClosed
             | Self::StoreHeld
@@ -1648,22 +1649,21 @@ mod tests {
     #[test]
     fn flight_refusal_reports_its_message_without_tonic_wrapper() {
         let refusal = super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(
-            tonic::Status::invalid_argument("Error during planning: table not found"),
+            tonic::Status::invalid_argument("table 'missing' not found"),
         )));
-        assert_eq!(shukuzo_core::error::report(&refusal), "Error during planning: table not found");
+        assert_eq!(shukuzo_core::error::report(&refusal), "table 'missing' not found");
         let mut status = tonic::Status::unknown("transport error");
         let _ = status.set_source(std::sync::Arc::new(std::io::Error::other("connection reset")));
         let transport =
             super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(status)));
         assert_eq!(shukuzo_core::error::report(&transport), "transport error: connection reset");
-        let stream = arrow::error::ArrowError::ExternalError(Box::new(
-            super::CommandError::Flight(arrow_flight::error::FlightError::Tonic(Box::new(
-                tonic::Status::invalid_argument("Error during planning: table not found"),
+        let stream = super::CommandError::Output(cli::output::OutputError::Write(
+            arrow::error::ArrowError::ExternalError(Box::new(super::CommandError::Flight(
+                arrow_flight::error::FlightError::Tonic(Box::new(tonic::Status::invalid_argument(
+                    "table 'missing' not found",
+                ))),
             ))),
         ));
-        assert_eq!(
-            shukuzo_core::error::report(&stream),
-            "External error: Error during planning: table not found"
-        );
+        assert_eq!(shukuzo_core::error::report(&stream), "table 'missing' not found");
     }
 }

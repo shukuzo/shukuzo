@@ -26,40 +26,150 @@ use std::sync::Arc;
 mod coordinates;
 mod demand;
 
-/// A table function and the arguments it accepts by name.
-pub(crate) struct Function {
-    name: &'static str,
-    named: &'static [&'static str],
+/// A parameter of a function and the type the catalogue prints for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Parameter {
+    pub name: &'static str,
+    pub kind: &'static str,
+    /// Whether it takes any number of values.
+    pub variadic: bool,
 }
 
-impl Function {
-    pub(crate) const fn name(&self) -> &'static str {
-        self.name
-    }
+const fn parameter(name: &'static str, kind: &'static str) -> Parameter {
+    Parameter { name, kind, variadic: false }
 }
+
+/// A function of the node: what a statement may write and what the catalogue says of it.
+#[derive(Debug)]
+pub(crate) struct Function {
+    pub name: &'static str,
+    /// The parameters that only a position gives.
+    pub positional: &'static [Parameter],
+    /// The parameters a call may also give by name.
+    pub named: &'static [Parameter],
+    pub text: &'static str,
+    pub example: &'static str,
+}
+
+const TEXT: &str = "Utf8";
+const BLOCK: &str = "UInt32";
+const ANY: &str = "Any";
 
 /// The table functions of every session.
-const FUNCTIONS: [Function; 4] = [
-    Function { name: "table_changes", named: &["source", "block_start", "block_end"] },
-    Function { name: "storage_diff", named: &["a", "b"] },
-    Function { name: "events", named: &["type_path", "value", "block_start", "block_end"] },
-    Function { name: "index", named: &["type_path", "value", "block_start", "block_end"] },
+const FUNCTIONS: [Function; 5] = [
+    Function {
+        name: "table_changes",
+        positional: &[],
+        named: &[
+            parameter("source", TEXT),
+            parameter("block_start", BLOCK),
+            parameter("block_end", BLOCK),
+        ],
+        text: "One row per block that changed a key of one storage entry, with the key parts and the typed value; a delete has a NULL value. Both bounds are inclusive, and without block_end the range ends at the session block.",
+        example: "table_changes('SubtensorModule.SubnetTAO', 8870576, 8870703)",
+    },
+    Function {
+        name: "table_versions",
+        positional: &[],
+        named: &[parameter("source", TEXT)],
+        text: "One key of one storage entry at each block that a join on its version column names: the entry's columns and version, the block read.",
+        example: "table_versions('SubtensorModule.SubnetTAO')",
+    },
+    Function {
+        name: "storage_diff",
+        positional: &[],
+        named: &[parameter("a", BLOCK), parameter("b", BLOCK)],
+        text: "The storage keys whose value at block b differs from its value at block a, as bytes.",
+        example: "storage_diff(8870599, 8870600)",
+    },
+    Function {
+        name: "events",
+        positional: &[],
+        named: &INDEXED,
+        text: "The events that name a value of an indexed key type, an account above all. Both bounds are inclusive, and without them the read runs from genesis through the session block.",
+        example: "events('sp_core::crypto::AccountId32', from_ss58('5Fqix3QXjRowD7zJnJTWHpTkkDqvvQZAy6tS4gbmPxzGczaV'), 8870576, 8870703)",
+    },
+    Function {
+        name: "index",
+        positional: &[],
+        named: &INDEXED,
+        text: "Each creation and removal of a storage key that holds a value of an indexed key type, an account above all. Both bounds are inclusive, and without them the read runs from genesis through the session block.",
+        example: "index('sp_core::crypto::AccountId32', from_ss58('5Fqix3QXjRowD7zJnJTWHpTkkDqvvQZAy6tS4gbmPxzGczaV'), 8870576, 8870703)",
+    },
+];
+
+const INDEXED: [Parameter; 4] = [
+    parameter("type_path", TEXT),
+    parameter("value", ANY),
+    parameter("block_start", BLOCK),
+    parameter("block_end", BLOCK),
 ];
 
 /// The table functions that execute through the client's executor.
 const CALLS: [Function; 2] = [
-    Function { name: "runtime_call", named: &CALL_BLOCKS },
-    Function { name: "view_function", named: &CALL_BLOCKS },
+    Function {
+        name: "runtime_call",
+        positional: &[parameter("api", TEXT), parameter("method", TEXT), CALL_ARGUMENTS],
+        named: &CALL_BLOCKS,
+        text: "Calls a method of a runtime API and returns block and its typed value: at the session block, at block => n, or at every block from block_start through block_end, both inclusive.",
+        example: "runtime_call('SubnetInfoRuntimeApi', 'get_dynamic_info', 13, block => 8870600)",
+    },
+    Function {
+        name: "view_function",
+        positional: &[parameter("pallet", TEXT), parameter("name", TEXT), CALL_ARGUMENTS],
+        named: &CALL_BLOCKS,
+        text: "Calls a view function of a pallet and returns block and its typed value: at the session block, at block => n, or at every block from block_start through block_end, both inclusive.",
+        example: "view_function('Proxy', 'is_superset', 'NonTransfer', 'Staking')",
+    },
 ];
 
-const CALL_BLOCKS: [&str; 3] = ["block", "block_start", "block_end"];
+const CALL_ARGUMENTS: Parameter = Parameter { name: "arguments", kind: ANY, variadic: true };
 
-/// The table functions of a session with `executor`: `runtime_call` and `view_function` only
-/// when it has one, so without it they keep `DataFusion`'s lookup error.
+const CALL_BLOCKS: [Parameter; 3] =
+    [parameter("block", BLOCK), parameter("block_start", BLOCK), parameter("block_end", BLOCK)];
+
+/// The node's scalar functions, which the engine binds and the catalogue describes.
+const SCALARS: [Function; 3] = [
+    Function {
+        name: "ss58",
+        positional: &[parameter("account", "FixedSizeBinary(32)")],
+        named: &[],
+        text: "The SS58 address of a 32-byte account id, in the chain's address format.",
+        example: "ss58(signed_account)",
+    },
+    Function {
+        name: "from_ss58",
+        positional: &[parameter("address", TEXT)],
+        named: &[],
+        text: "The 32-byte account id of an SS58 address.",
+        example: "from_ss58('5FHxxe8ZKYaNmGcSLdG5ekxXeZDhQnk9cbpHdsJW8RunGpSs')",
+    },
+    Function {
+        name: "variant",
+        positional: &[parameter("value", ANY), parameter("pallet", TEXT), parameter("name", TEXT)],
+        named: &[],
+        text: "One variant of a call or event value as a struct of its members, NULL for a row of another variant.",
+        example: "variant(event, 'TransactionPayment', 'TransactionFeePaid')",
+    },
+];
+
+/// The functions a session with `executor` executes in the runtime: `runtime_call` and
+/// `view_function` only when it has one, so without it they keep `DataFusion`'s lookup error.
+pub(crate) fn executed(executor: Option<&Arc<Executor>>) -> &'static [Function] {
+    if executor.is_some() { &CALLS } else { &[] }
+}
+
+/// The table functions of a session with `executor`.
 pub(crate) fn functions(
     executor: Option<&Arc<Executor>>,
 ) -> impl Iterator<Item = &'static Function> {
-    FUNCTIONS.iter().chain(executor.into_iter().flat_map(|_| CALLS.iter()))
+    FUNCTIONS.iter().chain(executed(executor))
+}
+
+/// Every function the catalogue describes for a session, `executed` being those it executes
+/// in the runtime.
+pub(crate) fn described(executed: &'static [Function]) -> impl Iterator<Item = &'static Function> {
+    FUNCTIONS.iter().chain(executed).chain(SCALARS.iter())
 }
 
 /// Binds authored table-function calls before any source is chosen.
@@ -336,7 +446,7 @@ impl ast::Visitor for ColumnNames {
 
 fn invalid_time_version(name: &ObjectName) -> DataFusionError {
     DataFusionError::Plan(format!(
-        "TIMESTAMP AS OF on {name} requires an RFC 3339 literal with an offset, a timestamp literal, or a bound parameter of either type"
+        "TIMESTAMP AS OF on {name} requires an RFC 3339 literal with an offset, a date, a timestamp literal, or a bound parameter of one of these"
     ))
 }
 
@@ -525,11 +635,13 @@ impl<'call> Arguments<'call> {
         let milliseconds = match self.scalar(expression)? {
             ScalarValue::Utf8(Some(text))
             | ScalarValue::LargeUtf8(Some(text))
-            | ScalarValue::Utf8View(Some(text)) => {
-                let time = chrono::DateTime::parse_from_rfc3339(&text)
-                    .map_err(|error| invalid_time_version(name).context(format!("{error}")))?;
-                Some(time.timestamp_millis())
-            }
+            | ScalarValue::Utf8View(Some(text)) => Some(match text.parse::<chrono::NaiveDate>() {
+                // reason: a date is its first instant in UTC.
+                Ok(date) => date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis(),
+                Err(_) => chrono::DateTime::parse_from_rfc3339(&text)
+                    .map_err(|error| invalid_time_version(name).context(format!("{error}")))?
+                    .timestamp_millis(),
+            }),
             ScalarValue::TimestampSecond(Some(value), _) => value.checked_mul(1_000),
             ScalarValue::TimestampMillisecond(Some(value), _) => Some(value),
             ScalarValue::TimestampMicrosecond(Some(value), _) => value.checked_div_euclid(1_000),
@@ -856,7 +968,7 @@ impl<'call> Arguments<'call> {
         function: Option<&Function>,
         arguments: &[FunctionArg],
     ) -> Result<Vec<ScalarValue>> {
-        let names: &[&str] = function.map(|function| function.named).unwrap_or(&[]);
+        let names: &[Parameter] = function.map(|function| function.named).unwrap_or(&[]);
         let call = names == CALL_BLOCKS;
         let mut positional = Vec::with_capacity(arguments.len());
         let mut named = BTreeMap::new();
@@ -874,7 +986,7 @@ impl<'call> Arguments<'call> {
                     arg: FunctionArgExpr::Expr(expr),
                     operator: FunctionArgOperator::RightArrow,
                 } if !names.is_empty() => {
-                    let position = names.iter().position(|&candidate| candidate == arg.value);
+                    let position = names.iter().position(|candidate| candidate.name == arg.value);
                     let Some(position) = position else {
                         return Err(DataFusionError::Plan(format!(
                             "unknown argument {arg} for {name}"
@@ -899,8 +1011,10 @@ impl<'call> Arguments<'call> {
         }
         for (position, value) in named {
             if position != positional.len() {
-                let missing =
-                    names.get(positional.len()).expect("an omitted argument precedes a named one");
+                let missing = names
+                    .get(positional.len())
+                    .expect("an omitted argument precedes a named one")
+                    .name;
                 return Err(DataFusionError::Plan(format!(
                     "missing argument {missing} for {name}"
                 )));
@@ -917,7 +1031,9 @@ impl<'call> Arguments<'call> {
         mut named: BTreeMap<usize, Expr>,
     ) -> Result<Vec<ScalarValue>> {
         let mut values = simplified(self.state, positional)?;
-        for (position, argument) in CALL_BLOCKS.iter().enumerate() {
+        for (position, Parameter { name: argument, kind: _, variadic: _ }) in
+            CALL_BLOCKS.iter().enumerate()
+        {
             let block =
                 match named.remove(&position) {
                     Some(expression) => {
@@ -1347,10 +1463,13 @@ pub(crate) fn array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
 }
 
 /// Exact Arrow layouts take the ordinary argument casts. Named layouts retain the supplied
-/// fields for the local SCALE declaration to match, including string-valued enum names.
+/// fields for the local SCALE declaration to match, including string-valued enum names, and so
+/// does a text given for an enum, which names its variant.
 pub(crate) fn call_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
     let source = value.data_type();
-    if source.is_nested() && coercion(&source, field.data_type(), Depth::ROOT).is_err() {
+    let named = source.is_nested()
+        || (source.is_string() && matches!(field.data_type(), DataType::Struct(_)));
+    if named && coercion(&source, field.data_type(), Depth::ROOT).is_err() {
         return value.to_array();
     }
     array(value, field)

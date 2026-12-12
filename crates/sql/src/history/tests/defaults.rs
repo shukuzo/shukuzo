@@ -40,7 +40,7 @@ async fn value_metadata_comes_from_the_version_read() {
         runtime(Err::<Option<u32>, u16>(0x1234).encode(), v14::StorageEntryModifier::Optional);
     let states = [
         BTreeMap::from([
-            (CODE.to_vec(), runtime(vec![0xFB, 2], v14::StorageEntryModifier::Default)),
+            (CODE.to_vec(), runtime(Some(2_u32).encode(), v14::StorageEntryModifier::Default)),
             (key.to_vec(), None::<u32>.encode()),
         ]),
         BTreeMap::from([(CODE.to_vec(), optional.clone())]),
@@ -49,16 +49,18 @@ async fn value_metadata_comes_from_the_version_read() {
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, &[], &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
-    for (block, expected, modifier, default) in [
-        (4093, 1, "Default", "0xfb02"),
-        (4094, 0, "Default", "0xfb02"),
-        (4095, 0, "Optional", "0x013412"),
+    // The key holds an empty option at 4093 and is absent after it, where the first runtime
+    // declares the value of an absent key and the second declares none.
+    for (block, rows, unwritten, empty, modifier, default) in [
+        (4093, 1, 0, 1, "Default", "0x0102000000"),
+        (4094, 1, 1, 0, "Default", "0x0102000000"),
+        (4095, 0, 0, 0, "Optional", "0x013412"),
     ] {
         let sql = format!("SELECT hashed, value FROM Visible.Value VERSION AS OF {block}");
         let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), expected, "{sql}");
-        assert_eq!(batch.column(1).null_count(), expected, "{sql}");
-        assert_eq!(batch.column(0).null_count(), 0, "{sql}");
+        assert_eq!(batch.num_rows(), rows, "{sql}");
+        assert_eq!(batch.column(1).null_count(), empty, "{sql}");
+        assert_eq!(batch.column(0).null_count(), unwritten, "{sql}");
         assert_eq!(batch.schema().field(1).metadata()["modifier"], modifier, "{sql}");
         assert_eq!(batch.schema().field(1).metadata()["default"], default, "{sql}");
     }
@@ -139,7 +141,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             .into_iter()
             .map(|(name, hashers, key, value)| v14::StorageEntryMetadata {
                 name,
-                modifier: v14::StorageEntryModifier::Default,
+                modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map { hashers, key, value },
                 default: vec![0xFD, 7],
                 docs: Vec::new(),
@@ -278,7 +280,7 @@ async fn absent_values_keep_field_metadata_in_the_schema() {
                 name: "Empty",
                 modifier: v14::StorageEntryModifier::Default,
                 ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
-                default: vec![0xFE],
+                default: 0xFE_u32.encode(),
                 docs: Vec::new(),
             }],
         }),
@@ -292,13 +294,13 @@ async fn absent_values_keep_field_metadata_in_the_schema() {
     let (_directory, store, _, _document) =
         closed(vec![state; 3], Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    for suffix in ["", " LIMIT 0"] {
+    for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
         let sql = format!("SELECT * FROM Visible.Empty VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(batch.num_rows(), rows);
         let fields = batch.schema();
         let field = fields.field_with_name("value").unwrap();
-        assert_eq!(field.metadata()["default"], "0xfe");
+        assert_eq!(field.metadata()["default"], "0xfe000000");
         assert_eq!(field.metadata()["modifier"], "Default");
     }
 }

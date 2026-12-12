@@ -1,5 +1,6 @@
 use crate::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use crate::session::planning::{self, Planning, Shape};
+use crate::session::pool::Pool;
 use crate::session::{Head, Relations, Session};
 use crate::tables;
 use core::cmp::Ordering;
@@ -8,6 +9,7 @@ use core::sync::atomic::{self, AtomicUsize};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchemaRef, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::logical_plan::{Extension, InvariantLevel};
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
@@ -896,7 +898,9 @@ fn token_bound_statements_run_on_the_serving_stacks() {
                 "(SELECT ",
                 ")",
                 "recursion limit exceeded",
-                "Resources exhausted: SQL planning exceeds 8192 weighted node occurrences",
+                "statement is too large: its expressions and relations, each counted twice for \
+                 every level of subquery around it, come to more than 8192; write fewer of them \
+                 or nest them less",
             ),
             // sqlparser 0.62 reads a `CASE` past the depth limit as a column named CASE
             // (`parser/mod.rs:1816-1824`), which leaves one END over.
@@ -937,9 +941,26 @@ fn token_bound_statements_run_on_the_serving_stacks() {
                 Ok(batches) => {
                     format!("{}", ScalarValue::try_from_array(batches[0].column(0), 0).unwrap())
                 }
-                Err(error) => format!("{error}"),
+                Err(error) => crate::error::wording(&error),
             };
             assert_eq!(answered, expected);
         }
     });
+}
+
+#[test]
+fn a_refusal_says_what_the_statement_and_its_reader_hold() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
+    let input = MemoryConsumer::new("history input").register(&pool);
+    input.try_grow(21 << 20).unwrap();
+    let output = MemoryConsumer::new("state output").register(&pool);
+    output.try_grow(41 << 20).unwrap();
+    let refusal = output.try_grow(4 << 20).unwrap_err();
+    assert_eq!(
+        crate::error::wording(&refusal),
+        "a statement may hold 64.0 MB and this one holds 62.0 MB, 41.0 MB of it in state \
+         output, which asked for 4.0 MB more; nothing spills to disk. Bound its blocks, give \
+         every key part a value, or select fewer columns"
+    );
+    assert_eq!(pool.reserved(), 62 << 20);
 }

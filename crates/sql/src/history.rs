@@ -168,64 +168,125 @@ pub(crate) fn point(
 ) -> Result<LogicalPlan> {
     let keyless = declared.as_ref().is_some_and(|(_, storage)| storage.hashers().is_empty());
     let (schema, typed) = point_schema(declared, aligned);
-    // reason: a complete key, or a value without key parts, is one key the store reads at the
-    // block, which needs no capture of the entry's history.
     let exact = prefix.is_some() || keyless;
-    let (captured, sources) = if exact {
-        (
-            None,
-            Some(
-                statement
-                    .view
-                    .require_point(&statement.tables.head, &entry, block)
-                    .map_err(external("storage"))?,
-            ),
-        )
+    let key = match prefix {
+        Some(prefix) => prefix,
+        None => entry_prefix(&entry),
+    };
+    let pool = Arc::clone(&statement.pool);
+    let table = if exact {
+        let (view, head) = (statement.view.clone(), statement.tables.head.clone());
+        Slots { view, head, pool, schema }.table(&entry, &key, block, typed)?
     } else {
         let captured = statement.captured();
         captured
             .require(&BTreeSet::from([entry.clone()]), block..=block, None)
             .map_err(external("storage"))?;
-        (Some(captured), None)
-    };
-    let prefix = match prefix {
-        Some(prefix) => prefix,
-        None => entry_prefix(&entry),
-    };
-    let bytes = 3 * size_of::<Input>()
-        + size_of::<Charge>()
-        + 2 * size_of::<usize>()
-        + 2 * HISTORY_TABLE_BYTES;
-    let inputs = match &captured {
-        Some(captured) => charge(captured, bytes),
-        None => query(&statement.pool)?.charge(bytes).map_err(StoreError::from),
-    }
-    .map_err(external("point"))?;
-    let inputs = Arc::new(inputs);
-    LogicalPlanBuilder::scan(
-        "point",
-        provider_as_source(Arc::new(HistoryTable {
-            inputs: vec![Input {
-                typed,
-                read: Read::Point {
-                    history: captured,
-                    sources: sources.map(Arc::new),
-                    entry,
-                    block,
-                    prefix,
-                    exact,
-                    provenance: shukuzo_store::availability::Provenance::Reported,
-                    _inputs: inputs,
-                },
-            }],
+        let inputs = charge(&captured, POINT_BYTES).map_err(external("point"))?;
+        let read = Read::Point {
+            history: Some(captured),
+            sources: None,
+            entry,
+            block,
+            prefix: key,
+            exact,
+            provenance: shukuzo_store::availability::Provenance::Reported,
+            _inputs: Arc::new(inputs),
+        };
+        HistoryTable {
+            inputs: vec![Input { typed, read }],
             outcomes: None,
             schema,
             selection: None,
+            pool,
+        }
+    };
+    LogicalPlanBuilder::scan("point", provider_as_source(Arc::new(table)), None)?.build()
+}
+
+/// What the inputs of one point read hold beside its rows.
+const POINT_BYTES: usize =
+    3 * size_of::<Input>() + size_of::<Charge>() + 2 * size_of::<usize>() + 2 * HISTORY_TABLE_BYTES;
+
+/// A statement's reads of complete storage keys at any block the store keeps: a complete key, or
+/// a value without key parts, is one key the store reads at the block, which needs no capture of
+/// the entry's history.
+pub(crate) struct Slots {
+    view: shukuzo_store::ReadView,
+    head: shukuzo_store::finality::Finalized,
+    pool: Arc<dyn MemoryPool>,
+    schema: SchemaRef,
+}
+
+impl Slots {
+    /// The reads of `statement` in the columns of `aligned`.
+    pub(crate) fn new(statement: &Statement, aligned: &crate::storage::Aligned) -> Self {
+        Self {
+            view: statement.view.clone(),
+            head: statement.tables.head.clone(),
             pool: Arc::clone(&statement.pool),
-        })),
-        None,
-    )?
-    .build()
+            schema: table::views(&aligned.fields()),
+        }
+    }
+
+    /// The read of `key` of `entry` at `block` with its value typed by `typed`, refused where the
+    /// store keeps no state of it there.
+    fn table(
+        &self,
+        entry: &Entry,
+        key: &[u8],
+        block: u32,
+        typed: Option<Typed>,
+    ) -> Result<HistoryTable> {
+        let sources =
+            self.view.require_point(&self.head, entry, block).map_err(external("storage"))?;
+        let inputs = query(&self.pool)?
+            .charge(POINT_BYTES)
+            .map_err(StoreError::from)
+            .map_err(external("point"))?;
+        let read = Read::Point {
+            history: None,
+            sources: Some(Arc::new(sources)),
+            entry: entry.clone(),
+            block,
+            prefix: Vec::from(key),
+            exact: true,
+            provenance: shukuzo_store::availability::Provenance::Reported,
+            _inputs: Arc::new(inputs),
+        };
+        Ok(HistoryTable {
+            inputs: vec![Input { typed, read }],
+            outcomes: None,
+            schema: Arc::clone(&self.schema),
+            selection: None,
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// The plan of the `projection` of the row of `key` at `block`, which `declared` types in the
+    /// columns of `aligned`; its metadata is read here, for the blocks a statement reads.
+    pub(crate) fn at(
+        &self,
+        declared: &crate::storage::Declaration,
+        key: &[u8],
+        aligned: &Arc<crate::storage::Aligned>,
+        block: u32,
+        projection: Option<&Vec<usize>>,
+        context: &TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let typed = point_typed(
+            declared.metadata(self.view.store())?,
+            Arc::clone(&declared.storage),
+            Some(Arc::clone(aligned)),
+        );
+        let table = self.table(&declared.entry, key, block, Some(typed))?;
+        table.plan(context.memory_pool(), projection, &[], None)
+    }
+}
+
+/// The key of `entry` that `suffix` completes.
+pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
+    [entry_prefix(entry).as_slice(), suffix].concat()
 }
 
 /// The schema of a point read and the typing of its values: `declared`, a metadata and the
@@ -239,24 +300,25 @@ fn point_schema(
     };
     let fields = match &aligned {
         Some(aligned) => aligned.fields(),
-        None => storage.fields(),
+        None => table::unwritten(&storage.fields()),
     };
-    (
-        table::views(&fields),
-        Some(Typed {
-            declared: Declared {
-                metadata,
-                storage: Some(storage),
-                extrinsics: None,
-                projection: None,
-            },
-            prefix: Vec::new(),
-            aligned,
-            removed: None,
-            columns: None,
-            runs: Arc::from([]),
-        }),
-    )
+    (table::views(&fields), Some(point_typed(metadata, storage, aligned)))
+}
+
+/// What types the values of a point read: `metadata` decodes them as its `storage` declares.
+fn point_typed(
+    metadata: shukuzo_store::runtime::Metadata,
+    storage: Arc<shukuzo_store::schema::Storage>,
+    aligned: Option<Arc<crate::storage::Aligned>>,
+) -> Typed {
+    Typed {
+        declared: Declared { metadata, storage: Some(storage), extrinsics: None, projection: None },
+        prefix: Vec::new(),
+        aligned,
+        removed: None,
+        columns: None,
+        runs: Arc::from([]),
+    }
 }
 
 /// The key prefix of `entry`'s items: a main entry's key, and none for the others.
@@ -818,10 +880,24 @@ impl TableProvider for HistoryTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plan(&state.runtime_env().memory_pool, projection, filters, limit)
+    }
+}
+
+impl HistoryTable {
+    /// The plan of this table's inputs under `projection` and `filters`, its memory held in
+    /// `pool`.
+    fn plan(
+        &self,
+        pool: &Arc<dyn MemoryPool>,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let decoded = self.inputs.iter().all(declares_value);
-        let projection_memory = projection::memory(projection, &state.runtime_env().memory_pool)?;
+        let projection_memory = projection::memory(projection, pool)?;
         let body = if decoded { crate::outcome::Body::Typed } else { crate::outcome::Body::Raw };
-        let outcomes = self.project_outcomes(state, projection, body)?;
+        let outcomes = self.project_outcomes(pool, projection, body)?;
         let schema = match (&outcomes, projection.filter(|_| decoded)) {
             (Some(outcomes), _) => Arc::clone(outcomes.body()),
             (None, Some(columns)) => Arc::new(self.schema.project(columns)?),
@@ -884,9 +960,7 @@ impl TableProvider for HistoryTable {
             None => Ok(plan),
         }
     }
-}
 
-impl HistoryTable {
     /// Projects the undecoded rows of `plan` onto the selected `columns` of this table.
     fn select(
         &self,
@@ -904,13 +978,12 @@ impl HistoryTable {
 
     fn project_outcomes(
         &self,
-        state: &dyn datafusion::catalog::Session,
+        pool: &Arc<dyn MemoryPool>,
         projection: Option<&Vec<usize>>,
         body: crate::outcome::Body,
     ) -> Result<Option<Arc<crate::outcome::Projection>>> {
         let Some(plan) = &self.outcomes else { return Ok(None) };
-        let memory = MemoryConsumer::new("extrinsic outcome projection")
-            .register(&state.runtime_env().memory_pool);
+        let memory = MemoryConsumer::new("extrinsic outcome projection").register(pool);
         let charge = table::charge(Arc::new(memory))?;
         let projected =
             crate::outcome::Projection::new(plan, &self.schema, projection, body, charge)?;
@@ -1715,6 +1788,31 @@ fn present_index(filter: &Expr) -> bool {
 }
 
 impl Input {
+    /// The version a read of one key answers with where the state does not hold the key: the
+    /// value its entry declares for an absent key, under that key. None for a read of many
+    /// keys, which lists those the state holds, and for an entry that declares no such value.
+    fn default(&self) -> Option<file::Version<'_>> {
+        let Read::Point {
+            prefix,
+            block,
+            exact: true,
+            history: _,
+            sources: _,
+            entry: _,
+            provenance: _,
+            _inputs: _,
+        } = &self.read
+        else {
+            return None;
+        };
+        let bytes = self.typed.as_ref()?.declared.storage.as_ref()?.default_value()?;
+        Some(file::Version {
+            key: prefix,
+            block: *block,
+            value: Some(shukuzo_core::merkle::StorageBytes::inline(bytes)),
+        })
+    }
+
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
             Read::File { blocks, view: _, kind: _, _allocation: _ } => Some(blocks),

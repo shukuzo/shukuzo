@@ -1,14 +1,16 @@
 use crate::error::external;
 use crate::history::decode::Emptiness;
 use crate::history::native::Counters;
-use crate::history::{HistoryTable, Read, Scan, admitting, decode, latest, native, selected};
-use arrow::array::RecordBatch;
+use crate::history::{
+    HistoryTable, Input, Read, Scan, admitting, decode, latest, native, selected,
+};
+use arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::datatypes::SchemaRef;
 use core::num::NonZeroUsize;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::file::{Row, Storage};
+use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::Direction;
 use std::sync::Arc;
 
@@ -26,7 +28,23 @@ struct Projection {
     next_input: usize,
     latest: bool,
     rows: Option<native::Source>,
+    /// The input whose key the rows read so far do not hold, where its entry declares the value
+    /// of an absent key.
+    absent: Option<usize>,
     decoder: Option<decode::Batches>,
+}
+
+/// `batch` as rows that no block wrote and no trie node holds: `block` and `hashed` are null.
+fn unwritten(batch: RecordBatch) -> Result<RecordBatch> {
+    let (schema, mut columns, rows) = batch.into_parts();
+    // reason: a batch holds one column for each field of its schema.
+    for (column, field) in columns.iter_mut().zip(schema.fields()) {
+        if matches!(field.name().as_str(), "block" | "hashed") {
+            *column = new_null_array(field.data_type(), rows);
+        }
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(RecordBatch::try_new_with_options(schema, columns, &options)?)
 }
 
 impl Projection {
@@ -46,10 +64,20 @@ impl Projection {
         Some(if count == rows { batch } else { batch.slice(0, count) })
     }
 
+    /// The declared value of input `index`'s key, which the state does not hold, as its one row.
+    fn defaulted(&mut self, index: usize, bound: NonZeroUsize) -> Result<decode::Batches> {
+        let source = Arc::clone(&self.source);
+        let Some(default) = source.inputs.get(index).and_then(Input::default) else {
+            unreachable!("a default is owed by the input that declares it")
+        };
+        let batches = self.decoded(index, &[default], bound)?;
+        Ok(Box::new(batches.map(|batch| batch.and_then(unwritten))))
+    }
+
     fn decoded(
         &mut self,
         index: usize,
-        native: &[Row],
+        versions: &[Version<'_>],
         bound: NonZeroUsize,
     ) -> Result<decode::Batches> {
         let Some(input) = self.source.inputs.get(index) else {
@@ -85,10 +113,8 @@ impl Projection {
                 _allocation: _,
             } => (entry, Emptiness::Kept),
         };
-        let versions: core::result::Result<Vec<_>, _> = native.iter().map(Row::version).collect();
-        let versions = versions.map_err(external("history"))?;
         decode::versions(
-            &versions,
+            versions,
             entry,
             typed.as_ref(),
             decode::Decoding {
@@ -135,6 +161,7 @@ impl Projection {
                     active: Arc::clone(&self.active),
                 },
             )?;
+            self.absent = input.default().map(|_| index);
             return Ok(Some(rows));
         }
     }
@@ -180,6 +207,24 @@ impl Projection {
         })
     }
 
+    /// Opens the decoder of the next rows that were read whole, or of the declared value of the
+    /// key they did not hold; false where no such rows are being read or they have ended.
+    fn owned(&mut self, bound: NonZeroUsize) -> Result<bool> {
+        let Some(native::Source::Owned(rows)) = &mut self.rows else { return Ok(false) };
+        if let Some(next) = rows.next() {
+            let (index, native) = next?;
+            let versions: core::result::Result<Vec<_>, _> =
+                native.iter().map(Row::version).collect();
+            let versions = versions.map_err(external("history"))?;
+            self.absent = None;
+            self.decoder = Some(self.decoded(index, &versions, bound)?);
+            return Ok(true);
+        }
+        let Some(index) = self.absent.take() else { return Ok(false) };
+        self.decoder = Some(self.defaulted(index, bound)?);
+        Ok(true)
+    }
+
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             if !(self.active)() {
@@ -199,14 +244,10 @@ impl Projection {
                 continue;
             }
             self.decoder = None;
+            if self.owned(bound)? {
+                continue;
+            }
             match &mut self.rows {
-                Some(native::Source::Owned(rows)) => {
-                    if let Some(next) = rows.next() {
-                        let (index, native) = next?;
-                        self.decoder = Some(self.decoded(index, &native, bound)?);
-                        continue;
-                    }
-                }
                 Some(native::Source::File(rows))
                     if rows.countable() && self.fields.fields().is_empty() =>
                 {
@@ -226,7 +267,7 @@ impl Projection {
                         continue;
                     }
                 }
-                None => {}
+                Some(native::Source::Owned(_)) | None => {}
             }
             self.rows = None;
             if self.latest {
@@ -303,6 +344,7 @@ pub(crate) fn batches(
         next_input: 0,
         latest,
         rows: None,
+        absent: None,
         decoder: None,
     })
 }

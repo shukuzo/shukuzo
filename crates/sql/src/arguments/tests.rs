@@ -1,4 +1,5 @@
 use crate::arguments;
+use crate::session::discovery;
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::logical_expr::placeholder;
 use datafusion::prelude::{SessionContext, col, lit};
@@ -125,4 +126,25 @@ fn runtime_call_inputs_and_named_block_arguments_share_parameter_binding() {
             ScalarValue::UInt32(Some(102)),
         ]
     );
+}
+
+/// The guide's tables are the catalogue's texts, row for row.
+#[test]
+fn the_guide_lists_the_catalogue_s_texts() {
+    let guide = include_str!("../../../../docs/QUERYING.md");
+    let section = guide
+        .split("\n## ")
+        .find(|section| section.starts_with("Relations and functions\n"))
+        .unwrap();
+    let listed: Vec<_> = section.lines().filter(|line| line.starts_with("| `")).collect();
+    let [before, after] = discovery::ENTRY;
+    let mut expected = vec![format!("| `Pallet.Entry` | {before}Pallet.Entry{after} |")];
+    for (name, text) in discovery::RELATIONS {
+        expected.push(format!("| `{name}` | {text} |"));
+    }
+    for function in arguments::described(&arguments::CALLS) {
+        let arguments::Function { name, positional: _, named: _, text, example } = function;
+        expected.push(format!("| `{name}` | {text} | `{example}` |"));
+    }
+    assert_eq!(listed, expected);
 }

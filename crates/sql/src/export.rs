@@ -207,6 +207,7 @@ fn has_nonfinite(array: &dyn Array) -> bool {
 }
 
 /// Accepts a field that a text format writes as it is, and names the conversion for any other.
+/// A decimal, a timestamp and a date are written with the formatter the table form prints with.
 fn text_field(field: &Field) -> Result<(), ArrowError> {
     let kind = unpack(field.data_type());
     let conversion = match kind {
@@ -225,7 +226,14 @@ fn text_field(field: &Field) -> Result<(), ArrowError> {
         | DataType::Float64
         | DataType::Utf8
         | DataType::LargeUtf8
-        | DataType::Utf8View => return Ok(()),
+        | DataType::Utf8View
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Timestamp(_, _)
+        | DataType::Date32
+        | DataType::Date64 => return Ok(()),
         DataType::Binary
         | DataType::LargeBinary
         | DataType::BinaryView
@@ -238,18 +246,11 @@ fn text_field(field: &Field) -> Result<(), ArrowError> {
         | DataType::LargeListView(_)
         | DataType::Map(_, _) => "select scalar fields or use Parquet output",
         DataType::Union(_, _) => "union_tag(expr) and union_extract(expr, 'variant')",
-        DataType::Timestamp(_, _)
-        | DataType::Date32
-        | DataType::Date64
-        | DataType::Time32(_)
+        DataType::Time32(_)
         | DataType::Time64(_)
         | DataType::Duration(_)
         | DataType::Interval(_)
         | DataType::Dictionary(_, _)
-        | DataType::Decimal32(_, _)
-        | DataType::Decimal64(_, _)
-        | DataType::Decimal128(_, _)
-        | DataType::Decimal256(_, _)
         | DataType::RunEndEncoded(_, _) => "CAST(expr AS VARCHAR)",
     };
     Err(ArrowError::SchemaError(format!(

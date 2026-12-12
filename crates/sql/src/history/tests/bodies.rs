@@ -54,6 +54,15 @@ pub(crate) fn calling<L: TypeInfo + 'static, C: TypeInfo + 'static>(
     address: scale_info::MetaType,
     storage: Vec<v15::StorageEntryMetadata>,
 ) -> v15::RuntimeMetadataV15 {
+    signing::<L, C>(address, meta_type::<[u8; 64]>(), storage)
+}
+
+/// [`calling`] whose extrinsics are signed by `signature`.
+pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
+    address: scale_info::MetaType,
+    signature: scale_info::MetaType,
+    storage: Vec<v15::StorageEntryMetadata>,
+) -> v15::RuntimeMetadataV15 {
     let mut entries = vec![v15::StorageEntryMetadata {
         name: "Events",
         modifier: v15::StorageEntryModifier::Default,
@@ -89,7 +98,7 @@ pub(crate) fn calling<L: TypeInfo + 'static, C: TypeInfo + 'static>(
             version: 4,
             address_ty: address,
             call_ty: meta_type::<C>(),
-            signature_ty: meta_type::<[u8; 64]>(),
+            signature_ty: signature,
             extra_ty: meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
@@ -1310,9 +1319,8 @@ async fn selected_signed_account_refuses_an_index_address() {
         Err(error) => error,
     };
     assert_eq!(
-        shukuzo_core::error::report(&error),
-        "history\ncaused by\nExternal error: extrinsic does not decode: the signed address \
-         does not name an account"
+        crate::error::wording(&error),
+        "history: extrinsic does not decode: the signed address does not name an account"
     );
 }
 

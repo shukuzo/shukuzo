@@ -1,6 +1,7 @@
 use core::{error, fmt};
 
-use datafusion::common::DataFusionError;
+use crate::session::Depth;
+use datafusion::common::{self, DataFusionError, Diagnostic};
 use shukuzo_core::encode::EncodeError;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_store::{ErrorKind, StoreError};
@@ -167,6 +168,93 @@ const fn core_kind(kind: shukuzo_core::error::ErrorKind) -> ErrorKind {
     match kind {
         shukuzo_core::error::ErrorKind::Source => ErrorKind::Source,
         shukuzo_core::error::ErrorKind::Exhausted => ErrorKind::Exhausted,
+    }
+}
+
+/// The text of a statement's failure for the person who wrote it, on one line.
+///
+/// Each operation comes first, then the reason that ended it. The engine's class of the failure
+/// is the transport's status code and is not repeated as text, and where the engine words a
+/// failure for its user, those words are the failure's.
+pub fn wording(failure: &DataFusionError) -> String {
+    // reason: the engine words some refusals over several lines.
+    words(failure, Depth::ROOT)
+        .lines()
+        .map(str::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The words of `failure`, which past `depth` nested failures reads as the engine displays it.
+fn words(failure: &DataFusionError, depth: Depth) -> String {
+    let Some(below) = depth.descend() else { return format!("{failure}") };
+    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
+    match failure {
+        DataFusionError::Context(operation, cause) => {
+            format!("{operation}: {}", words(cause, below))
+        }
+        DataFusionError::Diagnostic(diagnostic, _) => advice(diagnostic),
+        DataFusionError::Shared(cause) => words(cause, below),
+        DataFusionError::Collection(failures) => {
+            let each: Vec<_> = failures.iter().map(|one| words(one, below)).collect();
+            each.join("; ")
+        }
+        DataFusionError::External(source) => causes(source.as_ref(), below),
+        DataFusionError::ArrowError(source, _) => causes(source.as_ref(), below),
+        DataFusionError::SQL(source, _) => format!("{source}"),
+        DataFusionError::SchemaError(source, _) => schema(source),
+        DataFusionError::Internal(reason) => format!("internal error: {reason}"),
+        other => other.message().into_owned(),
+    }
+}
+
+/// What the engine tells the statement's author: the fault, then each note and each help.
+fn advice(diagnostic: &Diagnostic) -> String {
+    let mut text = diagnostic.message.clone();
+    let notes = diagnostic.notes.iter().map(|note| &note.message);
+    for more in notes.chain(diagnostic.helps.iter().map(|help| &help.message)) {
+        text.push_str("; ");
+        text.push_str(more);
+    }
+    text
+}
+
+/// A name that two columns answer to, said as what the author changes.
+fn schema(failure: &common::SchemaError) -> String {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
+    match failure {
+        common::SchemaError::AmbiguousReference { field } => match &field.relation {
+            Some(relation) => format!(
+                "the output has the column {relation}.{name} and another column named {name}; give one of them another name with AS",
+                name = field.name
+            ),
+            None => format!(
+                "column {name} is in more than one relation; write it with its relation, as in relation.{name}",
+                name = field.name
+            ),
+        },
+        other => format!("{other}"),
+    }
+}
+
+/// An error and its causes, each once: a layer of the engine in its [`words`], any other as it
+/// displays itself, which for an upstream layer includes its cause.
+fn causes(failure: &(dyn error::Error + 'static), depth: Depth) -> String {
+    let layers = core::iter::successors(Some(failure), |&layer| {
+        if layer.is::<DataFusionError>() { None } else { layer.source() }
+    });
+    shukuzo_core::error::joined(layers.map(|layer| said(layer, depth)))
+}
+
+/// What one layer adds to the text.
+fn said(layer: &(dyn error::Error + 'static), depth: Depth) -> String {
+    // reason: Arrow displays an error it only carries under its own class name.
+    let carried = matches!(layer.downcast_ref(), Some(arrow::error::ArrowError::ExternalError(_)));
+    match layer.downcast_ref::<DataFusionError>() {
+        Some(engine) => words(engine, depth),
+        None if carried => String::new(),
+        None => format!("{layer}"),
     }
 }
 

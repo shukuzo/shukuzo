@@ -1,5 +1,6 @@
 use crate::error::SqlError;
 use crate::session::control::owned_permit;
+use crate::session::pool::Pool;
 use crate::session::{Declaration, Depth, Head, Session};
 use crate::{status, table};
 use arrow::array::{
@@ -39,7 +40,6 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::sql::sqlparser::parser::ParserError;
 use either::Either;
 use flatbuffers::VerifierOptions;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
@@ -402,7 +402,7 @@ impl Server {
         let mut permits = work.clone();
         permits.extend(capacity.iter().map(Arc::clone));
         let declared = self.declared(at, permits).await?;
-        let pool = Arc::new(GreedyMemoryPool::new(self.bytes));
+        let pool = Arc::new(Pool::new(self.bytes));
         self.head
             .served(&declared, pool, work)
             .map(|session| {
@@ -1270,30 +1270,21 @@ fn parameter_error(error: FlightError) -> Status {
     }
 }
 
+/// The status of a statement's failure: the code by the class of its root, the message its
+/// wording.
 fn sql_error(error: &DataFusionError) -> Status {
+    let message = crate::error::wording(error);
     {
         #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
         match error.find_root() {
-            DataFusionError::ResourcesExhausted(_) => {
-                Status::resource_exhausted(shukuzo_core::error::report(error))
-            }
-            DataFusionError::NotImplemented(_) => {
-                Status::unimplemented(shukuzo_core::error::report(error))
-            }
-            DataFusionError::SQL(source, _)
-                if matches!(source.as_ref(), ParserError::RecursionLimitExceeded) =>
-            {
-                Status::invalid_argument(shukuzo_core::error::report(error))
-            }
-            DataFusionError::SQL(source, _) => Status::invalid_argument(format!("{source}")),
-            DataFusionError::SchemaError(source, _) => {
-                Status::invalid_argument(format!("{source}"))
-            }
-            DataFusionError::Plan(_) | DataFusionError::Configuration(_) => {
-                Status::invalid_argument(shukuzo_core::error::report(error))
-            }
-            DataFusionError::External(source) => external_status(source.as_ref(), error),
-            _ => Status::internal(shukuzo_core::error::report(error)),
+            DataFusionError::ResourcesExhausted(_) => Status::resource_exhausted(message),
+            DataFusionError::NotImplemented(_) => Status::unimplemented(message),
+            DataFusionError::SQL(_, _)
+            | DataFusionError::SchemaError(_, _)
+            | DataFusionError::Plan(_)
+            | DataFusionError::Configuration(_) => Status::invalid_argument(message),
+            DataFusionError::External(source) => external_status(source.as_ref(), message),
+            _ => Status::internal(message),
         }
     }
 }
@@ -1302,21 +1293,20 @@ fn sql_error(error: &DataFusionError) -> Status {
 /// carries no kind, so it is internal.
 fn external_status(
     source: &(dyn core::error::Error + Send + Sync + 'static),
-    error: &DataFusionError,
+    message: String,
 ) -> Status {
     if let Some(status) = source.downcast_ref::<Status>() {
         status.clone()
     } else if let Some(failure) = source.downcast_ref::<shukuzo_store::StoreError>() {
-        kind_status(failure.kind(), failure)
+        kind_status(failure.kind(), message)
     } else if let Some(failure) = source.downcast_ref::<SqlError>() {
-        kind_status(failure.kind(), failure)
+        kind_status(failure.kind(), message)
     } else {
-        Status::internal(shukuzo_core::error::report(error))
+        Status::internal(message)
     }
 }
 
-fn kind_status(kind: ErrorKind, error: &(dyn core::error::Error + 'static)) -> Status {
-    let message = shukuzo_core::error::report(error);
+fn kind_status(kind: ErrorKind, message: String) -> Status {
     match kind {
         ErrorKind::Unavailable => Status::not_found(message),
         ErrorKind::Request | ErrorKind::Source => Status::invalid_argument(message),

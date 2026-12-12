@@ -1023,6 +1023,10 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
         ("Visible.Value VERSION AS OF 4094", vec![(11, Some(2))]),
         ("Visible.Value VERSION AS OF 4095", vec![(12, None)]),
         ("Visible.Value", vec![(13, None)]),
+        (
+            "generate_series(4094, 4096) b(n) JOIN table_versions('Visible.Value') v ON v.version = b.n",
+            vec![(11, Some(2)), (12, None), (13, None)],
+        ),
     ] {
         let sql =
             format!("SELECT value, value.free, value.frozen FROM {relation} ORDER BY value.free");

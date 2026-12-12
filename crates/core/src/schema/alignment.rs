@@ -1158,19 +1158,7 @@ impl Node {
                 }
                 Ok(true)
             }
-            Kind::Enum(arms) => {
-                let Some(array) = array.as_struct_opt() else { return Ok(false) };
-                let Some((name, value)) = arm(array, row, input) else { return Ok(false) };
-                let Some(arm) = arms.iter().find(|arm| arm.payload.field.name() == name) else {
-                    return Ok(false);
-                };
-                let encoded = arm.tag.to_le_bytes();
-                let [byte, ..] = encoded;
-                let tag: &[u8] =
-                    if arms.len() <= WIRE_TAGS { core::slice::from_ref(&byte) } else { &encoded };
-                append(output, tag, charge)?;
-                arm.payload.write(value, row, input, output, charge, below)
-            }
+            Kind::Enum(arms) => write_arm(arms, array, row, input, output, charge, below),
         }
     }
 }
@@ -1570,6 +1558,36 @@ fn field_without_type_id(field: &FieldRef, charge: &mut Charge) -> Result<FieldR
     Ok(Arc::new(field))
 }
 
+/// Writes the arm of `arms` that the value at `row` names, a struct by its set member and a text
+/// by its content.
+fn write_arm(
+    arms: &[Arm],
+    array: &dyn Array,
+    row: usize,
+    input: Input,
+    output: &mut Vec<u8>,
+    charge: &mut Charge,
+    depth: Depth,
+) -> Result<bool, AlignmentError> {
+    let named = match array.as_struct_opt() {
+        Some(array) => arm(array, row, input).map(|(name, value)| (name, Some(value))),
+        None => text(array, row).map(|name| (name, None)),
+    };
+    let Some((name, value)) = named else { return Ok(false) };
+    let Some(arm) = arms.iter().find(|arm| arm.payload.field.name() == name) else {
+        return Ok(false);
+    };
+    let encoded = arm.tag.to_le_bytes();
+    let [byte, ..] = encoded;
+    let tag: &[u8] = if arms.len() <= WIRE_TAGS { core::slice::from_ref(&byte) } else { &encoded };
+    append(output, tag, charge)?;
+    match value {
+        Some(value) => arm.payload.write(value, row, input, output, charge, depth),
+        // reason: a text names a variant, and only one that carries no value.
+        None => Ok(matches!(arm.payload.kind, Kind::Unit)),
+    }
+}
+
 fn write_members(
     members: &[Member],
     array: &StructArray,
@@ -1643,13 +1661,7 @@ fn arm(array: &StructArray, row: usize, input: Input) -> Option<(&str, &dyn Arra
                 })?
                 .name()
         }
-        Input::Literal | Input::NativeLiteral => {
-            if let Some(tag) = tag.as_any().downcast_ref::<StringArray>() {
-                tag.value(row)
-            } else {
-                tag.as_any().downcast_ref::<StringViewArray>()?.value(row)
-            }
-        }
+        Input::Literal | Input::NativeLiteral => text(tag.as_ref(), row)?,
     };
     let value = values.column_by_name(name)?;
     if value.is_null(row)
@@ -1658,6 +1670,18 @@ fn arm(array: &StructArray, row: usize, input: Input) -> Option<(&str, &dyn Arra
         return None;
     }
     Some((name, value.as_ref()))
+}
+
+/// The text at `row` of a string array.
+fn text(array: &dyn Array, row: usize) -> Option<&str> {
+    if !array.is_valid(row) {
+        return None;
+    }
+    if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+        Some(array.value(row))
+    } else {
+        Some(array.as_any().downcast_ref::<StringViewArray>()?.value(row))
+    }
 }
 
 fn append(output: &mut Vec<u8>, bytes: &[u8], charge: &mut Charge) -> Result<(), MemoryError> {

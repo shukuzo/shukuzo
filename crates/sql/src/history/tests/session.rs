@@ -1,6 +1,8 @@
+use crate::arguments;
+use crate::history::tests::demand::closed_history;
 use crate::history::tests::runtimes::collect;
 use crate::history::tests::{rows, session, store};
-use crate::session::{Head, Session};
+use crate::session::{Head, Session, discovery};
 use arrow::array::{Array as _, AsArray as _};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, MemTable};
 use datafusion::common::ParamValues;
@@ -462,4 +464,126 @@ async fn equal_table_function_arguments_share_one_prepared_provider() {
         .unwrap();
     assert_eq!(inputs.len(), 2);
     assert!(Arc::ptr_eq(&inputs[0], &inputs[1]));
+}
+
+/// The rows of `sql`, each value as the table form prints it.
+async fn printed(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
+    let batch = rows(session, sql).await;
+    (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| arrow::util::display::array_value_to_string(column, row).unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_catalogue_describes_the_functions_it_binds() {
+    let (_directory, store, _, _) = store(1, None);
+    let mut session = session(&store, 64 << 20).await;
+    let mut functions: Vec<_> = arguments::described(arguments::executed(None)).collect();
+    functions.sort_unstable_by_key(|function| function.name);
+    // A session without an executor calls no runtime, and its catalogue lists no such call.
+    let names = functions
+        .iter()
+        .map(|function| format!("'{}'", function.name))
+        .chain(["'runtime_call'", "'view_function'"].map(String::from))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let described = printed(
+        &mut session,
+        &format!(
+            "SELECT routine_name, description, syntax_example FROM information_schema.routines \
+             WHERE routine_name IN ({names}) ORDER BY routine_name"
+        ),
+    )
+    .await;
+    let expected: Vec<_> = functions
+        .iter()
+        .map(|function| [function.name, function.text, function.example].map(String::from).to_vec())
+        .collect();
+    assert_eq!(described, expected);
+    let parameters = printed(
+        &mut session,
+        &format!(
+            "SELECT specific_name, ordinal_position, parameter_name, data_type, is_variadic \
+             FROM information_schema.parameters \
+             WHERE parameter_mode = 'IN' AND specific_name IN ({names}) ORDER BY 1, 2"
+        ),
+    )
+    .await;
+    let mut expected = Vec::new();
+    for function in functions {
+        let listed = function.positional.iter().chain(function.named);
+        for (position, parameter) in listed.enumerate() {
+            expected.push(vec![
+                function.name.into(),
+                format!("{}", position + 1),
+                parameter.name.into(),
+                parameter.kind.into(),
+                format!("{}", parameter.variadic),
+            ]);
+        }
+    }
+    assert_eq!(parameters, expected);
+    assert_eq!(
+        parameters[4..7],
+        [
+            ["from_ss58", "1", "address", "Utf8", "false"],
+            ["index", "1", "type_path", "Utf8", "false"],
+            ["index", "2", "value", "Any", "false"],
+        ]
+    );
+    // The engine's rows stay: its results, and its own functions with their own texts.
+    let engine = printed(
+        &mut session,
+        "SELECT (SELECT count(*) > 0 FROM information_schema.parameters \
+                 WHERE specific_name = 'ss58' AND parameter_mode = 'OUT') AS results, \
+                (SELECT count(*) FROM information_schema.parameters \
+                 WHERE specific_name = 'sum' AND parameter_mode = 'IN' AND rid = 0) AS taken, \
+                (SELECT count(DISTINCT description) FROM information_schema.routines r \
+                 WHERE r.routine_name = 'count') AS texts",
+    )
+    .await;
+    assert_eq!(engine, [["true", "1", "1"]]);
+}
+
+#[tokio::test]
+async fn the_catalogue_says_what_a_row_of_each_relation_is() {
+    let (_directory, store) =
+        closed_history(&scale_info::meta_type::<u32>(), [7_u32.to_le_bytes().to_vec()]);
+    let mut session = session(&store, 64 << 20).await;
+    let relations = printed(
+        &mut session,
+        "SELECT table_name, description FROM information_schema.tables \
+         WHERE table_schema = 'public' ORDER BY table_name",
+    )
+    .await;
+    let mut expected: Vec<_> = discovery::RELATIONS
+        .iter()
+        .map(|&(name, text)| vec![String::from(name), String::from(text)])
+        .collect();
+    expected.push(vec![String::from("state"), String::new()]);
+    assert_eq!(relations, expected);
+    let [before, after] = discovery::ENTRY;
+    let others = printed(
+        &mut session,
+        "SELECT tables.table_schema, t.description, \
+                (SELECT count(*) FROM information_schema.tables \
+                 WHERE description IS NULL AND table_schema <> 'information_schema') AS bare \
+         FROM information_schema.tables JOIN information_schema.tables t USING (table_name) \
+         WHERE t.table_schema = 'Measure' AND t.table_name = 'Writes' \
+           AND tables.table_schema = 'Measure'",
+    )
+    .await;
+    assert_eq!(
+        others,
+        [[String::from("Measure"), format!("{before}Measure.Writes{after}"), String::from("1")]]
+    );
+    let whole = rows(&mut session, "SELECT * FROM information_schema.tables LIMIT 1").await;
+    let names: Vec<_> = whole.schema().fields().iter().map(|field| field.name().clone()).collect();
+    assert_eq!(names, ["table_catalog", "table_schema", "table_name", "table_type", "description"]);
 }

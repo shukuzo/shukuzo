@@ -1906,7 +1906,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         assert_eq!(
             refused.message(),
             format!(
-                "Resources exhausted: statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
+                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens; branches that read one entry at different blocks are one join, as in `blocks b JOIN table_versions('Pallet.Entry') v ON v.version = b.number`"
             )
         );
     }
@@ -1915,9 +1915,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     assert_eq!(oversized.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
         oversized.message(),
-        format!(
-            "Resources exhausted: statement is too long: more than {MAX_STATEMENT_BYTES} bytes"
-        )
+        format!("statement is too long: more than {MAX_STATEMENT_BYTES} bytes")
     );
 }
 

@@ -1170,7 +1170,7 @@ fn text(batch: &RecordBatch, column: usize) -> String {
 
 /// A constant of Proxy's `ProxyType`, the input of the `is_superset` view function `code`
 /// declares: its first variant, built from the declared variant names.
-fn any_proxy_type(code: &[u8]) -> String {
+fn any_proxy_type(code: &[u8]) -> (String, String) {
     let executor = runtime::executor();
     let metadata = Code::new(code, &executor).unwrap().metadata().unwrap();
     let frame_metadata::RuntimeMetadata::V16(declared) = &metadata.original().1 else {
@@ -1186,7 +1186,7 @@ fn any_proxy_type(code: &[u8]) -> String {
     };
     let mut variants = proxy_type.variants.clone();
     variants.sort_by_key(|variant| variant.index);
-    format!(
+    let whole = format!(
         "named_struct('tag', '{}', 'variants', named_struct({}))",
         variants[0].name,
         variants
@@ -1199,7 +1199,8 @@ fn any_proxy_type(code: &[u8]) -> String {
             ))
             .collect::<Vec<_>>()
             .join(", ")
-    )
+    );
+    (whole, format!("'{}'", variants[0].name))
 }
 
 /// `runtime_call` encodes its inputs and decodes its result by the runtime API declaration of the
@@ -1307,7 +1308,7 @@ async fn runtime_call_set_follows_upgrades() {
     let (subtensor, ..) = subtensor();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, client, _tasks, _) = upgraded(directory.path());
-    let any = any_proxy_type(subtensor);
+    let (any, name) = any_proxy_type(subtensor);
 
     for (sql, expected) in [
         (
@@ -1336,6 +1337,16 @@ async fn runtime_call_set_follows_upgrades() {
         (
             format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)"),
             Err("Exported method RuntimeViewFunction_execute_view_function is not found"),
+        ),
+        // reason: a text names a variant that carries no value, so it encodes and reaches the
+        // executor as the whole form does.
+        (
+            format!("SELECT * FROM view_function('Proxy', 'is_superset', {name}, {any}, block => 1)"),
+            Err("Exported method RuntimeViewFunction_execute_view_function is not found"),
+        ),
+        (
+            format!("SELECT * FROM view_function('Proxy', 'is_superset', 'NoSuch', {any}, block => 1)"),
+            Err("cannot be encoded as"),
         ),
         (
             "SELECT * FROM runtime_call('Core', 'version', block => 1, block_start => 0)"

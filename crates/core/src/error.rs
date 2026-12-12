@@ -13,20 +13,25 @@ pub enum ErrorKind {
 /// layers such as `DataFusion` and `sp_blockchain` also display their cause, which is then not
 /// repeated.
 pub fn report(error: &(dyn core::error::Error + 'static)) -> String {
-    let mut message = render(error);
-    let mut cause = error.source();
-    while let Some(layer) = cause {
-        let text = render(layer);
+    joined(core::iter::successors(Some(error), |&layer| layer.source()).map(render))
+}
+
+/// Joins the texts of an error's layers, outermost first, leaving out one the text already ends
+/// with.
+pub fn joined<Layers: Iterator<Item = String>>(layers: Layers) -> String {
+    let mut message = String::new();
+    for text in layers {
         if !message.ends_with(&text) {
-            message.push_str(": ");
+            if !message.is_empty() {
+                message.push_str(": ");
+            }
             message.push_str(&text);
         }
-        cause = layer.source();
     }
     message
 }
 
-fn render(error: &dyn core::error::Error) -> String {
+fn render(error: &(dyn core::error::Error + 'static)) -> String {
     let mut text = String::new();
     write!(text, "{error}").expect("formatting into a String does not fail");
     text

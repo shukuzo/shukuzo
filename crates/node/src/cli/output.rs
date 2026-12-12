@@ -59,6 +59,8 @@ impl fmt::Display for OutputError {
             Self::Persist { path, source: _ } => {
                 write!(f, "cannot persist output {}", path.display())
             }
+            // reason: an error carried through a batch reader is the failure itself.
+            Self::Write(ArrowError::ExternalError(carried)) => fmt::Display::fmt(carried, f),
             Self::Write(source) => fmt::Display::fmt(source, f),
         }
     }
@@ -73,6 +75,7 @@ impl error::Error for OutputError {
             Self::Io(source) => error::Error::source(source),
             Self::Join(source) => error::Error::source(source),
             Self::MissingFileName { path: _ } => None,
+            Self::Write(ArrowError::ExternalError(carried)) => carried.source(),
             Self::Write(source) => error::Error::source(source),
         }
     }

@@ -130,6 +130,14 @@ enum Call {
         own: Arc<storage::Declaration>,
         lookup: storage::Lookup,
     },
+    /// One key of `name` at each block a join names.
+    Versions {
+        name: TableReference,
+        declared: storage::Declared,
+        chain: Vec<Arc<storage::Declaration>>,
+        keys: Vec<(usize, ScalarValue)>,
+        columns: arguments::Columns,
+    },
     Diff(RangeInclusive<u32>),
     Lookup {
         occurrence: shukuzo_store::import::Occurrence,
@@ -333,7 +341,8 @@ impl Tables {
         let last = self.head.header().number;
         let (entries, blocks) = match call {
             Call::Fixed(Fixed::Runtimes | Fixed::RuntimeHistory)
-            | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ } => {
+            | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ }
+            | Call::Versions { name: _, declared: _, chain: _, keys: _, columns: _ } => {
                 return Ok(None);
             }
             Call::Blocks { blocks, columns } => {
@@ -508,10 +517,10 @@ fn request(
     keys: &[(usize, ScalarValue)],
     columns: arguments::Columns,
 ) -> Result<Call> {
+    let last = statement.tables.head.header().number;
     Ok(match (name, values) {
         ("table_changes", [reference, from, rest @ ..]) if rest.len() <= 1 => {
             let entry_name = source(state, reference)?;
-            let last = statement.tables.head.header().number;
             let from =
                 block_number(from).map_err(|error| error.context("invalid table_changes range"))?;
             let to = rest
@@ -538,6 +547,17 @@ fn request(
             let (chain, _) = declared.chain(&entry_name)?;
             Call::Changes { name: entry_name, chain, runs, blocks, keys: Vec::from(keys), columns }
         }
+        ("table_versions", [reference]) => {
+            let entry_name = source(state, reference)?;
+            let declared = storage::Declared::read(
+                &statement.view,
+                &statement.tables.store,
+                &entry_name,
+                last,
+            )?;
+            let (chain, _) = declared.chain(&entry_name)?;
+            Call::Versions { name: entry_name, declared, chain, keys: Vec::from(keys), columns }
+        }
         ("storage_diff", [from, to]) => Call::Diff(block_number(from)?..=block_number(to)?),
         ("events" | "index", [path, value, range @ ..]) if range.len() <= 2 => {
             let Some(path) = crate::identifier::type_path(&text(path)?) else {
@@ -545,11 +565,10 @@ fn request(
             };
             let path = statement.tables.store.chain().extension().index_path(&path).clone();
             let start = range.first().map(block_number).transpose()?.unwrap_or(0);
-            let head = statement.tables.head.header().number;
-            let end = range.get(1).map(block_number).transpose()?.unwrap_or(head);
-            if start > end || end > head {
+            let end = range.get(1).map(block_number).transpose()?.unwrap_or(last);
+            if start > end || end > last {
                 return Err(DataFusionError::Plan(format!(
-                    "invalid {name} range {start}..={end} at block {head}"
+                    "invalid {name} range {start}..={end} at block {last}"
                 )));
             }
             let occurrence = if name == "events" {
@@ -934,6 +953,9 @@ impl Statement {
             Call::Changes { name, chain, runs, blocks, keys, columns } => {
                 Arc::new(self.changes(&name, &chain, runs, blocks, &keys, &columns)?)
             }
+            Call::Versions { name, declared, chain, keys, columns } => {
+                Arc::new(crate::versions::table(self, &name, declared, &chain, &keys, &columns)?)
+            }
             Call::Diff(blocks) => Arc::new(state::diff(self, blocks)?.1),
             Call::Lookup { occurrence, entry, value, blocks } => Arc::new(match occurrence {
                 shukuzo_store::import::Occurrence::Events => {
@@ -1201,7 +1223,7 @@ fn requested_relations(
                         columns,
                         block_bounds,
                     )?)
-                } else if arguments::functions(None).any(|function| function.name() == name) {
+                } else if arguments::functions(None).any(|function| function.name == name) {
                     Some(request(statement, state, &name, &values, &keys, columns)?)
                 } else {
                     None
@@ -1270,7 +1292,7 @@ fn point_fields(
         // The view owns its field tree. The catalogue can release the alignment here.
         return Ok(table::views(&aligned.fields()));
     }
-    Ok(table::views(&native))
+    Ok(table::views(&table::unwritten(&native)))
 }
 
 fn wire_enum(ty: &DataType, depth: crate::session::Depth) -> bool {
@@ -1419,6 +1441,7 @@ fn variant_range(call: &Call) -> Option<RangeInclusive<u32>> {
         Call::Extrinsics { blocks: _, columns: _, signer: _ }
         | Call::Blocks { blocks: _, columns: _ }
         | Call::Fixed(_)
+        | Call::Versions { name: _, declared: _, chain: _, keys: _, columns: _ }
         | Call::Diff(_)
         | Call::Lookup { occurrence: _, entry: _, value: _, blocks: _ }
         | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ } => None,

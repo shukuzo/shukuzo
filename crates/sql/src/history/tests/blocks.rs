@@ -1904,6 +1904,34 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
     assert_eq!(versioned.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[29]);
 }
 
+#[tokio::test]
+async fn a_date_is_its_first_instant_in_utc() {
+    const DAY: u64 = 86_400_000;
+    let (runtime, _, key) = timestamp_code(meta_type::<u64>());
+    let states = [DAY - 2, DAY - 1, DAY, DAY + 1].map(|time| {
+        BTreeMap::from([(Vec::from(CODE), runtime.clone()), (key.clone(), time.encode())])
+    });
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let head = Head::new(Arc::clone(&store));
+    for (time, expected) in [
+        ("'1970-01-01T23:59:59.999Z'", DAY - 1),
+        ("'1970-01-02'", DAY),
+        ("'1970-01-02T00:00:00Z'", DAY),
+    ] {
+        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
+        let rows = tests::rows(&mut session, &query).await;
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
+            &[expected],
+            "{time}"
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TimeOrder {
     Increasing,

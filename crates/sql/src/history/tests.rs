@@ -1018,7 +1018,7 @@ async fn history_reads_hold_bounded_native_batches() {
     let error = result.expect_err("raw state reconstruction must fit the query pool");
     let root = error.find_root();
     assert!(matches!(root, DataFusionError::ResourcesExhausted(_)), "{root}");
-    assert!(root.to_string().contains(" for state with "), "{root}");
+    assert!(root.to_string().contains(" of it in state, which asked for "), "{root}");
     drop(context);
     drop(session);
     tokio::time::timeout(core::time::Duration::from_secs(5), async {

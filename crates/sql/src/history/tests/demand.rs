@@ -222,7 +222,7 @@ async fn head_limit_one_reads_one_native_row() {
     assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), 1);
 }
 
-fn closed_history(
+pub(crate) fn closed_history(
     value: &MetaType,
     values: impl IntoIterator<Item = Vec<u8>>,
 ) -> (Scratch, Arc<Store>) {
@@ -285,7 +285,7 @@ async fn closed_history_admits_a_large_row_only_within_the_pool() {
     let (_, mut second) = tests::executed(&refused, sql).await;
     let error = second.next().await.unwrap().unwrap_err();
     let message = shukuzo_core::error::report(&error);
-    assert!(message.contains("memory") || message.contains("allocate"), "{message}");
+    assert!(message.contains("a statement may hold 2.0 MB and this one holds "), "{message}");
 }
 
 /// A pass holds at least its largest row, which with the reader does not fit this pool.

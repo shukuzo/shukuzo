@@ -1,13 +1,14 @@
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal256Array,
-    DictionaryArray, FixedSizeListArray, Float64Array, Int8Array, StringArray, StructArray,
-    UInt32Array, UInt64Array,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
+    Decimal256Array, DictionaryArray, FixedSizeListArray, Float64Array, Int8Array, StringArray,
+    StructArray, TimestampMillisecondArray, UInt32Array, UInt64Array,
 };
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
     DataType, Field, Int8Type, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode, i256,
 };
 use arrow::record_batch::{RecordBatch, RecordBatchWriter as _};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::execution::context::SessionContext;
 use frame_decode::storage::StorageInfo;
 use parity_scale_codec::Encode as _;
@@ -205,7 +206,7 @@ fn export_refuses_unsupported_fields_before_writing() {
     }
     for (kind, conversion) in [
         (DataType::Binary, "encode(expr, 'hex')"),
-        (DataType::Decimal256(39, 0), "CAST(expr AS VARCHAR)"),
+        (DataType::Duration(TimeUnit::Millisecond), "CAST(expr AS VARCHAR)"),
     ] {
         for format in [Format::Json, Format::Csv] {
             let schema = Arc::new(Schema::new(vec![Field::new("first", kind.clone(), true)]));
@@ -241,6 +242,50 @@ fn export_refuses_unsupported_fields_before_writing() {
         .map(|error| shukuzo_core::error::report(&error))
         .unwrap()
         .contains("nesting depth")
+    );
+}
+
+#[test]
+fn text_export_prints_decimals_and_times_as_the_table_does() {
+    let quotient: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![70_000_000_000_000_000])
+            .with_precision_and_scale(38, 16)
+            .unwrap(),
+    );
+    let wide: ArrayRef = Arc::new(
+        Decimal256Array::from(vec![i256::from_i128(-1_500)])
+            .with_precision_and_scale(76, 3)
+            .unwrap(),
+    );
+    let time: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![20]).with_timezone("UTC"));
+    let day: ArrayRef = Arc::new(Date32Array::from(vec![1]));
+    let batch = RecordBatch::try_from_iter([
+        ("quotient", quotient),
+        ("wide", wide),
+        ("time", time),
+        ("day", day),
+    ])
+    .unwrap();
+    // reason: the table form prints each value with this formatter and these options.
+    let options = FormatOptions::default();
+    let table: Vec<String> = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            ArrayFormatter::try_new(column.as_ref(), &options).unwrap().value(0).to_string()
+        })
+        .collect();
+    assert_eq!(table, ["7.0000000000000000", "-1.500", "1970-01-01T00:00:00.020Z", "1970-01-02"]);
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        format!("quotient,wide,time,day\n{}\n", table.join(","))
+    );
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap().trim(),
+        format!(
+            r#"[{{"quotient":{},"wide":{},"time":"{}","day":"{}"}}]"#,
+            table[0], table[1], table[2], table[3]
+        )
     );
 }
 

@@ -1,9 +1,10 @@
 use crate::call::Executor;
 use crate::session::control::{PlanningWorker, StatementControl};
 use crate::session::dialect::SqlDialect;
+use crate::session::pool::Pool;
 use crate::session::requirements::EnsureRequirements;
 use crate::tables::Tables;
-use crate::{arguments, history, ss58, status, table, tables};
+use crate::{arguments, history, ss58, status, table, tables, versions};
 use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
@@ -24,6 +25,7 @@ use datafusion::execution::{
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
@@ -47,11 +49,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(crate) mod arithmetic;
 pub mod control;
 mod dialect;
-mod discovery;
+pub(crate) mod discovery;
 mod execution;
 mod exported;
 pub(crate) mod planner;
 pub(crate) mod planning;
+pub(crate) mod pool;
 mod requirements;
 mod series;
 mod state;
@@ -182,8 +185,7 @@ impl Head {
         bytes: usize,
     ) -> Result<Option<Session>, DataFusionError> {
         let Some(declared) = self.declared(at, Vec::new()).await? else { return Ok(None) };
-        let mut session =
-            self.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new())?;
+        let mut session = self.served(&declared, Arc::new(Pool::new(bytes)), Vec::new())?;
         session.follow_head = at.is_none();
         Ok(Some(session))
     }
@@ -196,9 +198,8 @@ impl Head {
         work: Vec<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Session, DataFusionError> {
         let id = format!("{:x}", declared.tables.head.hash());
-        let idle = Arc::strong_count(&pool) == 1
-            && Arc::weak_count(&pool) == 0
-            && pool.is::<GreedyMemoryPool>();
+        let idle =
+            Arc::strong_count(&pool) == 1 && Arc::weak_count(&pool) == 0 && pool.is::<Pool>();
         let ready = if idle { self.idle_state.take(&id, &pool.memory_limit()) } else { None };
         let mut state = match ready {
             Some(ready) => ready,
@@ -451,9 +452,19 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         .with_window_functions(SessionStateDefaults::default_window_functions())
         .with_table_function_list(SessionStateDefaults::default_table_functions())
         .with_optimizer_rule(Arc::new(history::ValuePaths));
-    for rule in &mut state.physical_optimizers().get_or_insert_default().rules {
+    let physical = &mut state.physical_optimizers().get_or_insert_default().rules;
+    for rule in physical.iter_mut() {
         if rule.name() == EnsureRequirements.name() {
             *rule = Arc::new(EnsureRequirements);
+        }
+    }
+    // A join's sides are chosen before `table_versions` takes the side the join probes, and
+    // before any rule depends on which side that is.
+    for rule in core::mem::take(physical) {
+        let chooses = rule.name() == JoinSelection::new().name();
+        physical.push(rule);
+        if chooses {
+            physical.push(Arc::new(versions::Bind));
         }
     }
     let analyzer = state.analyzer().get_or_insert_default();
@@ -660,7 +671,7 @@ impl Session {
     /// declarations of its metadata identity with every head and session that holds them.
     pub async fn new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
         let declared = head.declared_at(at).await?;
-        head.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new())
+        head.served(&declared, Arc::new(Pool::new(bytes)), Vec::new())
     }
 
     /// Declares `runtime_call` and `view_function`, which execute through `executor`, the executing
@@ -693,7 +704,8 @@ impl Session {
 
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
     /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
-    /// are complete only at successful end. The reader and its batches share a caller-owned
+    /// are complete only at successful end, and a failure is carried in its
+    /// [`wording`](crate::error::wording). The reader and its batches share a caller-owned
     /// copy of the result schema, including nested fields. Array buffers stay shared and retain
     /// their allocation owners after the reader is dropped.
     pub async fn execute(
@@ -716,9 +728,9 @@ impl Session {
             futures::executor::block_on(tokio::task::unconstrained(stream.next()))
         })
         .map(move |batch| {
-            batch
-                .and_then(|batch| exported::batch(batch, &fields))
-                .map_err(|error| ArrowError::ExternalError(Box::new(error)))
+            batch.and_then(|batch| exported::batch(batch, &fields)).map_err(|error| {
+                ArrowError::ExternalError(Box::from(crate::error::wording(&error)))
+            })
         });
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
@@ -1024,7 +1036,7 @@ pub(crate) const MAX_STATEMENT_BYTES: usize = 64 * MAX_STATEMENT_TOKENS;
 
 /// Deepest nesting a recursive walk over a statement's tree follows: twice the tokens a statement
 /// may hold.
-const MAX_NESTING: usize = 2048;
+const MAX_NESTING: usize = 2 * MAX_STATEMENT_TOKENS;
 
 /// Remaining nesting budget of a recursive walk over a statement's tree.
 #[derive(Debug, Clone, Copy)]
@@ -1080,7 +1092,7 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
     for (counted, token) in significant.enumerate() {
         if counted == MAX_STATEMENT_TOKENS {
             return Err(DataFusionError::ResourcesExhausted(format!(
-                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
+                "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens; branches that read one entry at different blocks are one join, as in `blocks b JOIN table_versions('Pallet.Entry') v ON v.version = b.number`"
             )));
         }
         if let Token::Number(text, _) = &mut token.token {

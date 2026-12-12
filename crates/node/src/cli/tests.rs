@@ -173,7 +173,7 @@ async fn status_rejects_a_success_reply_missing_the_jsonrpc_version() {
 #[test]
 fn published_guides_have_parsed_commands_and_sql() {
     let parse_sql = |specimen: &str| {
-        let statements = if specimen.contains("VERSION AS OF BLOCK") {
+        let statements = if specimen.contains(" AS OF ") {
             // The generic dialect does not enable table version syntax.
             let sql = specimen.replace("VERSION AS OF BLOCK", "VERSION AS OF 1");
             Parser::parse_sql(&DatabricksDialect, &sql)
@@ -185,7 +185,7 @@ fn published_guides_have_parsed_commands_and_sql() {
     let guides = [
         ("README.md", include_str!("../../../../README.md"), (8, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
-        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (24, 16)),
+        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (24, 26)),
         ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (23, 2)),
     ];
     for (path, source, expected) in guides {
