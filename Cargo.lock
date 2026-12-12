@@ -9595,6 +9595,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "shukuzo-replay"
+version = "0.1.0"
+dependencies = [
+ "frame-metadata",
+ "parity-scale-codec",
+ "rustix 1.1.6",
+ "sc-client-api",
+ "sc-executor-common",
+ "scale-info",
+ "serde_json",
+ "shukuzo-allocator",
+ "shukuzo-core",
+ "shukuzo-executor",
+ "shukuzo-store",
+ "shukuzo-test-support",
+ "shukuzo-test-utils",
+ "sp-blockchain",
+ "sp-core",
+ "sp-crypto-hashing",
+ "sp-runtime",
+ "sp-storage",
+ "sp-trie",
+]
+
+[[package]]
 name = "shukuzo-sql"
 version = "0.1.0"
 dependencies = [
