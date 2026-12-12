@@ -500,17 +500,10 @@ async fn query_commands_use_the_export_and_output_owners() {
     // reason: file formats persist through the export owner; a table is written only here.
     let directory = shukuzo_test_utils::directory::scratch();
     let path = directory.path().join("result");
-    let Command::Query(query) = parse(&[
-        "shukuzo",
-        "query",
-        "--chain",
-        "chain.json",
-        "SELECT 1",
-        "--output",
-        path.to_str().unwrap(),
-    ])
-    .unwrap()
-    .command
+    let Command::Query(query) =
+        parse(&["shukuzo", "query", "SELECT 1", "--output", path.to_str().unwrap()])
+            .unwrap()
+            .command
     else {
         panic!("query");
     };

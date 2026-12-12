@@ -147,12 +147,12 @@ fn binary_commands() {
         );
         assert!(shukuzo_store::testing::close_gap_blocks(&store, 29..=31).unwrap());
     }
+    let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
     let query_args = [
         "query",
-        "--chain",
-        chain.to_str().unwrap(),
-        "--base-path",
-        base.to_str().unwrap(),
+        "--connect",
+        flight.as_str(),
         "--format",
         "json",
         "SELECT value FROM \"Public\".\"Item\"",
@@ -178,35 +178,6 @@ fn binary_commands() {
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
         headers[1].hash()
-    );
-    let output =
-        shell(&["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()], &input);
-    let text = String::from_utf8(output.stdout).unwrap();
-    // reason: history begins after the bootstrap block 29, which keeps no code that executed
-    // it, so no metadata types it.
-    let errors = String::from_utf8(output.stderr).unwrap();
-    assert!(values(&text) == ["20", "30"], "{text}");
-    assert_eq!(footers(&text).len(), 2, "{text}");
-    assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
-    assert_eq!(errors.lines().count(), 1, "{errors}");
-    assert!(
-        errors.contains("Public.Item at block 29: runtime metadata is unavailable"),
-        "{errors}"
-    );
-    let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
-    let [_, flight] = announced(&lines);
-    let output = run(&[
-        "query",
-        "--connect",
-        &flight,
-        "--format",
-        "json",
-        "SELECT value FROM \"Public\".\"Item\"",
-    ]);
-    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        serde_json::json!([{"value":30}])
     );
     // DataFusion 55's simplifier overflows on a negative scale (`casts.rs:268`): the statement
     // ends with an error, and the node keeps serving.
@@ -243,18 +214,24 @@ fn binary_commands() {
     assert!(value.bytes().all(|byte| byte == b'x'));
     let output = shell(&["--connect", &flight], &input);
     let text = String::from_utf8(output.stdout).unwrap();
+    // reason: history begins after the bootstrap block 29, which keeps no code that executed
+    // it, so no metadata types it.
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}; {errors}");
     assert_eq!(footers(&text).len(), 2, "{text}");
     assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
     assert_eq!(errors.lines().count(), 1, "{errors}");
-    assert!(errors.contains("Public.Item"), "{errors}");
+    assert!(
+        errors.contains("Public.Item at block 29: runtime metadata is unavailable"),
+        "{errors}"
+    );
     assert!(!errors.contains("Tonic error") && !errors.contains("code:"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
 }
 
+/// A query with no node on its address names the address it tried and what to do.
 #[test]
-fn unreachable_flight_query_names_its_uri() {
+fn a_query_without_a_node_names_the_address() {
     let output = collected(
         &mut command(&["query", "--connect", "http://127.0.0.1:1", "SELECT 1"]),
         None,
@@ -263,7 +240,101 @@ fn unreachable_flight_query_names_its_uri() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("connect to Flight SQL at http://127.0.0.1:1/"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "no node answers at 127.0.0.1:1. Start the node, or name another with --connect."
+        ),
+        "{stderr}"
+    );
+}
+
+/// A node that ends while its answer streams leaves the query with a failure that says so.
+#[test]
+fn a_query_whose_node_ends_mid_answer_says_so() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let base = directory.path().join("base");
+    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
+    let (out, err) = (directory.path().join("stdout"), directory.path().join("stderr"));
+    // reason: the endless query is killed and reaped if an assertion below fails.
+    let mut query = Running::new(
+        command(&[
+            "query",
+            "--connect",
+            &flight,
+            "SELECT value FROM generate_series(1, 100000000000) AS t(value)",
+        ])
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&out).unwrap())
+        .stderr(fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap(),
+    );
+    wait::until(
+        "the answer streams",
+        Duration::from_secs(30),
+        || format!("no rows in {}", out.display()),
+        || {
+            assert!(
+                query.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "query ended before its answer streamed"
+            );
+            fs::metadata(&out).unwrap().len() > 0
+        },
+    );
+    assert!(!node.stop("-KILL", wait::STOP).success());
+    let status = wait::exit(query.0.as_mut().unwrap(), wait::STOP);
+    query.0 = None;
+    assert_eq!(status.code(), Some(1));
+    let stderr = fs::read_to_string(&err).unwrap();
+    assert!(
+        stderr.contains(
+            "Failed error=\"the node closed the connection before the answer ended.\" status=1"
+        ),
+        "{stderr}"
+    );
+}
+
+/// A shell statement typed after its node stopped names the address it tried, as a query without
+/// a node does.
+#[test]
+fn a_shell_statement_after_its_node_stops_names_the_address() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let base = directory.path().join("base");
+    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
+    let (out, err) = (directory.path().join("stdout"), directory.path().join("stderr"));
+    // reason: the shell is killed and reaped if an assertion below fails.
+    let mut shell = Running::new(
+        command(&["query", "--connect", &flight])
+            .env("TERM", "dumb")
+            .stdin(Stdio::piped())
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(fs::File::create(&err).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = shell.0.as_mut().unwrap().stdin.take().unwrap();
+    input.write_all(b"SELECT 1;\n").unwrap();
+    wait::until(
+        "the first statement's table ends",
+        wait::START,
+        || format!("no footer in {}", out.display()),
+        || footers(&fs::read_to_string(&out).unwrap()).len() == 1,
+    );
+    assert!(node.stop("-INT", wait::STOP).success());
+    input.write_all(b"SELECT 2;\n").unwrap();
+    drop(input);
+    let status = wait::exit(shell.0.as_mut().unwrap(), wait::STOP);
+    shell.0 = None;
+    assert!(status.success());
+    let address = flight.strip_prefix("http://").unwrap();
+    assert_eq!(
+        fs::read_to_string(&err).unwrap(),
+        format!("no node answers at {address}. Start the node, or name another with --connect.\n")
+    );
 }
 
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
@@ -403,8 +474,6 @@ fn read_only_commands_create_nothing() {
     let output = directory.path().join("proof");
     let output = output.to_str().unwrap();
     for args in [
-        vec!["query", "--chain", chain, "--base-path", base_path, "SELECT 1"],
-        vec!["query", "--chain", chain, "--base-path", base_path],
         vec![
             "prove",
             "--chain",
@@ -493,46 +562,29 @@ fn readers_use_the_recorded_blocks_per_file_without_a_flag() {
     fs::write(&chain, generated.document).unwrap();
     drop(store);
     let proof = directory.path().join("proof");
-    for args in [
-        vec![
-            "query",
-            "--format",
-            "json",
-            "SELECT max(number) AS head FROM blocks WHERE number >= 61",
-        ],
-        vec!["prove", "--at", &head, "--key", "0x00", "--output", proof.to_str().unwrap()],
-    ] {
-        let output = collected(
-            Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-                .args(&args)
-                .arg("--chain")
-                .arg(&chain)
-                .arg("--base-path")
-                .arg(&base),
-            None,
-            wait::START,
-        );
-        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
-        if args[0] == "query" {
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-                serde_json::json!([{"head":95}])
-            );
-        }
-    }
+    let prove =
+        ["prove", "--at", head.as_str(), "--key", "0x00", "--output", proof.to_str().unwrap()];
+    let output = collected(
+        Command::new(env!("CARGO_BIN_EXE_shukuzo"))
+            .args(prove)
+            .arg("--chain")
+            .arg(&chain)
+            .arg("--base-path")
+            .arg(&base),
+        None,
+        wait::START,
+    );
+    assert!(output.status.success(), "{prove:?}: {}", String::from_utf8_lossy(&output.stderr));
     assert!(proof.is_file());
     // reason: the readers take no file range length: each reads the one the store recorded.
     let refused = collected(
-        &mut command(&[
-            "query",
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--blocks-per-file",
-            "4096",
-            "SELECT 1",
-        ]),
+        Command::new(env!("CARGO_BIN_EXE_shukuzo"))
+            .args(prove)
+            .arg("--chain")
+            .arg(&chain)
+            .arg("--base-path")
+            .arg(&base)
+            .args(["--blocks-per-file", "4096"]),
         None,
         wait::START,
     );
@@ -585,16 +637,16 @@ fn interrupts_fail_and_recover() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, document).unwrap();
     drop(store);
+    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
+    let [_, flight] = announced(&lines);
     let outputs = directory.path().join("outputs");
     fs::create_dir(&outputs).unwrap();
     let destination = outputs.join("result.parquet");
     let query = |sql: &str| {
         let mut query = command(&["query"]);
         let _ = query.args([
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
+            "--connect",
+            flight.as_str(),
             "--format",
             "parquet",
             "--output",
@@ -641,6 +693,7 @@ fn interrupts_fail_and_recover() {
     let output = collected(&mut query("SELECT 7 AS value"), None, wait::START);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(destination.exists());
+    assert!(node.stop("-INT", wait::STOP).success());
 }
 
 /// A chain finalized from genesis whose genesis holds only Subtensor's spec-447 code, a recorded
@@ -1542,36 +1595,6 @@ fn check_store_command_checks_pages_offline() {
     assert!(!stderr.contains("--connect"), "{stderr}");
     drop(store);
     assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
-}
-
-/// A query of a store another process holds names the Flight SQL connection; the node's own
-/// refusal of the same store names no command option.
-#[test]
-fn query_of_a_held_store_names_its_connection() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = spec::small(&[spec::small_genesis()]);
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, &document).unwrap();
-    let base = directory.path().join("base");
-    let store = setup::store(&store_directory(&base, &document), &document, 32);
-    let args = [
-        "query",
-        "--chain",
-        chain.to_str().unwrap(),
-        "--base-path",
-        base.to_str().unwrap(),
-        "SELECT 1",
-    ];
-    let held = collected(&mut command(&args), None, wait::START);
-    drop(store);
-    assert!(!held.status.success());
-    let stderr = String::from_utf8_lossy(&held.stderr);
-    assert!(
-        stderr.contains(
-            "another Shukuzo process has this store open; to query it, omit --base-path and --chain, or name its Flight SQL URI with --connect"
-        ),
-        "{stderr}"
-    );
 }
 
 #[test]

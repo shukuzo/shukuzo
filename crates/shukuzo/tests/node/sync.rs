@@ -3821,10 +3821,10 @@ fn babe_epoch_wait_reads_only_the_version_before_state_import() {
 }
 
 /// The built binary keeps what it committed through a stop signal: it full-syncs generated blocks
-/// to their first justification from a node that holds them, takes SIGINT, and a read-only `query`
-/// over its store reads the synced head back from disk; a second run syncs to the end of the first
-/// justification period and takes SIGTERM, and the store reads back that head. Each stop exits
-/// successfully.
+/// to their first justification from a node that holds them, takes SIGINT, and a node started on
+/// its store without peers answers `query` with the synced head; a second run syncs to the end of
+/// the first justification period and takes SIGTERM, and the store answers that head. Each stop
+/// exits successfully.
 #[test]
 fn binary_keeps_commits_at_stop_signals() {
     const FILE_BLOCKS: u32 = 64;
@@ -3916,7 +3916,19 @@ fn binary_keeps_commits_at_stop_signals() {
                 .unwrap()
                 .join("\n");
             assert!(status.success(), "{signal}: {status}: {last}");
-            assert_eq!(head(&["--chain", file, "--base-path", base]), Some(end.into()), "{signal}");
+            let (reader, lines) = crate::binary::node_with(
+                Path::new(file),
+                Some(Path::new(base)),
+                &["--sync", "full", "--state-pruning", "archive-canonical", "--no-prometheus"],
+                FILE_BLOCKS,
+            );
+            let [flight] = crate::binary::announcements(
+                &lines,
+                [" INFO shukuzo::serve: Flight SQL addresses=\""],
+            );
+            let flight = format!("http://{flight}");
+            assert_eq!(head(&["--connect", &flight]), Some(end.into()), "{signal}");
+            assert!(reader.stop("-INT", STOP).success(), "{signal}");
         }
         let Generated { running, client: _, address: _, imports: _ } = serving;
         running.stop().await;

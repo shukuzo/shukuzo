@@ -153,8 +153,7 @@ Usage: shukuzo [OPTIONS]
        shukuzo <COMMAND> [OPTIONS]
 
 Commands:
-  query        Run SQL against the running node, or a stopped store with -d or --chain;
-               without SQL, read it at a prompt
+  query        Run SQL against the running node; without SQL, read it at a prompt
   prove        Write a state proof from a stopped store
   verify       Verify a state proof
   status       Print the running node's chain and store
@@ -210,21 +209,19 @@ Options:
 Every other Substrate node option is accepted and named once at start, or refused with what to do.";
 
 const QUERY: &str = "\
-Run SQL against the running node, or a stopped store with -d or --chain; without SQL, read it at a prompt.
+Run SQL against the running node; without SQL, read it at a prompt.
 
 Usage: shukuzo query [OPTIONS] [SQL]
 
 Options:
-      --connect <URI>     The running node's Flight SQL URI [default: http://127.0.0.1:8815]
-  -d, --base-path <PATH>  The stopped store's data directory
-      --chain <CHAIN>     The stopped store's chain: finney, or a raw chain spec file [default: finney]
-      --format <FORMAT>   table, json, csv or parquet [default: table]
-      --output <PATH>     The file the rows are written to (required for parquet); standard output
-                          otherwise
+      --connect <URI>    The running node's Flight SQL URI [default: http://127.0.0.1:8815]
+      --format <FORMAT>  table, json, csv or parquet [default: table]
+      --output <PATH>    The file the rows are written to (required for parquet); standard output
+                         otherwise
   -l, --log <DIRECTIVES>...
-                          Log filter directives, as RUST_LOG takes them
-  -h, --help              Print help
-  -V, --version           Print version";
+                         Log filter directives, as RUST_LOG takes them
+  -h, --help             Print help
+  -V, --version          Print version";
 
 const PROVE: &str = "\
 Write a state proof from a stopped store.
@@ -364,7 +361,11 @@ impl fmt::Display for Misuse {
 
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let usage = self.usage.split("\n\n").find(|part| part.starts_with("Usage:")).unwrap_or("");
+        let usage = self
+            .usage
+            .split("\n\n")
+            .find(|part| part.starts_with("Usage:"))
+            .expect("every help text has its Usage paragraph");
         write!(f, "error: {}\n\n{usage}\n\nFor more information, try '--help'.", self.misuse)
     }
 }
@@ -430,7 +431,7 @@ impl<'arguments> Reader<'arguments> {
             };
             return Ok(Some(Token::Long { name, value }));
         }
-        let mut letters = text.get(1..).unwrap_or("").chars();
+        let mut letters = text.strip_prefix('-').expect("an option begins with its dash").chars();
         let letter = letters.next().expect("an option has a character after its dash");
         let rest = letters.as_str();
         let value =
@@ -1040,10 +1041,6 @@ impl Store {
         Ok(true)
     }
 
-    fn given(&self) -> bool {
-        self.chain.is_some() || self.base.is_some()
-    }
-
     fn location(self) -> Location {
         Location { chain: self.chain.unwrap_or(Chain::Finney), base: self.base }
     }
@@ -1149,7 +1146,7 @@ impl Subcommand {
         token: &Token<'arguments>,
     ) -> Result<bool, UsageError> {
         let kind = self.kind;
-        let store = matches!(kind, Kind::Query | Kind::Prove | Kind::CheckStore)
+        let store = matches!(kind, Kind::Prove | Kind::CheckStore)
             || (kind == Kind::Verify && matches!(token, Token::Long { name: "chain", value: _ }));
         if store && self.store.read(reader, token)? {
             return Ok(true);
@@ -1212,7 +1209,8 @@ impl Subcommand {
             }
             Kind::Status => {
                 let uri = match self.connect {
-                    Some(uri) => status::uri(uri).map_err(|misuse| reader.misuse(misuse))?,
+                    Some(uri) => status::uri(uri, "an HTTP JSON-RPC URI without user information")
+                        .map_err(|misuse| reader.misuse(misuse))?,
                     None => status::default_uri(),
                 };
                 Command::Status(status::Status { uri })
@@ -1243,16 +1241,12 @@ impl Subcommand {
                 reader.misuse(Misuse::Requires { option: "--format or --output", required: "SQL" })
             );
         }
-        let source = match (self.connect, self.store.given()) {
-            (Some(_), true) => {
-                return Err(reader
-                    .misuse(Misuse::Conflict { first: "--connect", second: "-d and --chain" }));
-            }
-            (Some(uri), false) => query::Source::Node(uri),
-            (None, true) => query::Source::Store(self.store.location()),
-            (None, false) => query::Source::Node(query::default_uri()),
+        let uri = match self.connect {
+            Some(uri) => status::uri(uri, "an HTTP Flight SQL URI without user information")
+                .map_err(|misuse| reader.misuse(misuse))?,
+            None => query::default_uri(),
         };
-        Ok(Command::Query(query::Query { source, sql, format, output: self.output }))
+        Ok(Command::Query(query::Query { uri, sql, format, output: self.output }))
     }
 }
 

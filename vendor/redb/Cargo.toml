@@ -11,7 +11,7 @@
 
 [package]
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 name = "redb"
 version = "4.2.0"
 authors = ["Christopher Berner <me@cberner.com>"]
@@ -39,10 +39,6 @@ std = []
 [lib]
 name = "redb"
 path = "src/lib.rs"
-
-[[example]]
-name = "derive_value_impl"
-path = "examples/derive_value_impl.rs"
 
 [[example]]
 name = "int_keys"

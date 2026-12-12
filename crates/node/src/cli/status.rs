@@ -46,15 +46,18 @@ pub fn default_uri() -> url::Url {
     url::Url::parse("http://127.0.0.1:9944").expect("the default JSON-RPC URI parses")
 }
 
-/// `uri` as `status --connect` reads it: HTTP, without user information.
-pub(crate) fn uri(uri: url::Url) -> Result<url::Url, crate::cli::options::Misuse> {
+/// `uri` as `--connect` reads it: HTTP, without user information; `expected` names the endpoint.
+pub(crate) fn uri(
+    uri: url::Url,
+    expected: &'static str,
+) -> Result<url::Url, crate::cli::options::Misuse> {
     if uri.scheme() != "http" || !uri.username().is_empty() || uri.password().is_some() {
         // A refusal never repeats a password it was given.
         let shown = [&uri[..url::Position::BeforeUsername], &uri[url::Position::BeforeHost..]];
         return Err(crate::cli::options::Misuse::invalid(
             "--connect",
             OsStr::new(&shown.concat()),
-            "an HTTP JSON-RPC URI without user information",
+            expected,
         ));
     }
     Ok(uri)

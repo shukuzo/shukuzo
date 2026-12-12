@@ -13,7 +13,6 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use core::{error, fmt};
-use either::Either;
 use futures::StreamExt as _;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
@@ -24,7 +23,7 @@ use shukuzo_node::cli::logging::{LoggingError, event};
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::proof::ProofError;
 use shukuzo_node::cli::pruning::Existence;
-use shukuzo_node::cli::query::{self, Query};
+use shukuzo_node::cli::query::Query;
 use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::stop::INTERRUPTED;
 use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, shell, stop};
@@ -34,7 +33,6 @@ use shukuzo_node::{blocking, cli, listener, service};
 use shukuzo_sql::flight::{PLANNING_STACK_BYTES, SLOTS, Server};
 use shukuzo_sql::session::Head;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
-use shukuzo_sql::{DataFusionError, ParamValues};
 use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -61,24 +59,19 @@ const FLIGHT_BYTES: usize = SLOTS * QUERY_BYTES;
 /// Prepared statements share this declared connection allowance.
 const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS;
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
-type Connection = Either<Head, Channel>;
 
 /// Reasons a command fails.
 #[derive(Debug)]
 enum CommandError {
     /// The chain or the node's configuration was not made.
     Configuration(ConfigurationError),
-    /// The Flight SQL server was not reached.
+    /// No node answered at the Flight SQL address.
     Connect {
-        /// The Flight SQL URI.
-        uri: Box<str>,
-        /// Why the connection failed.
-        source: tonic::transport::Error,
+        /// The host and port the connection tried.
+        address: Box<str>,
     },
     /// The shell's line editor failed.
     Edit(ReadlineError),
-    /// The query was not planned or run.
-    Execute(Box<DataFusionError>),
     /// The Flight SQL server refused the query or a result.
     Flight(FlightError),
     /// The Flight SQL URI does not parse.
@@ -97,8 +90,6 @@ enum CommandError {
     MalformedSchema(ArrowError),
     /// The Flight SQL result status is not UTF-8.
     MalformedStatus(core::str::Utf8Error),
-    /// The store has no committed head to read at.
-    MissingHead,
     /// A Flight endpoint carries no ticket.
     MissingTicket,
     /// The service's store or its peer key was not opened.
@@ -119,8 +110,6 @@ enum CommandError {
     Status(StatusError),
     /// The store refused an operation.
     Store(Box<StoreError>),
-    /// A query found its store held by another process, a running node to connect to.
-    StoreHeld,
     /// A Flight endpoint redirects to another location.
     UnsupportedRedirect,
 }
@@ -129,9 +118,18 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(source) => fmt::Display::fmt(source, f),
-            Self::Connect { uri, source: _ } => write!(f, "connect to Flight SQL at {uri}"),
+            Self::Connect { address } => write!(
+                f,
+                "no node answers at {address}. Start the node, or name another with --connect."
+            ),
             Self::Edit(source) => fmt::Display::fmt(source, f),
-            Self::Execute(source) => fmt::Display::fmt(&shukuzo_sql::wording(source), f),
+            // reason: the client builds a status from its broken connection with that failure as
+            // its source; a status the node sent has none.
+            Self::Flight(FlightError::Tonic(status))
+                if error::Error::source(&**status).is_some() =>
+            {
+                f.write_str("the node closed the connection before the answer ended.")
+            }
             Self::Flight(FlightError::Tonic(status)) => f.write_str(status.message()),
             Self::Flight(source) => fmt::Display::fmt(source, f),
             Self::InvalidUri(source) => fmt::Display::fmt(source, f),
@@ -142,7 +140,6 @@ impl fmt::Display for CommandError {
             Self::MalformedStatement(source) => fmt::Display::fmt(source, f),
             Self::MalformedSchema(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatus(source) => fmt::Display::fmt(source, f),
-            Self::MissingHead => f.write_str("store has no committed head"),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
             Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
@@ -153,9 +150,6 @@ impl fmt::Display for CommandError {
             Self::ServingClosed => f.write_str("Flight SQL serving ended"),
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
-            Self::StoreHeld => f.write_str(
-                "another Shukuzo process has this store open; to query it, omit --base-path and --chain, or name its Flight SQL URI with --connect",
-            ),
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
         }
     }
@@ -165,9 +159,14 @@ impl error::Error for CommandError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Configuration(source) => error::Error::source(source),
-            Self::Connect { uri: _, source } => error::Error::source(source),
             Self::Edit(source) => error::Error::source(source),
-            Self::Flight(FlightError::Tonic(status)) => error::Error::source(&**status),
+            // reason: a status's text is the whole failure, the node's refusal or the closed
+            // connection; the other refusals have no cause.
+            Self::Flight(FlightError::Tonic(_))
+            | Self::Connect { address: _ }
+            | Self::MissingTicket
+            | Self::ServingClosed
+            | Self::UnsupportedRedirect => None,
             Self::Flight(source) => error::Error::source(source),
             Self::InvalidUri(source) => error::Error::source(source),
             Self::Io(source) => error::Error::source(source),
@@ -185,13 +184,6 @@ impl error::Error for CommandError {
             Self::Service(source) => error::Error::source(&**source),
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
-            // reason: a statement's wording holds its causes.
-            Self::Execute(_)
-            | Self::MissingHead
-            | Self::MissingTicket
-            | Self::ServingClosed
-            | Self::StoreHeld
-            | Self::UnsupportedRedirect => None,
         }
     }
 }
@@ -211,12 +203,6 @@ impl From<OpenError> for CommandError {
 impl From<ReadlineError> for CommandError {
     fn from(source: ReadlineError) -> Self {
         Self::Edit(source)
-    }
-}
-
-impl From<DataFusionError> for CommandError {
-    fn from(source: DataFusionError) -> Self {
-        Self::Execute(Box::new(source))
     }
 }
 
@@ -435,12 +421,11 @@ fn run(
             }
             service(run, &Startup::new(started, rpc_clock, &draw_entropy()), parallelism)?
         }
-        Command::Query(query) => output(async |handle| {
-            let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
+        Command::Query(query) => output(async |_| {
             let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
             match &query.sql {
-                Some(sql) => Box::pin(query_run(query, sql, &mut connection, None, stdout)).await,
-                None => Box::pin(shell_run(query, connection, prompt, stdout, stderr)).await,
+                Some(sql) => Box::pin(query_run(query, sql, None, stdout)).await,
+                None => Box::pin(shell_run(query, prompt, stdout, stderr)).await,
             }
         })?,
         Command::Prove(prove) => output(async |handle| {
@@ -957,114 +942,81 @@ async fn open_existing(
     .await??)
 }
 
-/// A query's refusal of a store another process holds, naming the connection that serves it.
-fn held(error: CommandError) -> CommandError {
-    let busy =
-        matches!(&error, CommandError::Store(cause) if matches!(**cause, StoreError::StoreBusy));
-    if busy { CommandError::StoreHeld } else { error }
-}
-
-/// The connection a query reads: the running node's Flight SQL server, or a stopped store.
-async fn connect(
-    source: &query::Source,
-    parallelism: NonZeroUsize,
-    handle: tokio::runtime::Handle,
-    draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
-) -> Result<Connection, CommandError> {
-    match source {
-        query::Source::Store(location) => {
-            let (config, document) = located(location, parallelism, handle)?;
-            let store =
-                open_existing(&config, &document, hasher(&draw_entropy())).await.map_err(held)?;
-            Ok(Either::Left(Head::new(store)))
-        }
-        query::Source::Node(uri) => Ok(Either::Right(
-            Channel::from_shared(String::from(uri.as_str()))?.connect().await.map_err(|error| {
-                CommandError::Connect { uri: Box::from(uri.as_str()), source: error }
-            })?,
-        )),
-    }
+/// The running node's Flight SQL server the query names.
+async fn connect(query: &Query) -> Result<Channel, CommandError> {
+    let endpoint = Channel::from_shared(String::from(query.uri.as_str()))?;
+    let address = Box::from(query.uri.authority());
+    let connected = endpoint.connect().await;
+    // reason: the refusal names the address and what to do; the transport's cause adds nothing
+    // the operator acts on.
+    let Ok(channel) = connected else { return Err(CommandError::Connect { address }) };
+    Ok(channel)
 }
 
 async fn read(
-    connection: &mut Connection,
+    channel: Channel,
     sql: &str,
     at: Option<&BlockId<Block>>,
 ) -> Result<Box<dyn RecordBatchReader + Send>, CommandError> {
-    match connection {
-        Either::Left(head) => {
-            let Some(session) = head.session(at, QUERY_BYTES)? else {
-                return Err(CommandError::MissingHead);
-            };
-            Ok(Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await?)
-        }
-        Either::Right(channel) => {
-            let mut client = FlightSqlServiceClient::new_from_inner(
-                FlightServiceClient::new(channel.clone()).max_decoding_message_size(QUERY_BYTES),
-            );
-            if let Some(at) = at {
-                client.set_header(
-                    "shukuzo-at",
-                    match at {
-                        BlockId::Number(number) => format!("{number}"),
-                        BlockId::Hash(hash) => format!("{hash:#x}"),
-                    },
-                );
-            }
-            let mut info = client.execute(String::from(sql), None).await?;
-            let endpoints = core::mem::take(&mut info.endpoint);
-            let mut schema = info.clone().try_decode_schema()?;
-            // reason: a FlightInfo states result status once, as its application metadata.
-            let _ = schema.metadata.insert(
-                String::from(shukuzo_sql::status::STATUS),
-                String::from(core::str::from_utf8(&info.app_metadata)?),
-            );
-            let schema = Arc::new(schema);
-            let mut streams = Vec::new();
-            for endpoint in endpoints {
-                if !endpoint.location.is_empty() {
-                    return Err(CommandError::UnsupportedRedirect);
-                }
-                let Some(ticket) = endpoint.ticket else {
-                    return Err(CommandError::MissingTicket);
-                };
-                streams.push(client.do_get(ticket).await?);
-            }
-            let batches = futures::stream::iter(streams).flatten().map(|batch| {
-                batch.map_err(|error| {
-                    ArrowError::ExternalError(Box::new(CommandError::Flight(error)))
-                })
-            });
-            Ok(Box::new(RecordBatchIterator::new(
-                futures::executor::block_on_stream(batches),
-                schema,
-            )))
-        }
+    let mut client = FlightSqlServiceClient::new_from_inner(
+        FlightServiceClient::new(channel).max_decoding_message_size(QUERY_BYTES),
+    );
+    if let Some(at) = at {
+        client.set_header(
+            "shukuzo-at",
+            match at {
+                BlockId::Number(number) => format!("{number}"),
+                BlockId::Hash(hash) => format!("{hash:#x}"),
+            },
+        );
     }
+    let mut info = client.execute(String::from(sql), None).await?;
+    let endpoints = core::mem::take(&mut info.endpoint);
+    let mut schema = info.clone().try_decode_schema()?;
+    // reason: a FlightInfo states result status once, as its application metadata.
+    let _ = schema.metadata.insert(
+        String::from(shukuzo_sql::status::STATUS),
+        String::from(core::str::from_utf8(&info.app_metadata)?),
+    );
+    let schema = Arc::new(schema);
+    let mut streams = Vec::new();
+    for endpoint in endpoints {
+        if !endpoint.location.is_empty() {
+            return Err(CommandError::UnsupportedRedirect);
+        }
+        let Some(ticket) = endpoint.ticket else { return Err(CommandError::MissingTicket) };
+        streams.push(client.do_get(ticket).await?);
+    }
+    let batches = futures::stream::iter(streams).flatten().map(|batch| {
+        batch.map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))))
+    });
+    Ok(Box::new(RecordBatchIterator::new(futures::executor::block_on_stream(batches), schema)))
 }
 
 async fn query_run(
     query: &Query,
     sql: &str,
-    connection: &mut Connection,
     at: Option<&BlockId<Block>>,
     stdout: &mut Stdout,
 ) -> Result<(), CommandError> {
+    let channel = connect(query).await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "the binary owns the clock: a table's footer states the query's time"
     )]
     let started = Instant::now();
-    let batches = Box::pin(read(connection, sql, at)).await?;
+    let batches = Box::pin(read(channel, sql, at)).await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "`Query::write` hands its writer to a render task that owns it, which a borrowed handle cannot be"
     )]
     let owned = io::stdout();
     let (schema, rows) = query.write(batches, Box::new(owned)).await?;
-    if let Some(status) = schema.metadata().get(shukuzo_sql::status::STATUS) {
-        event::Ending::Query { status: status.as_str() }.emit();
-    }
+    let status = schema
+        .metadata()
+        .get(shukuzo_sql::status::STATUS)
+        .expect("read attaches the result status");
+    event::Ending::Query { status: status.as_str() }.emit();
     if query.format == Format::Table && query.output.is_none() {
         #[expect(
             clippy::disallowed_methods,
@@ -1083,7 +1035,6 @@ async fn shell_statement(
     line: &str,
     at: &mut Option<BlockId<Block>>,
     query: &Query,
-    connection: &mut Connection,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> bool {
@@ -1122,7 +1073,7 @@ async fn shell_statement(
     } else {
         String::from(line)
     };
-    if let Err(error) = Box::pin(query_run(query, &sql, connection, at.as_ref(), stdout)).await {
+    if let Err(error) = Box::pin(query_run(query, &sql, at.as_ref(), stdout)).await {
         // reason: standard error is the last channel; a failed write has nowhere to be reported.
         writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
     }
@@ -1141,7 +1092,6 @@ enum Prompt {
 /// The prompt of a query without SQL: each statement runs as a query of its own, as a table.
 async fn shell_run(
     arguments: &Query,
-    mut connection: Connection,
     prompt: Prompt,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
@@ -1149,7 +1099,7 @@ async fn shell_run(
     let mut input = DefaultEditor::new()?;
     let mut at = None;
     let query =
-        Query { source: arguments.source.clone(), sql: None, format: Format::Table, output: None };
+        Query { uri: arguments.uri.clone(), sql: None, format: Format::Table, output: None };
     let mut pending = String::new();
     loop {
         let line_prompt = match prompt {
@@ -1193,7 +1143,6 @@ async fn shell_run(
                 text.trim_ascii(),
                 &mut at,
                 &query,
-                &mut connection,
                 &mut *stdout,
                 &mut *stderr,
             ))
@@ -1672,7 +1621,10 @@ mod tests {
         let _ = status.set_source(std::sync::Arc::new(std::io::Error::other("connection reset")));
         let transport =
             super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(status)));
-        assert_eq!(shukuzo_core::error::report(&transport), "transport error: connection reset");
+        assert_eq!(
+            shukuzo_core::error::report(&transport),
+            "the node closed the connection before the answer ended."
+        );
         let stream = super::CommandError::Output(cli::output::OutputError::Write(
             arrow::error::ArrowError::ExternalError(Box::new(super::CommandError::Flight(
                 arrow_flight::error::FlightError::Tonic(Box::new(tonic::Status::invalid_argument(

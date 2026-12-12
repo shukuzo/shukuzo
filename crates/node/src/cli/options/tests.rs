@@ -1,6 +1,5 @@
 use crate::cli::options::{DECIDED, Decided, Misuse, Takes, UsageError, parse};
 use crate::cli::pruning::{Existence, Mode, Retention};
-use crate::cli::query::Source;
 use crate::cli::{
     Chain, Cli, Command, Cors, Directory, Interfaces, Metrics, NodeKey, Password, Peers, RateLimit,
     Run,
@@ -10,7 +9,7 @@ use sc_network::config::SyncMode;
 use sc_service::config::{IpNetwork, RpcMethods};
 use shukuzo_store::pruning::Count;
 use sp_core::crypto::ExposeSecret as _;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
     let mut line = vec![OsString::from("shukuzo")];
@@ -400,27 +399,27 @@ fn log_options_are_read_by_every_command() {
 }
 
 #[test]
-fn query_reads_the_running_node_unless_a_store_is_named() {
+fn query_reads_the_running_node() {
     let query = |arguments: &[&str]| match parsed(arguments).unwrap().command {
         Command::Query(query) => query,
         other => panic!("query, not {other:?}"),
     };
     let prompt = query(&["query"]);
     assert!(prompt.sql.is_none());
-    assert!(
-        matches!(&prompt.source, Source::Node(uri) if uri == &crate::cli::query::default_uri())
-    );
+    assert_eq!(prompt.uri, crate::cli::query::default_uri());
     let once = query(&["query", "SELECT 1", "--format", "csv"]);
     assert_eq!(once.sql.as_deref(), Some("SELECT 1"));
-    let stopped = query(&["query", "-d", "/data", "SELECT 1"]);
-    assert!(matches!(
-        &stopped.source,
-        Source::Store(location) if location.base.as_deref() == Some("/data".as_ref())
-            && location.chain == Chain::Finney
-    ));
     assert_eq!(
-        misuse(&["query", "--connect", "http://127.0.0.1:8815", "-d", "/data", "SELECT 1"]),
-        Misuse::Conflict { first: "--connect", second: "-d and --chain" }
+        misuse(&["query", "-d", "/data", "SELECT 1"]),
+        Misuse::Unexpected(OsString::from("-d"))
+    );
+    assert_eq!(
+        misuse(&["query", "--connect", "localhost:8815", "SELECT 1"]),
+        Misuse::invalid(
+            "--connect",
+            OsStr::new("localhost:8815"),
+            "an HTTP Flight SQL URI without user information"
+        )
     );
     assert_eq!(
         misuse(&["query", "SELECT 1", "--format", "parquet"]),

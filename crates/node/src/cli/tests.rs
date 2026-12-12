@@ -504,7 +504,7 @@ fn operating_running_store_remedy_parses() {
     let document = include_str!("../../../../docs/OPERATING.md");
     let row = document
         .lines()
-        .find(|line| line.starts_with("| `query --base-path` while the node runs"))
+        .find(|line| line.starts_with("| `query` with `--base-path` or `--chain`"))
         .unwrap();
     let remedy = row.split('|').nth(3).unwrap();
     assert!(remedy.contains("(QUERYING.md#connect)"));
@@ -516,7 +516,7 @@ fn operating_running_store_remedy_parses() {
     else {
         panic!("{example}")
     };
-    assert!(matches!(query.source, cli::query::Source::Node(_)), "{example}");
+    assert_eq!(query.uri.as_str(), "http://127.0.0.1:8815/", "{example}");
 }
 
 #[test]

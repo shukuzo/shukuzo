@@ -14,13 +14,11 @@ arrow.workspace = true
 arrow-flight.workspace = true
 tonic.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
 sc-service.workspace = true
 sc-client-api.workspace = true
 sc-network.workspace = true
 rustyline.workspace = true
-either.workspace = true
 foldhash = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
 shukuzo-node = { path = "../node" }
@@ -29,6 +27,8 @@ sp-runtime = { workspace = true, features = ["std"] }
 substrate-prometheus-endpoint.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+either.workspace = true
 sp-storage = { workspace = true }
 tracing-log = { workspace = true, features = ["log-tracer", "std"] }
 tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }

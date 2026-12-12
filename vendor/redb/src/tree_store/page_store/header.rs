@@ -664,7 +664,7 @@ mod test {
         }
 
         fn fail_if_armed(&self) -> Result<(), std::io::Error> {
-            let previous = self.operations_until_failure.fetch_update(
+            let previous = self.operations_until_failure.try_update(
                 Ordering::SeqCst,
                 Ordering::SeqCst,
                 |x| {
