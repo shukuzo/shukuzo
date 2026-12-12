@@ -493,11 +493,13 @@ impl Chain {
     }
 }
 
-/// The SDK chain spec of a raw spec `document`.
+/// The SDK chain spec of a raw spec `document`, without the genesis, which the store builds from
+/// `document` itself.
 pub fn chain_spec(document: &[u8]) -> Result<Box<dyn ChainSpec>, ConfigurationError> {
-    GenericChainSpec::<NoExtension>::from_json_bytes(Vec::from(document))
-        .map(|spec| -> Box<dyn ChainSpec> { Box::new(RawSpec(spec)) })
-        .map_err(ConfigurationError::ChainSpec)
+    let mut spec = GenericChainSpec::<NoExtension>::from_json_bytes(Vec::from(document))
+        .map_err(ConfigurationError::ChainSpec)?;
+    ChainSpec::set_storage(&mut spec, Storage::default());
+    Ok(Box::new(RawSpec(spec)))
 }
 
 /// The chain spec the service reads names, network settings and properties from. The store builds

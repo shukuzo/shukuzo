@@ -21,8 +21,7 @@ use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::{Justification, Justifications, OpaqueExtrinsic};
 use sp_state_machine::{
-    Backend as _, BackendTransaction, ChildStorageCollection, InMemoryBackend, IndexOperation,
-    StorageCollection,
+    Backend as _, BackendTransaction, ChildStorageCollection, IndexOperation, StorageCollection,
 };
 use sp_storage::well_known_keys::is_child_storage_key;
 use sp_storage::{StateVersion, Storage};
@@ -256,40 +255,21 @@ impl Drop for FinalizedReimport<'_> {
     }
 }
 
-/// A storage root and the child roots its top rows must hold.
-struct Roots {
-    root: H256,
-    children: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
 impl BlockImportOperation {
-    /// The root of `storage` under `version`, through the SDK's full storage root as
-    /// `sc-client-db`'s `apply_new_state` computes it, and the child roots its top rows must hold.
-    fn root(storage: &Storage, version: StateVersion) -> Result<Roots, StoreError> {
-        let backend = InMemoryBackend::<BlakeTwo256>::default();
-        let (root, transaction) = backend.full_storage_root(
-            storage.top.iter().map(|(key, value)| (key.as_slice(), Some(value.as_slice()))),
-            storage.children_default.values().map(|child| {
-                (
-                    &child.child_info,
-                    child.data.iter().map(|(key, value)| (key.as_slice(), Some(value.as_slice()))),
-                )
-            }),
-            version,
-        );
-        let backend = backend.update_backend(root, transaction);
+    /// The root of `storage` under `version`, as `sc-client-db`'s `apply_new_state` computes it,
+    /// once its top rows hold each child trie's root. A top row that names a child trie may hold
+    /// only that root.
+    fn root(storage: &mut Storage, version: StateVersion) -> Result<H256, StoreError> {
         let mut children = BTreeMap::new();
         #[expect(
             clippy::iter_over_hash_type,
             reason = "the children are collected into a BTreeMap"
         )]
         for child in storage.children_default.values() {
-            let key = child.child_info.prefixed_storage_key().into_inner();
-            let value = backend
-                .storage(&key)
-                .map_err(|error| StoreError::from(sp_blockchain::Error::Backend(error)))?;
-            if let Some(value) = value {
-                let _ = children.insert(key, value);
+            if !child.data.is_empty() {
+                let key = child.child_info.prefixed_storage_key().into_inner();
+                let root = crate::chain::trie_root(&child.data, version);
+                let _ = children.insert(key, Vec::from(root.as_bytes()));
             }
         }
         if storage
@@ -299,14 +279,14 @@ impl BlockImportOperation {
         {
             return Err(StoreError::from(sp_blockchain::Error::InvalidState));
         }
-        Ok(Roots { root, children })
+        storage.top.extend(children);
+        Ok(crate::chain::trie_root(&storage.top, version))
     }
 
     /// The root of `storage` under `version`; the state is kept for the commit, which takes its
     /// rows once.
     fn storage(&mut self, mut storage: Storage, version: StateVersion) -> Result<H256, StoreError> {
-        let Roots { root, children } = Self::root(&storage, version)?;
-        storage.top.extend(children);
+        let root = Self::root(&mut storage, version)?;
         self.storage = Some(Reset::Pairs { state: Box::new(storage), version });
         Ok(root)
     }
@@ -386,14 +366,14 @@ impl backend::BlockImportOperation<Block> for BlockImportOperation {
     // claim(accessor-prefix): the SDK trait names this method.
     fn set_genesis_state(
         &mut self,
-        storage: Storage,
+        mut storage: Storage,
         commit: bool,
         state_version: StateVersion,
     ) -> sp_blockchain::Result<H256> {
         let root = if commit {
             self.storage(storage, state_version)?
         } else {
-            Self::root(&storage, state_version)?.root
+            Self::root(&mut storage, state_version)?
         };
         Ok(root)
     }
@@ -3220,7 +3200,7 @@ pub(crate) mod tests {
         pub(crate) headers: Vec<Header>,
         /// The `grandpaWarpSyncCheckpoint` the chain spec declares, if any.
         pub(crate) checkpoint: Option<serde_json::Value>,
-        state: InMemoryBackend<BlakeTwo256>,
+        state: sp_state_machine::InMemoryBackend<BlakeTwo256>,
     }
 
     impl Signed {

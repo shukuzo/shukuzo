@@ -22,9 +22,11 @@ use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys::CODE;
-use sp_storage::{ChildInfo, Storage, StorageChild, StorageData, StorageKey};
+use sp_storage::{
+    ChildInfo, StateVersion, Storage, StorageChild, StorageData, StorageKey, StorageMap,
+};
+use sp_trie::TrieConfiguration as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The chain input's Shukuzo extension: hard forks, timestamp binding and index alias groups.
@@ -341,35 +343,20 @@ fn code_substitutes(
 /// The genesis header of `storage`, whose top trie takes each child trie's root.
 fn genesis_header(storage: &mut Storage, code: &Code) -> (Header, crate::ethereum::Genesis) {
     let state_version = code.version().state_version();
-
-    let backend = sp_state_machine::new_in_mem::<BlakeTwo256>();
-    let (state_root, nodes) = backend.full_storage_root(
-        storage.top.iter().map(|(key, value)| (key.as_slice(), Some(value.as_slice()))),
-        storage.children_default.values().map(|child| {
-            (
-                &child.child_info,
-                child.data.iter().map(|(key, value)| (key.as_slice(), Some(value.as_slice()))),
-            )
-        }),
-        state_version,
-    );
-    let backend = backend.update_backend(state_root, nodes);
     #[expect(
         clippy::iter_over_hash_type,
         reason = "each child's root is written under its own key, so the order does not matter"
     )]
     for child in storage.children_default.values() {
         let key = child.child_info.prefixed_storage_key().into_inner();
-        // reason: full_storage_root and update_backend keep the complete derived genesis trie.
-        match backend.storage(&key).expect("complete genesis child root") {
-            Some(value) => {
-                let _ = storage.top.insert(key, value);
-            }
-            None => {
-                let _ = storage.top.remove(&key);
-            }
+        if child.data.is_empty() {
+            let _ = storage.top.remove(&key);
+        } else {
+            let root = trie_root(&child.data, state_version);
+            let _ = storage.top.insert(key, Vec::from(root.as_bytes()));
         }
     }
+    let state_root = trie_root(&storage.top, state_version);
     let ethereum = crate::ethereum::Genesis::read(storage);
     (
         Header {
@@ -381,6 +368,14 @@ fn genesis_header(storage: &mut Storage, code: &Code) -> (Header, crate::ethereu
         },
         ethereum,
     )
+}
+
+/// The root of the trie that holds `pairs`, in `state_version`'s layout.
+pub(crate) fn trie_root(pairs: &StorageMap, state_version: StateVersion) -> H256 {
+    match state_version {
+        StateVersion::V0 => sp_trie::LayoutV0::<BlakeTwo256>::trie_root(pairs),
+        StateVersion::V1 => sp_trie::LayoutV1::<BlakeTwo256>::trie_root(pairs),
+    }
 }
 
 /// The earlier-starting of the two inputs at the first position where two ordered lists differ.
