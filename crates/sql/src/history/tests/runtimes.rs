@@ -784,39 +784,42 @@ async fn take_one_store_call() {
         setup(&states, json!({}), json!({}), 0);
     let _ = store.runtime(&prepared).unwrap().metadata().unwrap();
     let session = tests::session(&store, 64 << 20).await;
+    // reason: closing the appended block declares the prepared code, whose identity the store
+    // then answers from memory without a lookup.
+    one_store_call(&store, &session, &prepared, "prepared").await;
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    for (blob, kept) in [(&prepared, true), (&derived, false)] {
-        let hash: [u8; 32] = BlakeTwo256::hash(blob).0;
-        for column in ["spec_version", "metadata_identity"] {
-            let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
-            let rows = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![Arc::new(
-                    FixedSizeBinaryArray::try_from_iter(core::iter::once(hash)).unwrap(),
-                )],
-            )
+    one_store_call(&store, &session, &derived, "unprepared").await;
+}
+
+/// Asserts each `runtimes` function reads the row of the code `blob` in one lookup.
+async fn one_store_call(store: &Arc<Store>, session: &Session, blob: &[u8], kind: &str) {
+    let hash: [u8; 32] = BlakeTwo256::hash(blob).0;
+    for column in ["spec_version", "metadata_identity"] {
+        let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(FixedSizeBinaryArray::try_from_iter(core::iter::once(hash)).unwrap())],
+        )
+        .unwrap();
+        let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
+        let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
+            "runtimes",
+            datafusion::datasource::provider_as_source(Arc::new(source)),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let context = tests::context(session);
+        let _ = context
+            .register_table("runtimes", Arc::new(runtime::columns(store, plan).unwrap()))
             .unwrap();
-            let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
-            let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
-                "runtimes",
-                datafusion::datasource::provider_as_source(Arc::new(source)),
-                None,
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-            let context = tests::context(&session);
-            let _ = context
-                .register_table("runtimes", Arc::new(runtime::columns(&store, plan).unwrap()))
-                .unwrap();
-            let before = shukuzo_store::sync::testing::counts(&store).runtime_lookups;
-            let _ = collect(&context, &format!("SELECT {column} FROM runtimes")).await;
-            assert_eq!(
-                shukuzo_store::sync::testing::counts(&store).runtime_lookups - before,
-                1,
-                "{column} of {} code",
-                if kept { "prepared" } else { "unprepared" }
-            );
-        }
+        let before = shukuzo_store::sync::testing::counts(store).runtime_lookups;
+        let _ = collect(&context, &format!("SELECT {column} FROM runtimes")).await;
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(store).runtime_lookups - before,
+            1,
+            "{column} of {kind} code"
+        );
     }
 }

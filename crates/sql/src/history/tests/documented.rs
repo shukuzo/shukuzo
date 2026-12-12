@@ -337,7 +337,12 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert!(format!("{error}").contains(&format!("cannot read a body at block {missing}")));
+    assert_eq!(
+        crate::error::wording(&error),
+        format!(
+            "extrinsics: no history is kept at block {missing}; `shukuzo status` names the history this store keeps"
+        )
+    );
 }
 
 /// Aliases preserve the two coordinates for both the raw and typed body readers.
@@ -531,23 +536,37 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         answer(&session, "SELECT count(*) AS n FROM extrinsics WHERE block = 8870703").await.0,
         ["{\"n\":12}"]
     );
-    let cases: [(&str, &[&str]); 5] = [
+    let missing = |refused: &str, block: u32| {
+        format!(
+            "{refused}: no history is kept at block {block}; `shukuzo status` names the history this store keeps"
+        )
+    };
+    let cases = [
         (
             "SELECT count(*) FROM extrinsics WHERE block BETWEEN 8870703 AND 8870704",
-            &["8870704", "held intervals"],
+            missing("extrinsics", 8870704),
         ),
         (
             "SELECT count(*) FROM table_changes('NotARealPallet.DoesNotExist', 8870600, 8870600)",
-            &["no runtime of the chain declares the storage entry NotARealPallet.DoesNotExist"],
+            "no runtime of the chain declares the storage entry NotARealPallet.DoesNotExist"
+                .to_owned(),
         ),
-        ("SELECT count(*) FROM extrinsics WHERE block = 8870575", &["8870575", "held intervals"]),
+        ("SELECT count(*) FROM extrinsics WHERE block = 8870575", missing("extrinsics", 8870575)),
         (
             "SELECT count(*) FROM extrinsics e LEFT JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.index = 0",
-            &["block 1", "held intervals"],
+            missing("extrinsics", 1),
         ),
         (
             "WITH x AS (SELECT block, index FROM extrinsics ORDER BY block LIMIT 1) SELECT count(*) FROM x WHERE block = 8870600",
-            &["block 1", "held intervals"],
+            missing("extrinsics", 1),
+        ),
+        (
+            "SELECT count(*) FROM events WHERE block = 8870575",
+            "events: no storage metadata is kept at block 8870575".to_owned(),
+        ),
+        (
+            "SELECT count(*) FROM events WHERE block BETWEEN 8870703 AND 8870704",
+            missing("events", 8870704),
         ),
     ];
     let mut failures = Vec::new();
@@ -555,8 +574,8 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         match session.prepare(sql, ParamValues::List(Vec::new()), false).await {
             Ok(_) => failures.push(format!("{sql}: unexpectedly planned")),
             Err(error) => {
-                let message = shukuzo_core::error::report(&error);
-                if !expected.iter().all(|part| message.contains(part)) {
+                let message = crate::error::wording(&error);
+                if message != expected {
                     failures.push(format!("{sql}: {message}"));
                 }
             }

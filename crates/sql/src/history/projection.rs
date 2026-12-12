@@ -173,7 +173,7 @@ fn narrow(
     )?;
     let paths: Arc<[Vec<usize>]> = Arc::from(paths);
     let programs = crate::history::programs(&raw.inputs, &paths, &memory)?;
-    let selected = crate::history::compiled(&programs, &first.declared.metadata)?;
+    let selected = crate::history::compiled(&programs, &first.declared.identity)?;
     let fields = schema(first, &selected, &paths, &memory)?;
     if fields == raw.schema && first.aligned.is_none() {
         return Ok(None);

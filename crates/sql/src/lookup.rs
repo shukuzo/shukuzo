@@ -8,7 +8,7 @@ use arrow::datatypes::{Field, SchemaRef};
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -267,11 +267,11 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
         .map_err(external("lookup"))?;
     let mut start = None;
     for (run, state, _) in runs {
-        let Some(metadata) = preparation.metadata(state).map_err(external("lookup"))? else {
+        let Some(identity) = preparation.identity(state).map_err(external("lookup"))? else {
             start = None;
             continue;
         };
-        if is_indexed(store, &metadata, &selected, &query)? {
+        if is_indexed(store, &identity, &selected, &query)? {
             if start.is_none() {
                 start = Some(*run.start());
             }
@@ -291,12 +291,13 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
 
 pub(crate) fn is_indexed(
     store: &Store,
-    metadata: &shukuzo_store::runtime::Metadata,
+    identity: &[u8; crate::tables::IDENTITY_LEN],
     selected: &BTreeSet<Entry>,
     query: &Arc<shukuzo_core::memory::Budget>,
 ) -> Result<bool> {
+    let facts = store.recorded_facts(identity).map_err(external("lookup"))?;
     let (indices, _charge) =
-        store.indices(metadata, Some(selected), Some(query)).map_err(external("lookup"))?;
+        store.indices(&facts, Some(selected), Some(query)).map_err(external("lookup"))?;
     Ok(indices.iter().next().is_some())
 }
 
@@ -310,33 +311,6 @@ pub(crate) fn stream(
     + 'static,
 ) -> SendableRecordBatchStream {
     let reservation = MemoryConsumer::new(name).register(context.memory_pool());
-    stream_batches(schema, context, produce, move |batch| {
-        let bytes = batch.get_array_memory_size();
-        reservation.try_grow(bytes)?;
-        shukuzo_store::schema::output::owned(batch, Reserved::new(reservation.split(bytes)))
-            .map_err(external("lookup results"))
-    })
-}
-
-/// Streams batches which carry the reservation for their buffers.
-pub(crate) fn stream_published(
-    schema: SchemaRef,
-    context: &TaskContext,
-    produce: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(RecordBatch) -> Result<bool>) -> Result<()>
-    + Send
-    + 'static,
-) -> SendableRecordBatchStream {
-    stream_batches(schema, context, produce, Ok)
-}
-
-fn stream_batches(
-    schema: SchemaRef,
-    context: &TaskContext,
-    produce: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(RecordBatch) -> Result<bool>) -> Result<()>
-    + Send
-    + 'static,
-    mut admit: impl FnMut(RecordBatch) -> Result<RecordBatch> + Send + 'static,
-) -> SendableRecordBatchStream {
     let mut output =
         datafusion::physical_plan::stream::RecordBatchReceiverStream::builder(schema, 1);
     let sender = output.tx();
@@ -352,7 +326,7 @@ fn stream_batches(
             },
             &mut |batch| {
                 drop(permit.take());
-                let sent = send(batch, &sender, &mut admit);
+                let sent = send(batch, &sender, &reservation);
                 if matches!(sent, Ok(true)) {
                     permit = read_permit(reads.as_ref(), &runtime);
                 }
@@ -370,12 +344,17 @@ fn read_permit(reads: Option<&Arc<Semaphore>>, runtime: &Handle) -> Option<Owned
 fn send(
     batch: RecordBatch,
     output: &tokio::sync::mpsc::Sender<Result<RecordBatch>>,
-    admit: &mut impl FnMut(RecordBatch) -> Result<RecordBatch>,
+    reservation: &MemoryReservation,
 ) -> Result<bool> {
     if output.is_closed() {
         return Ok(false);
     }
-    Ok(output.blocking_send(Ok(admit(batch)?)).is_ok())
+    let bytes = batch.get_array_memory_size();
+    reservation.try_grow(bytes)?;
+    let batch =
+        shukuzo_store::schema::output::owned(batch, Reserved::new(reservation.split(bytes)))
+            .map_err(external("lookup results"))?;
+    Ok(output.blocking_send(Ok(batch)).is_ok())
 }
 
 pub(crate) fn memory(error: MemoryError) -> DataFusionError {

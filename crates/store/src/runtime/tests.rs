@@ -5,15 +5,9 @@ use redb::{ReadableDatabase as _, TableHandle as _};
 
 use crate::StoreError;
 use crate::runtime::{
-    Cache, Call, Facts, Metadata, Prepared, RUNTIMES, Responses, RuntimeRow, idle_facts,
-    idle_preparation, stored,
+    Cache, Call, Metadata, Prepared, RUNTIMES, Responses, RuntimeRow, idle_facts, idle_preparation,
+    stored,
 };
-
-impl Facts {
-    pub(crate) fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
-}
 
 impl Prepared {
     /// The row these facts encode to in `runtimes/2`.
@@ -470,7 +464,7 @@ fn concurrent_storage_entries_share_one_schema_owner() {
                         continue;
                     }
                     let storage = cache
-                        .storage(&metadata.identity(), entry, || Ok(Some(metadata.clone())))
+                        .storage(&metadata.identity(), entry, || Ok(Some(Arc::clone(&facts))))
                         .unwrap()
                         .unwrap();
                     assert_eq!(
@@ -598,10 +592,10 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
     drop((original, code));
     let touched = stored(&store, &sp_crypto_hashing::blake2_256(&blob)).unwrap().unwrap();
     let owners = store.runtimes().preparations.lock();
-    assert!(owners.values().filter(|value| idle_preparation(value)).count() <= RUNTIMES as usize);
+    assert_eq!(owners.values().filter(|value| idle_preparation(value)).count(), 0);
     assert!(
-        owners.len() <= RUNTIMES as usize * 2 + 1,
-        "only idle16 plus code-cache/current consumer ownership remains"
+        owners.len() <= RUNTIMES as usize + 1,
+        "only code-cache and current consumer ownership remains"
     );
     assert!(owners.capacity() <= owners.len().saturating_mul(4).max(RUNTIMES as usize * 4));
     drop((owners, touched));

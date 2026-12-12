@@ -213,7 +213,7 @@ pub(crate) fn table(
             }
             Lookup::Scan | Lookup::Missing => None,
         };
-        let declared = Some((own.metadata(&statement.tables.store)?, Arc::clone(&own.storage)));
+        let declared = Some((own.identity(&statement.tables.store)?, Arc::clone(&own.storage)));
         history::point(statement, entry.clone(), block, declared, Some(aligned), prefix)?
     };
     status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)

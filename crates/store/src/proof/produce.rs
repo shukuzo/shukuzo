@@ -293,8 +293,11 @@ fn index_sources(
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
     let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), budget)?;
-    for (blocks, metadata, _) in typed {
-        let (candidates, _candidates_charge) = store.indices(&metadata, None, budget)?;
+    for (blocks, identity, _) in typed {
+        let Some(facts) = store.runtimes().recorded_facts(&identity)? else {
+            return Err(StoreError::UnsupportedMetadata);
+        };
+        let (candidates, _candidates_charge) = store.indices(&facts, None, budget)?;
         for (source, positions) in candidates.get(entry).into_iter().flatten() {
             if !matches!(source, Entry::Extrinsics) && !positions.is_empty() {
                 pending.push_back((source.clone(), blocks.clone()));

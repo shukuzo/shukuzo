@@ -140,7 +140,7 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
             &store,
             super::Typing { entries: &entries, indices: Some(&selected) },
             1..=4,
-            &typed,
+            typed.clone().map(Ok),
             Some(&budget),
         )
     };

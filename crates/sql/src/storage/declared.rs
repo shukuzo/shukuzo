@@ -4,7 +4,6 @@ use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_store::code::declared::{Held, Kind};
-use shukuzo_store::runtime::Metadata;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{ReadView, Store, code};
 use std::sync::Arc;
@@ -22,10 +21,10 @@ pub(crate) struct Declaration {
 }
 
 impl Declaration {
-    /// The metadata that decodes the rows this declaration types, read for those alone.
-    pub(crate) fn metadata(&self, store: &Store) -> Result<Metadata> {
-        let (metadata, _) = store.declaring(&self.code).map_err(external("declarations"))?;
-        Ok(metadata)
+    /// The identity of the metadata that decodes the rows this declaration types.
+    pub(crate) fn identity(&self, store: &Store) -> Result<[u8; IDENTITY_LEN]> {
+        let (identity, _) = store.declaring(&self.code).map_err(external("declarations"))?;
+        Ok(identity)
     }
 }
 

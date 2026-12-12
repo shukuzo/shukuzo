@@ -472,9 +472,12 @@ pub(crate) fn schema(
         std::sync::Weak::new(),
     );
     let budget = Arc::new(Budget::new(1 << 24).unwrap());
+    let Some(facts) = runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))? else {
+        return Err(StoreError::UnsupportedMetadata);
+    };
     Ok(index::schemas(
         &runtimes,
-        metadata,
+        &facts,
         extension,
         Some(&BTreeSet::from([entry.clone()])),
         &mut budget.charge(0)?,
@@ -1673,7 +1676,10 @@ fn v14_bodies_resolve_their_signers() {
         .unwrap();
         let metadata = crate::runtime::Metadata::new(&bytes).unwrap();
         let RuntimeMetadata::V14(declared) = &metadata.original().1 else { panic!("V14 metadata") };
-        let table = cache.table(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap();
+        let identity = metadata.identity();
+        let table = cache
+            .table(&identity, || cache.facts(&identity, || Ok(Some(metadata.clone()))))
+            .unwrap();
         let mut signed = 0;
         for block in runtime["blocks"].as_array().unwrap() {
             let number = u32::try_from(block["number"].as_u64().unwrap()).unwrap();

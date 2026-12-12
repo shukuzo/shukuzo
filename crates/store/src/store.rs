@@ -5306,7 +5306,7 @@ impl Store {
         &self,
         metadata: &runtime::Metadata,
     ) -> Result<Option<Arc<shukuzo_core::extrinsic::table::Table>>, StoreError> {
-        self.runtimes.table(&metadata.identity(), || Ok(Some(metadata.clone())))
+        self.runtimes.table(&metadata.identity(), || self.facts(metadata))
     }
 
     /// The schema `metadata` declares for `entry`, derived once per metadata identity; `None`
@@ -5316,25 +5316,20 @@ impl Store {
         metadata: &runtime::Metadata,
         entry: &Entry,
     ) -> Result<Option<Arc<schema::Storage>>, StoreError> {
-        self.runtimes.storage(&metadata.identity(), entry, || Ok(Some(metadata.clone())))
+        self.runtimes.storage(&metadata.identity(), entry, || self.facts(metadata))
     }
 
-    /// The index candidates `metadata` declares under this chain's index aliases, restricted
-    /// to `selected` when supplied. The returned charge follows the kept candidates.
+    /// The index candidates `facts` declare under this chain's index aliases, restricted to
+    /// `selected` when supplied. The returned charge follows the kept candidates.
     pub fn indices(
         &self,
-        metadata: &runtime::Metadata,
+        facts: &runtime::Facts,
         selected: Option<&BTreeSet<Entry>>,
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(Candidates, shukuzo_core::memory::Charge), StoreError> {
         let mut charge = import::charge(query, 0)?;
-        let candidates = pruning::candidates(
-            &self.runtimes,
-            metadata,
-            self.chain().extension(),
-            selected,
-            &mut charge,
-        )?;
+        let candidates =
+            pruning::candidates(facts, self.chain().extension(), selected, &mut charge)?;
         Ok((candidates, charge))
     }
 

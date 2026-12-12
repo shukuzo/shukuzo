@@ -911,7 +911,7 @@ fn check_typed_lookup(
     let (runs, _metadata_charge) = history.lookup_metadata(store, typed.clone()).unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].blocks, typed);
-    assert_eq!(runs[0].metadata.as_ref().unwrap().identity(), declared.identity());
+    assert_eq!(runs[0].identity, Some(declared.identity()));
     let outside = last + 2;
     assert!(matches!(
         history.lookup_metadata(store, outside..=outside),

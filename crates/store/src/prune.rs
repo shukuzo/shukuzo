@@ -150,8 +150,11 @@ fn join(next: &mut RangeInclusive<u32>, last: &mut RangeInclusive<u32>) -> bool 
 }
 
 /// The post-states one run of source states types.
-type Runs =
-    Vec<(RangeInclusive<u32>, Option<crate::runtime::Metadata>, sp_core::traits::CallContext)>;
+type Runs = Vec<(
+    RangeInclusive<u32>,
+    Option<[u8; crate::runtime::DIGEST_BYTES]>,
+    sp_core::traits::CallContext,
+)>;
 
 /// The block ranges of each index entry.
 type Ranges = BTreeMap<Entry, Vec<RangeInclusive<u32>>>;
@@ -170,21 +173,28 @@ struct Removal {
 
 /// Adds to `required` the ranges of each index's source entries that typing `typed` reads, for the
 /// index ranges in `indices`.
+#[expect(
+    clippy::type_complexity,
+    reason = "each typed interval carries its metadata identity and execution context"
+)]
 fn require_typed(
     store: &Store,
     indices: &BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
     typed: &[(
         RangeInclusive<u32>,
-        Option<crate::runtime::Metadata>,
+        Option<[u8; crate::runtime::DIGEST_BYTES]>,
         sp_core::traits::CallContext,
     )],
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
 ) -> Result<(), StoreError> {
-    for (selected, metadata, _) in typed {
+    for (selected, identity, _) in typed {
         // reason: a post-state whose code this store does not hold, as a mid-chain start's
         // first, is raw and derives no index.
-        let Some(metadata) = metadata else { continue };
-        let (candidates, _) = store.indices(metadata, None, None)?;
+        let Some(identity) = identity else { continue };
+        let Some(facts) = store.runtimes().recorded_facts(identity)? else {
+            return Err(StoreError::UnsupportedMetadata);
+        };
+        let (candidates, _) = store.indices(&facts, None, None)?;
         for (index, sources) in &candidates {
             require_index(index, sources, indices, selected, required)?;
         }

@@ -293,19 +293,6 @@ pub(crate) fn view(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatc
     )?)
 }
 
-/// The union of `plans`, none for no plan.
-pub(crate) fn union(
-    plans: impl IntoIterator<Item = Result<LogicalPlan>>,
-) -> Result<Option<LogicalPlan>> {
-    let mut plans = plans.into_iter();
-    let Some(first) = plans.next() else { return Ok(None) };
-    let mut plan = LogicalPlanBuilder::from(first?);
-    for next in plans {
-        plan = plan.union(next?)?;
-    }
-    Ok(Some(plan.build()?))
-}
-
 pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
     LogicalPlanBuilder::scan("empty", provider_as_source(Arc::new(EmptyTable::new(schema))), None)?
         .build()

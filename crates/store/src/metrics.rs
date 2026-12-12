@@ -846,8 +846,9 @@ mod tests {
 
         // reason: bootstrap derived the chain's one code and, recording it, prepared it and read
         // its facts for what it declares. The facts, table and schema maps keep one entry for
-        // each identity they are asked for, `None` where it has no metadata; a table asks for
-        // its identity's facts, and a schema without metadata asks for none.
+        // each identity they are asked for, `None` where it has no metadata; a table or schema
+        // derives from the facts its caller supplies, and one without metadata asks for none.
+        // The code's identity is kept once it is asked for.
         let entries = |codes, preparations, facts, tables, schemas, identities| {
             [
                 ("shukuzo_cache_entries{cache=codes}", codes),
@@ -873,14 +874,14 @@ mod tests {
                 .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || Ok(None))
                 .unwrap();
         }
-        reads(&registry, &entries(1, 1, 4, 2, 4, 0));
+        reads(&registry, &entries(1, 1, 2, 2, 4, 1));
         // reason: a schema the code declares is found by the code's identity, kept once.
         for _ in 0..2 {
             let _ = store.declared(&code, &shukuzo_core::merkle::Entry::Extrinsics).unwrap();
         }
-        reads(&registry, &entries(1, 1, 4, 2, 5, 1));
+        reads(&registry, &entries(1, 1, 2, 2, 5, 1));
         store.runtimes().forget_code(code);
-        reads(&registry, &entries(0, 1, 4, 2, 5, 1));
+        reads(&registry, &entries(0, 1, 2, 2, 5, 1));
         drop(store);
         assert!(occupancy(&registry).is_empty());
     }

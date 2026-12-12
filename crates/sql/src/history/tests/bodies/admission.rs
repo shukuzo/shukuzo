@@ -326,7 +326,7 @@ async fn check_held_programs(relation: ProgramSource) {
     } else {
         typed.declared.extrinsics.as_ref().unwrap().field()
     };
-    let narrowed = crate::history::compiled(programs, &typed.declared.metadata).unwrap();
+    let narrowed = crate::history::compiled(programs, &typed.declared.identity).unwrap();
     let mut paths = Vec::new();
     selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
     let held: usize = programs

@@ -83,7 +83,6 @@ impl Projection {
         let Some(input) = self.source.inputs.get(index) else {
             unreachable!("native rows are tagged with an input of the source")
         };
-        let typed = &input.typed;
         let (entry, empty) = match &input.read {
             Read::File {
                 kind: Storage::Changes(entry) | Storage::Snapshot(entry),
@@ -112,11 +111,14 @@ impl Projection {
                 absent: _,
                 _allocation: _,
             } => (entry, Emptiness::Kept),
+            Read::Indexed { postings: _, bodies: _, blocks: _ } => {
+                unreachable!("indexed rows decode as raw bodies")
+            }
         };
         decode::versions(
             versions,
             entry,
-            typed.as_ref(),
+            input.typed.as_deref(),
             decode::Decoding {
                 fields: &self.fields,
                 value_paths: self.source.selection.as_ref().map(|selection| &selection.programs),
@@ -194,7 +196,7 @@ impl Projection {
             decode::versions(
                 versions,
                 entry,
-                input.typed.as_ref(),
+                input.typed.as_deref(),
                 decode::Decoding {
                     fields,
                     value_paths: source.selection.as_ref().map(|selection| &selection.programs),
@@ -205,6 +207,37 @@ impl Projection {
             )
             .map(Some)
         })
+    }
+
+    /// The decoded bodies of the next extrinsics `rows` name, or their count where the scan
+    /// decodes no column; none once they have ended.
+    fn indexed(
+        rows: &mut native::IndexedRows,
+        source: &HistoryTable,
+        fields: &SchemaRef,
+        bound: NonZeroUsize,
+        output: &mut Charge,
+    ) -> Result<Option<decode::Batches>> {
+        let Some(input) = source.inputs.get(rows.index()) else {
+            unreachable!("the postings index a source input")
+        };
+        let typed = input.typed.as_deref();
+        if typed
+            .is_some_and(|typed| typed.columns.as_ref().is_some_and(|columns| columns.is_empty()))
+        {
+            let count = rows.count(bound);
+            return Ok(count.map(|count| decode::counted(count, Arc::clone(fields), bound)));
+        }
+        let mut raw = output.split(0);
+        let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
+        let decoding = decode::Decoding {
+            fields,
+            value_paths: source.selection.as_ref().map(|selection| &selection.programs),
+            decoded: output.split(0),
+            batch_size: bound,
+            empty: Emptiness::Kept,
+        };
+        decode::bodies(batch, raw, typed, &decoding).map(Some)
     }
 
     /// Opens the decoder of the next rows that were read whole, or of the declared value of the
@@ -262,6 +295,15 @@ impl Projection {
                     let (source, fields) = (&self.source, &self.fields);
                     if let Some(batches) =
                         Self::file(rows, source, scan, fields, bound, &mut self.output)?
+                    {
+                        self.decoder = Some(batches);
+                        continue;
+                    }
+                }
+                Some(native::Source::Indexed(rows)) => {
+                    let (source, fields) = (&self.source, &self.fields);
+                    if let Some(batches) =
+                        Self::indexed(rows, source, fields, bound, &mut self.output)?
                     {
                         self.decoder = Some(batches);
                         continue;

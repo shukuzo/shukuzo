@@ -162,7 +162,7 @@ pub(crate) fn point(
     statement: &Statement,
     entry: Entry,
     block: u32,
-    declared: Option<(shukuzo_store::runtime::Metadata, Arc<shukuzo_store::schema::Storage>)>,
+    declared: Option<([u8; crate::tables::IDENTITY_LEN], Arc<shukuzo_store::schema::Storage>)>,
     aligned: Option<Arc<crate::storage::Aligned>>,
     prefix: Option<Vec<u8>>,
 ) -> Result<LogicalPlan> {
@@ -236,7 +236,7 @@ impl Slots {
         entry: &Entry,
         key: &[u8],
         block: u32,
-        typed: Option<Typed>,
+        typed: Option<Arc<Typed>>,
     ) -> Result<HistoryTable> {
         let sources =
             self.view.require_point(&self.head, entry, block).map_err(external("storage"))?;
@@ -264,7 +264,7 @@ impl Slots {
     }
 
     /// The plan of the `projection` of the row of `key` at `block`, which `declared` types in the
-    /// columns of `aligned`; its metadata is read here, for the blocks a statement reads.
+    /// columns of `aligned`; its metadata identity is read here, for the blocks a statement reads.
     pub(crate) fn at(
         &self,
         declared: &crate::storage::Declaration,
@@ -275,7 +275,7 @@ impl Slots {
         context: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let typed = point_typed(
-            declared.metadata(self.view.store())?,
+            &declared.identity(self.view.store())?,
             Arc::clone(&declared.storage),
             Some(Arc::clone(aligned)),
         );
@@ -289,36 +289,42 @@ pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
     [entry_prefix(entry).as_slice(), suffix].concat()
 }
 
-/// The schema of a point read and the typing of its values: `declared`, a metadata and the
-/// storage it declares, decodes them, and the rows are raw without it.
+/// The schema of a point read and the typing of its values: `declared`, a metadata identity and
+/// the storage it declares, decodes them, and the rows are raw without it.
 fn point_schema(
-    declared: Option<(shukuzo_store::runtime::Metadata, Arc<shukuzo_store::schema::Storage>)>,
+    declared: Option<([u8; crate::tables::IDENTITY_LEN], Arc<shukuzo_store::schema::Storage>)>,
     aligned: Option<Arc<crate::storage::Aligned>>,
-) -> (SchemaRef, Option<Typed>) {
-    let Some((metadata, storage)) = declared else {
+) -> (SchemaRef, Option<Arc<Typed>>) {
+    let Some((identity, storage)) = declared else {
         return (shukuzo_store::schema::raw("key", "value"), None);
     };
     let fields = match &aligned {
         Some(aligned) => aligned.fields(),
         None => table::unwritten(&storage.fields()),
     };
-    (table::views(&fields), Some(point_typed(metadata, storage, aligned)))
+    (table::views(&fields), Some(point_typed(&identity, storage, aligned)))
 }
 
-/// What types the values of a point read: `metadata` decodes them as its `storage` declares.
+/// What types the values of a point read: the metadata of `identity` decodes them as its
+/// `storage` declares.
 fn point_typed(
-    metadata: shukuzo_store::runtime::Metadata,
+    identity: &[u8; crate::tables::IDENTITY_LEN],
     storage: Arc<shukuzo_store::schema::Storage>,
     aligned: Option<Arc<crate::storage::Aligned>>,
-) -> Typed {
-    Typed {
-        declared: Declared { metadata, storage: Some(storage), extrinsics: None, projection: None },
+) -> Arc<Typed> {
+    Arc::new(Typed {
+        declared: Declared {
+            identity: *identity,
+            storage: Some(storage),
+            extrinsics: None,
+            projection: None,
+        },
         prefix: Vec::new(),
         aligned,
         removed: None,
         columns: None,
         runs: Arc::from([]),
-    }
+    })
 }
 
 /// The key prefix of `entry`'s items: a main entry's key, and none for the others.
@@ -329,6 +335,9 @@ fn entry_prefix(entry: &Entry) -> Vec<u8> {
     }
 }
 
+/// Reads `entry` over `blocks` from block `from`. `postings` divides the blocks into runs of a
+/// signer's extrinsics, each read through its postings where it has them and from its bodies
+/// where it has none; without runs the blocks are read as one.
 pub(crate) fn read(
     statement: &Statement,
     entry: Entry,
@@ -336,41 +345,63 @@ pub(crate) fn read(
     from: u32,
     relation: &Relation,
     point: Option<&crate::storage::Declaration>,
+    postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Prepared>)>,
 ) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
     let captured = statement.captured();
-    let selected =
-        capture_sources(&captured, &entry, blocks.clone(), from, relation.input_history())?;
     let schema = relation.fields();
-    let Inputs { files, open, absent, allocation } = selected;
-    let typed = typed(statement, &entry, &blocks, relation, point)?;
-    if !absent.is_empty() {
-        let recipes = recipes(files, &entry, &blocks, open);
-        let plan = LogicalPlanBuilder::scan(
-            "history",
-            provider_as_source(Arc::new(HistoryTable {
-                inputs: vec![Input {
-                    typed,
-                    read: Read::Latest {
-                        history: captured,
-                        entry,
-                        blocks: 0..=*blocks.end(),
-                        sources: recipes,
-                        absent,
-                        _allocation: allocation,
-                    },
-                }],
-                outcomes: relation.outcomes(),
-                schema,
-                selection: None,
-                pool: Arc::clone(&statement.pool),
-            })),
-            None,
-        )?
-        .filter(col("block").gt_eq(lit(from)))?
-        .build()?;
-        return Ok((blocks, plan));
+    let runs = if postings.is_empty() { vec![(blocks.clone(), None)] } else { postings };
+    let mut main = Vec::new();
+    for (run, indexed) in runs {
+        if let Some(indexed) = indexed {
+            let read = Read::Indexed {
+                postings: Arc::new(indexed),
+                bodies: captured.blocks(),
+                blocks: run,
+            };
+            main.push(Input { typed: None, read });
+            continue;
+        }
+        // reason: a later run reads its blocks from its first.
+        let first = if run.start() == blocks.start() { from } else { *run.start() };
+        let selected =
+            capture_sources(&captured, &entry, run.clone(), first, relation.input_history())?;
+        let Inputs { files, open, absent, allocation } = selected;
+        if !absent.is_empty() {
+            // reason: only a main entry has absent points, and it reads its blocks as one run.
+            let typed = typed(statement, &entry, &blocks, relation, point)?;
+            let recipes = recipes(files, &entry, &blocks, open);
+            let plan = LogicalPlanBuilder::scan(
+                "history",
+                provider_as_source(Arc::new(HistoryTable {
+                    inputs: vec![Input {
+                        typed,
+                        read: Read::Latest {
+                            history: captured,
+                            entry,
+                            blocks: 0..=*blocks.end(),
+                            sources: recipes,
+                            absent,
+                            _allocation: allocation,
+                        },
+                    }],
+                    outcomes: relation.outcomes(),
+                    schema,
+                    selection: None,
+                    pool: Arc::clone(&statement.pool),
+                })),
+                None,
+            )?
+            .filter(col("block").gt_eq(lit(from)))?
+            .build()?;
+            return Ok((blocks, plan));
+        }
+        main.extend(inputs(&captured, &entry, &run, None, files, open, &allocation));
     }
-    let main = inputs(&captured, &entry, &blocks, typed.as_ref(), files, open, &allocation);
+    // reason: the capture refuses blocks the store does not keep before their typing is read.
+    let typed = typed(statement, &entry, &blocks, relation, point)?;
+    for input in &mut main {
+        input.typed.clone_from(&typed);
+    }
     let plan = if main.is_empty() {
         table::empty(schema)?
     } else {
@@ -385,7 +416,7 @@ fn inputs(
     captured: &Arc<History>,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
-    typed: Option<&Typed>,
+    typed: Option<&Arc<Typed>>,
     files: Vec<(Vec<Source>, u32)>,
     open: Option<u32>,
     allocation: &Arc<Charge>,
@@ -418,7 +449,7 @@ fn typed(
     blocks: &RangeInclusive<u32>,
     relation: &Relation,
     point: Option<&crate::storage::Declaration>,
-) -> Result<Option<Typed>> {
+) -> Result<Option<Arc<Typed>>> {
     let typed = match relation {
         Relation::Changes { aligned: _, prefix: _, removed: _ } | Relation::AlignedBodies(_) => {
             true
@@ -433,12 +464,12 @@ fn typed(
     if !typed || matches!(entry, Entry::Index(_)) {
         return Ok(None);
     }
-    let metadata = match point {
-        Some(declaration) => declaration.metadata(&statement.tables.store)?,
-        None => statement.metadata(shukuzo_store::code::state(*blocks.end()).0)?,
+    let identity = match point {
+        Some(declaration) => declaration.identity(&statement.tables.store)?,
+        None => statement.identity(shukuzo_store::code::state(*blocks.end()).0)?,
     };
     let point = point.map(|declaration| &declaration.storage);
-    let Declaration { storage, extrinsics } = declared(statement, entry, point, &metadata)?;
+    let Declaration { storage, extrinsics } = declared(statement, entry, point, &identity)?;
     // Each row decodes under the metadata of the code that typed its block, one decode per
     // run of rows under one metadata; a supplied declaration decodes every row of its blocks.
     let mut runs: Vec<Run> = Vec::new();
@@ -449,18 +480,18 @@ fn typed(
         .transpose()
         .map_err(external("history"))?;
     for (run, run_state, _) in typed_runs.into_iter().flatten() {
-        let run_metadata = statement.metadata(run_state)?;
+        let run_identity = statement.identity(run_state)?;
         match runs.last_mut() {
-            Some(last) if last.declared.metadata.identity() == run_metadata.identity() => {
+            Some(last) if last.declared.identity == run_identity => {
                 last.blocks = *last.blocks.start()..=*run.end();
             }
             Some(_) | None => {
                 let Declaration { storage: run_storage, extrinsics: run_extrinsics } =
-                    declared(statement, entry, point, &run_metadata)?;
+                    declared(statement, entry, point, &run_identity)?;
                 runs.push(Run {
                     blocks: run,
                     declared: Declared {
-                        metadata: run_metadata,
+                        identity: run_identity,
                         storage: run_storage,
                         extrinsics: run_extrinsics,
                         projection: None,
@@ -482,14 +513,14 @@ fn typed(
         #[cfg(test)]
         Relation::Raw | Relation::Typed(_) => (None, Vec::new(), None),
     };
-    Ok(Some(Typed {
-        declared: Declared { metadata, storage, extrinsics, projection: None },
+    Ok(Some(Arc::new(Typed {
+        declared: Declared { identity, storage, extrinsics, projection: None },
         prefix,
         aligned,
         removed,
         columns: None,
         runs: Arc::from(runs),
-    }))
+    })))
 }
 
 /// The files of each group over `blocks`, each from the first block its group contributes, then
@@ -521,23 +552,24 @@ struct Declaration {
     extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
 }
 
-/// The typed storage and extrinsic table that `metadata` declares for `entry`; `point` is the
-/// storage a point read supplies in place of the declared one.
+/// The typed storage and extrinsic table that the metadata of `identity` declares for `entry`;
+/// `point` is the storage a point read supplies in place of the declared one.
 fn declared(
     statement: &Statement,
     entry: &Entry,
     point: Option<&Arc<shukuzo_store::schema::Storage>>,
-    metadata: &shukuzo_store::runtime::Metadata,
+    identity: &[u8; crate::tables::IDENTITY_LEN],
 ) -> Result<Declaration> {
+    let store = &statement.tables.store;
     let storage = match entry {
         Entry::Main(_) => match point {
             Some(storage) => Some(Arc::clone(storage)),
-            None => statement.tables.store.storage(metadata, entry).map_err(external("history"))?,
+            None => store.recorded_storage(identity, entry).map_err(external("history"))?,
         },
         Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => None,
     };
     let extrinsics = if matches!(entry, Entry::Extrinsics) {
-        statement.tables.store.extrinsic_table(metadata).map_err(external("history"))?
+        store.recorded_table(identity).map_err(external("history"))?
     } else {
         None
     };
@@ -548,7 +580,7 @@ fn declared(
 fn append(
     view: &Arc<History>,
     blocks: &RangeInclusive<u32>,
-    typed: Option<&Typed>,
+    typed: Option<&Arc<Typed>>,
     allocation: &Arc<Charge>,
     mut files: Vec<Source>,
     from: u32,
@@ -768,7 +800,8 @@ struct HistoryTable {
 /// One read of a scan, and the metadata that types its values where they are typed.
 #[derive(Clone)]
 struct Input {
-    typed: Option<Typed>,
+    /// Shared by the inputs of one group, which a plan projects once.
+    typed: Option<Arc<Typed>>,
     read: Read,
 }
 
@@ -804,6 +837,12 @@ enum Read {
         blocks: RangeInclusive<u32>,
         _allocation: Option<Arc<Charge>>,
     },
+    /// The extrinsics a signer's postings name within `blocks`, read from `bodies`.
+    Indexed {
+        postings: Arc<crate::lookup::Prepared>,
+        bodies: Arc<shukuzo_store::import::Blocks>,
+        blocks: RangeInclusive<u32>,
+    },
 }
 
 const _: () = assert!(size_of::<Input>() <= 512, "an input is copied into every plan of a scan");
@@ -825,7 +864,7 @@ struct Typed {
 /// What one metadata declares for the entry, and how its rows decode.
 #[derive(Clone)]
 struct Declared {
-    metadata: shukuzo_store::runtime::Metadata,
+    identity: [u8; crate::tables::IDENTITY_LEN],
     /// The declared storage of a storage read, which encodes its key prefix.
     storage: Option<Arc<shukuzo_store::schema::Storage>>,
     extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
@@ -910,19 +949,8 @@ impl HistoryTable {
         };
         let typed_columns: Option<Arc<[usize]>> =
             source_projection.filter(|_| decoded).map(|columns| Arc::from(columns.as_slice()));
-        let mut inputs = Vec::with_capacity(self.inputs.len());
-        let mut shapes = decode::Shapes::new(Arc::clone(&projection_memory));
-        for input in self.inputs.iter() {
-            let prepared = self.prepared(
-                input.clone(),
-                source_projection,
-                filters,
-                typed_columns.as_ref(),
-                &projection_memory,
-                &mut shapes,
-            )?;
-            inputs.extend(prepared);
-        }
+        let mut inputs =
+            self.prepared(source_projection, filters, typed_columns.as_ref(), &projection_memory)?;
         if inputs.is_empty() {
             let empty_schema = match projection {
                 Some(columns) => Arc::new(self.schema.project(columns)?),
@@ -990,43 +1018,62 @@ impl HistoryTable {
         Ok(Some(Arc::new(projected)))
     }
 
-    /// `input` read under `projection` and `filters`; none when its blocks are all excluded.
+    /// The inputs read under `projection` and `filters`, without those whose blocks are all
+    /// excluded; the typing of each group decodes `columns`, projected once into `memory`.
     fn prepared(
         &self,
-        mut input: Input,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        typed_columns: Option<&Arc<[usize]>>,
+        columns: Option<&Arc<[usize]>>,
         memory: &Arc<MemoryReservation>,
-        shapes: &mut decode::Shapes,
-    ) -> Result<Option<Input>> {
-        self.provenance(&mut input, projection);
-        if emptied(&mut input, filters) {
-            return Ok(None);
+    ) -> Result<Vec<Input>> {
+        let mut inputs = Vec::with_capacity(self.inputs.len());
+        let mut shapes = decode::Shapes::new(Arc::clone(memory));
+        // reason: the inputs of one group are adjacent and share their typing.
+        let mut group: Option<(&Arc<Typed>, Arc<Typed>)> = None;
+        for original in &self.inputs {
+            let mut input = original.clone();
+            self.provenance(&mut input, projection);
+            if emptied(&mut input, filters) {
+                continue;
+            }
+            if let Some(typed) = &original.typed {
+                input.typed = Some(match &group {
+                    Some((shared, projected)) if Arc::ptr_eq(shared, typed) => {
+                        Arc::clone(projected)
+                    }
+                    Some(_) | None => {
+                        let projected =
+                            Arc::new(self.projected(typed, columns, memory, &mut shapes)?);
+                        group = Some((typed, Arc::clone(&projected)));
+                        projected
+                    }
+                });
+            }
+            inputs.push(input);
         }
-        if let Some(typed) = &mut input.typed {
-            typed.columns = if let (Some(columns), Some(storage)) =
-                (typed_columns, typed.declared.storage.as_ref())
-                && typed.aligned.is_some()
-            {
-                Some(self.storage_columns(columns, &storage.fields(), memory)?)
-            } else {
-                typed_columns.cloned()
-            };
-            self.decoder_shapes(typed, typed_columns, memory, shapes)?;
-        }
-        Ok(Some(input))
+        Ok(inputs)
     }
 
-    fn decoder_shapes(
+    /// `typed` decoding the `columns` a scan reads, its shapes held in `memory`.
+    fn projected(
         &self,
-        typed: &mut Typed,
+        typed: &Typed,
         columns: Option<&Arc<[usize]>>,
         memory: &Arc<MemoryReservation>,
         shapes: &mut decode::Shapes,
-    ) -> Result<()> {
+    ) -> Result<Typed> {
+        let mut typed = typed.clone();
+        typed.columns = if let (Some(columns), Some(storage)) =
+            (columns, typed.declared.storage.as_ref())
+            && typed.aligned.is_some()
+        {
+            Some(self.storage_columns(columns, &storage.fields(), memory)?)
+        } else {
+            columns.cloned()
+        };
         if columns.is_some_and(|columns| columns.is_empty()) {
-            return Ok(());
+            return Ok(typed);
         }
         let programs = self.selection.as_ref().map(|selection| &selection.programs);
         if typed.runs.is_empty() {
@@ -1037,11 +1084,11 @@ impl HistoryTable {
                 declared.projection = Some(shapes.recipe(
                     declaration,
                     typed.columns.as_ref(),
-                    &declared.metadata,
+                    &declared.identity,
                     programs,
                 )?);
             }
-            return Ok(());
+            return Ok(typed);
         }
         memory.try_grow(2 * size_of_val(typed.runs.as_ref()))?;
         let mut runs = Vec::from(typed.runs.as_ref());
@@ -1059,10 +1106,10 @@ impl HistoryTable {
                 (_, None) => None,
             };
             declared.projection =
-                Some(shapes.recipe(declaration, chosen.as_ref(), &declared.metadata, programs)?);
+                Some(shapes.recipe(declaration, chosen.as_ref(), &declared.identity, programs)?);
         }
         typed.runs = Arc::from(runs);
-        Ok(())
+        Ok(typed)
     }
 
     fn storage_columns(
@@ -1111,13 +1158,11 @@ impl HistoryTable {
         }
     }
 
-    /// Whether the source answers `filter` exactly: a block number over file inputs, or the
-    /// presence of an element index where absent rows are dropped.
+    /// Whether the source answers `filter` exactly: a block number over inputs read over block
+    /// ranges, or the presence of an element index where absent rows are dropped.
     fn pushdown(&self, filter: &Expr) -> TableProviderFilterPushDown {
-        let files_only = self.inputs.iter().all(|input| {
-            matches!(input.read, Read::File { view: _, kind: _, blocks: _, _allocation: _ })
-        });
-        let by_block = files_only && crate::block::exact_number_filter(filter, "block");
+        let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
+        let by_block = ranged && crate::block::exact_number_filter(filter, "block");
         if by_block || self.drops_absent() && present_index(filter) {
             TableProviderFilterPushDown::Exact
         } else {
@@ -1135,7 +1180,7 @@ impl HistoryTable {
                     view: _,
                     blocks: _,
                     _allocation: _
-                }
+                } | Read::Indexed { postings: _, bodies: _, blocks: _ }
             )
         })
     }
@@ -1244,9 +1289,12 @@ fn declares_value(input: &Input) -> bool {
     })
 }
 
-/// Narrows a file input to the blocks `filters` select; true when none are left.
+/// Narrows an input read over a block range to the blocks `filters` select; true when none are
+/// left.
 fn emptied(input: &mut Input, filters: &[Expr]) -> bool {
-    let Read::File { blocks, view: _, kind: _, _allocation: _ } = &mut input.read else {
+    let (Read::File { blocks, view: _, kind: _, _allocation: _ }
+    | Read::Indexed { blocks, postings: _, bodies: _ }) = &mut input.read
+    else {
         return false;
     };
     if blocks.is_empty() {
@@ -1288,8 +1336,13 @@ fn programs(
         [u8; session::METADATA_HASH_LEN],
         Arc<shukuzo_store::schema::Selected>,
     )> = Vec::new();
+    let mut previous: Option<&Arc<Typed>> = None;
     for input in inputs {
         let Some(typed) = &input.typed else { continue };
+        if previous.is_some_and(|previous| Arc::ptr_eq(previous, typed)) {
+            continue;
+        }
+        previous = Some(typed);
         let typed_alignment = typed.aligned.as_deref();
         // reason: rows of a range holding more than one metadata decode under their run's.
         let typed = if typed.runs.is_empty() {
@@ -1297,8 +1350,8 @@ fn programs(
         } else {
             typed.runs.iter().map(|run| &run.declared).collect()
         };
-        for Declared { metadata, storage, extrinsics, projection: _ } in typed {
-            if programs.iter().any(|(identity, _)| *identity == metadata.identity()) {
+        for Declared { identity, storage, extrinsics, projection: _ } in typed {
+            if programs.iter().any(|(compiled, _)| compiled == identity) {
                 continue;
             }
             let selected = match (storage, extrinsics) {
@@ -1318,7 +1371,7 @@ fn programs(
                 shukuzo_store::schema::Selected::Storage { program, .. } => program.size(),
                 shukuzo_store::schema::Selected::Extrinsics { selection, .. } => selection.size(),
             })?;
-            programs.push((metadata.identity(), Arc::new(selected)));
+            programs.push((*identity, Arc::new(selected)));
         }
     }
     Ok(Arc::from(programs))
@@ -1362,14 +1415,12 @@ fn native_path(
     Some(result)
 }
 
-/// The program `programs` holds for `metadata`.
+/// The program `programs` holds for the metadata of `identity`.
 fn compiled(
     programs: &Programs,
-    metadata: &shukuzo_store::runtime::Metadata,
+    identity: &[u8; crate::tables::IDENTITY_LEN],
 ) -> Result<Arc<shukuzo_store::schema::Selected>> {
-    let Some((_, selected)) =
-        programs.iter().find(|(identity, _)| *identity == metadata.identity())
-    else {
+    let Some((_, selected)) = programs.iter().find(|(compiled, _)| compiled == identity) else {
         return Err(DataFusionError::Internal(String::from(
             "value paths compiled for no metadata of the scan",
         )));
@@ -1404,12 +1455,8 @@ impl Scan {
 
 impl DisplayAs for Scan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if matches!(t, DisplayFormatType::Verbose)
-            && let Some(blocks) = self.source.ordered()
-        {
-            return write!(f, "History inputs: blocks={}..={}", blocks.start(), blocks.end());
-        }
-        match self.source.inputs.as_slice() {
+        let inputs = self.source.inputs.as_slice();
+        let name = match inputs {
             [
                 Input {
                     typed: _,
@@ -1425,9 +1472,16 @@ impl DisplayAs for Scan {
                             _inputs: _,
                         },
                 },
-            ] => write!(f, "History latest keys"),
-            _ => write!(f, "History inputs"),
+            ] => "History latest keys",
+            _ if inputs.iter().any(Input::indexed) => "History indexed inputs",
+            _ => "History inputs",
+        };
+        if matches!(t, DisplayFormatType::Verbose)
+            && let Some(blocks) = self.source.ordered()
+        {
+            return write!(f, "{name}: blocks={}..={}", blocks.start(), blocks.end());
         }
+        write!(f, "{name}")
     }
 }
 
@@ -1788,6 +1842,11 @@ fn present_index(filter: &Expr) -> bool {
 }
 
 impl Input {
+    /// Whether this input reads its rows through index postings.
+    const fn indexed(&self) -> bool {
+        matches!(self.read, Read::Indexed { postings: _, bodies: _, blocks: _ })
+    }
+
     /// The version a read of one key answers with where the state does not hold the key: the
     /// value its entry declares for an absent key, under that key. None for a read of many
     /// keys, which lists those the state holds, and for an entry that declares no such value.
@@ -1815,7 +1874,8 @@ impl Input {
 
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
-            Read::File { blocks, view: _, kind: _, _allocation: _ } => Some(blocks),
+            Read::File { blocks, view: _, kind: _, _allocation: _ }
+            | Read::Indexed { blocks, postings: _, bodies: _ } => Some(blocks),
             Read::Point {
                 history: _,
                 sources: _,

@@ -76,12 +76,7 @@ pub(crate) fn diff(
     history.require_states(&blocks).map_err(external("storage_diff"))?;
     if blocks.start() < blocks.end() {
         let writes = (*blocks.start() + 1)..=*blocks.end();
-        if let Some(first) = crate::tables::first_unheld(&writes, history.writes()) {
-            return Err(DataFusionError::Plan(format!(
-                "storage_diff cannot read writes at block {first}; held intervals {:?}",
-                history.writes()
-            )));
-        }
+        crate::tables::require_held(&writes, history.writes()).map_err(external("storage_diff"))?;
     }
     let (entries, allocation) = entries(statement, &history, &blocks)?;
     let selection = Arc::new(allocation.new_empty());

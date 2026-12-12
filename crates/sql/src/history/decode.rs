@@ -1,8 +1,8 @@
 use crate::history::native::exhausted;
-use crate::history::{Declared, Programs, Typed, compiled};
+use crate::history::{Declared, Programs, Run, Typed, compiled};
 use crate::{error::external, table};
-use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::array::{AsArray as _, RecordBatch};
+use arrow::datatypes::{SchemaRef, UInt32Type};
 use core::num::NonZeroUsize;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -82,7 +82,7 @@ impl Shapes {
         &mut self,
         declaration: Declaration,
         columns: Option<&Arc<[usize]>>,
-        metadata: &shukuzo_store::runtime::Metadata,
+        identity: &[u8; crate::tables::IDENTITY_LEN],
         programs: Option<&Programs>,
     ) -> Result<Recipe> {
         let existing = self.shapes.iter().find(|shape| {
@@ -91,7 +91,7 @@ impl Shapes {
         if let Some(shape) = existing {
             return Ok(shape.recipe.clone());
         }
-        let selected = programs.map(|programs| compiled(programs, metadata)).transpose()?;
+        let selected = programs.map(|programs| compiled(programs, identity)).transpose()?;
         if self.charge.is_none() {
             self.charge = Some(table::charge(Arc::new(self.memory.new_empty()))?);
         }
@@ -153,7 +153,7 @@ fn value_selection(
     // reason: a value selection compiles only for a typed input; without either side there is none.
     value_paths
         .zip(declared)
-        .map(|(programs, declared)| compiled(programs, &declared.metadata))
+        .map(|(programs, declared)| compiled(programs, &declared.identity))
         .transpose()
 }
 
@@ -182,19 +182,7 @@ fn decode(
     }
     let mut rest = rows;
     while let Some(first) = rest.first() {
-        let index = run_of(typed, first.block)?;
-        let Some(selected) = typed.runs.get(index) else {
-            unreachable!("a run index comes from a position in the runs")
-        };
-        // reason: a run types the blocks after the previous run's end through its own.
-        let previous = index.checked_sub(1).and_then(|previous| typed.runs.get(previous));
-        let length = rest
-            .iter()
-            .take_while(|row| {
-                row.block <= *selected.blocks.end()
-                    && previous.is_none_or(|previous| row.block > *previous.blocks.end())
-            })
-            .count();
+        let (selected, length) = run_rows(typed, first.block, rest.iter().map(|row| row.block))?;
         let Some((group, after)) = rest.split_at_checked(length) else {
             unreachable!("a run holds rows of the rest")
         };
@@ -202,6 +190,37 @@ fn decode(
         rest = after;
     }
     Ok(())
+}
+
+/// Decodes `batch`, raw bodies held in `raw`, as a file's bodies decode: each run of its rows
+/// under the metadata that types their blocks.
+pub(crate) fn bodies(
+    batch: RecordBatch,
+    mut raw: Charge,
+    typed: Option<&Typed>,
+    decoding: &Decoding<'_>,
+) -> Result<Batches> {
+    let mut batches = Vec::new();
+    match typed {
+        Some(typed) if !typed.runs.is_empty() => {
+            let blocks = batch.column_by_name("block").expect("a body batch holds its blocks");
+            let blocks = blocks.as_primitive::<UInt32Type>();
+            let mut offset = 0;
+            while let Some(&first) = blocks.values().get(offset) {
+                let rest = blocks.values().iter().skip(offset).copied();
+                let (selected, length) = run_rows(typed, first, rest)?;
+                let rows = batch.slice(offset, length);
+                let typing = Some((typed, &selected.declared));
+                raw_batch(rows, raw.split(0), typing, decoding, &mut batches)?;
+                offset += length;
+            }
+        }
+        Some(typed) => {
+            raw_batch(batch, raw, Some((typed, &typed.declared)), decoding, &mut batches)?;
+        }
+        None => raw_batch(batch, raw, None, decoding, &mut batches)?,
+    }
+    Ok(Box::new(batches.into_iter().map(Ok)))
 }
 
 /// Decodes rows that one schema types, or that no run divides.
@@ -228,6 +247,23 @@ fn run_of(typed: &Typed, block: u32) -> Result<usize> {
         return Err(after_range(block));
     }
     Ok(found)
+}
+
+/// The run that types `first`, and how many of `blocks`, which begin with it, it types.
+fn run_rows(typed: &Typed, first: u32, blocks: impl Iterator<Item = u32>) -> Result<(&Run, usize)> {
+    let index = run_of(typed, first)?;
+    let Some(selected) = typed.runs.get(index) else {
+        unreachable!("a run index comes from a position in the runs")
+    };
+    // reason: a run types the blocks after the previous run's end through its own.
+    let previous = index.checked_sub(1).and_then(|previous| typed.runs.get(previous));
+    let length = blocks
+        .take_while(|&block| {
+            block <= *selected.blocks.end()
+                && previous.is_none_or(|previous| block > *previous.blocks.end())
+        })
+        .count();
+    Ok((selected, length))
 }
 
 fn stored(
@@ -299,14 +335,31 @@ fn imported(
     };
     let batch =
         shukuzo_store::import::batch(entry, rows, keys, mode).map_err(external("history"))?;
+    raw_batch(batch, raw, typed, decoding, out)
+}
+
+/// Decodes `batch`, raw rows held in `raw`, into `out`: bodies under their declaration, any
+/// other rows as stored.
+fn raw_batch(
+    batch: RecordBatch,
+    mut raw: Charge,
+    typed: Option<(&Typed, &Declared)>,
+    decoding: &Decoding<'_>,
+    out: &mut Vec<RecordBatch>,
+) -> Result<()> {
     if let Some((typed, declared)) = typed
         && let Some(extrinsics) = declared.extrinsics.as_ref()
     {
         let charge = raw.split(0);
-        let selected = value_selection(decoding.value_paths, Some(declared))?;
-        let batches =
-            schema::decode_extrinsics_selected(batch, extrinsics, columns.cloned(), selected, raw)
-                .map_err(external("history"))?;
+        let batches = match &declared.projection {
+            Some(Recipe::Body(projection)) => projection.batches(batch, raw),
+            Some(Recipe::Storage(_)) | None => {
+                let selected = value_selection(decoding.value_paths, Some(declared))?;
+                let columns = typed.columns.clone();
+                schema::decode_extrinsics_selected(batch, extrinsics, columns, selected, raw)
+                    .map_err(external("history"))?
+            }
+        };
         return push_bodies(batches, typed, decoding, charge, out);
     }
     push_sliced(&view(batch, decoding.fields, &mut raw)?, decoding.batch_size, out);

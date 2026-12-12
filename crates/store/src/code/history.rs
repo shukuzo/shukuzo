@@ -10,10 +10,9 @@ use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 
-use crate::close::changes::{Typing, metadata_of};
 use crate::code::Source;
 use crate::file::{self, Kind, Storage};
-use crate::runtime::{Cache, Code, Metadata};
+use crate::runtime::{Cache, Code};
 use crate::verify::Proven;
 use crate::{Store, StoreError, availability, code};
 use shukuzo_core::memory::{Budget, Charge};
@@ -538,18 +537,21 @@ pub(crate) fn runtime(
     }
 }
 
-/// Metadata typing post-states `blocks` (see `code::typing`), each resolved value compiled once;
-/// `None` where this store keeps no code.
+/// The metadata identities typing post-states `blocks` (see `code::typing`), reading code only
+/// where `runtimes/2` lacks its metadata; `None` where this store keeps no code.
 #[expect(
     clippy::type_complexity,
-    reason = "each typed interval carries its metadata and execution context"
+    reason = "each typed interval carries its metadata identity and execution context"
 )]
 pub(crate) fn typed(
     store: &Store,
     blocks: RangeInclusive<u32>,
     proven: Option<&Proven>,
     budget: Option<&Arc<Budget>>,
-) -> Result<(Vec<(RangeInclusive<u32>, Option<Metadata>, CallContext)>, Charge), StoreError> {
+) -> Result<
+    (Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>, CallContext)>, Charge),
+    StoreError,
+> {
     let _lease_guard = store.core().lease(*code::parents(&blocks).start());
     let current = store.core().published.load_full();
     typed_in(store, &current, blocks, proven, budget)
@@ -599,7 +601,7 @@ pub(crate) fn before_ethereum(
 /// where their code has no Metadata API.
 #[expect(
     clippy::type_complexity,
-    reason = "each typed interval carries its metadata and execution context"
+    reason = "each typed interval carries its metadata identity and execution context"
 )]
 pub(crate) fn typed_in(
     store: &Store,
@@ -607,33 +609,33 @@ pub(crate) fn typed_in(
     blocks: RangeInclusive<u32>,
     proven: Option<&Proven>,
     budget: Option<&Arc<Budget>>,
-) -> Result<(Vec<(RangeInclusive<u32>, Option<Metadata>, CallContext)>, Charge), StoreError> {
+) -> Result<
+    (Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>, CallContext)>, Charge),
+    StoreError,
+> {
     let (resolved, mut charge) =
         resolve_in(store, current, code::parents(&blocks), proven, budget)?;
     let publication =
         crate::state::kept::Publication::new(store.core(), Arc::clone(current)).charged(budget);
-    let mut runs: Vec<(RangeInclusive<u32>, Option<Metadata>)> = Vec::new();
+    let mut runs: Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)> =
+        Vec::new();
     for Resolved { range, release: value, answer: _ } in resolved {
-        let metadata = if let Some(value) = value
-            && let Some(content) = value.read(&publication, store.runtimes(), budget)?
-        {
-            let code = content.code(&value.hash, store.runtimes())?;
-            let selected = code::Kind::new(store.chain(), store.runtimes(), *range.start(), code);
-            let declared = Typing { entries: &BTreeSet::new(), indices: None };
-            metadata_of(Some(selected.code()), None, declared, &|block| {
-                heap_pages(&current.read, block)
-            })?
-        } else {
-            None
+        let identity = match value {
+            Some(value) if value.held() => code::selected_declaration(
+                store.chain(),
+                store.runtimes(),
+                *range.start(),
+                &value.hash,
+                || value.read(&publication, store.runtimes(), budget),
+            )?
+            .map(|(identity, _)| identity),
+            Some(_) | None => None,
         };
         match runs.last_mut() {
-            Some((previous, last))
-                if last.as_ref().map(Metadata::identity)
-                    == metadata.as_ref().map(Metadata::identity) =>
-            {
+            Some((previous, last)) if *last == identity => {
                 *previous = *previous.start()..=*range.end();
             }
-            Some(_) | None => push(&mut runs, (range, metadata), &mut charge)?,
+            Some(_) | None => push(&mut runs, (range, identity), &mut charge)?,
         }
     }
     let mut output = crate::import::charge(budget, 0)?;
@@ -648,14 +650,17 @@ pub(crate) fn typed_in(
 /// slots follow.
 #[expect(
     clippy::type_complexity,
-    reason = "each typed interval carries its metadata and execution context"
+    reason = "each typed interval carries its metadata identity and execution context"
 )]
 pub(crate) fn metadata(
     store: &Store,
     current: &Arc<crate::store::Committed>,
     blocks: RangeInclusive<u32>,
     budget: Option<&Arc<Budget>>,
-) -> Result<(Vec<(RangeInclusive<u32>, Metadata, CallContext)>, Charge), StoreError> {
+) -> Result<
+    (Vec<(RangeInclusive<u32>, [u8; crate::runtime::DIGEST_BYTES], CallContext)>, Charge),
+    StoreError,
+> {
     let (typed, _typed) = typed_in(store, current, blocks, None, budget)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let mut metadata = Vec::new();

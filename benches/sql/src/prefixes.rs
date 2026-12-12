@@ -153,7 +153,7 @@ fn direct(
             Some(&memory::budget(&pool)),
         )
         .unwrap();
-    let _ = captured.declaration(&entry, metadata, &(AT..=AT)).unwrap();
+    let _ = captured.declaration(&entry, &metadata.identity(), &(AT..=AT)).unwrap();
     admit.grow(base.len() + 128).unwrap();
     let mut prefix = base.to_vec();
     if !full {

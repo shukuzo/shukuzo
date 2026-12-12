@@ -333,6 +333,7 @@ async fn bounded_open_history_survives_append_and_closing() {
         4094,
         &Relation::Raw,
         None,
+        Vec::new(),
     )
     .unwrap();
     let index = scale_info::Path {
@@ -429,9 +430,16 @@ async fn bounded_open_history_survives_append_and_closing() {
         })
         .collect();
     assert_eq!(reopened_values, [21, 31]);
-    let (_, changes) =
-        history::read(&tests::statement(&session), entry, 4096..=4096, 4096, &Relation::Raw, None)
-            .unwrap();
+    let (_, changes) = history::read(
+        &tests::statement(&session),
+        entry,
+        4096..=4096,
+        4096,
+        &Relation::Raw,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
     let change_rows = DataFrame::new(session.state().clone(), changes).collect().await.unwrap();
     assert_eq!(change_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let change_values: Vec<_> = change_rows
@@ -991,6 +999,7 @@ async fn storage_diff_reads_change_rows_only() {
         0,
         &Relation::Raw,
         None,
+        Vec::new(),
     )
     .unwrap();
     executions.lock().clear();
@@ -1298,6 +1307,7 @@ async fn history_preserves_authenticated_absence() {
             4094..=4095,
         )),
         None,
+        Vec::new(),
     )
     .unwrap();
     let _ = context

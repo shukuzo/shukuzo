@@ -949,18 +949,20 @@ fn token_bound_statements_run_on_the_serving_stacks() {
 }
 
 #[test]
-fn a_refusal_says_what_the_statement_and_its_reader_hold() {
+fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
     let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
-    let input = MemoryConsumer::new("history input").register(&pool);
-    input.try_grow(21 << 20).unwrap();
+    let first = MemoryConsumer::new("history input").register(&pool);
+    first.try_grow(21 << 20).unwrap();
+    let second = MemoryConsumer::new("history input").register(&pool);
+    second.try_grow(21 << 20).unwrap();
     let output = MemoryConsumer::new("state output").register(&pool);
-    output.try_grow(41 << 20).unwrap();
+    output.try_grow(20 << 20).unwrap();
     let refusal = output.try_grow(4 << 20).unwrap_err();
     assert_eq!(
         crate::error::wording(&refusal),
-        "a statement may hold 64.0 MB and this one holds 62.0 MB, 41.0 MB of it in state \
-         output, which asked for 4.0 MB more; nothing spills to disk. Bound its blocks, give \
-         every key part a value, or select fewer columns"
+        "a statement may hold 64.0 MB and this one holds 62.0 MB, the largest share, 42.0 MB, \
+         in history input; state output asked for 4.0 MB more; nothing spills to disk. Bound \
+         its blocks, give every key part a value, or select fewer columns"
     );
     assert_eq!(pool.reserved(), 62 << 20);
 }

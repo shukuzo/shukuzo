@@ -8,6 +8,9 @@ use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
 use datafusion::common::{ParamValues, ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryPool, PeakRecordingPool, TrackConsumersPool,
+};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode;
 use scale_info::{MetaType, TypeInfo, meta_type};
@@ -378,11 +381,11 @@ async fn versioned_reads_use_the_queried_declaration() {
     let batch =
         tests::rows(&mut session, "SELECT value FROM Visible.Value VERSION AS OF 4095").await;
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[12]);
-    // reason: the name's other declarations type the columns from their kept schemas; the read
-    // looks up only the runtime whose metadata decodes its row.
+    // reason: every declaration of the name, the one decoding the row included, is typed from
+    // its kept identity and schema; a warm read looks up no runtime.
     let before = shukuzo_store::sync::testing::counts(&store).runtime_lookups;
     let _ = tests::rows(&mut session, "SELECT value FROM Visible.Value VERSION AS OF 4095").await;
-    assert_eq!(shukuzo_store::sync::testing::counts(&store).runtime_lookups - before, 1);
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).runtime_lookups - before, 0);
     let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -899,7 +902,6 @@ async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
 /// at a time.
 #[tokio::test]
 async fn changes_over_three_runtime_runs_are_one_scan() {
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
     // reason: 162 blocks after 4093 end on the file range that 4255 closes.
     const RUN: usize = 54;
     const STATES: usize = 3 * RUN + 1;
@@ -1173,6 +1175,48 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     {
         assert!(report.contains(expected), "{report}");
     }
+}
+
+/// A typed read projects its runtimes' declarations once, however many files it reads.
+#[tokio::test]
+async fn a_typed_read_projects_its_runtimes_once_for_all_its_files() {
+    use core::num::NonZeroUsize;
+    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let after =
+        code(vec![v14::PalletMetadata { index: 9, ..pallet("Visible", meta_type::<u32>()) }]);
+    // reason: block n is typed by the code of state n-1, so blocks from 41 decode under `after`;
+    // files hold 32 blocks, so blocks 33 to 62 lie in one file and 1 to 95 in three.
+    let states: Vec<_> = (0..96)
+        .map(|block| {
+            BTreeMap::from([(CODE.to_vec(), if block < 40 { &before } else { &after }.clone())])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _document) =
+        runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, 32);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    while tests::close(&store).is_some() {}
+    let head = Head::new(Arc::clone(&store));
+    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let mut held = Vec::new();
+    for (first, last) in [(33, 62), (1, 95)] {
+        let pool =
+            Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(64 << 20), NonZeroUsize::MIN));
+        let session =
+            head.served(&declared, Arc::<TrackConsumersPool<_>>::clone(&pool), Vec::new()).unwrap();
+        let sql = format!("SELECT call FROM extrinsics WHERE block BETWEEN {first} AND {last}");
+        let (plan, _statement) =
+            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        let _physical = session.state().create_physical_plan(&plan).await.unwrap();
+        held.push(
+            pool.metrics()
+                .iter()
+                .filter(|consumer| consumer.name == "history projection metadata")
+                .map(|consumer| consumer.reserved)
+                .sum::<usize>(),
+        );
+    }
+    assert_ne!(held[0], 0);
+    assert_eq!(held[0], held[1], "{held:?}");
 }
 
 #[tokio::test]
@@ -1946,9 +1990,12 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
             .await;
         let report = match result {
             Ok(_) => panic!("bootstrap leaves the preceding bodies unheld"),
-            Err(error) => shukuzo_core::error::report(&error),
+            Err(error) => crate::error::wording(&error),
         };
-        assert!(report.contains("block 1") && report.contains("held intervals"), "{report}");
+        assert_eq!(
+            report,
+            "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
+        );
         if typed {
             let rows =
                 tests::rows(&mut session, "SELECT count(*) FROM extrinsics WHERE block = 4093")
@@ -2229,4 +2276,43 @@ async fn an_unused_positional_member_does_not_participate_in_alignment() {
         .expect("the whole tuple requires its incompatible member");
     let message = shukuzo_core::error::report(&error);
     assert!(message.contains("_1") && message.contains("4095"), "{message}");
+}
+
+#[tokio::test]
+async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
+    let states: Vec<_> = (0..=200_u32)
+        .map(|number| {
+            BTreeMap::from([
+                (CODE.to_vec(), code(vec![pallet("Kept", meta_type::<u32>())])),
+                (b"raw".to_vec(), number.encode()),
+            ])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _document) = runtimes::setup_keeping(
+        &states,
+        json!({}),
+        json!({}),
+        0,
+        Pruning { states: core::num::NonZeroU32::new(20), blocks: None },
+    );
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    while tests::close(&store).is_some() {}
+    let _ = store.prune().unwrap();
+    let head = Head::new(Arc::clone(&store));
+    for (sql, refused) in [
+        ("SELECT count(*) FROM extrinsics WHERE block BETWEEN 1 AND 150", "extrinsics"),
+        ("SELECT count(*) FROM table_changes('Kept.Value', 1, 150)", "table_changes"),
+    ] {
+        let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let Err(error) = session.stream(sql, ParamValues::List(Vec::new())).await else {
+            panic!("{sql} planned below the first kept state");
+        };
+        assert_eq!(
+            crate::error::wording(&error),
+            format!(
+                "{refused}: no history is kept at block 1; `shukuzo status` names the history this store keeps"
+            ),
+            "{sql}"
+        );
+    }
 }

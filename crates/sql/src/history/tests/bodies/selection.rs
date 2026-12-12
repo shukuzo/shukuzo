@@ -119,7 +119,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                             empty = table.selection(&[]).unwrap();
                             Some(&empty)
                         } else if let Some(selection) = scan.source.selection.as_ref() {
-                            held = crate::history::compiled(&selection.programs, &typed.declared.metadata).unwrap();
+                            held = crate::history::compiled(&selection.programs, &typed.declared.identity).unwrap();
                             let Selected::Extrinsics { selection } = &*held else {
                                 panic!("an extrinsic scan selects extrinsic programs");
                             };

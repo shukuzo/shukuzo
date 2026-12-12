@@ -1,7 +1,7 @@
 use crate::error::external;
 use crate::lookup::{self, Prepared};
 use crate::status;
-use crate::tables::{self, Statement};
+use crate::tables::{IDENTITY_LEN, Statement};
 use arrow::array::{
     ArrayBuilder as _, BinaryViewBuilder, BooleanBuilder, RecordBatch, StringViewBuilder,
     UInt32Builder,
@@ -19,7 +19,7 @@ use datafusion::physical_plan::streaming::PartitionStream;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::{LookupMetadata, Occurrence};
-use shukuzo_store::runtime::{Facts, Metadata};
+use shukuzo_store::runtime::Facts;
 use shukuzo_store::schema::Pallet;
 use shukuzo_store::{Store, StoreError};
 use std::collections::BTreeSet;
@@ -93,16 +93,15 @@ impl PartitionStream for Relation {
                     .map_err(external("index posting"))?
                     .is_some();
                 let state = row.block.saturating_sub(u32::from(!present));
-                let Some(metadata) = names.at(state) else {
+                let Some(identity) = names.at(state) else {
                     return Err(external("index key name")(StoreError::MissingMetadata {
                         block: row.block,
                     }));
                 };
-                let changed =
-                    retained.as_ref().is_none_or(|(identity, _)| *identity != metadata.identity());
-                if changed {
-                    let facts = tables::facts(&store, metadata)?;
-                    retained = Some((metadata.identity(), Sorted::new(facts, admit.split(0))?));
+                if retained.as_ref().is_none_or(|(held, _)| *held != identity) {
+                    let facts =
+                        store.recorded_facts(&identity).map_err(external("index key name"))?;
+                    retained = Some((identity, Sorted::new(facts, admit.split(0))?));
                 }
                 let (_, sorted) = retained.as_ref().expect("the candidate has a declaration");
                 let Some((pallet, name)) = sorted.name(&source)? else {
@@ -195,10 +194,10 @@ impl Names {
         Ok(Self { runs, _charge: charge })
     }
 
-    fn at(&self, block: u32) -> Option<&Metadata> {
+    fn at(&self, block: u32) -> Option<[u8; IDENTITY_LEN]> {
         let at = self.runs.partition_point(|run| *run.blocks.end() < block);
         let run = self.runs.get(at).filter(|run| run.blocks.contains(&block))?;
-        run.metadata.as_ref()
+        run.identity
     }
 }
 

@@ -1,11 +1,11 @@
 use crate::error::SqlError;
+use crate::tables::IDENTITY_LEN;
 use core::ops::RangeInclusive;
 use parking_lot::Mutex;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::Run;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::runtime::Metadata;
 use shukuzo_store::{BlockTimeOrder, BlockTimes, ReadView, StoreError, code};
 use sp_core::traits::CallContext;
 use std::sync::Arc;
@@ -140,12 +140,16 @@ impl Preparation {
             .filter(move |(_, _, context)| !extrinsics || *context == CallContext::Onchain))
     }
 
-    pub(crate) fn metadata(&self, block: u32) -> Result<Option<Metadata>, StoreError> {
-        Ok(self.metadata_spec(block)?.map(|(metadata, _)| metadata))
+    pub(crate) fn identity(&self, block: u32) -> Result<Option<[u8; IDENTITY_LEN]>, StoreError> {
+        Ok(self.declared(block)?.map(|(identity, _)| identity))
     }
 
-    /// The metadata and spec version state `block` declares (see `code::Source::declared`).
-    pub(crate) fn metadata_spec(&self, block: u32) -> Result<Option<(Metadata, u32)>, StoreError> {
+    /// The metadata identity and spec version state `block` declares (see
+    /// `code::Source::declared`).
+    pub(crate) fn declared(
+        &self,
+        block: u32,
+    ) -> Result<Option<([u8; IDENTITY_LEN], u32)>, StoreError> {
         let Some((_, Some(source))) = self.source.source(block) else { return Ok(None) };
         source.declared()
     }

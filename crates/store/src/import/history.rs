@@ -15,7 +15,6 @@ use crate::file::{Kind, Storage};
 use crate::finality::Finalized;
 use crate::import::index::identity::Occurrence;
 use crate::import::{cursor, index};
-use crate::runtime::Metadata;
 use crate::{BlockTimes, Store, StoreError, availability, close, schema};
 
 /// Captured availability and the imported files that preserve it.
@@ -86,8 +85,8 @@ impl Selection {
 pub struct LookupMetadata {
     /// The inclusive range this declaration types.
     pub blocks: RangeInclusive<u32>,
-    /// The execution metadata, when the store can establish it.
-    pub metadata: Option<Metadata>,
+    /// The identity of the execution metadata, when the store can establish it.
+    pub identity: Option<[u8; crate::runtime::DIGEST_BYTES]>,
 }
 
 /// The declared ranges of a logical index in a captured publication.
@@ -328,10 +327,10 @@ fn lookup_inputs(
         };
         let (runs, _run_charge) =
             crate::code::history::typed_in(view.store(), view.committed(), blocks, None, budget)?;
-        for (_, metadata, _) in runs {
-            let Some(metadata) = metadata else { continue };
+        for (_, identity, _) in runs {
+            let Some(identity) = identity else { continue };
             let mut workspace = working.split(0);
-            if let Some(entry) = lookup_input(view.store(), &metadata, lookup, &mut workspace)? {
+            if let Some(entry) = lookup_input(view.store(), &identity, lookup, &mut workspace)? {
                 keep_input(&mut selection.entries, &entry, charge)?;
             }
         }
@@ -342,14 +341,15 @@ fn lookup_inputs(
 
 fn lookup_input(
     store: &Store,
-    metadata: &Metadata,
+    identity: &[u8; crate::runtime::DIGEST_BYTES],
     lookup: &LookupSource,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<Entry>, StoreError> {
     if matches!(lookup, LookupSource::Events(_)) {
-        return Ok(metadata.events().cloned());
+        let facts = store.runtimes().recorded_facts(identity)?;
+        return Ok(facts.and_then(|facts| facts.metadata().events().cloned()));
     }
-    let Some(table) = store.extrinsic_table(metadata)? else { return Ok(None) };
+    let Some(table) = store.recorded_table(identity)? else { return Ok(None) };
     let Some((_, path)) = table.account().filter(|(_, path)| !path.segments.is_empty()) else {
         return Ok(None);
     };
@@ -812,10 +812,10 @@ impl History {
     pub fn declaration(
         &self,
         entry: &Entry,
-        declaration: &Metadata,
+        identity: &[u8; crate::runtime::DIGEST_BYTES],
         blocks: &RangeInclusive<u32>,
     ) -> Result<Option<schema::FileSchema>, StoreError> {
-        cursor::declared(&self.runtimes, entry, declaration, blocks)
+        cursor::declared(&self.runtimes, entry, identity, blocks)
     }
 
     /// Streams derived native index rows; their charges keep the caller's allocation owner.
@@ -989,8 +989,7 @@ impl History {
         let mut metadata = Vec::new();
         charge.reserve(&mut metadata, runs.len())?;
         metadata.extend(
-            runs.into_iter()
-                .map(|(range, declared, _)| LookupMetadata { blocks: range, metadata: declared }),
+            runs.into_iter().map(|(range, identity, _)| LookupMetadata { blocks: range, identity }),
         );
         Ok((metadata, charge))
     }
@@ -1195,7 +1194,7 @@ impl History {
             None,
             budget,
         )?;
-        if !typed.iter().any(|(range, metadata, _)| range.contains(&parent) && metadata.is_some()) {
+        if !typed.iter().any(|(range, identity, _)| range.contains(&parent) && identity.is_some()) {
             return Err(StoreError::MissingMetadata { block: parent });
         }
         Ok(())
@@ -1395,6 +1394,12 @@ impl History {
         Ok(())
     }
 
+    /// Refuses `block`, the first block a client's read serves, below the first state the
+    /// capture's publication keeps: a read serves no block there, whatever bodies it holds.
+    pub fn kept_from(&self, block: u32) -> Result<(), StoreError> {
+        self.sources.published.kept_from(block)
+    }
+
     /// Checks the complete raw state of every requested block on this capture.
     pub fn require_states(&self, blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
         availability::requested(blocks, &self.head)?;
@@ -1457,7 +1462,8 @@ impl History {
         Ok(kept)
     }
 
-    /// Refuses `blocks` unless the capture keeps `entry` at each of them ([`Self::kept`]).
+    /// Refuses `blocks` unless the capture keeps `entry` at each of them ([`Self::kept`]) and, for
+    /// bodies, a read serves the first of them ([`Self::kept_from`]).
     fn kept_at(
         &self,
         entry: &Entry,
@@ -1473,6 +1479,7 @@ impl History {
         if !matches!(entry, Entry::Extrinsics) {
             return crate::store::require_kept(&self.states, blocks);
         }
+        self.kept_from(*blocks.start())?;
         let requested = BTreeSet::from([entry.clone()]);
         availability::require(&self.selected(&requested, blocks.clone(), budget)?, &requested)
     }

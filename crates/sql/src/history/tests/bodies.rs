@@ -295,13 +295,11 @@ async fn events_and_extrinsics_preserve_values() {
         .await
     {
         Ok(_) => panic!("the partial history has no body at block 1"),
-        Err(error) => shukuzo_core::error::report(&error),
+        Err(error) => crate::error::wording(&error),
     };
-    assert!(
-        refused.contains("extrinsics")
-            && refused.contains("block 1")
-            && refused.contains("held intervals"),
-        "{refused}"
+    assert_eq!(
+        refused,
+        "extrinsics: no history is kept at block 1; `shukuzo status` names the history this store keeps"
     );
     // reason: the body's four extrinsics cross a batch of two. The whole-value scan emits
     // one row for the events list, including when a literal projects no columns.

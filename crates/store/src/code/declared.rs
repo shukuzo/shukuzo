@@ -564,7 +564,7 @@ fn boundaries<B: AsRef<[u8]>>(
     let Some(admitted) = runtimes.admitted(write, &hash.0, blob)? else {
         return Ok(vec![(block, None)]);
     };
-    let replacement = code::replaced(store.chain(), u32::MAX, admitted.version())
+    let replacement = code::replaced(store.chain(), u32::MAX, admitted.version().spec_version)
         .filter(|(from, _)| until.is_none_or(|until| *from < until));
     let Some((from, replacement)) = replacement else {
         let prepared = runtimes.declared(write, admitted)?;

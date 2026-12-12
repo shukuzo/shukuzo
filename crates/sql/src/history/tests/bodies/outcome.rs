@@ -637,9 +637,16 @@ async fn a_read_drops_the_markers_of_empty_bodies() {
     let request = crate::outcome::Requested::read(&crate::arguments::Columns::default()).unwrap();
     let outcomes = crate::outcome::Plan::new(&statement, 4093..=4095, &request).unwrap();
     let relation = crate::history::Relation::Outcomes { aligned: None, plan: Arc::new(outcomes) };
-    let (_, plan) =
-        crate::history::read(&statement, Entry::Extrinsics, 4093..=4095, 4093, &relation, None)
-            .unwrap();
+    let (_, plan) = crate::history::read(
+        &statement,
+        Entry::Extrinsics,
+        4093..=4095,
+        4093,
+        &relation,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
     let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
     let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     let blocks = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();

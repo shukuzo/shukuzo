@@ -113,8 +113,7 @@ fn relation(
     let (topics, owner) = domain.field_with_owner();
     statement.retain_field(owner);
     let schema = table::views(&schema(topics));
-    let mut entries: BTreeSet<_> =
-        reader.declarations().filter_map(|(_, metadata, _)| metadata.events().cloned()).collect();
+    let mut entries: BTreeSet<_> = reader.runs().iter().map(|run| run.source().clone()).collect();
     if let Some(indexed) = &indexed {
         let _ = entries.insert(indexed.entry().clone());
     }
@@ -322,7 +321,7 @@ impl Builders {
         }
         let bytes = 2 * size_of::<u32>()
             + 4 * size_of::<u128>()
-            + record.metadata.identity().len()
+            + record.identity.len()
             + record.encoded.len()
             + record.pallet.len()
             + record.name.len()
@@ -349,7 +348,7 @@ impl Builders {
         self.pallet.append_value(record.pallet);
         self.name.append_value(record.name);
         self.encoded.append_value(record.encoded);
-        self.metadata.push(record.metadata.identity());
+        self.metadata.push(*record.identity);
         Ok(())
     }
 

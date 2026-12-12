@@ -6,6 +6,9 @@ use shukuzo_core::encode::EncodeError;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_store::{ErrorKind, StoreError};
 
+#[cfg(test)]
+mod tests;
+
 /// Reasons a relation of the crate fails on its own rather than in the store. Each reaches
 /// `DataFusion` as an external error, which the Flight server answers by its [`SqlError::kind`].
 #[derive(Debug)]
@@ -99,7 +102,7 @@ impl SqlError {
 
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Self::BuildBatch(_) => f.write_str("arrow refused to build a batch"),
             Self::CountOverflow => f.write_str("run count overflows"),
             Self::InvalidArrays(_) => f.write_str("call inputs do not encode"),
@@ -122,7 +125,7 @@ impl fmt::Display for SqlError {
                 f.write_str("allocator refused the request")
             }
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
-            Self::Read(_) => f.write_str("store refused the read"),
+            Self::Read(source) => fmt::Display::fmt(source, f),
             Self::Reserve(_) => f.write_str("memory pool refused the reservation"),
             Self::SizeOverflow => f.write_str("size overflows"),
         }
@@ -263,22 +266,27 @@ pub(crate) fn external<E>(operation: &'static str) -> impl Fn(E) -> DataFusionEr
 where
     Box<dyn error::Error + Send + Sync>: From<E>,
 {
-    move |failure| {
-        let source = Box::<dyn error::Error + Send + Sync>::from(failure);
-        let error = match source.downcast::<StoreError>() {
-            Ok(store) => {
-                let error = store.reservation();
-                if let StoreError::MemoryAdmission(admission) = error {
-                    match admission.downcast::<DataFusionError>() {
-                        Ok(refusal) => *refusal,
-                        Err(admission) => DataFusionError::External(admission),
-                    }
-                } else {
-                    DataFusionError::External(Box::new(error))
+    move |failure| converted(failure).context(operation)
+}
+
+/// Converts a typed upstream or store error once, for a caller that names its operation.
+pub(crate) fn converted<E>(failure: E) -> DataFusionError
+where
+    Box<dyn error::Error + Send + Sync>: From<E>,
+{
+    let source = Box::<dyn error::Error + Send + Sync>::from(failure);
+    match source.downcast::<StoreError>() {
+        Ok(store) => {
+            let error = store.reservation();
+            if let StoreError::MemoryAdmission(admission) = error {
+                match admission.downcast::<DataFusionError>() {
+                    Ok(refusal) => *refusal,
+                    Err(admission) => DataFusionError::External(admission),
                 }
+            } else {
+                DataFusionError::External(Box::new(error))
             }
-            Err(source) => DataFusionError::External(source),
-        };
-        error.context(operation)
+        }
+        Err(source) => DataFusionError::External(source),
     }
 }

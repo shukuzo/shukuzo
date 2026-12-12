@@ -122,7 +122,8 @@ fn recipes(
                 provenance: _,
                 _inputs: _,
             }
-            | Read::File { view: _, kind: _, blocks: _, _allocation: _ } => 0,
+            | Read::File { view: _, kind: _, blocks: _, _allocation: _ }
+            | Read::Indexed { postings: _, bodies: _, blocks: _ } => 0,
         })
         .sum::<usize>();
     let entry_bytes = match entry {
@@ -152,7 +153,7 @@ fn recipes(
         for (kind, physical) in recipes {
             if let Some(window) = window_typed {
                 let _ = history
-                    .declaration(entry, &window.declared.metadata, physical)
+                    .declaration(entry, &window.declared.identity, physical)
                     .map_err(external("latest history"))?;
             }
             sources.push(LatestSource {

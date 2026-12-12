@@ -73,6 +73,7 @@ async fn reader_preserves_pool_and_logical_lease() {
         4093,
         &history::Relation::Raw,
         None,
+        Vec::new(),
     )
     .unwrap();
     let table = datafusion::catalog::view::ViewTable::new(plan, None);

@@ -11,7 +11,6 @@ use crate::StoreError;
 use crate::file::raw::paged::rows::BATCH_BYTES;
 use crate::file::{Kind, Storage};
 use crate::import::Direction;
-use crate::runtime::Metadata;
 use crate::schema::FileSchema;
 
 /// The counters a file read adds up: bytes, payloads, metadata units and cache hits.
@@ -38,29 +37,24 @@ fn follows<T: Ord + ?Sized>(next: &T, previous: &T, direction: Direction) -> boo
 pub(crate) fn declared(
     runtimes: &crate::runtime::Cache,
     entry: &Entry,
-    declaration: &Metadata,
+    identity: &[u8; crate::runtime::DIGEST_BYTES],
     blocks: &RangeInclusive<u32>,
 ) -> Result<Option<FileSchema>, StoreError> {
-    if shukuzo_core::schema::registry(&declaration.original().1).is_none() {
-        return Err(StoreError::UnknownEntry { block: *blocks.start() });
-    }
     let selected = match entry {
-        Entry::Main(Key::Prefix(_)) => {
-            let Some(storage) = runtimes
-                .storage(&declaration.identity(), entry, || Ok(Some(declaration.clone())))?
-            else {
-                return Err(StoreError::UnknownEntry { block: *blocks.start() });
-            };
-            Some(FileSchema::Storage(storage))
-        }
+        Entry::Main(Key::Prefix(_)) => runtimes
+            .storage(identity, entry, || runtimes.recorded_facts(identity))?
+            .map(FileSchema::Storage),
         Entry::Extrinsics => runtimes
-            .table(&declaration.identity(), || Ok(Some(declaration.clone())))?
+            .table(identity, || runtimes.recorded_facts(identity))?
             .map(|table| FileSchema::Extrinsics { table }),
         Entry::Main(Key::Short(_) | Key::ChildRoots) | Entry::Child(_) | Entry::Index(_) => {
             return Err(StoreError::UnsupportedEntry);
         }
     };
-    Ok(selected)
+    let Some(selected) = selected else {
+        return Err(StoreError::UnknownEntry { block: *blocks.start() });
+    };
+    Ok(Some(selected))
 }
 
 /// What one file has served a cursor so far.

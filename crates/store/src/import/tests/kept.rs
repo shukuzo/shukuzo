@@ -1037,7 +1037,7 @@ fn open_row_count_decodes_nothing() {
     let metadata =
         crate::runtime::Code::new(&code, store.chain().executor()).unwrap().metadata().unwrap();
     let crate::schema::FileSchema::Storage(storage) =
-        captured.declaration(&written, &metadata, &(4093..=4095)).unwrap().unwrap()
+        captured.declaration(&written, &metadata.identity(), &(4093..=4095)).unwrap().unwrap()
     else {
         panic!("storage declaration")
     };

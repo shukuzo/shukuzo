@@ -370,13 +370,14 @@ impl<'index> Wanted<'index> {
 
 pub(crate) fn schemas(
     runtimes: &runtime::Cache,
-    metadata: &runtime::Metadata,
+    facts: &Arc<runtime::Facts>,
     extension: &Extension,
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut Charge,
 ) -> Result<BTreeMap<Entry, Sources>, StoreError> {
     let mut indices = BTreeMap::new();
-    let candidates = pruning::candidates(runtimes, metadata, extension, selected, charge)?;
+    let identity = facts.metadata().identity();
+    let candidates = pruning::candidates(facts, extension, selected, charge)?;
     for (index, sources) in candidates {
         let mut schemas = Sources::new();
         for (entry, positions) in sources {
@@ -384,7 +385,7 @@ pub(crate) fn schemas(
                 continue;
             }
             let Some(schema) =
-                runtimes.storage(&metadata.identity(), &entry, || Ok(Some(metadata.clone())))?
+                runtimes.storage(&identity, &entry, || Ok(Some(Arc::clone(facts))))?
             else {
                 return Err(StoreError::UnsupportedMetadata);
             };

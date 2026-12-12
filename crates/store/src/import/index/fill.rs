@@ -14,7 +14,6 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
-use sp_core::traits::CallContext;
 
 use crate::file::{self, Kind};
 use crate::import::index::identity::Occurrence;
@@ -82,22 +81,15 @@ impl Closed {
         let Some((history, blocks)) = Self::blocks(store, &published, span)? else {
             return Ok(None);
         };
-        let (typed, _typed) = crate::code::history::typed_in(
-            store,
-            &published,
-            typing(history, &blocks),
-            None,
-            budget,
-        )?;
         let selected = BTreeSet::from([index.clone()]);
-        Self::typed(store, &typed, history, blocks, Some(&selected), budget).map(Some)
+        Self::typed(store, &published, history, blocks, Some(&selected), budget).map(Some)
     }
 
     /// `blocks`, whose kept history starts at `history`, typed for the indices `selected` names,
-    /// every index when it names none, under the code runs `typed` over them.
+    /// every index when it names none, under the code `published` holds over them.
     fn typed(
         store: &Store,
-        typed: &[(RangeInclusive<u32>, Option<crate::runtime::Metadata>, CallContext)],
+        published: &Arc<Committed>,
         history: u32,
         blocks: RangeInclusive<u32>,
         selected: Option<&BTreeSet<Entry>>,
@@ -107,7 +99,7 @@ impl Closed {
         let selection = close::changes::Typing { entries: &entries, indices: selected };
         let span = typing(history, &blocks);
         let (mut schemas, indices, charge) =
-            close::changes::declared(store, selection, span, typed, budget)?;
+            close::changes::schemas(store, published, selection, span, budget)?;
         let bodies = schemas.remove(&Entry::Extrinsics).unwrap_or(Vec::new());
         Ok(Self { blocks, history, indices, bodies, _charge: charge })
     }
@@ -282,9 +274,7 @@ fn range(
     let Some((history, blocks)) = Closed::blocks(store, &published, span)? else {
         return Ok(Vec::new());
     };
-    let (typed, _typed) =
-        crate::code::history::typed_in(store, &published, typing(history, &blocks), None, None)?;
-    let closed = Closed::typed(store, &typed, history, blocks.clone(), None, None)?;
+    let closed = Closed::typed(store, &published, history, blocks.clone(), None, None)?;
     let (point, rest): (Vec<_>, Vec<_>) =
         closed.missing(store)?.into_iter().partition(|one| one.snapshot(closed.history));
     let snapshot = derived(store, &closed, &file::Range::Snapshot(closed.history), &point);

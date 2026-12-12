@@ -1,5 +1,8 @@
 use crate::error::external;
 use crate::history::{Input, Read, Scan, Typed, admit};
+use crate::lookup::{self, Prepared};
+use arrow::array::{BinaryBuilder, BooleanArray, RecordBatch, UInt32Array};
+use arrow::datatypes::{DataType, Field};
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
@@ -7,10 +10,12 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
+use parity_scale_codec::{Compact, Decode as _};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::StoreError;
 use shukuzo_store::file::{Kind, Row, Storage, Version};
-use shukuzo_store::import::{History, cursor};
+use shukuzo_store::import::{Blocks, Direction, History, cursor};
+use shukuzo_store::{StoreError, schema};
 use std::sync::Arc;
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
@@ -21,6 +26,7 @@ pub(crate) type Rows = Box<dyn Iterator<Item = Result<(usize, Vec<Row>)>> + Send
 pub(crate) enum Source {
     Owned(Rows),
     File(Box<FileRows>),
+    Indexed(Box<IndexedRows>),
 }
 
 /// The counters a scan reports: what its reads cost, and the stored rows they returned.
@@ -53,7 +59,7 @@ pub(crate) fn add_reads(
 
 pub(crate) struct FileRows {
     index: usize,
-    workspace: shukuzo_core::memory::Charge,
+    workspace: Charge,
     memory: MemoryReservation,
     cursor: cursor::Rows,
     delivery: Delivery,
@@ -210,13 +216,120 @@ fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The extrinsics a run's postings name, in the order its scan reads blocks.
+pub(crate) struct IndexedRows {
+    index: usize,
+    bodies: Arc<Blocks>,
+    /// The block and position of each, in reading order, held in `_charge`.
+    postings: Vec<(u32, u32)>,
+    read: usize,
+    _charge: Charge,
+    counters: Option<Counters>,
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl IndexedRows {
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// How many of the next extrinsics, at most `bound`, are passed over unread; none once all
+    /// are.
+    pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Option<usize> {
+        self.advance(bound).map(|postings| postings.len())
+    }
+
+    /// The raw bodies of the next extrinsics, at most `bound`, held in `charge`; none once all are
+    /// read.
+    pub(crate) fn bodies(
+        &mut self,
+        bound: NonZeroUsize,
+        charge: &mut Charge,
+    ) -> Result<Option<RecordBatch>> {
+        let Some(postings) = self.advance(bound) else { return Ok(None) };
+        let postings = self.postings.get(postings).expect("the postings hold what advance passed");
+        let mut values = Vec::new();
+        let mut taken = charge.split(0);
+        taken.reserve(&mut values, postings.len()).map_err(lookup::memory)?;
+        for group in postings.chunk_by(|left, right| left.0 == right.0) {
+            let block = group.first().expect("chunk_by yields nonempty chunks").0;
+            let mut scratch = taken.split(0);
+            let read = self
+                .bodies
+                .bodies_batch(
+                    block..=block,
+                    Direction::Forward,
+                    NonZeroUsize::MIN,
+                    NonZeroUsize::MIN,
+                    &mut scratch,
+                    Some(self.active.as_ref()),
+                )
+                .map_err(external("indexed body"))?;
+            let Some(mut body) = read.and_then(|(_, mut bodies)| bodies.remove(&block)) else {
+                return Err(external("indexed body")(StoreError::MissingHistory { block }));
+            };
+            let mut bytes = 0;
+            for &(_, ordinal) in group {
+                let found = usize::try_from(ordinal).ok().and_then(|at| body.get_mut(at));
+                let Some(encoded) = found else {
+                    return Err(DataFusionError::Execution(format!(
+                        "indexed extrinsic {ordinal} has no source at block {block}"
+                    )));
+                };
+                bytes += encoded.len();
+                values.push(core::mem::take(encoded));
+            }
+            taken.grow(bytes).map_err(lookup::memory)?;
+        }
+        let bytes = values.iter().map(Vec::len).sum();
+        charge.grow(bytes + 4 * values.len() * size_of::<u32>()).map_err(lookup::memory)?;
+        let mut encoded = BinaryBuilder::with_capacity(values.len(), bytes);
+        for value in &values {
+            encoded.append_value(value);
+        }
+        drop((values, taken));
+        let batch = RecordBatch::try_new(
+            schema::extrinsics(&Field::new("value", DataType::Binary, true)),
+            vec![
+                Arc::new(UInt32Array::from_iter_values(postings.iter().map(|posting| posting.1))),
+                Arc::new(UInt32Array::from_iter_values(postings.iter().map(|posting| posting.0))),
+                Arc::new(BooleanArray::from(vec![false; postings.len()])),
+                Arc::new(encoded.finish()),
+            ],
+        )?;
+        Ok(Some(batch))
+    }
+
+    fn advance(&mut self, bound: NonZeroUsize) -> Option<core::ops::Range<usize>> {
+        if !(self.active)() || self.read == self.postings.len() {
+            return None;
+        }
+        let first = self.read;
+        self.read = self.postings.len().min(first + bound.get());
+        if let Some(counters) = &self.counters {
+            counters.rows.add(self.read - first);
+        }
+        Some(first..self.read)
+    }
+}
+
+/// The block and position of the extrinsic a signer's posting `row` names under `prefix`.
+fn signer(row: &Row, prefix: &[u8]) -> Result<(u32, u32)> {
+    let (entry, mut suffix) = lookup::source(row, prefix)?;
+    let ordinal = Compact::<u32>::decode(&mut suffix).map_err(external("signer posting"))?.0;
+    if entry != Entry::Extrinsics || !suffix.is_empty() {
+        return Err(external("signer posting")(StoreError::UnexpectedKey));
+    }
+    Ok((row.block, ordinal))
+}
+
 fn reserve(memory: &MemoryReservation, bytes: usize) -> core::result::Result<(), StoreError> {
     memory.try_resize(bytes).map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
 }
 
 struct PointRows<I> {
     index: usize,
-    _charge: shukuzo_core::memory::Charge,
+    _charge: Charge,
     rows: I,
     first_write: Option<u32>,
     metrics: Option<ExecutionPlanMetricsSet>,
@@ -293,7 +406,7 @@ pub(crate) fn rows(
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     reading: Reading<'_>,
 ) -> Result<Source> {
-    let typed = &input.typed;
+    let typed = input.typed.as_deref();
     match &input.read {
         Read::Latest { history: _, entry: _, blocks: _, sources: _, absent: _, _allocation: _ } => {
             // reason: the latest reader merges all selected metadata windows together.
@@ -301,6 +414,9 @@ pub(crate) fn rows(
         }
         Read::File { view, kind, blocks, _allocation: _ } => {
             file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
+        }
+        Read::Indexed { postings, bodies, blocks } => {
+            indexed_rows(index, postings, bodies, blocks, reading)
         }
         Read::Point { history, sources, entry, block, prefix, exact, provenance, _inputs: _ } => {
             point_rows(
@@ -326,7 +442,7 @@ struct FileInput<'input> {
     index: usize,
     view: &'input Arc<History>,
     kind: &'input Storage,
-    typed: &'input Option<Typed>,
+    typed: Option<&'input Typed>,
 }
 
 struct PointKey<'key> {
@@ -352,14 +468,13 @@ fn file_rows(
         && (typed.declared.storage.is_some() || typed.declared.extrinsics.is_some())
     {
         let _ = view
-            .declaration(entry, &typed.declared.metadata, blocks)
+            .declaration(entry, &typed.declared.identity, blocks)
             .map_err(external("history"))?;
     }
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
     let mut cursor =
         view.scan(&Kind::Storage(kind.clone()), blocks.clone()).map_err(external("history"))?;
-    let direction =
-        scan.map(|scan| scan.reverse).unwrap_or(shukuzo_store::import::Direction::Forward);
+    let direction = scan.map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     cursor.select_reverse(direction).map_err(external("history"))?;
     if let Some(typed) = typed {
         let mut prefix = crate::history::entry_prefix(entry);
@@ -371,7 +486,7 @@ fn file_rows(
         MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition)
     });
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
-        && typed.as_ref().is_some_and(|typed| {
+        && typed.is_some_and(|typed| {
             typed.declared.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
         });
     let countable =
@@ -384,7 +499,7 @@ fn file_rows(
         delivery: Delivery {
             counters,
             decoded,
-            removed: typed.as_ref().and_then(|typed| typed.removed.clone()),
+            removed: typed.and_then(|typed| typed.removed.clone()),
             admitting,
             countable,
         },
@@ -392,6 +507,46 @@ fn file_rows(
         active,
     });
     Ok(Source::File(reader))
+}
+
+/// The extrinsics `postings` name within `blocks`, read from `bodies` in the scan's order.
+fn indexed_rows(
+    index: usize,
+    postings: &Prepared,
+    bodies: &Arc<Blocks>,
+    blocks: &RangeInclusive<u32>,
+    reading: Reading<'_>,
+) -> Result<Source> {
+    let Reading { context, scan, counters, batch_size: _, active } = reading;
+    let memory = MemoryConsumer::new("indexed extrinsics").register(context.memory_pool());
+    let mut charge = crate::table::charge(Arc::new(memory))?;
+    let mut found = Vec::new();
+    let _ = postings.visit(active.as_ref(), |row, prefix, _| {
+        let (block, ordinal) = signer(&row, prefix)?;
+        if blocks.contains(&block) {
+            let capacity = found.capacity();
+            if found.len() == capacity {
+                charge.reserve(&mut found, capacity.max(1)).map_err(lookup::memory)?;
+            }
+            found.push((block, ordinal));
+        }
+        Ok(true)
+    })?;
+    // reason: postings are ordered by key, and two encodings of one account can name one extrinsic.
+    found.sort_unstable();
+    found.dedup();
+    if scan.is_some_and(|scan| scan.reverse == Direction::Reverse) {
+        found.reverse();
+    }
+    Ok(Source::Indexed(Box::new(IndexedRows {
+        index,
+        bodies: Arc::clone(bodies),
+        postings: found,
+        read: 0,
+        _charge: charge,
+        counters,
+        active,
+    })))
 }
 
 fn point_rows(

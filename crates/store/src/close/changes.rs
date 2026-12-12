@@ -1,5 +1,6 @@
 use crate::code::history;
 use crate::import::index;
+use crate::runtime::Facts;
 use crate::schema::{Batches, ExtrinsicBatches, FileSchema, Selected, Storage};
 use crate::{Store, StoreError};
 use arrow::array::cast::AsArray as _;
@@ -705,7 +706,14 @@ pub(crate) fn schemas(
     budget: Option<&Arc<Budget>>,
 ) -> Result<(Schemas, Indices, Charge), StoreError> {
     let (typed, _typed) = history::typed_in(store, current, blocks.clone(), None, budget)?;
-    declared(store, selection, blocks, &typed, budget)
+    // reason: each run's facts are read as it is typed, so one run's are held at a time.
+    let typed = typed.into_iter().map(|(range, identity, context)| {
+        identity
+            .map(|recorded| store.runtimes().recorded_facts(&recorded))
+            .transpose()
+            .map(|facts| (range, facts.flatten(), context))
+    });
+    declared(store, selection, blocks, typed, budget)
 }
 
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
@@ -724,19 +732,19 @@ pub(crate) fn prepared(
     if blocks.contains(&0) {
         let selected =
             state.iter().find(|run| run.states.contains(&0)).and_then(|run| run.selection.as_ref());
-        let code = selected.map(crate::code::Selection::code);
-        let metadata = metadata_of(code, None, selection, &heap_pages)?;
+        let facts = facts_of(store, selected, None, selection, &heap_pages)?;
         if typed.try_reserve(1).is_err() {
             return Err(StoreError::OutOfMemory);
         }
-        typed.push((0..=0, metadata, CallContext::Offchain));
+        typed.push(Ok((0..=0, facts, CallContext::Offchain)));
     }
     for crate::code::Run { states: range, selection: selected } in execution {
         let start = range.start().saturating_add(1).max(*blocks.start());
         let end = range.end().saturating_add(1).min(*blocks.end());
         if start <= end {
-            let metadata = metadata_of(
-                selected.as_ref().map(crate::code::Selection::code),
+            let facts = facts_of(
+                store,
+                selected.as_ref(),
                 crate::code::execution(end),
                 selection,
                 &heap_pages,
@@ -744,10 +752,10 @@ pub(crate) fn prepared(
             if typed.try_reserve(1).is_err() {
                 return Err(StoreError::OutOfMemory);
             }
-            typed.push((start..=end, metadata, CallContext::Onchain));
+            typed.push(Ok((start..=end, facts, CallContext::Onchain)));
         }
     }
-    let (schemas, indices, _) = declared(store, selection, blocks, &typed, None)?;
+    let (schemas, indices, _) = declared(store, selection, blocks, typed, None)?;
     Ok((schemas, indices))
 }
 
@@ -756,42 +764,47 @@ fn needs_types(entries: &BTreeSet<Entry>) -> bool {
     entries.iter().any(|entry| matches!(entry, Entry::Extrinsics | Entry::Main(Key::Prefix(_))))
 }
 
-/// The metadata of `code`, none when there is no code or no entry needs the metadata and the code
-/// has no metadata API, so it declares nothing; derived under the `:heappages` at `executed`'s
-/// parent when `executed` names one.
-pub(crate) fn metadata_of(
-    code: Option<&crate::runtime::Code>,
+/// The facts of the metadata of the code `selected` names, none when there is no code, no
+/// portable registry, or no entry needs the metadata and the code has no metadata API; derived
+/// under the `:heappages` at `executed`'s parent when `executed` names one.
+fn facts_of(
+    store: &Store,
+    selected: Option<&crate::code::Selection>,
     executed: Option<u32>,
     selection: Typing<'_>,
     heap_pages: &impl Fn(u32) -> Result<Option<u64>, StoreError>,
-) -> Result<Option<crate::runtime::Metadata>, StoreError> {
-    let Some(code) = code else { return Ok(None) };
+) -> Result<Option<Arc<Facts>>, StoreError> {
+    let Some(selected) = selected else { return Ok(None) };
     if !needs_types(selection.entries)
         && selection.indices.is_none()
-        && code.version().api_version(&sp_crypto_hashing::blake2_64(b"Metadata")).is_none()
+        && selected
+            .code()
+            .version()
+            .api_version(&sp_crypto_hashing::blake2_64(b"Metadata"))
+            .is_none()
     {
         return Ok(None);
     }
-    match executed {
-        Some(parent) => code.executed_metadata(|| heap_pages(parent)),
-        None => code.metadata(),
-    }
-    .map(Some)
+    let metadata = match executed {
+        Some(parent) => selected.code().executed_metadata(|| heap_pages(parent)),
+        None => selected.code().metadata(),
+    }?;
+    store.facts(&metadata)
 }
 
 /// The schema `entry` takes from `prepared`'s metadata, none without metadata.
 fn file_schema(
     store: &Store,
-    prepared: Option<&crate::runtime::Metadata>,
+    prepared: Option<&Arc<Facts>>,
     entry: &Entry,
 ) -> Result<Option<FileSchema>, StoreError> {
-    let Some(metadata) = prepared else { return Ok(None) };
-    let identity = metadata.identity();
+    let Some(facts) = prepared else { return Ok(None) };
+    let identity = facts.metadata().identity();
     if matches!(entry, Entry::Extrinsics) {
-        let table = store.runtimes().table(&identity, || Ok(Some(metadata.clone())))?;
+        let table = store.runtimes().table(&identity, || Ok(Some(Arc::clone(facts))))?;
         Ok(table.map(|table| FileSchema::Extrinsics { table }))
     } else {
-        let storage = store.runtimes().storage(&identity, entry, || Ok(Some(metadata.clone())))?;
+        let storage = store.runtimes().storage(&identity, entry, || Ok(Some(Arc::clone(facts))))?;
         Ok(storage.map(FileSchema::Storage))
     }
 }
@@ -875,11 +888,13 @@ fn depend<'entry>(
     Ok(())
 }
 
-pub(crate) fn declared(
+fn declared(
     store: &Store,
     selection: Typing<'_>,
     blocks: RangeInclusive<u32>,
-    typed: &[(RangeInclusive<u32>, Option<crate::runtime::Metadata>, CallContext)],
+    typed: impl IntoIterator<
+        Item = Result<(RangeInclusive<u32>, Option<Arc<Facts>>, CallContext), StoreError>,
+    >,
     budget: Option<&Arc<Budget>>,
 ) -> Result<(Schemas, Indices, Charge), StoreError> {
     let Typing { entries, indices: selected } = selection;
@@ -895,15 +910,14 @@ pub(crate) fn declared(
     if !needs_types(&entries) && !indexed {
         return Ok((sources, indices, charge));
     }
-    for (range, metadata, context) in typed {
+    for run in typed {
+        let (range, prepared, context) = run?;
         let mut workspace = crate::import::charge(budget, 0)?;
         if range.contains(&0) && entries.contains(&Entry::Extrinsics) {
             push(slot(&mut sources, &Entry::Extrinsics, &mut charge)?, (0..=0, None), &mut charge)?;
         }
-        let mut wanted = wanted_entries(&entries, *context, &mut workspace)?;
-        let prepared = metadata
-            .as_ref()
-            .filter(|metadata| shukuzo_core::schema::registry(&metadata.original().1).is_some());
+        let mut wanted = wanted_entries(&entries, context, &mut workspace)?;
+        let prepared = prepared.as_ref();
         let mut current_charge = crate::import::charge(budget, 0)?;
         let mut current = match (prepared, indexed) {
             (Some(described), true) => index::schemas(
@@ -931,7 +945,7 @@ pub(crate) fn declared(
                 push(ranges, (range.clone(), current.remove(entry)), &mut charge)?;
             }
             for (entry, found) in current {
-                let ranges = new_ranges(&blocks, range, found, &mut charge)?;
+                let ranges = new_ranges(&blocks, &range, found, &mut charge)?;
                 charge.grow(crate::availability::tree_bytes::<(Entry, Ranges)>(1)?)?;
                 let _ = indices.insert(entry, ranges);
             }

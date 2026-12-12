@@ -131,7 +131,7 @@ fn direct(
             Some(&memory::budget(&pool)),
         )
         .unwrap();
-    let _ = capture.declaration(&entry, metadata, &blocks).unwrap();
+    let _ = capture.declaration(&entry, &metadata.identity(), &blocks).unwrap();
     let kind = file::Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut scan = capture.scan(&kind, blocks).unwrap();
     scan.restrict_prefix(prefix.to_vec()).unwrap();

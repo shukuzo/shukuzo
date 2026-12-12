@@ -21,7 +21,7 @@ mod fault;
 
 use declaration::Fees;
 
-pub(crate) use block::{Batches, Body, Projection, Rows};
+pub(crate) use block::{Batches, Body, Projection};
 
 #[derive(Default)]
 struct ErrorFields {
@@ -190,12 +190,13 @@ impl Plan {
         let mut runs = Vec::new();
         let mut declarations = Vec::new();
         let paths = request.error.as_ref().and_then(|error| error.value.as_deref());
-        for (first, metadata, outer) in reader.declarations() {
-            let facts = crate::tables::facts(&statement.tables.store, metadata)?;
+        for (first, identity, outer) in reader.declarations() {
+            let facts = statement.tables.store.recorded_facts(identity);
+            let facts = facts.map_err(external("extrinsic outcomes"))?;
             let types = facts.types();
             let registry = facts.registry();
             let status = if request.outcome() {
-                let status = status(request, types, first, metadata, outer, &mut charge)?;
+                let status = status(request, types, first, facts.metadata(), outer, &mut charge)?;
                 Some(status)
             } else {
                 None
@@ -341,8 +342,7 @@ fn aligned(
 
 fn spec(statement: &Statement, block: u32) -> Result<u32> {
     let (state, _) = shukuzo_store::code::state(block);
-    let found =
-        statement.preparation()?.metadata_spec(state).map_err(external("extrinsic outcomes"))?;
+    let found = statement.preparation()?.declared(state).map_err(external("extrinsic outcomes"))?;
     let Some((_, spec)) = found else {
         return Err(DataFusionError::Internal(format!("no outcome metadata at block {block}")));
     };

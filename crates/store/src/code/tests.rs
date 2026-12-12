@@ -352,7 +352,8 @@ fn statement_reads_no_cached_code() {
 }
 
 /// A source declares and identifies what `prepare` selects under a substitute, read from
-/// `runtimes/2` by the stored code's hash, so typing or naming a recorded runtime loads no code.
+/// `runtimes/2` by the stored code's hash, and block typing declares the same, so typing or
+/// naming a recorded runtime loads no code.
 #[test]
 fn declared_sources_load_no_recorded_code() {
     let runtime = |spec_version, entry| {
@@ -396,15 +397,8 @@ fn declared_sources_load_no_recorded_code() {
             (code.metadata().unwrap().identity(), code.version().spec_version)
         })
         .collect();
-    let declared = || {
-        sources
-            .iter()
-            .map(|source| {
-                let (metadata, spec_version) = source.declared().unwrap().unwrap();
-                (metadata.identity(), spec_version)
-            })
-            .collect::<Vec<_>>()
-    };
+    let declared =
+        || sources.iter().map(|source| source.declared().unwrap().unwrap()).collect::<Vec<_>>();
     assert_eq!(declared(), selected);
     let mut charge = capture.charge().unwrap();
     let identified: Vec<_> =
@@ -428,6 +422,13 @@ fn declared_sources_load_no_recorded_code() {
     crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     assert_eq!(declared(), selected);
     assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
+    let (typed, _charge) =
+        crate::code::history::typed(&store, 1..=head.header().number, None, None).unwrap();
+    let mut identities: Vec<_> = typed.iter().map(|(_, identity, _)| identity.unwrap()).collect();
+    identities.dedup();
+    let mut expected: Vec<_> = selected.iter().map(|(identity, _)| *identity).collect();
+    expected.dedup();
+    assert_eq!(identities, expected);
     assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
 }

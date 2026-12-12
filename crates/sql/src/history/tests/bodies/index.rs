@@ -412,8 +412,9 @@ async fn needs_its_sources() {
         "SELECT index FROM extrinsics WHERE block = 4094 AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'",
         ParamValues::List(Vec::new()), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
-    assert!(
-        shukuzo_core::error::report(&error).contains("extrinsics cannot read a body at block 4094")
+    assert_eq!(
+        crate::error::wording(&error),
+        "extrinsics: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
     );
 }
 
@@ -1327,6 +1328,106 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
     assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
     let pallets = rows.column(2).as_string_view();
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
+}
+
+/// A signer's extrinsics over three runtimes, the middle one without an index, read in one
+/// history scan that decodes only the components the statement reads.
+#[tokio::test]
+async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
+    #[derive(Encode, TypeInfo)]
+    struct Narrow {
+        first: [u8; 32],
+        second: [u8; 32],
+    }
+    #[derive(Encode, TypeInfo)]
+    struct Wide {
+        first: [u8; 32],
+        second: [u8; 16],
+        third: [u8; 16],
+    }
+    fn body(account: u8) -> OpaqueExtrinsic {
+        let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([account; 32]));
+        let mut bytes = Preamble::Signed(account, [9_u8; 64], ()).encode();
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    }
+    let code = |spec, signature, names: &[&'static str]| {
+        let maps = names
+            .iter()
+            .map(|&name| v15::StorageEntryMetadata {
+                name,
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key: meta_type::<AccountId32>(),
+                    value: meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            })
+            .collect();
+        let address = meta_type::<MultiAddress<AccountId32, u32>>();
+        metadata_code(spec, 1, bodies::signing::<Ledger, Call>(address, signature, maps).into())
+    };
+    // reason: block n is typed by the code of state n-1, so blocks 4094, 4095 and 4096 each
+    // decode under a runtime of their own, and the second declares no index of accounts.
+    let codes = [
+        code(1, meta_type::<Narrow>(), &["First", "Second"]),
+        code(2, meta_type::<[u8; 64]>(), &["First"]),
+        code(3, meta_type::<Wide>(), &["First", "Second"]),
+    ];
+    let states: Vec<_> = [0, 1, 2, 2]
+        .map(|runtime| BTreeMap::from([(CODE.to_vec(), codes[runtime].clone())]))
+        .into();
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: false };
+    let bodies = [Vec::new(), vec![body(5), body(3)], vec![body(3), body(5)], vec![body(3)]];
+    let (_directory, store, _, _) = tests::bootstrapped(codes[0].clone(), states, bodies, &setup);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let signed = "FROM extrinsics WHERE block BETWEEN 4094 AND 4096
+        AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'";
+    let rows = tests::rows(
+        &mut session,
+        &format!("SELECT block, index, call.pallet {signed} ORDER BY block, index"),
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095, 4096]);
+    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[1, 0, 0]);
+    let pallets = rows.column(2).as_string_view();
+    assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
+    let count = tests::rows(&mut session, &format!("SELECT count(*) {signed}")).await;
+    assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[3]);
+    let last = format!("SELECT block {signed} ORDER BY block DESC LIMIT 2");
+    let last = tests::rows(&mut session, &last).await;
+    assert_eq!(last.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4095]);
+
+    let calls = format!("SELECT call {signed}");
+    let nodes = tests::documented::partitions(&session, &calls).await;
+    let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
+    assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
+    assert!(!nodes.iter().any(|(name, _)| name.contains("Union")), "{nodes:?}");
+    let (plan, _statement) =
+        session.prepare(&calls, ParamValues::List(Vec::new()), false).await.unwrap();
+    let physical = session.state().create_physical_plan(&plan).await.unwrap();
+    let mut components = Vec::new();
+    let _ = datafusion::common::tree_node::TreeNode::apply(&physical, |plan| {
+        if let Some(scan) = plan.downcast_ref::<crate::history::Scan>() {
+            for (_, selected) in
+                scan.source.selection.iter().flat_map(|selection| selection.programs.iter())
+            {
+                let arrow::datatypes::DataType::Struct(members) = selected.field().data_type()
+                else {
+                    panic!("an extrinsic decodes to a struct")
+                };
+                components
+                    .push(members.iter().map(|member| member.name().clone()).collect::<Vec<_>>());
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    // reason: the signer filter above the scan reads `signed_account` too.
+    let read = ["call", "signed_account"].map(String::from);
+    assert_eq!(components, vec![read; 3]);
 }
 
 #[derive(Encode, TypeInfo)]

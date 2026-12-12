@@ -6,11 +6,10 @@ use std::sync::{Arc, OnceLock};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
-use sp_version::RuntimeVersion;
 
 use crate::chain::Chain;
 use crate::finality::Finalized;
-use crate::runtime::{Code, Metadata};
+use crate::runtime::Code;
 use crate::state::FlatStorage;
 use crate::store::Lease;
 use crate::{Store, StoreError, runtime};
@@ -143,7 +142,7 @@ impl Source {
                 content.code(&stored, &self.reader.runtimes)?.version().clone()
             }
         };
-        Ok(Some(match replaced(&self.reader.core.chain, self.state, &version) {
+        Ok(Some(match replaced(&self.reader.core.chain, self.state, version.spec_version) {
             Some((from, code)) => Identity { hash: code.hash(), substitute: Some(from) },
             None => Identity { hash: stored.0, substitute: None },
         }))
@@ -176,30 +175,48 @@ impl Source {
         )))
     }
 
-    /// The metadata and spec version of the code this source selects, as `prepare` selects it
-    /// under any context, without its header; none where its code is absent. `runtimes/2`
-    /// answers by the stored code's hash, so code is read only where it records too little, and
-    /// only the selected code's metadata is derived.
-    pub fn declared(&self) -> Result<Option<(Metadata, u32)>, StoreError> {
+    /// The metadata identity and spec version of the code this source selects, as `prepare`
+    /// selects it under any context, without its header; none where its code is absent or has no
+    /// Metadata API.
+    /// `runtimes/2` answers by the stored code's hash, so code is read only where it records too
+    /// little, and no recorded metadata is decoded.
+    pub fn declared(&self) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
         let Reader { core, runtimes, charge, _lease: _ } = &*self.reader;
-        let hash = self.value.hash();
-        if let Some(facts) = runtimes.stored(&hash.0)? {
-            if let Some((_, code)) = replaced(&core.chain, self.state, facts.version()) {
-                return declaration(&runtimes.attach(code)).map(Some);
-            }
-            if let Some(metadata) = facts.metadata() {
-                return Ok(Some((metadata.clone(), facts.version().spec_version)));
-            }
-        }
-        let Some(content) = self.content(charge.budget())? else { return Ok(None) };
-        let code = content.code(&hash, runtimes)?;
-        declaration(Kind::new(&core.chain, runtimes, self.state, code).code()).map(Some)
+        selected_declaration(&core.chain, runtimes, self.state, &self.value.hash(), || {
+            self.content(charge.budget())
+        })
     }
 }
 
-/// The metadata and spec version `code` declares.
-fn declaration(code: &Code) -> Result<(Metadata, u32), StoreError> {
-    Ok((code.metadata()?, code.version().spec_version))
+/// The metadata identity and spec version of the code selected for stored code `hash` at source
+/// state `number` under any context; none where `content` is absent or the code has no Metadata
+/// API. `runtimes/2` answers by the hash, so `content` is read only where it records no metadata,
+/// and only code read for it derives its metadata.
+fn selected_declaration(
+    chain: &Chain,
+    runtimes: &runtime::Cache,
+    number: u32,
+    hash: &H256,
+    content: impl FnOnce() -> Result<Option<history::Content>, StoreError>,
+) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
+    if let Some((identity, spec)) = runtimes.declarer(&hash.0)? {
+        return match replaced(chain, number, spec) {
+            Some((_, code)) => declaration(&runtimes.attach(code)),
+            None => Ok(Some((identity, spec))),
+        };
+    }
+    let Some(content) = content()? else { return Ok(None) };
+    let code = content.code(hash, runtimes)?;
+    declaration(Kind::new(chain, runtimes, number, code).code())
+}
+
+/// The metadata identity and spec version `code` declares; none where it has no Metadata API, so
+/// it declares nothing.
+fn declaration(code: &Code) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
+    if code.version().api_version(&sp_crypto_hashing::blake2_64(b"Metadata")).is_none() {
+        return Ok(None);
+    }
+    Ok(Some((code.metadata()?.identity(), code.version().spec_version)))
 }
 
 /// Prepares all source intervals, coalescing equal selected runtimes after substitution; each run's
@@ -640,7 +657,7 @@ impl Kind {
         number: u32,
         code: Arc<Code>,
     ) -> Self {
-        match replaced(chain, number, code.version()) {
+        match replaced(chain, number, code.version().spec_version) {
             None => Self::Storage(code),
             Some((from, replacement)) => {
                 Self::Substitute { from, code: runtimes.attach(replacement) }
@@ -670,22 +687,18 @@ impl Kind {
 /// The hash of the code that runs for stored `code` at source state `number`, with the block a
 /// chain input's substitute replaces it from: what [`Selection::new`] selects there.
 pub(crate) fn identity(chain: &Chain, number: u32, code: &Code) -> ([u8; HASH_BYTES], Option<u32>) {
-    match replaced(chain, number, code.version()) {
+    match replaced(chain, number, code.version().spec_version) {
         None => (code.hash(), None),
         Some((from, replacement)) => (replacement.hash(), Some(from)),
     }
 }
 
-/// The chain input's substitute for stored code of `version` at source state `number`, with the
-/// block it replaces from; `None` where the stored code runs.
-fn replaced<'input>(
-    chain: &'input Chain,
-    number: u32,
-    version: &RuntimeVersion,
-) -> Option<(u32, &'input Arc<Code>)> {
+/// The chain input's substitute for stored code of spec version `spec` at source state `number`,
+/// with the block it replaces from; `None` where the stored code runs.
+fn replaced(chain: &Chain, number: u32, spec: u32) -> Option<(u32, &Arc<Code>)> {
     chain
         .substitutes()
-        .get(&version.spec_version)
+        .get(&spec)
         .filter(|(from, _)| number >= *from)
         .map(|(from, code)| (*from, code))
 }

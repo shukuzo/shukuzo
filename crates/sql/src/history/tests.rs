@@ -469,14 +469,14 @@ fn fields(
     )
     .unwrap();
     let (state, _) = shukuzo_store::code::state(*blocks.end());
-    let metadata = preparation.metadata(state).unwrap().unwrap();
+    let identity = preparation.identity(state).unwrap().unwrap();
     match entry {
-        Entry::Main(_) => match tables.store.storage(&metadata, &entry).unwrap() {
+        Entry::Main(_) => match tables.store.recorded_storage(&identity, &entry).unwrap() {
             Some(storage) => storage.fields(),
             None => shukuzo_store::schema::raw("suffix", "value"),
         },
         Entry::Extrinsics => {
-            let table = tables.store.extrinsic_table(&metadata).unwrap();
+            let table = tables.store.recorded_table(&identity).unwrap();
             match table {
                 Some(table) => shukuzo_store::schema::extrinsics(table.field().as_ref()),
                 None => shukuzo_store::schema::extrinsics(&arrow::datatypes::Field::new(
@@ -1004,7 +1004,7 @@ async fn history_reads_hold_bounded_native_batches() {
     let error = result.expect_err("raw state reconstruction must fit the query pool");
     let root = error.find_root();
     assert!(matches!(root, DataFusionError::ResourcesExhausted(_)), "{root}");
-    assert!(root.to_string().contains(" of it in state, which asked for "), "{root}");
+    assert!(root.to_string().contains(", in state; state asked for "), "{root}");
     drop(context);
     drop(session);
     tokio::time::timeout(core::time::Duration::from_secs(5), async {
@@ -1535,6 +1535,7 @@ async fn typed_points_preserve_values() {
             4093..=4095,
         )),
         None,
+        Vec::new(),
     )
     .unwrap();
     let _ =
@@ -1840,7 +1841,7 @@ async fn typed_point(
             .unwrap();
         let metadata = source.code().metadata().unwrap();
         let storage = session.tables().store.storage(&metadata, &entry).unwrap().unwrap();
-        (metadata, storage)
+        (metadata.identity(), storage)
     };
     let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
     let view = ViewTable::new(plan, None);
@@ -1993,7 +1994,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let fields = crate::table::views(&storage.fields());
     let typed = Some(history::Typed {
         declared: history::Declared {
-            metadata,
+            identity: metadata.identity(),
             storage: Some(storage),
             extrinsics: None,
             projection: None,
@@ -2128,6 +2129,7 @@ pub(crate) fn table(
         from,
         &Relation::Typed(schema),
         None,
+        Vec::new(),
     )?;
     let table =
         crate::status::table(statement, plan, Some(BTreeSet::from([entry])), blocks.clone())?;

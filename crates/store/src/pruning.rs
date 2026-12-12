@@ -135,21 +135,17 @@ impl fmt::Display for Pruning {
     }
 }
 
-/// The index candidates `metadata` declares: each index's source entries and key positions. The
-/// event entry metadata selects is a source of every index with no key position, because its
-/// values, not its keys, hold occurrences.
+/// The index candidates `facts` declare: each index's source entries and key positions. The
+/// event entry their metadata selects is a source of every index with no key position, because
+/// its values, not its keys, hold occurrences.
 pub(crate) fn candidates(
-    runtimes: &runtime::Cache,
-    metadata: &runtime::Metadata,
+    facts: &runtime::Facts,
     extension: &Extension,
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
-    let Some(facts) = runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))? else {
-        return Err(StoreError::UnsupportedMetadata);
-    };
     let mut indices = indices(facts.registry(), facts.pallets()?, extension, selected, charge)?;
-    if let Some(events) = metadata.events()
+    if let Some(events) = facts.metadata().events()
         && !indices.is_empty()
     {
         for sources in indices.values_mut() {

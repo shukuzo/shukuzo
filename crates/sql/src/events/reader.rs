@@ -1,6 +1,6 @@
-use crate::error::external;
+use crate::error::{converted, external};
 use crate::history;
-use crate::tables::Statement;
+use crate::tables::{IDENTITY_LEN, Statement};
 use core::ops::{ControlFlow, RangeInclusive};
 use datafusion::common::{DataFusionError, Result};
 use parity_scale_codec::{Compact, Decode as _};
@@ -11,7 +11,6 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::import::{History, LookupMetadata};
-use shukuzo_store::runtime::Metadata;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{ErrorKind, StoreError};
 use std::collections::BTreeSet;
@@ -22,7 +21,7 @@ pub(crate) struct Record<'record> {
     pub index: u32,
     pub extrinsic_index: Option<u32>,
     pub phase: u8,
-    pub metadata: &'record Metadata,
+    pub identity: &'record [u8; IDENTITY_LEN],
     pub pallet: &'record str,
     pub name: &'record str,
     pub encoded: &'record [u8],
@@ -52,7 +51,7 @@ const WORD_BITS: usize = 64;
 
 pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
-    metadata: Metadata,
+    identity: [u8; IDENTITY_LEN],
     storage: Arc<Storage>,
     outer: u32,
     topics: u32,
@@ -65,7 +64,7 @@ pub(crate) struct Run {
 const _: () = assert!(
     size_of::<Run>()
         <= size_of::<RangeInclusive<u32>>()
-            + size_of::<Metadata>()
+            + size_of::<[u8; IDENTITY_LEN]>()
             + size_of::<Arc<Storage>>()
             + size_of::<Entry>()
             + size_of::<Program>()
@@ -84,28 +83,28 @@ impl Reader {
             let (typed, _typed_charge) = history
                 .lookup_metadata(&statement.tables.store, blocks.clone())
                 .map_err(external("events"))?;
-            for LookupMetadata { blocks: span, metadata } in typed {
+            for LookupMetadata { blocks: span, identity } in typed {
                 let first = *span.start();
-                let Some(metadata) = metadata else {
-                    return Err(at_block(first)(StoreError::MissingMetadata { block: first }));
+                let Some(identity) = identity else {
+                    return Err(external("events")(StoreError::MissingMetadata { block: first }));
                 };
                 if let Some(run) = runs.last_mut().filter(|run: &&mut Run| {
-                    run.metadata.identity() == metadata.identity()
-                        && run.blocks.end().checked_add(1) == Some(first)
+                    run.identity == identity && run.blocks.end().checked_add(1) == Some(first)
                 }) {
                     run.blocks = *run.blocks.start()..=*span.end();
                     continue;
                 }
-                let Some(source) = metadata.events() else {
+                let store = &statement.tables.store;
+                let facts = store.recorded_facts(&identity).map_err(at_block(first))?;
+                let Some(source) = facts.metadata().events() else {
                     return Err(at_block(first)(StoreError::MissingEventDeclaration));
                 };
-                let storage =
-                    statement.tables.store.storage(&metadata, source).map_err(at_block(first))?;
+                let storage = store.recorded_storage(&identity, source).map_err(at_block(first))?;
                 let Some(storage) = storage else {
                     return Err(at_block(first)(StoreError::MissingEventDeclaration));
                 };
                 let source = source.clone();
-                let run = Run::new(span, metadata, source, storage, &mut allocation)
+                let run = Run::new(span, &identity, source, storage, &mut allocation)
                     .map_err(at_block(first))?;
                 keep(&mut runs, run, &mut allocation).map_err(at_block(first))?;
             }
@@ -122,7 +121,7 @@ impl Reader {
                     .map_err(at_block(first))?;
                 history
                     .require(&BTreeSet::from([run.source.clone()]), run.blocks.clone(), None)
-                    .map_err(at_block(first))?;
+                    .map_err(external("events"))?;
                 next = run.blocks.end().checked_add(1);
             }
             if let Some(block) = next.filter(|next| next <= blocks.end()) {
@@ -138,8 +137,8 @@ impl Reader {
     }
 
     /// Declarations are exposed without loading event records.
-    pub(crate) fn declarations(&self) -> impl Iterator<Item = (u32, &Metadata, u32)> {
-        self.runs.iter().map(|run| (*run.blocks.start(), &run.metadata, run.outer))
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = (u32, &[u8; IDENTITY_LEN], u32)> {
+        self.runs.iter().map(|run| (*run.blocks.start(), &run.identity, run.outer))
     }
 
     pub(crate) fn runs(&self) -> &[Run] {
@@ -265,7 +264,7 @@ fn layout(types: &shukuzo_core::schema::Schema) -> Result<Layout, StoreError> {
 impl Run {
     fn new(
         blocks: RangeInclusive<u32>,
-        metadata: Metadata,
+        identity: &[u8; IDENTITY_LEN],
         source: Entry,
         storage: Arc<Storage>,
         charge: &mut Charge,
@@ -277,7 +276,17 @@ impl Run {
         let scan = Program::scanner_item(types, 0, &BTreeSet::from([outer, topics]), &mut work)?;
         charge.absorb(work.split(scan.size()));
         let wrappers = wrappers(types.registry(), outer);
-        Ok(Self { blocks, metadata, storage, outer, topics, phase, source, wrappers, scan })
+        Ok(Self {
+            blocks,
+            identity: *identity,
+            storage,
+            outer,
+            topics,
+            phase,
+            source,
+            wrappers,
+            scan,
+        })
     }
 
     fn encoded<'record>(
@@ -339,7 +348,7 @@ impl Run {
             index,
             extrinsic_index,
             phase,
-            metadata: &self.metadata,
+            identity: &self.identity,
             pallet: &pallet.name,
             name: &arm.name,
             encoded,
@@ -422,7 +431,7 @@ fn keep<T>(items: &mut Vec<T>, item: T, charge: &mut Charge) -> Result<(), Store
 }
 
 fn missing(block: u32) -> DataFusionError {
-    at_block(block)(StoreError::MissingHistory { block })
+    external("events")(StoreError::MissingHistory { block })
 }
 
 fn at_block(block: u32) -> impl FnOnce(StoreError) -> DataFusionError {
@@ -434,15 +443,13 @@ fn at_record(block: u32, index: u32) -> impl FnOnce(StoreError) -> DataFusionErr
 }
 
 fn contextual(error: StoreError, context: String) -> DataFusionError {
-    let kind = error.kind();
-    let error = external("events")(error);
-    match kind {
-        ErrorKind::Ended | ErrorKind::Exhausted => error,
+    match error.kind() {
+        ErrorKind::Ended | ErrorKind::Exhausted => external("events")(error),
         ErrorKind::Backend
         | ErrorKind::Damaged
         | ErrorKind::Newer
         | ErrorKind::Source
         | ErrorKind::Request
-        | ErrorKind::Unavailable => error.context(context),
+        | ErrorKind::Unavailable => converted(error).context(context),
     }
 }

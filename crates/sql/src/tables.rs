@@ -30,7 +30,7 @@ use shukuzo_core::extrinsic::table::Table;
 use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Requested};
-use shukuzo_store::{BlockTimes, ReadView, Store, code, schema};
+use shukuzo_store::{BlockTimes, ReadView, Store, StoreError, code, schema};
 use sp_core::storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -536,7 +536,7 @@ fn request(
             }
             let blocks = from..=to;
             let held = statement.view.write_ranges(&statement.tables.head);
-            require_writes(&entry_name, &blocks, &held)?;
+            require_held(&blocks, &held).map_err(external("table_changes"))?;
             let declared = storage::Declared::read(
                 &statement.view,
                 &statement.tables.store,
@@ -627,36 +627,25 @@ fn runtime_request(
     })
 }
 
-fn require_writes(
-    name: &TableReference,
+/// Refuses `blocks` unless the ascending intervals of `held` cover each of them, naming the first
+/// block none holds.
+pub(crate) fn require_held(
     blocks: &RangeInclusive<u32>,
-    intervals: &[RangeInclusive<u32>],
-) -> Result<()> {
-    if let Some(first) = first_unheld(blocks, intervals) {
-        return Err(DataFusionError::Plan(format!(
-            "table_changes({name}) cannot read writes at block {first}; held intervals {intervals:?}"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn first_unheld(
-    blocks: &RangeInclusive<u32>,
-    intervals: &[RangeInclusive<u32>],
-) -> Option<u32> {
+    held: &[RangeInclusive<u32>],
+) -> Result<(), StoreError> {
     if blocks.is_empty() {
-        return None;
+        return Ok(());
     }
     let mut missing = *blocks.start();
-    for available in intervals {
+    for available in held {
         if available.contains(&missing) {
             if available.end() >= blocks.end() {
-                return None;
+                return Ok(());
             }
             missing = available.end() + 1;
         }
     }
-    Some(missing)
+    Err(StoreError::MissingHistory { block: missing })
 }
 
 /// The text of a non-null string constant.
@@ -727,15 +716,15 @@ impl SchemaProvider for PalletSchema {
 }
 
 impl Statement {
-    /// The metadata of the code typing `state`, refused when none is kept.
-    pub(crate) fn metadata(&self, state: u32) -> Result<Metadata> {
-        let Some(metadata) = self.preparation()?.metadata(state).map_err(external("metadata"))?
+    /// The metadata identity of the code typing `state`, refused when none is kept.
+    pub(crate) fn identity(&self, state: u32) -> Result<[u8; IDENTITY_LEN]> {
+        let Some(identity) = self.preparation()?.identity(state).map_err(external("metadata"))?
         else {
             return Err(DataFusionError::Plan(format!(
                 "runtime metadata is unavailable at block {state}"
             )));
         };
-        Ok(metadata)
+        Ok(identity)
     }
 
     fn point(
@@ -800,10 +789,8 @@ impl Statement {
                     continue;
                 }
                 let store = &self.tables.store;
-                let (metadata, spec) = store.declaring(code).map_err(external("variant"))?;
-                let Some(facts) = store.facts(&metadata).map_err(external("variant"))? else {
-                    continue;
-                };
+                let (identity, spec) = store.declaring(code).map_err(external("variant"))?;
+                let facts = store.recorded_facts(&identity).map_err(external("variant"))?;
                 let run = crate::variant::Run {
                     start: *span.start(),
                     spec,
@@ -831,7 +818,7 @@ impl Statement {
         let captured = self.captured();
         let intervals: Vec<_> =
             captured.writes().iter().filter(|range| !range.is_empty()).cloned().collect();
-        require_writes(name, &blocks, &intervals)?;
+        require_held(&blocks, &intervals).map_err(external("table_changes"))?;
         let aligned = storage::align(self, name, &blocks, chain, &runs, columns)?;
         history::changes(self, name, runs, blocks, keys, &aligned)
     }
@@ -856,13 +843,11 @@ impl Statement {
         let held = if visible.is_empty() {
             Vec::new()
         } else {
-            self.captured().kept(&entry, visible).map_err(external("extrinsics"))?
+            let captured = self.captured();
+            captured.kept_from(*visible.start()).map_err(external("extrinsics"))?;
+            captured.kept(&entry, visible).map_err(external("extrinsics"))?
         };
-        if let Some(first) = first_unheld(&blocks, &held) {
-            return Err(DataFusionError::Plan(format!(
-                "extrinsics cannot read a body at block {first}; held intervals {held:?}"
-            )));
-        }
+        require_held(&blocks, &held).map_err(external("extrinsics"))?;
         let aligned = if reads_body_layout(columns) || columns.body_aliases() > 2 {
             Some(self.extrinsic_shape(&blocks, columns)?)
         } else {
@@ -877,15 +862,16 @@ impl Statement {
             (None, None) => history::Relation::BodyPositions,
         };
         let first = *blocks.start();
-        let plan = match (signer, &relation) {
-            (Some(signer), history::Relation::AlignedBodies(shape)) => {
-                crate::signers::plan(self, &blocks, shape, signer, None)?
-            }
-            (Some(signer), history::Relation::Outcomes { aligned: Some(shape), plan }) => {
-                crate::signers::plan(self, &blocks, shape, signer, Some(plan))?
-            }
-            _ => history::read(self, entry.clone(), blocks.clone(), first, &relation, None)?.1,
+        let postings = match (signer, &relation) {
+            (
+                Some(signer),
+                history::Relation::AlignedBodies(_)
+                | history::Relation::Outcomes { aligned: Some(_), plan: _ },
+            ) => crate::signers::postings(self, &blocks, signer)?,
+            _ => Vec::new(),
         };
+        let plan =
+            history::read(self, entry.clone(), blocks.clone(), first, &relation, None, postings)?.1;
         let table = table::extrinsics(plan)?;
         status::table(self, table.logical_plan().clone(), Some(BTreeSet::from([entry])), blocks)
     }
@@ -916,8 +902,8 @@ impl Statement {
                 }
             };
             let store = &self.tables.store;
-            let (metadata, spec) = store.declaring(code).map_err(external("extrinsics"))?;
-            let Some(table) = store.extrinsic_table(&metadata).map_err(external("extrinsics"))?
+            let (identity, spec) = store.declaring(code).map_err(external("extrinsics"))?;
+            let Some(table) = store.recorded_table(&identity).map_err(external("extrinsics"))?
             else {
                 return Err(DataFusionError::Plan(format!(
                     "spec {spec} has no portable extrinsics declaration at block {first}"
@@ -1469,6 +1455,7 @@ impl fmt::Debug for Tables {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use core::assert_matches;
 
     type Backfill = Box<dyn FnOnce() + Send>;
 
@@ -1485,9 +1472,12 @@ pub(crate) mod tests {
     #[test]
     fn body_coverage_refuses_the_first_block_inside_a_held_gap() {
         let held = [1..=10, 11..=14, 17..=19];
-        assert_eq!(first_unheld(&(7..=19), &held), Some(15));
-        assert_eq!(first_unheld(&(11..=14), &held), None);
-        assert_eq!(first_unheld(&(17..=19), &held), None);
+        assert_matches!(
+            require_held(&(7..=19), &held),
+            Err(StoreError::MissingHistory { block: 15 })
+        );
+        assert_matches!(require_held(&(11..=14), &held), Ok(()));
+        assert_matches!(require_held(&(17..=19), &held), Ok(()));
     }
 
     impl Statement {
