@@ -90,7 +90,6 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
                 import_queue: _,
                 transaction_pool: _,
                 link: _,
-                serving: _,
                 consensus: _,
                 head_executing: _,
             },

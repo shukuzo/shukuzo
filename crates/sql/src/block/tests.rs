@@ -148,7 +148,7 @@ fn block_batches_stop_before_cancelled_headers() {
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
         let source = BlocksTable {
             order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
-            control: StatementControl::new(None),
+            control: Arc::new(StatementControl::default()),
             source: preparation.blocks().unwrap(),
             range: 4093..=4093,
             state: Arc::clone(preparation.source()),
@@ -181,7 +181,7 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let source = BlocksTable {
         order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
-        control: StatementControl::new(None),
+        control: Arc::new(StatementControl::default()),
         source: preparation.blocks().unwrap(),
         range: 4093..=4093,
         state: Arc::clone(preparation.source()),
@@ -230,7 +230,7 @@ fn selected_numbers_follow_the_reading_order_and_the_limit() {
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let scan = |range, reverse| BlocksTable {
         order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
-        control: StatementControl::new(None),
+        control: Arc::new(StatementControl::default()),
         source: preparation.blocks().unwrap(),
         range,
         state: Arc::clone(preparation.source()),

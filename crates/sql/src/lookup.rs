@@ -1,5 +1,5 @@
 use crate::error::external;
-use crate::session::control::{self, StatementControl};
+use crate::session::control::StatementControl;
 use crate::table::Reserved;
 use crate::tables::Statement;
 use crate::{arguments, history};
@@ -17,8 +17,6 @@ use shukuzo_store::import::{History, Index, Occurrence, keys_after};
 use shukuzo_store::{Store, StoreError, file};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Prepared {
     index: Index,
@@ -314,31 +312,16 @@ pub(crate) fn stream(
     let mut output =
         datafusion::physical_plan::stream::RecordBatchReceiverStream::builder(schema, 1);
     let sender = output.tx();
-    let authority = context.session_config().get_extension::<StatementControl>();
-    let reads = context.session_config().get_extension::<Semaphore>();
-    let runtime = Handle::current();
+    let authority = context
+        .session_config()
+        .get_extension::<StatementControl>()
+        .expect("every session carries a statement control");
     output.spawn_blocking(move || {
-        let mut permit = read_permit(reads.as_ref(), &runtime);
-        produce(
-            &|| {
-                !sender.is_closed()
-                    && authority.as_ref().is_none_or(|control| control.check().is_ok())
-            },
-            &mut |batch| {
-                drop(permit.take());
-                let sent = send(batch, &sender, &reservation);
-                if matches!(sent, Ok(true)) {
-                    permit = read_permit(reads.as_ref(), &runtime);
-                }
-                sent
-            },
-        )
+        produce(&|| !sender.is_closed() && authority.check().is_ok(), &mut |batch| {
+            send(batch, &sender, &reservation)
+        })
     });
     output.build()
-}
-
-fn read_permit(reads: Option<&Arc<Semaphore>>, runtime: &Handle) -> Option<OwnedSemaphorePermit> {
-    reads.map(|reads| runtime.block_on(control::owned_permit(reads)))
 }
 
 fn send(

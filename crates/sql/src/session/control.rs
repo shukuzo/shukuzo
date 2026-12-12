@@ -1,204 +1,63 @@
-//! Statement cancellation, serving permits and the statement's panic boundary.
+//! Statement cancellation and the statement's panic boundary.
 
 use arrow::array::RecordBatch;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryReservation;
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt as _};
 use std::sync::Arc;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-/// An owned permit of `semaphore`, waited for; no path closes a SQL serving semaphore.
-pub(crate) async fn owned_permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
-    Arc::clone(semaphore).acquire_owned().await.expect("no path closes a SQL serving semaphore")
-}
-
-/// One statement's cancellation and serving limits.
+/// One statement's cancellation.
+#[derive(Default)]
 pub struct StatementControl {
-    serving: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
     #[expect(
         clippy::disallowed_types,
         reason = "any thread cancels while the statement's tasks poll"
     )]
     cancelled: AtomicBool,
-    changed: Notify,
 }
 
 impl core::fmt::Debug for StatementControl {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StatementControl")
-            .field("cancelled", &self.cancelled)
-            .finish_non_exhaustive()
+        f.debug_struct("StatementControl").field("cancelled", &self.cancelled).finish()
     }
-}
-
-tokio::task_local! {
-    static PLANNING: ();
-}
-
-/// The process and connection slots shared by a statement's stream and its running tasks.
-pub(crate) struct StatementPermit {
-    _connection: OwnedSemaphorePermit,
-    _process: OwnedSemaphorePermit,
 }
 
 impl StatementControl {
-    /// Captures the process and connection semaphores, in that order.
-    /// `None` authority is for an embedded reader without serving limits.
-    #[expect(clippy::disallowed_types, reason = "the flag that the `cancelled` field declares")]
-    pub fn new(serving: Option<(Arc<Semaphore>, Arc<Semaphore>)>) -> Arc<Self> {
-        Arc::new(Self { serving, cancelled: AtomicBool::new(false), changed: Notify::new() })
-    }
-
-    /// Signals cancellation. Running tasks release their permits when they finish.
+    /// Signals cancellation to the statement's planning and readers.
     pub fn cancel(&self) {
         // reason: the cancelling thread's earlier writes are visible to the statement that sees the flag.
         self.cancelled.store(true, Ordering::Release);
-        self.changed.notify_waiters();
     }
 
     pub(crate) fn check(&self) -> Result<()> {
         // reason: pairs with the release in `cancel`.
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(failure(tonic::Status::cancelled("SQL statement cancelled")));
+            return Err(DataFusionError::External(Box::new(tonic::Status::cancelled(
+                "SQL statement cancelled",
+            ))));
         }
         Ok(())
     }
-
-    async fn stopped(&self) -> DataFusionError {
-        let notified = self.changed.notified();
-        tokio::pin!(notified);
-        let _ = notified.as_mut().enable();
-        if let Err(error) = self.check() {
-            return error;
-        }
-        notified.await;
-        failure(tonic::Status::cancelled("SQL statement cancelled"))
-    }
-
-    pub(crate) async fn wait<T>(&self, future: impl Future<Output = T>) -> Result<T> {
-        self.check()?;
-        futures::pin_mut!(future);
-        let stopped = self.stopped();
-        futures::pin_mut!(stopped);
-        match futures::future::select(future, stopped).await {
-            futures::future::Either::Left((result, _)) => {
-                self.check()?;
-                Ok(result)
-            }
-            futures::future::Either::Right((error, _)) => Err(error),
-        }
-    }
-
-    pub(crate) async fn acquire(&self) -> Result<Option<StatementPermit>> {
-        self.check()?;
-        let Some((process, connection)) = &self.serving else { return Ok(None) };
-        let connection = self.wait(owned_permit(connection)).await?;
-        let process = self.wait(owned_permit(process)).await?;
-        Ok(Some(StatementPermit { _connection: connection, _process: process }))
-    }
 }
 
-fn failure(status: tonic::Status) -> DataFusionError {
-    DataFusionError::External(Box::new(status))
-}
-
-/// Each planning worker's stack. At P workers a process reserves 8 P MiB of stack address space.
-pub const PLANNING_STACK_BYTES: usize = 8 << 20;
-
-/// A process-owned planning dispatcher. Its threads and queue belong to the supplied executor.
-#[derive(Clone)]
-pub struct PlanningWorker {
-    dispatch: Arc<dyn Fn(PlanningJob) + Send + Sync>,
-}
-
-impl core::fmt::Debug for PlanningWorker {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PlanningWorker").finish_non_exhaustive()
-    }
-}
-
-/// One planning job, which retains its statement's reservation and serving permits.
-pub type PlanningJob = Box<dyn FnOnce() + Send>;
-
-impl PlanningWorker {
-    /// Receives jobs on a bounded process pool with an explicitly configured planning stack.
-    pub fn new<D: Fn(PlanningJob) + Send + Sync + 'static>(dispatch: D) -> Self {
-        Self { dispatch: Arc::new(dispatch) }
-    }
-}
-
-pub(crate) fn on_worker() -> bool {
-    PLANNING.try_with(|_scope| ()).is_ok()
-}
-
+/// Cancels its statement when dropped: the result stream holds it, so a reader that drops the
+/// stream stops the statement's tasks.
 #[clippy::has_significant_drop]
-pub(crate) struct Cancellation {
-    control: Arc<StatementControl>,
-    armed: bool,
-}
+pub(crate) struct Cancellation(Arc<StatementControl>);
 
 impl Cancellation {
-    pub(crate) fn new(control: Arc<StatementControl>) -> Self {
-        Self { control, armed: true }
+    pub(crate) const fn new(control: Arc<StatementControl>) -> Self {
+        Self(control)
     }
 }
 
 impl Drop for Cancellation {
     fn drop(&mut self) {
-        if self.armed {
-            self.control.cancel();
-        }
+        self.0.cancel();
     }
-}
-
-pub(crate) async fn run<T: Send + 'static>(
-    worker: Option<Arc<PlanningWorker>>,
-    control: Arc<StatementControl>,
-    work: Vec<Arc<OwnedSemaphorePermit>>,
-    memory: MemoryReservation,
-    operation: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let mut cancellation = Cancellation::new(Arc::clone(&control));
-    let permit = if work.is_empty() {
-        control.acquire().await?
-    } else {
-        control.check()?;
-        None
-    };
-    let running = Arc::clone(&control);
-    let (sent, received) = tokio::sync::oneshot::channel();
-    let job = Box::new(move || {
-        let result = contained(|| planned(&running, operation)).and_then(|planned| planned);
-        drop(memory);
-        drop(permit);
-        drop(work);
-        // reason: the receiver is gone when the statement was cancelled, and nobody awaits the result.
-        sent.send(result).unwrap_or(());
-    });
-    match worker {
-        Some(worker) => (worker.dispatch)(job),
-        None => spawn_blocking(job),
-    }
-    let Ok(result) = control.wait(received).await? else {
-        return Err(DataFusionError::Execution(String::from(
-            "SQL planning worker ended without a result",
-        )));
-    };
-    cancellation.armed = false;
-    result
-}
-
-fn planned<T>(control: &StatementControl, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    PLANNING.sync_scope((), || {
-        control.check()?;
-        let value = operation()?;
-        control.check()?;
-        Ok(value)
-    })
 }
 
 /// A panic's payload, and the output `DataFusion`'s tracer erases from each task.
@@ -215,7 +74,7 @@ type Erased = Box<dyn core::any::Any + Send>;
     clippy::disallowed_methods,
     reason = "a statement is one request: a panic in its planning or execution ends that statement with an error, not the node"
 )]
-fn contained<T>(work: impl FnOnce() -> T) -> Result<T> {
+pub(crate) fn contained<T>(work: impl FnOnce() -> T) -> Result<T> {
     let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
     std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(panicked)
 }
@@ -248,6 +107,17 @@ pub(crate) fn contained_stream(
     })
 }
 
+/// `work` with each poll `contained`, as a statement's planning runs on the serving thread. A
+/// panic drops `work` and answers its error.
+pub(crate) async fn contained_future<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut work = core::pin::pin!(work);
+    futures::future::poll_fn(|context| match contained(|| work.as_mut().poll(context)) {
+        Ok(polled) => polled,
+        Err(error) => Poll::Ready(Err(error)),
+    })
+    .await
+}
+
 /// Holds the unwind guard over each poll of a task `DataFusion` spawns. Tokio keeps the task's
 /// panic in its join handle, and `DataFusion` raises it again in the statement awaiting the task,
 /// inside `contained`.
@@ -270,15 +140,6 @@ impl JoinSetTracer for Unwinding {
             f()
         })
     }
-}
-
-/// The crate's one use of Tokio's spawn API, holding the guard `Unwinding` holds over the tasks
-/// `DataFusion` spawns.
-pub(crate) fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
-    drop(tokio::task::spawn_blocking(move || {
-        let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
-        job();
-    }));
 }
 
 /// Installs the SDK's panic hook, naming `version` in its report, and the `Unwinding` tracer.

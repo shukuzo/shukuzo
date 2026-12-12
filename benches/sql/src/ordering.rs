@@ -21,6 +21,7 @@ use datafusion::physical_plan::collect;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use parity_scale_codec::Encode as _;
+use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::{Finalized, Row};
 use shukuzo_store::import::{Direction, HeaderProof};
@@ -100,7 +101,7 @@ pub(crate) fn run() {
     recorded.sort_by_key(|row| row.header.number);
     assert_eq!(recorded.len(), BLOCKS_PER_FILE as usize);
     let complete = batch(&recorded, true);
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
     let directional = |reverse, count, headers| {

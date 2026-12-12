@@ -11,7 +11,7 @@ use arrow_flight::{Action, CancelFlightInfoRequest, FlightInfo};
 use core::time::Duration;
 use futures::TryStreamExt as _;
 use prost::Message as _;
-use shukuzo_node::{flight, service};
+use shukuzo_node::flight;
 use shukuzo_sql::flight::{MAX_CONNECTIONS, Server};
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
@@ -49,20 +49,13 @@ fn serve(store: Arc<Store>, run: impl FnOnce(&Runtime, Channel)) {
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let uri = format!("http://{}", listener.local_addr().unwrap());
     // As the node serves Flight SQL, without the runtime calls a node's executor declares.
-    let queries = FLIGHT_BYTES / QUERY_BYTES;
-    let hasher = *store.hasher();
-    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, queries, None).with_serving(
-        Arc::new(tokio::sync::Semaphore::new(queries)),
-        queries,
-        service::TARGET,
-    );
+    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, None);
     let serving = runtime.spawn(flight::serve(
         vec![listener],
         server,
         Duration::from_secs(10),
         Duration::from_secs(3600),
         FLIGHT_BYTES / MAX_CONNECTIONS,
-        hasher,
     ));
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);

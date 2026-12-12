@@ -1,5 +1,5 @@
 use crate::rpc::subtensor::{Case, assert_answer, parameters};
-use crate::rpc::system::{start_code, start_code_with_serving};
+use crate::rpc::system::start_code;
 use crate::rpc::{Node, writes};
 use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use sc_client_api::backend::NewBlockState;
@@ -97,23 +97,6 @@ async fn optional_subnet_and_prices_match_runtime_answers() {
             assert_eq!(methods.iter().filter(|name| *name == method).count(), 1);
         }
         node.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn optional_subnet_and_prices_answer_uncached_with_one_permit() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start_code_with_serving(directory.path(), code(Some(u16::MAX), &[(0, u64::MAX)]), 1);
-    let best = node.client.info().best_hash;
-    let mut answers = Vec::new();
-    for case in &cases() {
-        let expected = answer(&node, case, best);
-        let actual = node.call(case.method, parameters(case, None, false)).await;
-        answers.push((case.method, expected, actual));
-    }
-    node.shutdown().await;
-    for (method, expected, actual) in answers {
-        assert_eq!(actual, json!({"jsonrpc":"2.0", "id":1, "result":expected}), "{method}");
     }
 }
 

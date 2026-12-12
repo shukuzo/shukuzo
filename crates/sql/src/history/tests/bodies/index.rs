@@ -7,15 +7,9 @@ use arrow::datatypes::UInt32Type;
 use core::assert_matches;
 use core::iter::once;
 use core::ops::RangeInclusive;
-use core::time::Duration;
 use datafusion::common::ParamValues;
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
-};
 use frame_metadata::v15;
-use futures::StreamExt as _;
 use parity_scale_codec::{Compact, Encode};
-use parking_lot::Mutex;
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo, meta_type};
 use shukuzo_test_support::runtime::metadata_code;
@@ -31,8 +25,7 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, mpsc};
-use tokio::sync::{Semaphore, oneshot};
+use std::sync::Arc;
 
 #[derive(Encode, TypeInfo)]
 struct Alias([u8; 32]);
@@ -405,7 +398,7 @@ async fn needs_its_sources() {
         ) > 0
     );
     let store = tests::reopen(directory.path(), &document);
-    let mut session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let mut session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
     assert_eq!(keys.num_rows(), 2);
     let error = session.prepare(
@@ -656,7 +649,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         drop(session);
         drop(store);
         let store = tests::reopen(directory.path(), &document);
-        let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+        let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
         assert_matches!(
             store.changes(&snapshot, 4093).and_then(|input| {
@@ -729,7 +722,7 @@ async fn due_snapshot_merges_previous_and_changes() {
     let head = store.authority_set().head().unwrap().clone();
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let mut session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let mut session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let rows = tests::rows(
         &mut session,
         &format!(
@@ -820,128 +813,6 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
     assert_eq!(arrow::compute::concat_batches(&schema, &later).unwrap(), expected);
     assert!(unpublished(&store), "an Index query must publish nothing");
     drop((capture, later, repeated));
-}
-
-#[tokio::test]
-async fn dropped_index_preparation_releases_its_work_without_publishing() {
-    #[derive(Debug)]
-    struct Pool {
-        inner: GreedyMemoryPool,
-        gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
-    }
-
-    impl core::fmt::Display for Pool {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            core::fmt::Display::fmt(&self.inner, f)
-        }
-    }
-
-    impl MemoryPool for Pool {
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            self.inner.grow(reservation, additional);
-        }
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            self.inner.shrink(reservation, shrink);
-        }
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> datafusion::common::Result<()> {
-            self.inner.try_grow(reservation, additional)?;
-            if reservation.consumer().name() == "lookup preparation" {
-                let gate = self.gate.lock().take();
-                if let Some((entered, resume)) = gate {
-                    entered.send(()).expect("waiting for Index construction");
-                    resume
-                        .recv_timeout(Duration::from_secs(10))
-                        .expect("Index construction released");
-                }
-            }
-            Ok(())
-        }
-        fn reserved(&self) -> usize {
-            self.inner.reserved()
-        }
-        fn memory_limit(&self) -> MemoryLimit {
-            self.inner.memory_limit()
-        }
-    }
-
-    let key =
-        [frame_decode::storage::encode_storage_key_prefix("System", "First").as_slice(), &[3; 32]]
-            .concat();
-    let initial = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
-        (
-            frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec(),
-            Vec::<AccountRecord>::new().encode(),
-        ),
-        (key.clone(), 1_u32.encode()),
-    ]);
-    let mut next = initial.clone();
-    let _ = next.remove(&key);
-    let states = [initial, next];
-    let (_directory, store, headers, mut authority, _document) =
-        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    assert_eq!(tests::close(&store), Some(0..=0));
-    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let entry = Entry::Index(path(AccountId32::type_info()));
-    assert!(matches!(
-        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
-        Err(error) if error.kind() == ErrorKind::Unavailable
-    ));
-    let head = Head::new(Arc::clone(&store));
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
-    let work = Arc::new(Semaphore::new(1));
-    let permit = Arc::clone(&work).try_acquire_owned().unwrap();
-    let (entered, waiting) = oneshot::channel();
-    let (resume, paused) = mpsc::sync_channel(1);
-    let pool = Arc::new(Pool {
-        inner: GreedyMemoryPool::new(64 << 20),
-        gate: Mutex::new(Some((entered, paused))),
-    });
-    let session = head.served(&declared, pool.clone(), vec![Arc::new(permit)]).unwrap();
-    drop((declared, head));
-    let tables = Arc::downgrade(session.tables());
-    let sql = "SELECT block, present FROM index('sp_core::crypto::AccountId32',
-        X'0303030303030303030303030303030303030303030303030303030303030303', 1, 1)";
-    let mut preparing = Box::pin(session.prepare(sql, ParamValues::List(Vec::new()), false));
-    assert!(futures::poll!(&mut preparing).is_pending());
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .expect("Index construction entered")
-        .unwrap();
-    assert!(pool.reserved() > 0);
-    drop(preparing);
-    drop(session);
-    assert_eq!(work.available_permits(), 0);
-    assert!(tables.upgrade().is_some());
-    resume.send(()).unwrap();
-    let _finished = tokio::time::timeout(Duration::from_secs(10), work.acquire_owned())
-        .await
-        .expect("cancelled preparation completed")
-        .unwrap();
-    assert_eq!(pool.reserved(), 0);
-    assert!(tables.upgrade().is_none());
-    assert!(matches!(
-        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
-        Err(error) if error.kind() == ErrorKind::Unavailable
-    ));
-    let mut next = tests::session(&store, 64 << 20).await;
-    let rows = tokio::time::timeout(Duration::from_secs(10), tests::rows(&mut next, sql))
-        .await
-        .expect("subsequent Index query completed");
-    assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 1);
-    assert!(!rows.column(1).as_boolean().value(0));
-    assert!(matches!(
-        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
-        Err(error) if error.kind() == ErrorKind::Unavailable
-    ));
 }
 
 #[tokio::test]
@@ -1568,68 +1439,4 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             .await
             .unwrap();
     }
-}
-
-#[tokio::test]
-async fn lookup_streams_wait_for_their_sessions_read_permit() {
-    let event_source =
-        frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
-    let account = AccountId32::new([3; 32]);
-    let block_state = |amount: u64| {
-        let record = AccountRecord {
-            phase: Phase::ApplyExtrinsic(0),
-            event: RuntimeEvent::Balances(Transfers::Transfer {
-                from: account.clone(),
-                to: account.clone(),
-                amount,
-            }),
-            topics: Vec::new(),
-        };
-        BTreeMap::from([
-            (CODE.to_vec(), events_code()),
-            (event_source.clone(), vec![record].encode()),
-        ])
-    };
-    let empty = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
-        (event_source.clone(), Vec::<AccountRecord>::new().encode()),
-    ]);
-    let states = [empty, block_state(1), block_state(2), block_state(3)];
-    let (_directory, store, headers, mut authority, _) =
-        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    assert_eq!(tests::close(&store), Some(0..=0));
-    for at in 1..states.len() {
-        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
-    }
-    store.close_all().unwrap();
-
-    let head = Head::new(Arc::clone(&store));
-    let waiting = head.session(None, 64 << 20).await.unwrap().unwrap();
-    let other = head.session(None, 64 << 20).await.unwrap().unwrap();
-    let reads = waiting.native_reads();
-    let permit = reads.try_acquire().unwrap();
-    assert_eq!(reads.available_permits(), 0);
-    let sql = format!(
-        "SELECT * FROM events('sp_core::crypto::AccountId32', '{}', 0, 3)",
-        account.to_ss58check()
-    );
-    let mut stream = waiting.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
-    let wait = Duration::from_secs(2);
-    assert_matches!(tokio::time::timeout(wait, stream.next()).await, Err(_));
-    let mut answered = other.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
-    let mut rows = 0;
-    while let Some(batch) = tokio::time::timeout(wait, answered.next()).await.unwrap() {
-        rows += batch.unwrap().num_rows();
-    }
-    assert_eq!(rows, 3);
-    drop(permit);
-    let first = tokio::time::timeout(wait, stream.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(first.num_rows(), 1);
-    let released = tokio::time::timeout(wait, reads.acquire()).await.unwrap().unwrap();
-    drop(released);
-    let mut rows = first.num_rows();
-    while let Some(batch) = tokio::time::timeout(wait, stream.next()).await.unwrap() {
-        rows += batch.unwrap().num_rows();
-    }
-    assert_eq!(rows, 3);
 }

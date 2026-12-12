@@ -66,19 +66,16 @@ pub(crate) fn run() {
     // while the calling thread reads its batches, so the runtime keeps one worker of its own.
     let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
-    let owner = query::head(Arc::clone(&store));
-    let planning = query::planning();
-    let new_owner = || Head::new(Arc::clone(&store)).with_planning_worker(planning.clone());
+    let owner = Head::new(Arc::clone(&store));
+    let new_owner = || Head::new(Arc::clone(&store));
     let rows = |owner: &Head, sql: &str| -> usize {
         let reader = query::plan(&runtime, owner, &head, sql);
         query::rows(&runtime, reader)
     };
 
-    bench("start a session", 200, || {
-        runtime.block_on(query::session(&owner, head.clone())).unwrap()
-    });
+    bench("start a session", 200, || query::session(&owner, head.clone()).unwrap());
     bench("start a session on a new head owner", 10, || {
-        runtime.block_on(query::session(&new_owner(), head.clone())).unwrap()
+        query::session(&new_owner(), head.clone()).unwrap()
     });
     bench("answer SELECT 1 on a new head owner", 10, || {
         assert_eq!(rows(&new_owner(), "SELECT 1"), 1);
@@ -208,10 +205,7 @@ pub(crate) fn run() {
         ("first", first),
     ] {
         bench(&format!("start a session {place}"), 50, || {
-            runtime
-                .block_on(owner.session(Some(&BlockId::Number(block)), memory::QUERY_BYTES))
-                .unwrap()
-                .unwrap()
+            owner.session(Some(&BlockId::Number(block)), memory::QUERY_BYTES).unwrap().unwrap()
         });
     }
 }

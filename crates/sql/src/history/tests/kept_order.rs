@@ -306,7 +306,7 @@ async fn offsets_over_blocks_match_sorted_slices() {
     let table = block::table(
         &prepared(&store, &session.tables().head),
         0..=5,
-        &StatementControl::new(None),
+        &Arc::new(StatementControl::default()),
     )
     .unwrap();
     let context = context(&session);

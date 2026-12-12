@@ -6,9 +6,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use core::time::Duration;
 use datafusion::common::{DataFusionError, ParamValues};
-use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use shukuzo_sql::session::{Head, Session};
-use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use std::sync::{Arc, Barrier};
 use tokio::runtime::Runtime;
@@ -47,28 +45,7 @@ pub(crate) fn runtime() -> Runtime {
     runtime
 }
 
-/// One planning thread, as the node plans on its planning pool at one CPU: a thread allocates its
-/// Arc-swap debt node and its Tokio parker the first time it plans, so planning on whichever
-/// blocking thread is free would count those once for each thread.
-pub(crate) fn planning() -> PlanningWorker {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .stack_size(PLANNING_STACK_BYTES)
-        .thread_name(|index| format!("sql-plan-{index}"))
-        .build()
-        .unwrap();
-    PlanningWorker::new(move |job| pool.spawn(job))
-}
-
-/// A head over `store` that plans on a planning thread of its own.
-pub(crate) fn head(store: Arc<Store>) -> Head {
-    Head::new(store).with_planning_worker(planning())
-}
-
-pub(crate) fn session(
-    owner: &Head,
-    head: Finalized,
-) -> impl Future<Output = Result<Session, DataFusionError>> + '_ {
+pub(crate) fn session(owner: &Head, head: Finalized) -> Result<Session, DataFusionError> {
     Session::new(owner, head, memory::QUERY_BYTES)
 }
 
@@ -80,9 +57,7 @@ pub(crate) fn execute(
 }
 
 pub(crate) fn plan(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str) -> Reader {
-    runtime.block_on(async {
-        execute(session(owner, head.clone()).await.unwrap(), sql).await.unwrap()
-    })
+    runtime.block_on(async { execute(session(owner, head.clone()).unwrap(), sql).await.unwrap() })
 }
 
 pub(crate) fn drain(reader: Reader) -> Vec<RecordBatch> {

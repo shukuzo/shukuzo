@@ -57,7 +57,7 @@
 //!
 //! // A session plans on Tokio; its reader blocks, so it is consumed on a blocking thread.
 //! let reader = runtime.block_on(async {
-//!     let session = Session::new(&Head::new(store), head, 64 << 20).await?;
+//!     let session = Session::new(&Head::new(store), head, 64 << 20)?;
 //!     let parameters = datafusion::common::ParamValues::List(Vec::new());
 //!     session.execute("SELECT max(number) FROM blocks WHERE number>=100", parameters).await
 //! })?;

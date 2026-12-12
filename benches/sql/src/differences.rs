@@ -11,6 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use core::ops::ControlFlow;
 use datafusion::execution::memory_pool::MemoryConsumer;
+use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{SeedableRandomState, file};
 use shukuzo_test_utils::bench::bench;
@@ -194,7 +195,7 @@ pub(crate) fn run() {
             let range = built.store.unclosed().unwrap().unwrap();
             assert_eq!(range, 32..=mutations::LAST);
             let complete = built.verify(&head);
-            let owner = query::head(Arc::clone(&built.store));
+            let owner = Head::new(Arc::clone(&built.store));
             let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
             let trie = if child { "child" } else { "main" };
             let mut upper = built.prefix.clone();

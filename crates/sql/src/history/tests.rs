@@ -212,7 +212,7 @@ async fn sessions_keep_their_catalogs() {
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
     let start = || Session::new(&owner, head.clone(), 64 << 20);
-    let (mut first, second) = (start().await.unwrap(), start().await.unwrap());
+    let (mut first, second) = (start().unwrap(), start().unwrap());
     assert!(!Arc::ptr_eq(first.state().catalog_list(), second.state().catalog_list()));
     assert!(!Arc::ptr_eq(
         &first.state().runtime_env().memory_pool,
@@ -229,7 +229,7 @@ async fn sessions_from_one_template_keep_their_registrations() {
     let owner = Head::new(Arc::clone(&store));
     let head = store.authority_set().head().unwrap().clone();
     let start = || Session::new(&owner, head.clone(), 64 << 20);
-    let (mut first, second) = (start().await.unwrap(), start().await.unwrap());
+    let (mut first, second) = (start().unwrap(), start().unwrap());
     assert!(Arc::ptr_eq(
         first.state().scalar_functions().get("ss58").unwrap(),
         second.state().scalar_functions().get("ss58").unwrap(),
@@ -278,11 +278,11 @@ async fn sessions_share_the_declarations_of_their_metadata() {
     let identity =
         |session: &Session| session.tables().code.as_ref().map(|code| code.metadata.identity());
 
-    let first = start(&published).await.unwrap();
+    let first = start(&published).unwrap();
     let (tables, declarations) = (Arc::downgrade(first.tables()), declared(&first));
     drop(first);
     for _ in 0..3 {
-        let mut session = start(&published).await.unwrap();
+        let mut session = start(&published).unwrap();
         assert!(Arc::ptr_eq(session.tables(), &tables.upgrade().unwrap()));
         assert!(Arc::ptr_eq(&declared(&session), &declarations));
         assert_eq!(
@@ -297,10 +297,10 @@ async fn sessions_share_the_declarations_of_their_metadata() {
     for number in store.first_history_point().unwrap()..published.header().number {
         let head =
             store.finalized(Some(&sp_runtime::generic::BlockId::Number(number))).unwrap().unwrap();
-        let (session, again) = (start(&head).await.unwrap(), start(&head).await.unwrap());
+        let (session, again) = (start(&head).unwrap(), start(&head).unwrap());
         assert!(!Arc::ptr_eq(session.tables(), again.tables()));
         assert!(Arc::ptr_eq(&declared(&session), &declared(&again)));
-        let current = start(&published).await.unwrap();
+        let current = start(&published).unwrap();
         assert_eq!(
             Arc::ptr_eq(&declared(&session), &declarations),
             identity(&session) == identity(&current),
@@ -308,7 +308,7 @@ async fn sessions_share_the_declarations_of_their_metadata() {
         );
         earlier.push((identity(&session), Arc::downgrade(&declared(&session)), session, again));
     }
-    let latest = identity(&start(&published).await.unwrap());
+    let latest = identity(&start(&published).unwrap());
     assert!(
         earlier.iter().any(|(identity, ..)| *identity != latest),
         "the store's history crosses a runtime upgrade"
@@ -333,7 +333,6 @@ async fn session(store: &Arc<Store>, bytes: usize) -> Session {
         store.authority_set().head().unwrap().clone(),
         bytes,
     )
-    .await
     .unwrap()
 }
 

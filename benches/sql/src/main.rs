@@ -42,7 +42,6 @@ mod slice;
 mod small;
 mod sorting;
 mod statements;
-mod tickets;
 mod validation;
 mod versions;
 
@@ -62,7 +61,6 @@ fn main() -> std::process::ExitCode {
     let catalogue = counts::Catalogue::new(
         &[
             ("actions", actions::run),
-            ("tickets", tickets::run),
             ("prefixes", prefixes::run),
             ("addresses", addresses::run),
             ("defaults", defaults::run),

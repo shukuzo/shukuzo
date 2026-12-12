@@ -4,7 +4,7 @@
 
 use crate::history::tests::runtimes::{append, setup};
 use crate::session::Head;
-use crate::session::control::{contained, install_panic_handler, spawn_blocking};
+use crate::session::control::{contained, install_panic_handler};
 use arrow::array::RecordBatch;
 use core::time::Duration;
 use datafusion::common::ParamValues;
@@ -545,7 +545,7 @@ struct Outcome {
 /// The rows `sql` answers, or its error's text; a statement still running at [`MAX_ANSWER_TIME`] is dropped,
 /// which cancels it.
 async fn answer(head: &Head, sql: &str) -> Result<usize, String> {
-    let session = head.session(None, 64 << 20).await.map_err(|error| format!("{error}"))?.unwrap();
+    let session = head.session(None, 64 << 20).map_err(|error| format!("{error}"))?.unwrap();
     let rows = session
         .stream(sql, ParamValues::List(Vec::new()))
         .await
@@ -596,8 +596,7 @@ async fn answered(head: &Head, corpus: &[String]) -> Outcome {
     outcome
 }
 
-/// A panic in a task `DataFusion` spawns, in its blocking work, or in the crate's own blocking job
-/// leaves the process running.
+/// A panic in a task `DataFusion` spawns or in its blocking work leaves the process running.
 fn spawned_panics_unwind(runtime: &tokio::runtime::Runtime) {
     let _entered = runtime.enter();
     let spawned = SpawnedTask::<()>::spawn(async { panic!("spawned") });
@@ -606,12 +605,6 @@ fn spawned_panics_unwind(runtime: &tokio::runtime::Runtime) {
     let blocked = SpawnedTask::<()>::spawn_blocking(|| panic!("blocked"));
     let unblocked = contained(|| runtime.block_on(blocked.join_unwind())).unwrap_err();
     assert!(format!("{unblocked}").contains("the statement panicked: blocked"), "{unblocked}");
-    let (sent, received) = std::sync::mpsc::channel::<()>();
-    spawn_blocking(move || {
-        let _sent = sent;
-        panic!("detached");
-    });
-    assert!(received.recv().is_err());
 }
 
 /// Under the node's panic hook, installed as the node installs it, a panic in spawned work, in a
@@ -632,8 +625,7 @@ fn panics_end_their_statements_under_the_node_hook() {
             .unwrap();
         spawned_panics_unwind(&runtime);
         let (_directory, store) = surface();
-        let mut head =
-            Head::new(store).with_planning_worker(crate::session::tests::planning_worker());
+        let mut head = Head::new(store);
         super::panicking(&mut head);
         let corpus = corpus();
         let handed = shukuzo_test_utils::process::handed_directory();

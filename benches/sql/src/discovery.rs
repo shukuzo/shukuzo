@@ -2,7 +2,7 @@
 //! Declarations are read once through `information_schema` and per-table schema requests before
 //! counting; both paths use those same names and fields. The direct path excludes declaration
 //! lookup, result status, admission and tickets. One generated state, warmed declaration set,
-//! server, connection, fixed clock and Tokio worker are shared. No storage place varies.
+//! server, connection and Tokio worker are shared. No storage place varies.
 use crate::{memory, query, small};
 
 use arrow::datatypes::{Schema, SchemaRef};
@@ -21,21 +21,20 @@ use arrow_flight::sql::{
 use arrow_flight::{FlightData, FlightDescriptor};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
-use shukuzo_sql::flight::{Clock, Connection, Server};
+use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 use tonic::Request;
 
 const ITERATIONS: u32 = 16;
 
 type Declarations = BTreeMap<String, BTreeMap<String, SchemaRef>>;
 
-fn request<T>(value: T, connection: &Arc<Connection>, clock: &Clock) -> Request<T> {
+fn request<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
     let mut request = Request::new(value);
     let _ = request.extensions_mut().insert(Arc::clone(connection));
-    let _ = request.extensions_mut().insert(clock.clone());
     request
 }
 
@@ -89,10 +88,9 @@ fn build(descriptor: FlightDescriptor, catalog: &str, declarations: &Declaration
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(query::head(store));
-    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, 2, None);
+    let owner = Arc::new(Head::new(store));
+    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, None);
     let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
-    let clock = Clock::new(|| SystemTime::UNIX_EPOCH);
     let runtime = query::runtime();
     let names = query::answer(
         &runtime,
@@ -122,7 +120,7 @@ pub(crate) fn run() {
                 .encode_to_vec(),
             );
             let response = runtime
-                .block_on(server.get_schema(request(descriptor, &connection, &clock)))
+                .block_on(server.get_schema(request(descriptor, &connection)))
                 .unwrap()
                 .into_inner();
             let fields = Arc::new(Schema::try_from(&response).unwrap());
@@ -138,7 +136,7 @@ pub(crate) fn run() {
             assert_eq!(info.endpoint.len(), 1);
             let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
             server
-                .do_get(request(ticket, &connection, &clock))
+                .do_get(request(ticket, &connection))
                 .await
                 .unwrap()
                 .into_inner()
@@ -202,7 +200,7 @@ pub(crate) fn run() {
                 .unwrap()
         };
         for messages in
-            [served(request(descriptor.clone(), &connection, &clock)), direct(descriptor.clone())]
+            [served(request(descriptor.clone(), &connection)), direct(descriptor.clone())]
         {
             let batches = decode(messages);
             assert_eq!(batches.len(), 1);
@@ -212,7 +210,7 @@ pub(crate) fn run() {
         }
         let rows = expected.num_rows();
         let mut requests = (0..=ITERATIONS)
-            .map(|_| request(descriptor.clone(), &connection, &clock))
+            .map(|_| request(descriptor.clone(), &connection))
             .collect::<Vec<_>>()
             .into_iter();
         bench(&format!("discover {rows} Flight {name}"), ITERATIONS, || {

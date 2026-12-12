@@ -1,4 +1,3 @@
-use crate::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use crate::session::planning::{self, Planning, Shape};
 use crate::session::pool::Pool;
 use crate::session::{Head, Relations, Session};
@@ -20,7 +19,6 @@ use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::TryStreamExt as _;
 use std::fmt;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 pub(crate) const SCALARS: [&str; 160] = [
     "abs",
@@ -185,21 +183,6 @@ pub(crate) const SCALARS: [&str; 160] = [
     "string_to_array",
 ];
 
-pub(crate) fn planning_worker() -> PlanningWorker {
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .stack_size(PLANNING_STACK_BYTES)
-            .build()
-            .unwrap(),
-    );
-    PlanningWorker::new(move |job| pool.spawn(job))
-}
-
-pub(crate) fn lock_declarations(head: &Head) -> impl Drop + '_ {
-    head.runtimes.lock()
-}
-
 impl Head {
     pub(crate) const fn template(&self) -> &SessionStateBuilder {
         &self.template
@@ -220,10 +203,6 @@ impl Session {
         &self.state
     }
 
-    pub(crate) fn native_reads(&self) -> Arc<Semaphore> {
-        self.state.config().get_extension::<Semaphore>().unwrap()
-    }
-
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {
         self.reuse = None;
         &mut self.state
@@ -235,7 +214,6 @@ impl Session {
             information_schema: false,
             tables: Arc::clone(&self.tables),
             executor: self.executor.clone(),
-            work: self.work.clone(),
             reuse: None,
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),
@@ -243,44 +221,25 @@ impl Session {
         }
     }
 
-    #[expect(
-        closure_returning_async_block,
-        reason = "planning runs the future on a worker and needs it Send"
-    )]
     pub(crate) async fn prepare(
         &self,
         sql: &str,
         parameters: ParamValues,
         declarations: bool,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
-        self.clone_for_planning()
-            .planning(sql, parameters, move |mut session, sql, parameters| async move {
-                let relations = if declarations { Relations::Declared } else { Relations::Named };
-                session.prepare_inner(&sql, parameters, relations).await
-            })
-            .await
+        let relations = if declarations { Relations::Declared } else { Relations::Named };
+        let mut session = self.clone_for_planning();
+        session.prepare_inner(sql, parameters, relations).await
     }
 
-    #[expect(
-        closure_returning_async_block,
-        reason = "planning runs the future on a worker and needs it Send"
-    )]
     async fn plan_bounds(&self, sql: &str) -> Result<(usize, usize, bool), DataFusionError> {
-        self.clone_for_planning()
-            .planning(
-                sql,
-                ParamValues::List(Vec::new()),
-                move |mut session, sql, parameters| async move {
-                    let (plan, statement) =
-                        session.prepare_inner(&sql, parameters, Relations::Named).await?;
-                    let work = statement.control.work();
-                    let callbacks = validation_callbacks(&plan);
-                    let physical =
-                        super::physical_plan(&mut session.state, &plan, &statement.control).await?;
-                    Ok((work, callbacks, !physical.schema().fields().is_empty()))
-                },
-            )
-            .await
+        let mut session = self.clone_for_planning();
+        let (plan, statement) =
+            session.prepare_inner(sql, ParamValues::List(Vec::new()), Relations::Named).await?;
+        let work = statement.control.work();
+        let callbacks = validation_callbacks(&plan);
+        let physical = super::physical_plan(&mut session.state, &plan, &statement.control).await?;
+        Ok((work, callbacks, !physical.schema().fields().is_empty()))
     }
 }
 
@@ -472,7 +431,7 @@ async fn public_reader_statements_keep_small_shapes() {
 async fn excessive_subquery_work_is_refused_before_provider_preparation() {
     let (_directory, store, _, _) = crate::history::tests::store(1, None);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let zeros = core::iter::repeat_n("0", 476).collect::<Vec<_>>().join("+");
     let mut scalar = format!("SELECT +{zeros} FROM missing_relation");
     for _ in 0..23 {
@@ -562,8 +521,8 @@ async fn the_last_admitted_shape_bounds_native_validation() {
     assert!(matches!(Planning::statement(&statement), Err(DataFusionError::ResourcesExhausted(_))));
 }
 
-#[tokio::test]
-async fn token_bound_statements_fit_the_work_budget() {
+#[test]
+fn token_bound_statements_fit_the_work_budget() {
     fn tokens(sql: &str) -> usize {
         Tokenizer::new(&GenericDialect {}, sql)
             .tokenize()
@@ -585,13 +544,7 @@ async fn token_bound_statements_fit_the_work_budget() {
     };
     let (_directory, store) = crate::history::tests::genesis_store(4);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(
-        &Head::new(Arc::clone(&store)).with_planning_worker(planning_worker()),
-        head,
-        64 << 20,
-    )
-    .await
-    .unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let mut statements = vec![
         at_bound("SELECT 0", "+0", "", " v"),
         at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
@@ -628,70 +581,23 @@ async fn token_bound_statements_fit_the_work_budget() {
         statements.push(nested(depth));
     }
     statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
-    for sql in statements {
-        let (work, callbacks, has_fields) = session.plan_bounds(&sql).await.unwrap();
-        assert!(work <= planning::MAX_WORK);
-        assert!(callbacks <= 2 * planning::MAX_WORK);
-        assert!(has_fields);
-    }
-}
-
-#[derive(Debug)]
-struct PlanningThreads {
-    caller: std::thread::ThreadId,
-    calls: Arc<AtomicUsize>,
-    inline: Arc<AtomicUsize>,
-}
-
-impl datafusion::optimizer::analyzer::AnalyzerRule for PlanningThreads {
-    fn name(&self) -> &str {
-        "planning_threads"
-    }
-
-    fn analyze(
-        &self,
-        plan: LogicalPlan,
-        _config: &datafusion::common::config::ConfigOptions,
-    ) -> Result<LogicalPlan> {
-        let _ = self.calls.fetch_add(1, atomic::Ordering::Relaxed);
-        if std::thread::current().id() == self.caller {
-            let _ = self.inline.fetch_add(1, atomic::Ordering::Relaxed);
-        }
-        Ok(plan)
-    }
-}
-
-#[tokio::test]
-async fn planning_phases_leave_the_async_caller() {
-    let (_directory, store) = crate::history::tests::genesis_store(0);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let inline = Arc::new(AtomicUsize::new(0));
-    let mut head = Head::new(store);
-    head.template.analyzer().get_or_insert_with(Analyzer::new).rules.push(Arc::new(
-        PlanningThreads {
-            caller: std::thread::current().id(),
-            calls: Arc::clone(&calls),
-            inline: Arc::clone(&inline),
-        },
-    ));
-    for schema in [false, true] {
-        for sql in ["SELECT number FROM blocks", "EXPLAIN SELECT number FROM blocks"] {
-            let session = head.session(None, 64 << 20).await.unwrap().unwrap();
-            let before = calls.load(atomic::Ordering::Relaxed);
-            let parameters = ParamValues::List(Vec::new());
-            if schema {
-                let _ = session.schema(sql, parameters).await.unwrap();
-            } else {
-                drop(session.stream(sql, parameters).await.unwrap());
+    // reason: planning runs inline on a SQL serving thread, so it gets that thread's stack.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(runtime.spawn(async move {
+            for sql in statements {
+                let (work, callbacks, has_fields) = session.plan_bounds(&sql).await.unwrap();
+                assert!(work <= planning::MAX_WORK);
+                assert!(callbacks <= 2 * planning::MAX_WORK);
+                assert!(has_fields);
             }
-            assert!(calls.load(atomic::Ordering::Relaxed) > before, "{sql}");
-            assert_eq!(
-                inline.load(atomic::Ordering::Relaxed),
-                0,
-                "planning ran on the async caller: schema={schema}, {sql}"
-            );
-        }
-    }
+        }))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -699,7 +605,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let (_directory, store) = crate::history::tests::genesis_store(16);
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let session = Session::new(&owner, head.clone(), 64 << 20).await.unwrap();
+    let session = Session::new(&owner, head.clone(), 64 << 20).unwrap();
     let stream =
         session.stream("SELECT number FROM blocks", ParamValues::List(Vec::new())).await.unwrap();
     let schema = stream.schema();
@@ -725,7 +631,6 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     .chain(core::iter::once(analytic.as_str()))
     {
         let stream = Session::new(&owner, head.clone(), 64 << 20)
-            .await
             .unwrap()
             .stream(sql, ParamValues::List(Vec::new()))
             .await
@@ -748,7 +653,6 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let sql = "SELECT (SELECT number FROM blocks WHERE false) AS absent";
     let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
     let actual = Session::new(&owner, head, 64 << 20)
-        .await
         .unwrap()
         .stream(sql, ParamValues::List(Vec::new()))
         .await
@@ -775,12 +679,9 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
     let (_directory, store, headers, mut authority, _) =
         setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
     let head = Head::new(Arc::clone(&store));
-    let unpinned = head.session(None, 64 << 20).await.unwrap().unwrap();
-    let fixed = head
-        .session(Some(&sp_runtime::generic::BlockId::Number(0)), 64 << 20)
-        .await
-        .unwrap()
-        .unwrap();
+    let unpinned = head.session(None, 64 << 20).unwrap().unwrap();
+    let fixed =
+        head.session(Some(&sp_runtime::generic::BlockId::Number(0)), 64 << 20).unwrap().unwrap();
     append(&store, &mut authority, &headers[1], &state, &state);
     let sessions = [(unpinned, 1), (fixed, 0)];
     for (session, expected) in sessions {
@@ -804,7 +705,7 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
 async fn a_value_past_its_type_is_the_statements_refusal() {
     let (_directory, store, _, _) = crate::history::tests::store(1, None);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let error = async {
         let rows = session
             .stream("SELECT CAST(1000 AS DECIMAL(3,0))", ParamValues::List(Vec::new()))
@@ -871,8 +772,7 @@ fn number_literals_read_positionally() {
     }
 }
 
-/// Statements at the token bound plan on a planning worker's stack and run on Tokio's default
-/// 2 MiB worker stack, which the node's runtime keeps: a left-deep sum, a left-deep division,
+/// Statements at the token bound plan and run on a SQL serving thread's stack: a left-deep sum, a left-deep division,
 /// a disjunction, and parentheses and `CASE` nested to the parser's depth limit. Scalar
 /// subqueries nested to that limit are refused by the planning bound before planning.
 #[test]
@@ -892,16 +792,16 @@ fn token_bound_statements_run_on_the_serving_stacks() {
         format!("{head}{}{tail}", step.repeat(steps))
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_stack_size(2 << 20)
+        .worker_threads(2)
+        .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
         .enable_all()
         .build()
         .unwrap();
     let (_directory, store) = crate::history::tests::genesis_store(4);
     let at = store.authority_set().head().unwrap().clone();
-    let head = Head::new(Arc::clone(&store)).with_planning_worker(planning_worker());
+    let head = Head::new(Arc::clone(&store));
     runtime.block_on(async {
-        let state = Session::new(&head, at.clone(), 64 << 20).await.unwrap().state;
+        let state = Session::new(&head, at.clone(), 64 << 20).unwrap().state;
         // The quotient keeps 16 fraction digits, then Arrow's 4 more per division up to 38.
         let mut statements = vec![
             (at_bound("SELECT 0", "+0", ""), String::from("0")),
@@ -951,7 +851,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
         }
         for (sql, expected) in statements {
             assert!(tokens(&sql) <= bound);
-            let session = Session::new(&head, at.clone(), 64 << 20).await.unwrap();
+            let session = Session::new(&head, at.clone(), 64 << 20).unwrap();
             let answer = tokio::spawn(async move {
                 let rows = session.stream(&sql, ParamValues::List(Vec::new())).await?;
                 rows.try_collect::<Vec<_>>().await

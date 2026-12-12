@@ -291,8 +291,8 @@ async fn check_held_programs(relation: ProgramSource) {
     ));
     let pool: Arc<dyn MemoryPool> = tracked.clone();
     let head = Head::new(store);
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
-    let session = head.served(&declared, Arc::clone(&pool), Vec::new()).unwrap();
+    let declared = head.declared(None).unwrap().unwrap();
+    let session = head.served(&declared, Arc::clone(&pool)).unwrap();
     let before = pool.reserved();
     let (logical, _) = session
         .prepare(

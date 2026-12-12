@@ -413,36 +413,6 @@ async fn changes_count_genesis_lists_and_deletes_once() {
 }
 
 #[tokio::test]
-async fn a_cancelled_batch_keeps_its_context_until_work_ends() {
-    let permits = Arc::new(tokio::sync::Semaphore::new(1));
-    let permit = Arc::new(Arc::clone(&permits).acquire_owned().await.unwrap());
-    let observations = Arc::new(table::tests::Observations::default());
-    let context = Arc::new(TaskContext::default().with_session_config(
-        SessionConfig::new().with_extension(permit).with_extension(Arc::clone(&observations)),
-    ));
-    let value: ArrayRef = Arc::new(UInt32Array::from(vec![7]));
-    let batch = RecordBatch::try_from_iter([("value", value)]).unwrap();
-    let (started, beginning) = tokio::sync::oneshot::channel();
-    let (resume, resumed) = tokio::sync::oneshot::channel();
-    let (stopped, cancellation) = tokio::sync::oneshot::channel();
-    let mut stream = table::stream("values", batch.schema(), context, move |_output, active| {
-        started.send(()).unwrap();
-        resumed.blocking_recv().unwrap();
-        stopped.send(!active()).unwrap();
-        Ok(core::iter::once(Ok(batch)))
-    });
-    let reader = tokio::spawn(async move { stream.next().await });
-    tokio::time::timeout(Duration::from_secs(2), beginning).await.unwrap().unwrap();
-    reader.abort();
-    assert!(reader.await.unwrap_err().is_cancelled());
-    assert_eq!(permits.available_permits(), 0);
-    resume.send(()).unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(2), cancellation).await.unwrap().unwrap());
-    finished(&observations).await;
-    assert_eq!(permits.available_permits(), 1);
-}
-
-#[tokio::test]
 async fn a_batch_error_ends_production() {
     let observations = Arc::new(table::tests::Observations::default());
     let requested = Arc::new(AtomicUsize::new(0));

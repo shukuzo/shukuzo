@@ -1498,7 +1498,6 @@ fn voter_finalization_commits() {
                     link,
                     backend: _,
                     genesis: _,
-                    serving: _,
                     consensus: _,
                     head_executing: _,
                 },
@@ -3433,9 +3432,7 @@ async fn import_sdk_blocks(peer: &mut SdkNode, blocks: &[(Header, Option<Vec<u8>
 /// genesis verify the justifications, the set change below W is among the store's derived changes,
 /// and the store writes the block file of the complete file range below W. The filled node then
 /// serves what SDK nodes ask of it: a warp proof from genesis, across the set change only backfill
-/// brings, and each block request's blocks. Warp import, block
-/// import and backfill finish while every serving-surface permit is held: serving work never gates
-/// history.
+/// brings, and each block request's blocks.
 #[test]
 fn backfill_fills_blocks_below_warp_target() {
     const CHANGE: u32 = 513;
@@ -3460,10 +3457,6 @@ fn backfill_fills_blocks_below_warp_target() {
             ],
         );
         let (store, node) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
-        let serving = Arc::clone(&service.parts.serving);
-        let permits = serving.available_permits();
-        let held =
-            Arc::clone(&serving).try_acquire_many_owned(permits.try_into().unwrap()).unwrap();
         let (mut tasks, network, _, _) = Running::start(config, service);
         until(
             "the node warp-syncs",
@@ -3507,9 +3500,6 @@ fn backfill_fills_blocks_below_warp_target() {
         )
         .await;
         assert!(store.has_block_file(1..=blocks_per_file - 1).unwrap());
-        assert_eq!(serving.available_permits(), 0);
-        drop(held);
-        assert_eq!(serving.available_permits(), permits);
 
         // What a warp-syncing or block-requesting node asks of the node once backfill has filled
         // it. A node with it as its only peer warp-syncs from genesis, across the set change below
@@ -4443,7 +4433,6 @@ async fn every_operation_is_measured() {
     let server = shukuzo_sql::flight::Server::new(
         Arc::new(shukuzo_sql::session::Head::new(Arc::clone(&store))),
         64 << 20,
-        shukuzo_sql::flight::MAX_TICKETS,
         Some(shukuzo_sql::flight::Metrics::register(&registry).unwrap()),
     );
     let mut serving = tokio::spawn(shukuzo_node::flight::serve(
@@ -4452,7 +4441,6 @@ async fn every_operation_is_measured() {
         Duration::from_secs(10),
         Duration::from_secs(60),
         16 << 20,
-        shukuzo_store::SeedableRandomState::fixed(),
     ));
     let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
         [("node", &mut tasks), ("Flight SQL server", &mut serving)];
@@ -4614,23 +4602,12 @@ async fn aura_no_equivocation_aux_writes() {
     assert!(node.client.get_aux(&key).unwrap().is_none());
 }
 
-/// Serving overload queues Flight fairly while the real import queue continues without P.
+/// The real import queue imports a block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn overload_preserves_import_and_flight() {
-    use arrow_flight::flight_service_server::FlightService as _;
+async fn the_import_queue_imports() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (_, partial) =
         open(directory.path(), &document(&[(genesis().hash(), 0)]), &["--sync=full"]);
-    let pool = Arc::clone(&partial.parts.serving);
-    let count = pool.available_permits();
-    let mut occupied = Arc::clone(&pool).try_acquire_many_owned(count as u32).unwrap();
-    let sql = shukuzo_sql::flight::Server::new(
-        Arc::new(shukuzo_sql::session::Head::new(Arc::clone(&partial.parts.backend))),
-        64 << 20,
-        1,
-        None,
-    )
-    .with_serving(Arc::clone(&pool), service::SERVING, service::TARGET);
     let mut node = Node {
         client: partial.parts.client,
         queue: partial.parts.import_queue,
@@ -4644,22 +4621,6 @@ async fn overload_preserves_import_and_flight() {
             .all(|(result, _)| matches!(result, Ok(BlockImportStatus::ImportedUnknown(..))))
     );
     assert_eq!(node.client.info().best_hash, block.hash());
-    let mut request = tonic::Request::new(arrow_flight::FlightDescriptor::new_cmd(
-        arrow_flight::sql::CommandStatementQuery { query: "SELECT 1".into(), transaction_id: None }
-            .as_any()
-            .encode_to_vec(),
-    ));
-    let _ =
-        request.extensions_mut().insert(Arc::new(shukuzo_sql::flight::Connection::new(16 << 20)));
-    let mut flight = Box::pin(sql.get_schema(request));
-    assert!(futures::poll!(flight.as_mut()).is_pending());
-    let mut noisy = Box::pin(Arc::clone(&pool).acquire_many_owned(1));
-    assert!(futures::poll!(noisy.as_mut()).is_pending());
-    drop(occupied.split(1).unwrap());
-    let _ = wait::completed("the Flight request acquires its permit", flight).await.unwrap();
-    let noisy = wait::completed("the competing request acquires its permit", noisy).await.unwrap();
-    drop((noisy, occupied));
-    assert_eq!(pool.available_permits(), count);
 }
 
 #[tokio::test]

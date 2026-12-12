@@ -10,24 +10,16 @@ use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use shukuzo_sql::session::control::StatementControl;
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 const ITERATIONS: u32 = 32;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let owner = query::head(store);
+    let owner = Head::new(store);
     let runtime = query::runtime();
-    let process = Arc::new(Semaphore::new(1));
-    let connection = Arc::new(Semaphore::new(1));
-    let session = || {
-        runtime.block_on(owner.session(None, memory::QUERY_BYTES)).unwrap().unwrap().with_control(
-            StatementControl::new(Some((Arc::clone(&process), Arc::clone(&connection)))),
-        )
-    };
+    let session = || owner.session(None, memory::QUERY_BYTES).unwrap().unwrap();
     bench("construct a SQL session and register its catalog", ITERATIONS, session);
     let prepare = |sql: &str| {
         let session = session();

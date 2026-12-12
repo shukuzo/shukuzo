@@ -15,7 +15,7 @@ use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use shukuzo_core::memory::Budget;
-use shukuzo_store::{SeedableRandomState, StoreError};
+use shukuzo_store::StoreError;
 use std::sync::{Arc, Weak};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
@@ -60,8 +60,7 @@ pub(crate) struct Endpoint {
     max_subscriptions: u32,
     message_buffer: usize,
     /// The listener's sockets: `--rpc-max-connections` open, each holding its place from accept
-    /// to close. An address's share is the whole limit, as the SDK has none and a reverse proxy
-    /// puts every client at one address; a socket that sends nothing closes at its deadline.
+    /// to close; a socket that sends nothing closes at its deadline.
     sockets: crate::sockets::Sockets,
     idle: idle::Idle,
     rate_limit: Option<NonZeroU32>,
@@ -205,14 +204,13 @@ impl Endpoint {
         address: &IpAddr,
         stopping: &mut watch::Receiver<bool>,
     ) -> Option<crate::sockets::Socket> {
-        // reason: RPC share equals limit, so an address at its share replaces one of its own.
         if !self.idle.close_oldest(&address.to_canonical()) {
             return None;
         }
         tokio::select! {
             biased;
             _ = stopping.wait_for(|stopped| *stopped) => None,
-            () = self.sockets.freed() => self.sockets.admit(address),
+            () = self.sockets.freed() => self.sockets.admit(),
         }
     }
 
@@ -409,9 +407,7 @@ pub(crate) fn start(
     entries: Entries,
     id_provider: Option<Box<dyn SubscriptionIdProvider>>,
     serving: Arc<Semaphore>,
-    parallelism: usize,
     first_request: Duration,
-    hasher: SeedableRandomState,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
     let Bound { endpoints, input } = bound;
     for listener in &endpoints {
@@ -455,12 +451,12 @@ pub(crate) fn start(
         entries: Arc::new(entries),
     });
     let (stop, stopping) = watch::channel(false);
-    let threads = spawn_threads(&endpoints, parallelism, &shared, &stopping)?;
+    let threads = spawn_threads(&endpoints, &shared, &stopping)?;
     let mut addresses = Vec::with_capacity(endpoints.len());
     for item in endpoints {
         addresses.push(item.address);
         let maximum = widen(item.endpoint.max_connections);
-        let sockets = crate::sockets::Sockets::new(maximum, maximum, first_request, hasher);
+        let sockets = crate::sockets::Sockets::new(maximum, first_request);
         serve_endpoint(store, runtime, &methods, &threads, &stopping, item, sockets)?;
     }
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
@@ -512,14 +508,13 @@ fn answer_slots(bound: &[EndpointListener]) -> usize {
 /// Starts the serving threads, each with the connections it is handed over a channel.
 fn spawn_threads(
     bound: &[EndpointListener],
-    parallelism: usize,
     shared: &Arc<Shared>,
     stopping: &watch::Receiver<bool>,
 ) -> Result<Arc<[Thread]>, BoxError> {
-    let mut threads = Vec::with_capacity(parallelism);
+    let mut threads = Vec::with_capacity(crate::rpc::SERVING);
     let backlog =
         bound.iter().map(|bound| widen(bound.endpoint.max_connections)).sum::<usize>().max(1);
-    for index in 0..parallelism.max(1) {
+    for index in 0..crate::rpc::SERVING {
         let (sender, receiver) = mpsc::channel(backlog);
         #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
         let open = Arc::new(AtomicUsize::new(0));
@@ -629,7 +624,7 @@ async fn accept(
             accepted = listener::accept(&listener) => accepted,
         };
         let Some(methods) = methods.upgrade() else { break };
-        let socket = match endpoint.sockets.admit(&peer.ip()) {
+        let socket = match endpoint.sockets.admit() {
             Some(socket) => socket,
             None => match endpoint.replace(&peer.ip(), &mut stopping).await {
                 Some(socket) => socket,

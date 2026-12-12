@@ -12,10 +12,10 @@ use arrow_flight::{FlightDescriptor, SchemaAsIpc, SchemaResult};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use prost::Message as _;
-use shukuzo_sql::flight::{Clock, Connection, Server};
+use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
-use std::time::SystemTime;
 use tonic::Request;
 
 const ITERATIONS: u32 = 32;
@@ -23,7 +23,7 @@ const ITERATIONS: u32 = 32;
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(query::head(store));
+    let owner = Arc::new(Head::new(store));
     let runtime = query::runtime();
     let declared = query::plan(&runtime, &owner, &head, functions::SQL);
     let enabled = functions::names(&query::collect(&runtime, declared));
@@ -42,9 +42,8 @@ pub(crate) fn run() {
         });
         SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default())).unwrap()
     };
-    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, 2, None);
+    let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, None);
     let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
-    let clock = Clock::new(|| SystemTime::UNIX_EPOCH);
     for fields in [1, 16, 256] {
         let columns = (0..fields)
             .map(|index| format!("{} AS value_{index}", index + 2))
@@ -59,7 +58,6 @@ pub(crate) fn run() {
         let request = || {
             let mut request = Request::new(descriptor.clone());
             let _ = request.extensions_mut().insert(Arc::clone(&connection));
-            let _ = request.extensions_mut().insert(clock.clone());
             request
         };
         let expected = direct(&sql);

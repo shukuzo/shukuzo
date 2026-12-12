@@ -1,4 +1,4 @@
-use crate::flight::{Connection, Server, execution, representable};
+use crate::flight::{Connection, SLOTS, Server, representable};
 use crate::history::tests::runtimes::{append, setup};
 use crate::session::{Depth, Head, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
 use arrow::array::{
@@ -14,14 +14,11 @@ use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{
-    Command, CommandGetTableTypes, CommandGetTables, CommandPreparedStatementQuery,
-    CommandStatementQuery, ProstMessageExt as _, TicketStatementQuery,
+    CommandGetTables, CommandPreparedStatementQuery, CommandStatementQuery, ProstMessageExt as _,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
-use core::assert_matches;
 use core::pin::Pin;
 use core::sync::atomic::AtomicU64;
-use core::task::Poll;
 use core::time::Duration;
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::SendableRecordBatchStream;
@@ -37,12 +34,7 @@ use prost::Message;
 use sp_storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::SystemTime;
-use tokio::sync::Semaphore;
 use tonic::{Request, Status};
-
-/// The node's admission bound, `shukuzo_node::service::TARGET`, which a serving owner supplies.
-const TARGET: Duration = Duration::from_secs(1);
 
 #[global_allocator]
 static ALLOCATOR: shukuzo_test_utils::allocations::Counting<std::alloc::System> =
@@ -62,17 +54,14 @@ impl Server {
     }
 }
 
-fn clocked<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
+fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
     let mut request = Request::new(value);
     let _ = request.extensions_mut().insert(Arc::clone(connection));
-    let _ = request
-        .extensions_mut()
-        .insert(crate::flight::Clock::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1000)));
     request
 }
 
 fn describe(connection: &Arc<Connection>, query: &str) -> Request<FlightDescriptor> {
-    clocked(
+    connected(
         FlightDescriptor::new_cmd(
             CommandStatementQuery { query: query.into(), transaction_id: None }
                 .as_any()
@@ -85,7 +74,7 @@ fn describe(connection: &Arc<Connection>, query: &str) -> Request<FlightDescript
 #[tokio::test]
 async fn flight_names_the_first_unsupported_header_in_name_order() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let mut request = describe(&connection, "SELECT 1");
     let _ = request
@@ -97,16 +86,19 @@ async fn flight_names_the_first_unsupported_header_in_name_order() {
 
     let error = server.get_schema(request).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(error.message(), "unknown request metadata shukuzo-a; Flight SQL reads shukuzo-at");
+    assert_eq!(
+        error.message(),
+        "header shukuzo-a: the node reads one header, shukuzo-at (a block number or hash)."
+    );
 }
 
 #[tokio::test]
 async fn session_charges_its_supplied_pool() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let head = Head::new(store);
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let declared = head.declared(None).unwrap().unwrap();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let session = head.served(&declared, Arc::clone(&pool), Vec::new()).unwrap();
+    let session = head.served(&declared, Arc::clone(&pool)).unwrap();
     assert!(Arc::ptr_eq(&pool, &session.state().runtime_env().memory_pool));
     assert_eq!(pool.reserved(), 0);
     let mut batches =
@@ -137,145 +129,11 @@ async fn session_charges_its_supplied_pool() {
 }
 
 #[tokio::test]
-async fn flight_dropped_reader_keeps_capacity_until_its_producer_ends() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let session = server.session(&connection, None, Vec::new()).await.unwrap();
-    let context = session.state().task_ctx();
-    let (started, running) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::sync_channel(1);
-    let (ended, finished) = tokio::sync::oneshot::channel();
-    let mut batches = crate::table::stream(
-        "Flight result",
-        Arc::new(Schema::empty()),
-        context,
-        move |output, _active| {
-            output.try_grow(1)?;
-            started.send(()).unwrap();
-            released.recv_timeout(Duration::from_secs(3)).unwrap();
-            ended.send(()).unwrap();
-            Ok(core::iter::empty())
-        },
-    );
-    drop(session);
-    let reader = tokio::spawn(async move { batches.try_next().await });
-    tokio::time::timeout(Duration::from_secs(3), running).await.unwrap().unwrap();
-    reader.abort();
-    assert!(reader.await.unwrap_err().is_cancelled());
-    let capacity = (server.pools.available_permits(), connection.queries.available_permits());
-    let replacement = match server.session(&connection, None, Vec::new()).await {
-        Ok(replacement) => {
-            drop(replacement);
-            None
-        }
-        Err(error) => Some(error.code()),
-    };
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), finished).await.unwrap().unwrap();
-    let returned =
-        tokio::time::timeout(Duration::from_secs(3), Arc::clone(&server.pools).acquire_owned())
-            .await
-            .unwrap()
-            .unwrap();
-    drop(returned);
-    assert_eq!(server.pools.available_permits(), 1);
-    assert_eq!(connection.queries.available_permits(), crate::flight::CONNECTION_QUERIES);
-    assert_eq!(capacity, (0, crate::flight::CONNECTION_QUERIES - 1));
-    assert_eq!(replacement, Some(tonic::Code::ResourceExhausted));
-}
-
-#[tokio::test]
-async fn flight_cancelled_declaration_keeps_capacity_until_its_worker_ends() {
-    for (schema, discovery) in [(false, false), (true, false), (false, true)] {
-        let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-        let point = store.authority_set().head().unwrap().clone();
-        let selected = store.code_at(&point, sp_core::traits::CallContext::Offchain).unwrap();
-        let metadata = selected.code().metadata().unwrap();
-        let facts = store.facts(&metadata).unwrap().unwrap();
-        let server =
-            Arc::new(Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
-                Arc::new(Semaphore::new(2)),
-                2,
-                TARGET,
-            ));
-        let connection = Arc::new(Connection::new(16 << 20));
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::sync_channel(1);
-        let head = Arc::clone(&server.head);
-        let parked = tokio::task::spawn_blocking(move || {
-            let declarations = crate::session::tests::lock_declarations(&head);
-            locked.send(()).unwrap();
-            released.recv_timeout(Duration::from_secs(3)).unwrap();
-            drop(declarations);
-        });
-        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
-        let idle = Arc::strong_count(&facts);
-        let serving = Arc::clone(&server);
-        let client = Arc::clone(&connection);
-        let request = tokio::spawn(async move {
-            let request = if discovery {
-                clocked(
-                    FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec()),
-                    &client,
-                )
-            } else {
-                describe(&client, "SELECT 7 AS value")
-            };
-            if schema {
-                serving.get_schema(request).await.map(drop)
-            } else {
-                serving.get_flight_info(request).await.map(drop)
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while Arc::strong_count(&facts) <= idle {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the declaration worker did not capture its metadata facts");
-        request.abort();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3), request)
-                .await
-                .unwrap()
-                .unwrap_err()
-                .is_cancelled()
-        );
-        let capacity = (server.pools.available_permits(), connection.queries.available_permits());
-        let replacement = if discovery {
-            Arc::clone(&connection.queries)
-                .try_acquire_many_owned(u32::try_from(crate::flight::CONNECTION_QUERIES).unwrap())
-        } else {
-            Arc::clone(&server.pools).try_acquire_owned()
-        };
-        let admitted = replacement.is_ok();
-        drop(replacement);
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), parked).await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while Arc::strong_count(&facts) != idle
-                || server.queries.available_permits() != 2
-                || server.pools.available_permits() != 1
-                || connection.queries.available_permits() != crate::flight::CONNECTION_QUERIES
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the declaration worker did not return its capacity");
-        assert_eq!(capacity, (usize::from(discovery), crate::flight::CONNECTION_QUERIES - 1));
-        assert!(!admitted, "a cancelled declaration still owns its query capacity");
-    }
-}
-
-#[tokio::test]
 async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let session = server.head.session(None, server.bytes).await.unwrap().unwrap();
+    let session = server.head.session(None, server.bytes).unwrap().unwrap();
     let definition = Arc::clone(&session.state().scalar_functions()["to_timestamp"]);
     drop(session.schema("SELECT 7 AS value", ParamValues::List(Vec::new())).await.unwrap());
     let info = server
@@ -283,9 +141,9 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(server.pools.available_permits(), 0);
+    assert_eq!(connection.handles.lock().queries.len(), 1);
     let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-    let data = server.do_get(clocked(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
     let mut batches = FlightRecordBatchStream::new_from_flight_data(data.map_err(Into::into));
     let batch = tokio::time::timeout(Duration::from_secs(3), batches.try_next())
         .await
@@ -307,17 +165,18 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
             .is_none()
     );
     drop(batches);
-    assert_eq!(server.pools.available_permits(), 1);
-    assert_eq!(connection.queries.available_permits(), crate::flight::CONNECTION_QUERIES);
+    assert!(connection.handles.lock().queries.is_empty());
+    let held = (0..SLOTS).map(|_| server.slots.claim(server.bytes)).collect::<Result<Vec<_>, _>>();
+    assert_eq!(held.unwrap().len(), SLOTS, "a read result leaves its slot free");
 
-    let reused = server.head.session(None, server.bytes).await.unwrap().unwrap();
+    let reused = server.head.session(None, server.bytes).unwrap().unwrap();
     assert!(Arc::ptr_eq(&definition, &reused.state().scalar_functions()["to_timestamp"]));
 }
 
 #[tokio::test]
 async fn flight_varchar_casts_use_utf8() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT CAST('text' AS VARCHAR) AS value";
     let described = server.get_schema(describe(&connection, sql)).await.unwrap().into_inner();
@@ -325,103 +184,13 @@ async fn flight_varchar_casts_use_utf8() {
     let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
     assert_eq!(info.clone().try_decode_schema().unwrap().field(0).data_type(), &DataType::Utf8);
     let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-    let data = server.do_get(clocked(ticket, &connection)).await.unwrap().into_inner();
+    let data = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
     let mut batches = FlightRecordBatchStream::new_from_flight_data(data.map_err(Into::into));
     let batch = batches.try_next().await.unwrap().unwrap();
     assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8);
     let values = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(values.value(0), "text");
     assert!(batches.try_next().await.unwrap().is_none());
-}
-
-#[tokio::test]
-async fn flight_encoder_and_producer_share_one_serving_permit() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Connection::new(16 << 20);
-    let session = server.session(&connection, None, Vec::new()).await.unwrap();
-    let context = session.state().task_ctx();
-    let work = execution(
-        Arc::clone(&server.queries),
-        server.serving,
-        Some(Arc::clone(&connection.executing)),
-        None,
-    )
-    .await
-    .unwrap();
-    let values: ArrayRef = Arc::new(StringArray::from(vec!["one", "two"]));
-    let expected = RecordBatch::try_from_iter([("value", values)]).unwrap();
-    let batch = expected.clone();
-    let (started, running) = tokio::sync::oneshot::channel();
-    let (ended, finished) = tokio::sync::oneshot::channel();
-    let batches = crate::table::tests::produce(
-        "Flight result",
-        expected.schema(),
-        &context,
-        move |emit, _closed, _output| {
-            started.send(()).unwrap();
-            let consumed = emit(batch)?;
-            drop(work);
-            ended.send(consumed).unwrap();
-            Ok(())
-        },
-    );
-    drop((session, context));
-    tokio::time::timeout(Duration::from_secs(3), running).await.unwrap().unwrap();
-    assert_eq!(server.queries.available_permits(), 0);
-    let data = crate::flight::encode(batches, IpcWriteOptions::default());
-    let decoded = FlightRecordBatchStream::new_from_flight_data(data.map_err(Into::into));
-    let received =
-        tokio::time::timeout(Duration::from_secs(3), decoded.try_collect::<Vec<_>>()).await;
-    let consumed = tokio::time::timeout(Duration::from_secs(3), finished).await.unwrap().unwrap();
-    assert_eq!(server.queries.available_permits(), 1);
-    assert_eq!(connection.executing.available_permits(), 1);
-    assert_eq!(
-        received
-            .expect("the Flight encoder waited for its producer's only serving permit")
-            .unwrap(),
-        vec![expected]
-    );
-    assert!(consumed, "the producer's one queued batch was acknowledged");
-}
-
-#[tokio::test]
-async fn flight_one_serving_permit_preserves_two_source_rows() {
-    let (_scratch, store) = crate::history::tests::genesis_store_at(1, 4);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
-        Arc::new(Semaphore::new(1)),
-        1,
-        TARGET,
-    );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let info = server
-        .get_flight_info(describe(
-            &connection,
-            "SELECT number FROM blocks UNION ALL SELECT number FROM blocks ORDER BY number",
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-    let data = server.do_get(clocked(ticket, &connection)).await.unwrap().into_inner();
-    let decoded = FlightRecordBatchStream::new_from_flight_data(data.map_err(Into::into));
-    let batches = tokio::time::timeout(Duration::from_secs(3), decoded.try_collect::<Vec<_>>())
-        .await
-        .unwrap()
-        .unwrap();
-    let rows: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| {
-            arrow::array::as_primitive_array::<UInt32Type>(batch.column(0).as_ref())
-                .values()
-                .iter()
-                .copied()
-        })
-        .collect();
-    assert_eq!(rows, vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
-    assert_eq!(server.queries.available_permits(), 1);
-    assert_eq!(connection.executing.available_permits(), 1);
-    assert_eq!(server.pools.available_permits(), 1);
 }
 
 #[test]
@@ -463,134 +232,6 @@ fn flight_prepared_binding_preserves_old_values_on_refusal() {
     assert!(pool.reserved() > 0);
     drop((sql, parameters, memory));
     assert_eq!(pool.reserved(), 0);
-}
-
-#[tokio::test]
-async fn flight_ticket_expiration_uses_its_advertised_absolute_deadline() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    for expired in [false, true] {
-        let info =
-            server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
-        let expires: SystemTime = info.endpoint[0].expiration_time.unwrap().try_into().unwrap();
-        assert_eq!(expires, SystemTime::UNIX_EPOCH + Duration::from_secs(1030));
-        let mut request = clocked(info.endpoint[0].ticket.clone().unwrap(), &connection);
-        let now = expires - Duration::from_nanos(u64::from(!expired));
-        let _ = request.extensions_mut().insert(crate::flight::Clock::new(move || now));
-        let result = server.do_get(request).await;
-        if expired {
-            let refusal = result.err().unwrap();
-            assert_eq!(refusal.code(), tonic::Code::NotFound);
-            assert_eq!(refusal.message(), "unused result ticket expired after 30 seconds");
-        } else {
-            drop(result.unwrap());
-        }
-        assert_eq!(server.pools.available_permits(), 1);
-        assert_eq!(connection.queries.available_permits(), crate::flight::CONNECTION_QUERIES);
-        assert_eq!(server.tickets.available_permits(), crate::flight::MAX_TICKETS);
-    }
-}
-
-#[tokio::test]
-async fn flight_discovery_schema_waits_for_a_query_permit() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
-        Arc::new(Semaphore::new(1)),
-        1,
-        Duration::from_secs(1),
-    );
-    let permit = Arc::clone(&server.queries).acquire_owned().await.unwrap();
-    let request = clocked(
-        FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec()),
-        &Arc::new(Connection::new(16 << 20)),
-    );
-    let schema = server.get_schema(request);
-    tokio::pin!(schema);
-    assert!(schema.as_mut().now_or_never().is_none());
-    drop(permit);
-    assert!(server.queries.try_acquire().is_err(), "the queued discovery owns the next permit");
-    let result = schema.await.unwrap().into_inner();
-    let described = CommandGetTableTypes {}.into_builder().schema();
-    let expected: arrow_flight::SchemaResult =
-        arrow_flight::SchemaAsIpc::new(&described, &IpcWriteOptions::default()).try_into().unwrap();
-    assert_eq!(result, expected, "get_schema must use default IPC options");
-    assert_eq!(server.queries.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn flight_immediate_admission_refuses_in_one_poll_and_returns_permits() {
-    for (exhausted, refusal) in [
-        (
-            "connection",
-            "this connection is running another statement, the most a connection runs at once, \
-             and it did not end within 0 ms; send this statement again when it has ended, or over \
-             another connection",
-        ),
-        (
-            "pool",
-            "SQL statements and JSON-RPC calls are running 1 at once, the most this node runs, and \
-             none ended within 0 ms; send this statement again when one has ended",
-        ),
-    ] {
-        let pool = Arc::new(Semaphore::new(1));
-        let connection = Arc::new(Semaphore::new(1));
-        let held = match exhausted {
-            "connection" => Arc::clone(&connection),
-            _ => Arc::clone(&pool),
-        }
-        .acquire_owned()
-        .await
-        .unwrap();
-        let refused = execution(Arc::clone(&pool), 1, Some(Arc::clone(&connection)), None)
-            .now_or_never()
-            .expect("immediate admission decides in one poll");
-        assert_eq!(
-            refused.unwrap_err().message(),
-            refusal,
-            "an exhausted {exhausted} refuses at once"
-        );
-        assert_eq!(
-            pool.available_permits() + connection.available_permits(),
-            1,
-            "a refusal on the {exhausted} returns every permit it took"
-        );
-        drop(held);
-    }
-}
-
-#[tokio::test]
-async fn flight_admission_follows_permits_not_the_task_budget() {
-    for spent in 0.. {
-        let admitted = tokio::spawn(async move {
-            let pool = Arc::new(Semaphore::new(1));
-            let connection = Arc::new(Semaphore::new(1));
-            core::future::poll_fn(|cx| {
-                for _ in 0..spent {
-                    match tokio::task::coop::poll_proceed(cx) {
-                        Poll::Ready(progress) => progress.made_progress(),
-                        Poll::Pending => return Poll::Ready(None),
-                    }
-                }
-                let admission = std::pin::pin!(execution(
-                    Arc::clone(&pool),
-                    1,
-                    Some(Arc::clone(&connection)),
-                    Some(Duration::from_secs(1)),
-                ));
-                Poll::Ready(Some(admission.poll(cx).map(|work| work.is_ok())))
-            })
-            .await
-        })
-        .await
-        .unwrap();
-        let Some(admitted) = admitted else { break };
-        assert_eq!(
-            admitted,
-            Poll::Ready(true),
-            "free permits admit a request after {spent} budget units were spent"
-        );
-    }
 }
 
 /// Every decoded message after the schema: its payload and application metadata.
@@ -779,9 +420,12 @@ async fn flight_compacts_storage_value_views() {
             Volatility::Volatile,
             Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&source)))),
         )));
-        let server = Server::new(Arc::new(head), bytes, 1, None);
+        let server = Server::new(Arc::new(head), bytes, None);
         let mut batches = server
-            .execute(&describe(&connection, "SELECT payload()"), None, Vec::new())
+            .execute(
+                crate::flight::query(&describe(&connection, "SELECT payload()")).unwrap(),
+                None,
+            )
             .await
             .unwrap();
         if bytes == payload.get_array_memory_size() {
@@ -1037,7 +681,7 @@ async fn flight_server_uses_ipc_options() {
         Some(arrow::ipc::CompressionType::ZSTD),
     ] {
         let options = IpcWriteOptions::default().try_with_compression(codec).unwrap();
-        let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 1, None)
+        let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None)
             .with_ipc_options(options);
         let info = server
             .get_flight_info(describe(&connection, "SELECT 'Flight result' AS value"))
@@ -1045,7 +689,7 @@ async fn flight_server_uses_ipc_options() {
             .unwrap()
             .into_inner();
         let data = server
-            .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
+            .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
             .await
             .unwrap()
             .into_inner()
@@ -1076,20 +720,16 @@ async fn declarations_reuse_across_blocks() {
     let states = vec![BTreeMap::from([(Vec::from(CODE), code)]); 3];
     let (_scratch, store, _, _) =
         crate::history::tests::imported(states, Default::default(), None, &[], &[], false);
-    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 2, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let start = || server.session(&connection, None, Vec::new());
-    let first = start().await.unwrap();
+    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None);
+    let start = || server.session(None);
+    let first = start().unwrap();
     {
         let _import = store.import_lock().upgradable_read();
         assert!(store.close().unwrap().is_some());
     }
 
     let previous = first.tables().head.header().number - 1;
-    let second = server
-        .session(&connection, Some(&sp_runtime::generic::BlockId::Number(previous)), Vec::new())
-        .await
-        .unwrap();
+    let second = server.session(Some(&sp_runtime::generic::BlockId::Number(previous))).unwrap();
     assert_ne!(first.tables().head.header().number, second.tables().head.header().number);
     let name = first.state().config_options().catalog.default_catalog.clone();
     let left = first.state().catalog_list().catalog(&name).unwrap();
@@ -1101,20 +741,19 @@ async fn declarations_reuse_across_blocks() {
         &second.state().runtime_env().memory_pool
     ));
     let ended = Arc::downgrade(second.tables());
-    // reason: the server holds two query pools, and the second session's frees one for the next.
     drop(second);
     assert!(
         ended.upgrade().is_none(),
         "declarations must not pin a session or a head other than the latest"
     );
-    let again = start().await.unwrap();
+    let again = start().unwrap();
     assert_eq!(again.tables().head.hash(), first.tables().head.hash());
     assert!(
         !Arc::ptr_eq(first.tables(), again.tables()),
         "a close changes the store's catalogue, so the latest head's tables are read again"
     );
     drop(first);
-    let last = start().await.unwrap();
+    let last = start().unwrap();
     assert!(
         Arc::ptr_eq(again.tables(), last.tables()),
         "a call at the latest head under an unchanged catalogue reads no tables again"
@@ -1146,13 +785,9 @@ async fn declarations_change_with_metadata() {
         Vec::from([old, new.clone(), new].map(|code| BTreeMap::from([(Vec::from(CODE), code)])));
     let (_scratch, store, _, _) =
         crate::history::tests::imported(states, Default::default(), None, &[], &[], true);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None);
-    let declared = async |block| {
-        server
-            .declared(Some(&sp_runtime::generic::BlockId::Number(block)), Vec::new())
-            .await
-            .unwrap()
-    };
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let declared =
+        async |block| server.declared(Some(&sp_runtime::generic::BlockId::Number(block))).unwrap();
     let mut previous: Option<Arc<crate::session::Declaration>> = None;
     for block in [4092, 4093, 4095] {
         let first = declared(block).await;
@@ -1166,92 +801,112 @@ async fn declarations_change_with_metadata() {
     }
 }
 
-/// Expiry drops an unused stream and its pool without `DoGet` or another protocol request.
-#[tokio::test]
-async fn ticket_expiry_releases_unused_query() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let _ = server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap();
-    assert_eq!(server.pools.available_permits(), 0);
-    let (deadline, _) = connection.deadline();
-    connection.expire(deadline.unwrap());
-    assert_eq!(connection.deadline().0, None);
-    assert_eq!(server.pools.available_permits(), 1);
-    assert_eq!(server.tickets.available_permits(), crate::flight::MAX_TICKETS);
+/// `count` results of `sql` planned on `connection`, their tickets in the order they were made.
+async fn tickets(
+    server: &Server,
+    connection: &Arc<Connection>,
+    sql: &str,
+    count: usize,
+) -> Vec<Ticket> {
+    let mut tickets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let info = server.get_flight_info(describe(connection, sql)).await.unwrap().into_inner();
+        tickets.push(info.endpoint[0].ticket.clone().unwrap());
+    }
+    tickets
 }
 
-/// Removing a ticket in `DoGet` makes a simultaneous expiry harmless and cannot duplicate its pool.
-#[tokio::test]
-async fn ticket_expiry_races_do_get() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let info =
-        server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
-    let deadline = connection.deadline().0.unwrap();
-    let result = server
-        .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
-        .await
-        .unwrap();
-    connection.expire(deadline);
-    assert_eq!(server.pools.available_permits(), 0);
-    drop(result);
-    assert_eq!(server.pools.available_permits(), 1);
-    let missing = server
-        .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(missing.code(), tonic::Code::NotFound);
+/// The results of `tickets`, fetched and each read up to its schema.
+async fn readers(
+    server: &Server,
+    connection: &Arc<Connection>,
+    tickets: Vec<Ticket>,
+) -> Vec<<Server as arrow_flight::flight_service_server::FlightService>::DoGetStream> {
+    let mut readers = Vec::with_capacity(tickets.len());
+    for ticket in tickets {
+        let mut reader = server.do_get(connected(ticket, connection)).await.unwrap().into_inner();
+        let _ = reader.next().await.unwrap().unwrap();
+        readers.push(reader);
+    }
+    readers
 }
 
-/// Admission precedes `DoGet` work, while admitted batches survive overload longer than TARGET;
-/// the paused clock crosses it at once.
-#[tokio::test(start_paused = true)]
-async fn flight_admitted_stream_completes_under_overload() {
+/// A statement past every slot takes the oldest unused ticket's; its fetch says so.
+#[tokio::test]
+async fn flight_new_statement_takes_the_oldest_unused_ticket() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None).with_serving(
-        Arc::new(Semaphore::new(2)),
-        2,
-        TARGET,
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let mut tickets = tickets(&server, &connection, "SELECT 1", SLOTS + 1).await;
+    let newest = tickets.pop().unwrap();
+    let refusal = server.do_get(connected(tickets[0].clone(), &connection)).await.err().unwrap();
+    assert_eq!(refusal.code(), tonic::Code::Aborted);
+    assert_eq!(
+        refusal.message(),
+        "this result was planned and not fetched, and its place went to another statement; send the statement again."
     );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let info =
-        server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
-    let mut delivery = server
-        .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
-        .await
-        .unwrap()
-        .into_inner();
-    let _ = delivery.next().await.unwrap().unwrap();
-    let held = Arc::clone(&server.queries).acquire_many_owned(2).await.unwrap();
-    assert_matches!(tokio::time::timeout(TARGET * 2, delivery.next()).await, Err(_));
-    drop(held);
-    let _ = delivery.next().await.unwrap().unwrap();
-    assert!(delivery.next().await.is_none());
+    for ticket in [tickets[1].clone(), newest] {
+        let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        assert_ne!(reader.try_collect::<Vec<_>>().await.unwrap(), []);
+    }
 }
 
+/// A statement past every slot takes the slot of the reader that stopped reading longest ago,
+/// whatever order the tickets were made in; the reader learns it at its next message.
 #[tokio::test]
-async fn flight_new_do_get_is_refused_before_work() {
+async fn flight_new_statement_takes_the_longest_stalled_reader() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
-        Arc::new(Semaphore::new(1)),
-        1,
-        Duration::from_millis(40),
-    );
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let info =
-        server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
-    let held = Arc::clone(&server.queries).acquire_owned().await.unwrap();
-    let result =
-        server.do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection)).await;
-    assert_eq!(result.err().expect("new request must be busy").code(), tonic::Code::Unavailable);
-    assert_eq!(connection.handles.lock().queries.len(), 1, "refusal must preserve the ticket");
-    drop(held);
+    let fetched = tickets(&server, &connection, "SELECT 1", SLOTS).await;
+    let mut readers = Vec::with_capacity(SLOTS);
+    for ticket in fetched {
+        readers.push(server.do_get(connected(ticket, &connection)).await.unwrap().into_inner());
+    }
+    for reader in readers.iter_mut().rev() {
+        let _ = reader.next().await.unwrap().unwrap();
+    }
+    let _newest = tickets(&server, &connection, "SELECT 1", 1).await;
+    let refusal = readers[SLOTS - 1].next().await.unwrap().unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::Aborted);
+    assert_eq!(
+        refusal.message(),
+        "this result was being fetched and not read further, and its place went to another statement; send the statement again."
+    );
+    assert!(readers[SLOTS - 1].next().await.is_none());
+    let oldest = readers.swap_remove(0);
+    assert_ne!(oldest.try_collect::<Vec<_>>().await.unwrap(), []);
 }
 
-async fn operators_wait_for_admission(sql: &str) {
+/// With every slot's reader at work, a new statement is refused and no reader gives way.
+#[tokio::test]
+async fn flight_new_statement_past_working_readers_is_refused() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    // reason: more batches than one turn's cooperative budget, so each reader stays at work.
+    let sql = "SELECT sum(value % 7) AS total FROM range(0, 1099511627776)";
+    let fetched = tickets(&server, &connection, sql, SLOTS).await;
+    let mut readers = readers(&server, &connection, fetched).await;
+    for reader in &mut readers {
+        assert!(reader.next().now_or_never().is_none());
+    }
+    let refusal = server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        refusal.message(),
+        format!(
+            "this statement: {SLOTS} statements are at work or being read, the most this node holds at once, each with {} bytes. Send it again when one has ended.",
+            64 << 20
+        )
+    );
+    tokio::task::yield_now().await;
+    for reader in &mut readers {
+        assert!(reader.next().now_or_never().is_none(), "a reader at work keeps its slot");
+    }
+}
+
+async fn operators_wait_for_their_reader(sql: &str) {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
@@ -1268,40 +923,24 @@ async fn operators_wait_for_admission(sql: &str) {
             }),
         ),
     ));
-    let permits = Arc::new(Semaphore::new(1));
-    let server = Server::new(Arc::new(head), 64 << 20, 1, None).with_serving(
-        Arc::clone(&permits),
-        1,
-        TARGET,
-    );
+    let server = Server::new(Arc::new(head), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
-    assert_eq!(calls.load(core::sync::atomic::Ordering::SeqCst), 0);
     let mut delivery = server
-        .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
+        .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
         .await
         .unwrap()
         .into_inner();
     let _ = delivery.next().await.unwrap().unwrap();
-    let held = Arc::clone(&permits).acquire_owned().await.unwrap();
-    let next = delivery.next();
-    tokio::pin!(next);
-    assert!(next.as_mut().now_or_never().is_none());
-    // reason: partition tasks start independently of the consumer's next poll.
+    // reason: partition tasks would start independently of the reader's next poll.
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
         calls.load(core::sync::atomic::Ordering::SeqCst),
         0,
-        "an operator evaluated while the sole serving permit was occupied: {sql}"
+        "an operator evaluated before its reader asked for a batch: {sql}"
     );
-    drop(held);
-    let _ = tokio::time::timeout(Duration::from_secs(3), next)
-        .await
-        .expect("a freed serving permit must wake the waiting result")
-        .expect("the result continues")
-        .unwrap();
     while let Some(batch) = delivery.next().await {
         let _ = batch.unwrap();
     }
@@ -1309,160 +948,34 @@ async fn operators_wait_for_admission(sql: &str) {
 }
 
 #[tokio::test]
-async fn flight_projection_evaluates_operators_only_once_admitted() {
-    operators_wait_for_admission("SELECT observe_operator(1) AS value").await;
+async fn flight_projection_evaluates_operators_only_once_read() {
+    operators_wait_for_their_reader("SELECT observe_operator(1) AS value").await;
 }
 
 #[tokio::test]
-async fn flight_partitions_evaluate_operators_only_once_admitted() {
-    operators_wait_for_admission("SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)")
-        .await;
-}
-
-#[tokio::test]
-async fn flight_aggregate_evaluates_operators_only_once_admitted() {
-    operators_wait_for_admission(
-        "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
+async fn flight_partitions_evaluate_operators_only_once_read() {
+    operators_wait_for_their_reader(
+        "SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)",
     )
     .await;
 }
 
 #[tokio::test]
-async fn flight_ticket_capacity_is_busy_and_one_connection_cannot_hold_all() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 16, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    for _ in 0..crate::flight::CONNECTION_QUERIES {
-        let _ = server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap();
-    }
-    assert_eq!(
-        server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap_err().code(),
-        tonic::Code::ResourceExhausted
-    );
-    assert_eq!(
-        server.tickets.available_permits(),
-        crate::flight::MAX_TICKETS - crate::flight::CONNECTION_QUERIES
-    );
-    let held = Arc::clone(&server.tickets)
-        .acquire_many_owned(server.tickets.available_permits() as u32)
-        .await
-        .unwrap();
-    let other = Arc::new(Connection::new(16 << 20));
-    assert_eq!(
-        server.get_flight_info(describe(&other, "SELECT 1")).await.unwrap_err().code(),
-        tonic::Code::Unavailable
-    );
-    drop(held);
-}
-
-/// A discovery result's unused ticket is one of its connection's queries, as a statement's is:
-/// one connection's discovery tickets stop at `CONNECTION_QUERIES` and leave the process's other
-/// tickets to other connections.
-#[tokio::test]
-async fn discovery_tickets_count_against_the_connection_share() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 16, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let types = || {
-        clocked(
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec()),
-            &connection,
-        )
-    };
-    for _ in 0..crate::flight::CONNECTION_QUERIES {
-        let _ = server.get_flight_info(types()).await.unwrap();
-    }
-    assert_eq!(
-        server.get_flight_info(types()).await.unwrap_err().code(),
-        tonic::Code::ResourceExhausted
-    );
-    assert_eq!(
-        server.tickets.available_permits(),
-        crate::flight::MAX_TICKETS - crate::flight::CONNECTION_QUERIES
-    );
-    let other = Arc::new(Connection::new(16 << 20));
-    let _ = server.get_flight_info(describe(&other, "SELECT 1")).await.unwrap();
-}
-
-/// A ticket's deadline is `TICKET_EXPIRATION` after the clock's reading once its result is
-/// ready, not when its statement arrived; a fetch at the deadline says the ticket expired, both
-/// while the connection still holds it, whatever deadline its handle claims, and after the
-/// connection's timer removed it.
-#[tokio::test]
-async fn ticket_lives_from_its_result_and_says_when_it_expired() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let serving = Arc::new(Semaphore::new(1));
-    // reason: each unused ticket keeps its result's pool.
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None).with_serving(
-        Arc::clone(&serving),
-        1,
-        TARGET,
-    );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let arrived = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-    let ready = arrived + Duration::from_secs(31);
-    let now = Arc::new(parking_lot::Mutex::new(arrived));
-    let statement = || {
-        let mut request = describe(&connection, "SELECT 1");
-        let now = Arc::clone(&now);
-        let _ = request.extensions_mut().insert(crate::flight::Clock::new(move || *now.lock()));
-        request
-    };
-    let fetch = |ticket: Ticket, at: SystemTime| {
-        let mut request = clocked(ticket, &connection);
-        let _ = request.extensions_mut().insert(crate::flight::Clock::new(move || at));
-        request
-    };
-    let expires = ready + crate::flight::TICKET_EXPIRATION;
-    let mut tickets = Vec::new();
-    for _ in 0..2 {
-        *now.lock() = arrived;
-        // reason: the statement waits for the one query permit while the clock moves on.
-        let held = Arc::clone(&serving).acquire_owned().await.unwrap();
-        let mut describing = std::pin::pin!(server.get_flight_info(statement()));
-        assert!((&mut describing).now_or_never().is_none());
-        *now.lock() = ready;
-        drop(held);
-        let info = describing.await.unwrap().into_inner();
-        let advertised: SystemTime = info.endpoint[0].expiration_time.unwrap().try_into().unwrap();
-        assert_eq!(advertised, expires);
-        tickets.push(info.endpoint[0].ticket.clone().unwrap());
-    }
-    assert_eq!(connection.deadline().0, Some(expires));
-    let expired = (tonic::Code::NotFound, "unused result ticket expired after 30 seconds");
-    let Command::TicketStatementQuery(held) = crate::flight::command(&tickets[0].ticket).unwrap()
-    else {
-        panic!("a result ticket")
-    };
-    let forged = TicketStatementQuery {
-        statement_handle: crate::flight::Ticket::encode(
-            &held.statement_handle[..8],
-            expires + Duration::from_secs(3600),
-        )
-        .unwrap()
-        .into(),
-    };
-    let refusal = server
-        .do_get(fetch(Ticket::new(forged.as_any().encode_to_vec()), expires))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!((refusal.code(), refusal.message()), expired);
-    connection.expire(expires);
-    assert_eq!(connection.deadline().0, None);
-    let refusal = server.do_get(fetch(tickets[1].clone(), expires)).await.err().unwrap();
-    assert_eq!((refusal.code(), refusal.message()), expired);
+async fn flight_aggregate_evaluates_operators_only_once_read() {
+    operators_wait_for_their_reader(
+        "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
+    )
+    .await;
 }
 
 /// A bootstrap has no metadata identity but still shares its declarations while they are held.
 #[tokio::test]
 async fn declarations_bootstrap_none() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let declared =
-        || server.declared(Some(&sp_runtime::generic::BlockId::Number(4092)), Vec::new());
-    let first = declared().await.unwrap();
-    let second = declared().await.unwrap();
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+    let declared = || server.declared(Some(&sp_runtime::generic::BlockId::Number(4092)));
+    let first = declared().unwrap();
+    let second = declared().unwrap();
     assert!(first.tables.code.is_none());
     assert!(second.tables.code.is_none());
     assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
@@ -1477,15 +990,15 @@ async fn declarations_bootstrap_none() {
 #[tokio::test]
 async fn flight_paths_share_the_held_declarations() {
     let (_scratch, store) = crate::history::tests::genesis_store(4);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 4, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let latest = || server.declared(None, Vec::new());
-    let held = latest().await.unwrap();
+    let latest = || server.declared(None);
+    let held = latest().unwrap();
     let holders = Arc::strong_count(&held.catalog);
     let sql = "SELECT max(number) AS head FROM blocks";
     let prepared = || {
         let handle = connection.prepare(&server.sequence, sql.into()).unwrap();
-        clocked(
+        connected(
             FlightDescriptor::new_cmd(
                 CommandPreparedStatementQuery { prepared_statement_handle: handle.into() }
                     .as_any()
@@ -1508,7 +1021,7 @@ async fn flight_paths_share_the_held_declarations() {
             "each unredeemed result's session holds the head's declarations"
         );
     }
-    assert!(Arc::ptr_eq(&held, &latest().await.unwrap()));
+    assert!(Arc::ptr_eq(&held, &latest().unwrap()));
 }
 
 /// A parameter schema in the other byte order is refused: its numbers would otherwise be read in
@@ -1756,10 +1269,6 @@ async fn flight_parameters_preserve_flat_scalar_values() {
     assert!(batches.try_next().await.unwrap().is_none());
 }
 
-/// The stack of a thread serving a statement: Rust's default for a spawned thread, which the SDK's
-/// Tokio runtime, `sc_cli::build_runtime`, keeps for its workers and its blocking pool.
-const SERVING_STACK: usize = 2 << 20;
-
 /// `head`, `step` repeated and `tail`, then `filler` where the steps leave one token over, in
 /// exactly `tokens` tokens.
 fn statement_of(tokens: usize, head: &str, step: &str, tail: &str, filler: &str) -> String {
@@ -1831,61 +1340,41 @@ fn deepest(tokens: usize) -> Vec<String> {
 #[test]
 fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
     shukuzo_test_utils::process::alone(|| {
-        let name = std::thread::current().name().unwrap().to_owned();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test serves on a thread with a serving thread's stack"
-        )]
-        std::thread::Builder::new()
-            .name(name)
-            .stack_size(SERVING_STACK)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .thread_stack_size(SERVING_STACK)
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let (_scratch, store) = crate::history::tests::genesis_store(4);
-                        let head = Head::new(store)
-                            .with_planning_worker(crate::session::tests::planning_worker());
-                        let server = Server::new(Arc::new(head), 64 << 20, 1, None);
-                        let connection = Arc::new(Connection::new(16 << 20));
-                        let mut statements = deepest(MAX_STATEMENT_TOKENS);
-                        let commented =
-                            format!("{}\n-- {}", statements[0], "0+".repeat(MAX_STATEMENT_TOKENS));
-                        statements.push(commented);
-                        for sql in statements {
-                            let info = server
-                                .get_flight_info(describe(&connection, &sql))
-                                .await
-                                .unwrap()
-                                .into_inner();
-                            let messages = server
-                                .do_get(clocked(
-                                    info.endpoint[0].ticket.clone().unwrap(),
-                                    &connection,
-                                ))
-                                .await
-                                .unwrap()
-                                .into_inner()
-                                .try_collect::<Vec<_>>()
-                                .await
-                                .unwrap();
-                            assert!(!messages.is_empty(), "{sql:.80}");
-                        }
-                    });
-            })
-            .unwrap()
-            .join()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
+            .enable_all()
+            .build()
             .unwrap();
+        let served = runtime.spawn(async {
+            let (_scratch, store) = crate::history::tests::genesis_store(4);
+            let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
+            let connection = Arc::new(Connection::new(16 << 20));
+            let mut statements = deepest(MAX_STATEMENT_TOKENS);
+            let commented = format!("{}\n-- {}", statements[0], "0+".repeat(MAX_STATEMENT_TOKENS));
+            statements.push(commented);
+            for sql in statements {
+                let info =
+                    server.get_flight_info(describe(&connection, &sql)).await.unwrap().into_inner();
+                let messages = server
+                    .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert!(!messages.is_empty(), "{sql:.80}");
+            }
+        });
+        runtime.block_on(served).unwrap();
     });
 }
 
 #[tokio::test]
 async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let unparsable = server
         .get_schema(describe(&connection, &"FROM ".repeat(MAX_STATEMENT_TOKENS)))
@@ -1926,34 +1415,6 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
 }
 
 #[tokio::test]
-async fn flight_ticket_expiry_is_classified_after_admission() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let serving = Arc::new(Semaphore::new(1));
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
-        Arc::clone(&serving),
-        1,
-        TARGET,
-    );
-    let connection = Arc::new(Connection::new(16 << 20));
-    let info =
-        server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
-    let expires: SystemTime = info.endpoint[0].expiration_time.unwrap().try_into().unwrap();
-    let now = Arc::new(parking_lot::Mutex::new(expires - Duration::from_nanos(1)));
-    let mut request = clocked(info.endpoint[0].ticket.clone().unwrap(), &connection);
-    let reading = Arc::clone(&now);
-    let _ = request.extensions_mut().insert(crate::flight::Clock::new(move || *reading.lock()));
-    let held = serving.acquire().await.unwrap();
-    let mut fetching = std::pin::pin!(server.do_get(request));
-    assert!((&mut fetching).now_or_never().is_none());
-    *now.lock() = expires;
-    connection.expire(expires);
-    drop(held);
-    let refused = fetching.await.err().unwrap();
-    assert_eq!(refused.code(), tonic::Code::NotFound);
-    assert_eq!(refused.message(), "unused result ticket expired after 30 seconds");
-}
-
-#[tokio::test]
 async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
@@ -1963,7 +1424,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     let state = BTreeMap::from([(Vec::from(CODE), code)]);
     let (_directory, store, headers, mut authority, _) =
         setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
-    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 2, None);
+    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT max(number) AS head, $1 AS marker FROM blocks";
     let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
@@ -1976,7 +1437,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         let command = CommandPreparedStatementQuery {
             prepared_statement_handle: prost::bytes::Bytes::from(id.clone()),
         };
-        clocked(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()), &connection)
+        connected(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()), &connection)
     };
     bind(Arc::new(StringArray::from(vec!["old"])));
     let old_schema =
@@ -1999,7 +1460,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         let schema = info.clone().try_decode_schema().unwrap();
         let mut batches = FlightRecordBatchStream::new_from_flight_data(
             server
-                .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
+                .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
                 .await
                 .unwrap()
                 .into_inner()
@@ -2090,7 +1551,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let at = sp_runtime::generic::BlockId::Number(4095);
     let mut head = Head::new(Arc::clone(&receiver));
     let sql = "SELECT b.number, b.body, p.value FROM blocks b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.number = 4094";
-    let fixed = head.session(Some(&at), 64 << 20).await.unwrap().unwrap();
+    let fixed = head.session(Some(&at), 64 << 20).unwrap().unwrap();
     let before = fixed.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
     assert!(shukuzo_core::error::report(&before).contains("block 4094"), "{before}");
     let initial = receiver.head();
@@ -2113,7 +1574,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     ))));
     let config = head.template_mut().config().take().unwrap();
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
-    let server = Server::new(Arc::new(head), 64 << 20, 2, None);
+    let server = Server::new(Arc::new(head), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let request = || {
         let mut request = describe(&connection, sql);
@@ -2149,7 +1610,7 @@ async fn read_backfilled_ticket(
     assert_eq!(status["head"]["number"], 4095_u32);
     let mut batches = FlightRecordBatchStream::new_from_flight_data(
         server
-            .do_get(clocked(after.endpoint[0].ticket.clone().unwrap(), connection))
+            .do_get(connected(after.endpoint[0].ticket.clone().unwrap(), connection))
             .await
             .unwrap()
             .into_inner()
@@ -2170,23 +1631,12 @@ async fn read_backfilled_ticket(
 #[tokio::test]
 async fn temporal_flight_names_parser_recursion_limit() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = format!("SELECT {}0{}", "(".repeat(64), ")".repeat(64));
     let refusal = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
     assert!(refusal.message().contains("SQL parser recursion depth limit 50"), "{refusal}");
-}
-
-#[tokio::test]
-async fn temporal_flight_names_query_slot_limit() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let _held = server.pools.acquire().await.unwrap();
-    let refusal = server.get_schema(describe(&connection, "SELECT 1")).await.unwrap_err();
-    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted);
-    assert!(refusal.message().contains("Flight query slot limit 1"), "{refusal}");
 }
 
 #[tokio::test]
@@ -2244,7 +1694,7 @@ async fn discovery_filters_names_before_building_fields() {
         setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     let head = Arc::new(Head::new(store));
-    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
     let mut columns = session.stream(
         "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'Pallet' AND (table_name LIKE 'G_od' OR table_name = 'Missing') ORDER BY ordinal_position",
         ParamValues::List(Vec::new()),
@@ -2262,7 +1712,7 @@ async fn discovery_filters_names_before_building_fields() {
         [Some("block"), Some("hashed"), Some("value")]
     );
 
-    let server = Server::new(head, 64 << 20, 1, None);
+    let server = Server::new(head, 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     for (schema, table, names) in [
         ("Pallet", "G_od", vec![Some("Good")]),
@@ -2281,9 +1731,9 @@ async fn discovery_filters_names_before_building_fields() {
             .encode_to_vec(),
         );
         let info =
-            server.get_flight_info(clocked(descriptor, &connection)).await.unwrap().into_inner();
+            server.get_flight_info(connected(descriptor, &connection)).await.unwrap().into_inner();
         let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
-        let stream = server.do_get(clocked(ticket, &connection)).await.unwrap().into_inner();
+        let stream = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
         let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
             stream.map_err(arrow_flight::error::FlightError::from),
         )

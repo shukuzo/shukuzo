@@ -7,6 +7,7 @@
 use crate::{query, slice};
 
 use parity_scale_codec::{Decode as _, Encode as _};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ pub(crate) fn run() {
     // while the calling thread reads its batches, so the runtime keeps one worker of its own.
     let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let plan = |sql: &str| query::plan(&runtime, &owner, &head, sql);
     for (name, sql) in statements {
         let sql = over_slice(sql);

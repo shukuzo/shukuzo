@@ -1,6 +1,6 @@
 use crate::call::Executor;
 use crate::error::SqlError;
-use crate::session::control::{PlanningWorker, StatementControl};
+use crate::session::control::StatementControl;
 use crate::session::dialect::SqlDialect;
 use crate::session::pool::Pool;
 use crate::session::requirements::EnsureRequirements;
@@ -10,7 +10,6 @@ use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion::catalog::MemoryCatalogProvider;
-use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::context::{SQLOptions, SessionConfig};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -43,7 +42,6 @@ use sp_runtime::generic::BlockId;
 use std::collections::HashMap;
 use std::hash::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod arithmetic;
 pub mod control;
@@ -67,7 +65,6 @@ pub struct Session {
     information_schema: bool,
     tables: Arc<Tables>,
     executor: Option<Arc<Executor>>,
-    work: Vec<Arc<OwnedSemaphorePermit>>,
     reuse: Option<state::Reuse>,
     follow_head: bool,
     runtimes: Arc<Runtimes>,
@@ -93,7 +90,6 @@ pub struct Head {
     /// The default schema the template names, which declarations register.
     naming: String,
     executor: Option<Arc<Executor>>,
-    planning: Option<Arc<PlanningWorker>>,
     /// The latest finalized head served. It only moves forward, so it holds no older head's.
     latest: parking_lot::Mutex<Option<Arc<Declaration>>>,
     /// The declarations of each metadata identity a head or session holds, shared by every head
@@ -157,7 +153,6 @@ impl Head {
             catalog,
             naming,
             executor: None,
-            planning: None,
             latest: parking_lot::Mutex::default(),
             runtimes: Arc::default(),
         }
@@ -170,31 +165,24 @@ impl Head {
         self
     }
 
-    /// Dispatches planning to the process's bounded pool and configured planning stack.
-    pub fn with_planning_worker(mut self, worker: PlanningWorker) -> Self {
-        self.planning = Some(Arc::new(worker));
-        self
-    }
-
     /// A session at the finalized block `at`, the latest when `None`, whose query alone holds a
     /// pool of `bytes`; `None` when the store has no committed finalized head.
-    pub async fn session(
+    pub fn session(
         &self,
         at: Option<&BlockId<Block>>,
         bytes: usize,
     ) -> Result<Option<Session>, DataFusionError> {
-        let Some(declared) = self.declared(at, Vec::new()).await? else { return Ok(None) };
-        let mut session = self.served(&declared, Arc::new(Pool::new(bytes)), Vec::new())?;
+        let Some(declared) = self.declared(at)? else { return Ok(None) };
+        let mut session = self.served(&declared, Arc::new(Pool::new(bytes)))?;
         session.follow_head = at.is_none();
         Ok(Some(session))
     }
 
-    /// A session over `declared` using `pool`, holding `work` until it drops.
+    /// A session over `declared` using `pool`.
     pub(crate) fn served(
         &self,
         declared: &Declaration,
         pool: Arc<dyn MemoryPool>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Session, DataFusionError> {
         let id = format!("{:x}", declared.tables.head.hash());
         let idle =
@@ -205,14 +193,8 @@ impl Head {
             None => self.build_state(id, pool)?,
         };
         let original = state.config().clone();
-        let mut config = original
-            .clone()
-            .with_extension(StatementControl::new(None))
-            .with_extension(Arc::new(Semaphore::new(1)));
-        if let Some(worker) = &self.planning {
-            config = config.with_extension(Arc::clone(worker));
-        }
-        *state.config_mut() = config;
+        *state.config_mut() =
+            original.clone().with_extension(Arc::new(StatementControl::default()));
         let catalog = Arc::clone(&declared.catalog);
         let _ = state
             .catalog_list()
@@ -226,7 +208,6 @@ impl Head {
             information_schema: false,
             tables: Arc::clone(&declared.tables),
             executor: None,
-            work,
             reuse: if idle { Some(state::Reuse::new(&self.idle_state, original)) } else { None },
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),
@@ -272,12 +253,11 @@ impl Head {
 
     /// The tables and declarations at the finalized block `at`, the latest when `None`. A call
     /// naming the held head, the latest by a non-blocking load of the store's published head,
-    /// shares the ones held for it; another head reads them on a blocking thread holding `work`.
-    /// `None` when the store has no committed finalized head.
-    pub(crate) async fn declared(
+    /// shares the ones held for it; another head reads them. `None` when the store has no
+    /// committed finalized head.
+    pub(crate) fn declared(
         &self,
         at: Option<&BlockId<Block>>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Option<Arc<Declaration>>, DataFusionError> {
         let held = match at {
             None => {
@@ -290,47 +270,29 @@ impl Head {
             Some(&BlockId::Hash(hash)) => self.held(|head| head.hash() == hash),
             Some(&BlockId::Number(number)) => self.held(|head| head.header().number == number),
         };
-        let at = at.copied();
         if let Some(held) = held {
             return Ok(Some(held));
         }
-        let store = Arc::clone(&self.store);
-        let runtimes = Arc::clone(&self.runtimes);
-        let naming = self.naming.clone();
-        let declared = SpawnedTask::spawn_blocking(move || {
-            let _work_guard = work;
-            let view = store.read_view();
-            let Some(head) =
-                view.finalized(at.as_ref()).map_err(crate::error::external("finalized head"))?
-            else {
-                return Ok(None);
-            };
-            declare(&view, &runtimes, &naming, head).map(Some)
-        })
-        .join_unwind()
-        .await
-        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
-        if let Some(declared) = &declared {
-            self.hold(declared);
-        }
-        Ok(declared)
+        let view = self.store.read_view();
+        let Some(head) = view.finalized(at).map_err(crate::error::external("finalized head"))?
+        else {
+            return Ok(None);
+        };
+        self.read(&view, head).map(Some)
     }
 
     /// The tables and declarations at `head`: the ones held when `head` is the held head, else
-    /// read on a blocking thread.
-    async fn declared_at(&self, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
+    /// read.
+    fn declared_at(&self, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
         if let Some(held) = self.held(|held| held.hash() == head.hash()) {
             return Ok(held);
         }
-        let store = Arc::clone(&self.store);
-        let runtimes = Arc::clone(&self.runtimes);
-        let naming = self.naming.clone();
-        let declared = SpawnedTask::spawn_blocking(move || {
-            declare(&store.read_view(), &runtimes, &naming, head)
-        })
-        .join_unwind()
-        .await
-        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+        self.read(&self.store.read_view(), head)
+    }
+
+    /// Reads the declarations at `head` from `view` and holds them when they are the latest.
+    fn read(&self, view: &ReadView, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
+        let declared = control::contained(|| declare(view, &self.runtimes, &self.naming, head))??;
         self.hold(&declared);
         Ok(declared)
     }
@@ -602,6 +564,9 @@ fn bounded_nested_scalars() -> Vec<Arc<ScalarUDF>> {
     ]
 }
 
+/// Marks a session serving Flight, whose results are compacted for the wire.
+struct Flight;
+
 /// The relations a statement is prepared over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Relations {
@@ -612,20 +577,10 @@ enum Relations {
 }
 
 impl Session {
-    /// Uses the caller's cancellation and serving limits for this statement.
-    pub fn with_control(mut self, control: Arc<StatementControl>) -> Self {
-        *self.state.config_mut() = self.state.config().clone().with_extension(control);
-        self
-    }
-
-    /// Uses Flight's SQL string format and retains its memory capacity in execution tasks.
-    pub(crate) fn with_flight_options(
-        mut self,
-        capacity: [Arc<OwnedSemaphorePermit>; 2],
-        at: Option<&BlockId<Block>>,
-    ) -> Self {
+    /// Uses Flight's SQL string format and result compaction.
+    pub(crate) fn with_flight_options(mut self, at: Option<&BlockId<Block>>) -> Self {
         self.follow_head = at.is_none();
-        let mut config = self.state.config().clone().with_extension(Arc::new(capacity));
+        let mut config = self.state.config().clone().with_extension(Arc::new(Flight));
         config.options_mut().sql_parser.map_string_types_to_utf8view = false;
         *self.state.config_mut() = config;
         self
@@ -638,39 +593,12 @@ impl Session {
             .expect("every session carries a statement control")
     }
 
-    async fn planning<
-        T: Send + 'static,
-        F: FnOnce(Self, String, ParamValues) -> R + Send + 'static,
-        R: Future<Output = Result<T, DataFusionError>> + Send + 'static,
-    >(
-        self,
-        sql: &str,
-        parameters: ParamValues,
-        operation: F,
-    ) -> Result<T, DataFusionError> {
-        let control = self.control();
-        control.check()?;
-        let memory =
-            MemoryConsumer::new("SQL planning").register(&self.state.runtime_env().memory_pool);
-        let sql = String::from(sql);
-        if control::on_worker() {
-            return operation(self, sql, parameters).await;
-        }
-        let worker = self.state.config().get_extension::<PlanningWorker>();
-        let work = self.work.clone();
-        let runtime = tokio::runtime::Handle::current();
-        control::run(worker, control, work, memory, move || {
-            runtime.block_on(operation(self, sql, parameters))
-        })
-        .await
-    }
-
     /// A session at the finalized block `at` whose query alone holds a pool of `bytes`, without
     /// spilling. It shares `head`'s tables when `at` is the head `head` holds, and the
     /// declarations of its metadata identity with every head and session that holds them.
-    pub async fn new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
-        let declared = head.declared_at(at).await?;
-        head.served(&declared, Arc::new(Pool::new(bytes)), Vec::new())
+    pub fn new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
+        let declared = head.declared_at(at)?;
+        head.served(&declared, Arc::new(Pool::new(bytes)))
     }
 
     /// Declares `runtime_call` and `view_function`, which execute through `executor`, the executing
@@ -734,19 +662,12 @@ impl Session {
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
 
-    #[expect(
-        closure_returning_async_block,
-        reason = "`planning` runs the future on a worker and needs it `Send`, which an `AsyncFnOnce` bound cannot state"
-    )]
     pub(crate) async fn stream(
         self,
         sql: &str,
         parameters: ParamValues,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
-        self.planning(sql, parameters, |session, sql, parameters| async move {
-            session.stream_inner(&sql, parameters).await
-        })
-        .await
+        control::contained_future(self.stream_inner(sql, parameters)).await
     }
 
     async fn stream_inner(
@@ -762,53 +683,45 @@ impl Session {
         drop(statement);
         let context = self.task_context();
         let physical = physical_plan(&mut self.state, &plan, &planning).await?;
-        self.work.clear();
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
         let status = status::value(&self.tables, self.head(), &inputs);
         let schema = physical.schema();
         let schema = status::attach(&schema, &status, self.tables.store.chain().ss58_format());
         // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
-        let control = self.control();
-        let cancellation = control::Cancellation::new(Arc::clone(&control));
-        let stream = execution::stream(physical, context, control);
+        let cancellation = control::Cancellation::new(self.control());
+        let stream = execution::stream(physical, context);
         let fields = Arc::clone(&schema);
         let rows = stream.map(move |batch| attach(batch, &output, &fields));
-        let rows =
-            if self.state.config().get_extension::<[Arc<OwnedSemaphorePermit>; 2]>().is_some() {
-                let views = MemoryConsumer::new("Flight views")
-                    .register(&self.state.runtime_env().memory_pool);
-                Either::Left(crate::flight::compact(rows, views))
-            } else {
-                Either::Right(rows)
-            };
+        let rows = if self.state.config().get_extension::<Flight>().is_some() {
+            let views =
+                MemoryConsumer::new("Flight views").register(&self.state.runtime_env().memory_pool);
+            Either::Left(crate::flight::compact(rows, views))
+        } else {
+            Either::Right(rows)
+        };
         // reason: every output reservation ends before the session can be returned.
         let rows =
             table::holding(rows, (plan, field_owners, (cancellation, state::Return(Some(self)))));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, control::contained_stream(rows))))
     }
 
-    #[expect(
-        closure_returning_async_block,
-        reason = "`planning` runs the future on a worker and needs it `Send`, which an `AsyncFnOnce` bound cannot state"
-    )]
     pub(crate) async fn schema(
         self,
         sql: &str,
         parameters: ParamValues,
     ) -> Result<exported::SchemaResult, DataFusionError> {
-        self.planning(sql, parameters, |mut session, sql, parameters| async move {
-            let (plan, statement) =
-                session.prepare_inner(&sql, parameters, Relations::Declared).await?;
-            let schema =
-                physical_plan(&mut session.state, &plan, &statement.control).await?.schema();
-            Ok(exported::SchemaResult::new(
-                schema,
-                statement.field_owners(),
-                state::Return(Some(session)),
-            ))
-        })
-        .await
+        control::contained_future(self.schema_inner(sql, parameters)).await
+    }
+
+    async fn schema_inner(
+        mut self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<exported::SchemaResult, DataFusionError> {
+        let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Declared).await?;
+        let schema = physical_plan(&mut self.state, &plan, &statement.control).await?.schema();
+        Ok(exported::SchemaResult::new(schema, statement.field_owners(), state::Return(Some(self))))
     }
 
     /// Binds the declaration to this statement's publication and follows finality when unpinned.

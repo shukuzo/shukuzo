@@ -57,7 +57,6 @@ async fn execute(
     sql: &str,
 ) -> Box<dyn RecordBatchReader + Send> {
     Session::new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20)
-        .await
         .unwrap()
         .execute(sql, ParamValues::List(Vec::new()))
         .await
@@ -178,8 +177,7 @@ async fn result_status_pinned() {
         let batches = drain(reader).await;
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
-    let session =
-        Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
     let reader = session
         .execute(
             "SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)",
@@ -224,8 +222,7 @@ async fn result_status_pinned() {
         "SELECT value FROM table_changes('Ledger.Count', 4094, 4095) WHERE block BETWEEN 4094 AND 4095",
         "SELECT number FROM blocks WHERE number BETWEEN 4094 AND 4095",
     ] {
-        let session =
-            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let plan = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
             .await

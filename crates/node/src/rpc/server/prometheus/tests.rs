@@ -54,18 +54,13 @@ fn counted(slots: usize, pause: Option<Pause>) -> (Scrape, Arc<AtomicUsize>, Arc
 async fn admitted_requests_keep_input_wait_disarmed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-    let (io, peer) = listener.accept().await.unwrap();
-    let sockets = crate::sockets::Sockets::new(
-        1,
-        1,
-        crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
-    );
+    let (io, _) = listener.accept().await.unwrap();
+    let sockets = crate::sockets::Sockets::new(1, crate::sockets::FIRST_REQUEST);
     let progress = Arc::new(Progress::default());
     let active = progress.request(http::Version::HTTP_11);
     let mut socket = Socket {
         io,
-        socket: sockets.admit(&peer.ip()).unwrap(),
+        socket: sockets.admit().unwrap(),
         progress: Arc::clone(&progress),
         writing: None,
     };

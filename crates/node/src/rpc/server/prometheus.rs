@@ -137,12 +137,10 @@ pub(crate) async fn serve(
     registry: Registry,
     first_request: Duration,
     serving: Arc<Semaphore>,
-    hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<(), BoxError> {
     let listener = TcpListener::from_std(listener)?;
     let scrape = Arc::new(Scrape::new(registry, serving));
-    let sockets =
-        crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request, hasher);
+    let sockets = crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request);
     let (sender, mut receiver) = mpsc::channel(TASKS);
     let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
     let _ = server.http1().timer(TokioTimer::new()).header_read_timeout(first_request);
@@ -157,9 +155,9 @@ pub(crate) async fn serve(
     let mut accepted = core::pin::pin!(crate::listener::accept(&listener));
     loop {
         tokio::select! {
-            (io, address) = accepted.as_mut() => {
+            (io, _) = accepted.as_mut() => {
                 accepted.set(crate::listener::accept(&listener));
-                let Some(socket) = sockets.admit(&address.ip()) else {
+                let Some(socket) = sockets.admit() else {
                     continue;
                 };
                 let progress = Arc::new(Progress::default());

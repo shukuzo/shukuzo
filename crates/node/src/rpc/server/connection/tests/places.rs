@@ -38,10 +38,7 @@ impl Listener {
         socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let listener = socket.listen(8).unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = endpoint(
-            address.port(),
-            Sockets::new(limit, limit, FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed()),
-        );
+        let endpoint = endpoint(address.port(), Sockets::new(limit, FIRST_REQUEST));
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let methods = Arc::new(Methods::from(module));
@@ -124,8 +121,7 @@ impl Listener {
         assert_eq!(self.open.load(Ordering::Relaxed), 0);
         assert_eq!(self.endpoint.sockets.permits().available_permits(), self.limit);
         assert!(!self.endpoint.idle.close_oldest(&self.address.ip()));
-        let address = self.address.ip();
-        assert!(self.endpoint.sockets.admit(&address).is_some());
+        assert!(self.endpoint.sockets.admit().is_some());
     }
 }
 
@@ -288,13 +284,13 @@ async fn replacement_waits_until_the_old_stream_and_its_places_have_closed() {
                 .try_read(&mut [0])
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
         );
-        assert!(listener.endpoint.sockets.admit(&addr).is_none());
+        assert!(listener.endpoint.sockets.admit().is_none());
         assert_eq!(listener.open.load(Ordering::Relaxed), 1);
 
         wait::completed("the selected connection closes", serving).await;
         eof(&mut client).await;
         let place = wait::completed("the place is available after close", admitted).await.unwrap();
-        assert!(listener.endpoint.sockets.admit(&addr).is_none());
+        assert!(listener.endpoint.sockets.admit().is_none());
         assert_eq!(listener.open.load(Ordering::Relaxed), 0);
         drop(place);
     }
@@ -478,7 +474,7 @@ async fn a_freed_place_admits_an_arrival_from_the_same_address() {
     assert!(endpoint.idle.close_oldest(&address));
     observe_release(&listener.endpoint, serving, move || {
         assert!(
-            endpoint.sockets.admit(&address).is_some(),
+            endpoint.sockets.admit().is_some(),
             "the freed place refused an arrival from the same address"
         );
     })

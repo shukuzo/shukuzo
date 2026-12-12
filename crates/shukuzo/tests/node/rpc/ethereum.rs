@@ -272,7 +272,7 @@ async fn simulation_serves_the_finney_vectors() {
         &["--sync=full", "--reserved-only"],
         32,
     );
-    let node = super::configured_store(config, store, crate::committed::chain(32).1.clone(), 2);
+    let node = super::configured_store(config, store, crate::committed::chain(32).1.clone());
     let file: Value = serde_json::from_str(include_str!(
         "../../../../../vectors/finney/ethereum-simulation.json"
     ))

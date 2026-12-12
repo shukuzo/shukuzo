@@ -82,7 +82,7 @@ fn call_bounds_are_keyed_by_authored_occurrence() {
     let values = ParamValues::List(Vec::new());
     let (_, bound) = crate::session::planning::Planning::controlled_statement(
         &sql,
-        crate::session::control::StatementControl::new(None),
+        std::sync::Arc::new(crate::session::control::StatementControl::default()),
         Some(arguments::Arguments::new(&state, None, &values)),
     )
     .unwrap();

@@ -450,7 +450,6 @@ async fn check_cell(
                 import_queue: _,
                 transaction_pool: _,
                 link: _,
-                serving: _,
                 consensus: _,
                 head_executing: _,
             },
@@ -991,7 +990,6 @@ fn upgrade(
                 import_queue: _,
                 transaction_pool: _,
                 link: _,
-                serving: _,
                 consensus: _,
                 head_executing: _,
             },
@@ -1130,7 +1128,6 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
                 import_queue: _,
                 transaction_pool: _,
                 link: _,
-                serving: _,
                 consensus: _,
                 head_executing: _,
             },
@@ -1151,7 +1148,6 @@ async fn query(
         let head = store.finalized(None).unwrap().unwrap();
         // reason: an edge renders an error with its cause chain.
         let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
-            .await
             .map_err(|error| shukuzo_core::error::report(&error))?
             .with_executor(Arc::new(client.executor().clone()))
             .execute(sql, ParamValues::List(Vec::new()))
@@ -1450,7 +1446,6 @@ async fn calls_pin_their_block() {
                 import_queue: _,
                 transaction_pool: _,
                 link: _,
-                serving: _,
                 consensus: _,
                 head_executing: _,
             },
@@ -1493,7 +1488,6 @@ async fn calls_pin_their_block() {
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
     let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
-        .await
         .unwrap()
         .with_executor(Arc::new(client.executor().clone()))
         .execute(&call(2), ParamValues::List(Vec::new()))
@@ -1674,7 +1668,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         }
         let head = store.finalized(None).unwrap().unwrap();
         let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
-            .await
             .unwrap()
             .execute(
                 "SELECT spec_version, metadata_identity FROM runtimes ORDER BY spec_version",
@@ -2502,7 +2495,6 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         async move {
             let head = store.finalized(None).unwrap().unwrap();
             let reader = Session::new(&Head::new(Arc::clone(&store)), head, 4 << 20)
-                .await
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .with_executor(executor)
                 .execute(
@@ -2662,7 +2654,6 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         async move {
             let head = store.finalized(None).unwrap().unwrap();
             let reader = Session::new(&Head::new(Arc::clone(&store)), head, bytes)
-                .await
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .with_executor(executor)
                 .execute(
@@ -2853,7 +2844,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let head = Head::new(Arc::clone(&store));
     let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
     let session = async || {
-        Session::new(&head, at_one.clone(), 64 << 20).await.unwrap().with_executor(executor.clone())
+        Session::new(&head, at_one.clone(), 64 << 20).unwrap().with_executor(executor.clone())
     };
     let reader = session().await.execute(
         "SELECT * FROM runtime_call('Example', 'read', true, 9, block_start => 0) ORDER BY block",
@@ -2903,7 +2894,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
 
     let latest = store.finalized(None).unwrap().unwrap();
     let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
-    let error = Session::new(&head, latest, 64 << 20).await.unwrap().with_executor(executor)
+    let error = Session::new(&head, latest, 64 << 20).unwrap().with_executor(executor)
         .execute(
             "SELECT block FROM runtime_call('Example', 'read', true, 9, block_start => 0) WHERE false",
             ParamValues::List(Vec::new()),
@@ -2934,7 +2925,6 @@ async fn call_series_names_a_changed_result_declaration() {
     let head = Head::new(Arc::clone(&store));
     let at = store.finalized(None).unwrap().unwrap();
     let error = Session::new(&head, at, 64 << 20)
-        .await
         .unwrap()
         .with_executor(executor)
         .execute(
@@ -3006,9 +2996,8 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     );
     let head = Head::new(Arc::clone(&store));
     let at = store.finalized(None).unwrap().unwrap();
-    let session = async || {
-        Session::new(&head, at.clone(), 64 << 20).await.unwrap().with_executor(executor.clone())
-    };
+    let session =
+        async || Session::new(&head, at.clone(), 64 << 20).unwrap().with_executor(executor.clone());
     let head_before = store.head();
     let revision_before = store.revision();
     let point = "SELECT block, value FROM runtime_call('Example', 'read', block => 0)";

@@ -61,11 +61,8 @@ fn connection(
     peer: SocketAddr,
     timeout: Duration,
 ) -> (Connection, watch::Sender<bool>) {
-    let endpoint = endpoint(
-        stream.local_addr().unwrap().port(),
-        Sockets::new(1, 1, timeout, shukuzo_store::SeedableRandomState::fixed()),
-    );
-    let socket = endpoint.sockets.admit(&peer.ip()).unwrap();
+    let endpoint = endpoint(stream.local_addr().unwrap().port(), Sockets::new(1, timeout));
+    let socket = endpoint.sockets.admit().unwrap();
     let (stop, stopping) = watch::channel(false);
     (
         Connection {
@@ -147,10 +144,7 @@ async fn refused_worker_handoff_returns_the_open_count() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let client = TcpStream::connect(address).await.unwrap();
-    let endpoint = endpoint(
-        address.port(),
-        Sockets::new(1, 1, FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed()),
-    );
+    let endpoint = endpoint(address.port(), Sockets::new(1, FIRST_REQUEST));
     let methods = Arc::new(Methods::from(RpcModule::new(())));
     let (_stop, stopping) = watch::channel(false);
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
@@ -167,7 +161,7 @@ async fn refused_worker_handoff_returns_the_open_count() {
     .await
     .unwrap();
     assert_eq!(open.load(Ordering::Relaxed), 0);
-    assert!(endpoint.sockets.admit(&address.ip()).is_some());
+    assert!(endpoint.sockets.admit().is_some());
     drop(client);
 }
 
@@ -176,7 +170,6 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
     let (connection, mut client, _stop) = http(Duration::from_millis(500)).await;
     let endpoint = Arc::clone(&connection.endpoint);
     let open = Arc::clone(&connection._open.0);
-    let peer = connection.peer;
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     local
@@ -186,7 +179,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
                 answer(&mut client, &mut received).await,
                 json!({"jsonrpc":"2.0", "id":1, "result":"ok"})
             );
-            assert!(endpoint.sockets.admit(&peer.ip()).is_none());
+            assert!(endpoint.sockets.admit().is_none());
             let next = request(2);
             client.write_all(&next[..next.len() - 1]).await.unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut received))
@@ -196,7 +189,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
             assert_eq!(received, b"");
             tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
             assert_eq!(open.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit(&peer.ip()).is_some());
+            assert!(endpoint.sockets.admit().is_some());
         })
         .await;
 }
@@ -206,7 +199,6 @@ async fn idle_http_connections_release_their_places_when_the_client_closes() {
     let (connection, mut client, _stop) = http(FIRST_REQUEST).await;
     let endpoint = Arc::clone(&connection.endpoint);
     let open = Arc::clone(&connection._open.0);
-    let peer = connection.peer;
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     local
@@ -217,11 +209,11 @@ async fn idle_http_connections_release_their_places_when_the_client_closes() {
             );
             idle(Duration::from_secs(60)).await;
             assert!(!served.is_finished());
-            assert!(endpoint.sockets.admit(&peer.ip()).is_none());
+            assert!(endpoint.sockets.admit().is_none());
             drop(client);
             wait::completed("the connection ends after its client closes", served).await.unwrap();
             assert_eq!(open.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit(&peer.ip()).is_some());
+            assert!(endpoint.sockets.admit().is_some());
         })
         .await;
 }
@@ -643,7 +635,7 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
             drop(client);
             tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
             assert_eq!(active.load(Ordering::Relaxed), 0);
-            assert!(endpoint.sockets.admit(&peer.ip()).is_some());
+            assert!(endpoint.sockets.admit().is_some());
         })
         .await;
 }
@@ -671,7 +663,7 @@ async fn stalled_http_output_releases_its_connection() {
     let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
     let endpoint = Arc::clone(&connection.endpoint);
     let open = Arc::clone(&connection._open.0);
-    assert!(endpoint.sockets.admit(&peer.ip()).is_none());
+    assert!(endpoint.sockets.admit().is_none());
     connection.socket.requested();
     connection.stream.writable().await.unwrap();
     let filler = vec![0; WRITE_BYTES];
@@ -693,7 +685,7 @@ async fn stalled_http_output_releases_its_connection() {
     assert_eq!(open.load(Ordering::Relaxed), 1);
     drop(connection);
     assert_eq!(open.load(Ordering::Relaxed), 0);
-    assert!(endpoint.sockets.admit(&peer.ip()).is_some());
+    assert!(endpoint.sockets.admit().is_some());
     drop(client);
 }
 

@@ -31,7 +31,7 @@ use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, shell, 
 use shukuzo_node::listener::Presence;
 use shukuzo_node::service::OpenError;
 use shukuzo_node::{blocking, cli, listener, service};
-use shukuzo_sql::flight::{MAX_TICKETS, Server};
+use shukuzo_sql::flight::{PLANNING_STACK_BYTES, SLOTS, Server};
 use shukuzo_sql::session::Head;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 use shukuzo_sql::{DataFusionError, ParamValues};
@@ -56,14 +56,10 @@ const ENTROPY_BYTES: usize = 32;
 /// The `DataFusion` pool of one query, local or served, and the largest Flight message a client
 /// decodes.
 const QUERY_BYTES: usize = 64 << 20;
-/// The pools of the queries the Flight server holds at once, each of `QUERY_BYTES`; a query
-/// beyond them is refused.
-const FLIGHT_BYTES: usize = 1 << 30;
+/// The pools of the statements the Flight server holds at once, each of `QUERY_BYTES`.
+const FLIGHT_BYTES: usize = SLOTS * QUERY_BYTES;
 /// Prepared statements share this declared connection allowance.
 const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS;
-// reason: an unused ticket holds its planned query's pool, so the process's tickets alone never
-// take a session permit they could not hold.
-const _: () = assert!(MAX_TICKETS <= FLIGHT_BYTES / QUERY_BYTES);
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 type Connection = Either<Head, Channel>;
 
@@ -666,13 +662,8 @@ fn flight_server(
     let metrics =
         config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
     let head = Head::new(Arc::clone(store))
-        .with_executor(Arc::new(partial.parts.client.executor().clone()))
-        .with_planning_worker(service::planning_worker()?);
-    Ok(Server::new(Arc::new(head), QUERY_BYTES, FLIGHT_BYTES / QUERY_BYTES, metrics).with_serving(
-        Arc::clone(&partial.parts.serving),
-        service::SERVING,
-        service::TARGET,
-    ))
+        .with_executor(Arc::new(partial.parts.client.executor().clone()));
+    Ok(Server::new(Arc::new(head), QUERY_BYTES, metrics))
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -762,7 +753,7 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    if let Err(error) = spawn_flight(&task_manager, &store, flight, server, hasher) {
+    if let Err(error) = spawn_flight(&task_manager, &store, flight, server) {
         // reason: a failed start's report precedes the end of the tasks it started.
         *tasks = Some(task_manager);
         return Err(error);
@@ -773,38 +764,69 @@ async fn serve(
     Ok((task_manager, store, shutdown))
 }
 
-/// Starts listening on Flight SQL's reserved `sockets` and spawns the server on `task_manager`.
+/// The runtime SQL serves on: Flight's listeners, its connections and every statement, planned
+/// on its threads' stacks. Its owner's drop ends it without waiting, so a task may own it.
+#[clippy::has_significant_drop]
+struct Sql(Option<tokio::runtime::Runtime>);
+
+impl Drop for Sql {
+    fn drop(&mut self) {
+        // reason: only this drop takes the runtime.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Starts listening on Flight SQL's reserved `sockets` and serves them on the SQL runtime, which a
+/// task on `task_manager` owns, so the node's stop ends every statement.
 fn spawn_flight(
     task_manager: &TaskManager,
     store: &Arc<Store>,
     sockets: Vec<listener::Socket>,
     server: Server,
-    hasher: SeedableRandomState,
 ) -> Result<(), CommandError> {
-    let mut listeners = Vec::with_capacity(sockets.len());
+    let mut listening = Vec::with_capacity(sockets.len());
     for socket in sockets {
-        listeners.push(TcpListener::from_std(listener::listen(socket)?)?);
+        listening.push(listener::listen(socket)?);
     }
+    // reason: Tokio panics when a runtime drops inside the start's async context, so nothing
+    // fallible follows its build and only `Sql` drops it.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("shukuzo-sql")
+        .thread_stack_size(PLANNING_STACK_BYTES)
+        .enable_all()
+        .build()?;
     // reason: Flight SQL ends the store with its failure, so its task is an ordinary one: the
     // SDK's essential-task wrapper would log its end without the cause first.
-    task_manager.spawn_handle().spawn(
-        "flight-sql",
-        None,
-        service::supervised(Arc::downgrade(store), "flight-sql", async move {
+    let serving =
+        runtime.spawn(service::supervised(Arc::downgrade(store), "flight-sql", async move {
+            // reason: a listener registers with the reactor of the runtime that polls it.
+            let listeners = listening
+                .into_iter()
+                .map(TcpListener::from_std)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(CommandError::from)?;
             shukuzo_node::flight::serve(
                 listeners,
                 server,
                 shukuzo_node::sockets::FIRST_REQUEST,
                 CONNECTION_AGE,
                 PREPARED_BYTES,
-                hasher,
             )
             .await
             .map_err(CommandError::ServeFlight)?;
             // reason: its incoming connections never end, so serving that returns has failed.
             Err(CommandError::ServingClosed)
-        }),
-    );
+        }));
+    let sql = Sql(Some(runtime));
+    task_manager.spawn_handle().spawn("flight-sql", None, async move {
+        let _sql_guard = sql;
+        serving
+            .await
+            .expect("the supervised server catches its panic, on a runtime this task holds");
+    });
     Ok(())
 }
 
@@ -954,7 +976,7 @@ async fn connect(
             let (config, document) = located(location, parallelism, handle)?;
             let store =
                 open_existing(&config, &document, hasher(&draw_entropy())).await.map_err(held)?;
-            Ok(Either::Left(Head::new(store).with_planning_worker(service::planning_worker()?)))
+            Ok(Either::Left(Head::new(store)))
         }
         query::Source::Node(uri) => Ok(Either::Right(
             Channel::from_shared(String::from(uri.as_str()))?.connect().await.map_err(|error| {
@@ -971,7 +993,7 @@ async fn read(
 ) -> Result<Box<dyn RecordBatchReader + Send>, CommandError> {
     match connection {
         Either::Left(head) => {
-            let Some(session) = head.session(at, QUERY_BYTES).await? else {
+            let Some(session) = head.session(at, QUERY_BYTES)? else {
                 return Err(CommandError::MissingHead);
             };
             Ok(Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await?)

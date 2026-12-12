@@ -198,7 +198,6 @@ async fn refuse_collisions_without_partial_registration() {
             authority.head().unwrap().clone(),
             64 << 20,
         )
-        .await
         .expect_err("colliding declarations refuse session construction");
         let datafusion::common::DataFusionError::Plan(message) = error.find_root() else {
             panic!("{case}: {error}")
@@ -343,7 +342,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         if pruned {
             assert!(store.prune().unwrap().is_some());
         }
-        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
         let rows = tests::rows(&mut session, listing).await;
         let schemas = rows.column(0).as_string::<i32>();
         listed.push(schemas.iter().flatten().map(str::to_owned).collect::<Vec<_>>());
@@ -959,9 +958,9 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     // opened before its run is read holds the run's first, large row, so a pool one row above
     // the peak of one run has no room for three readers at once.
     let head = Head::new(store);
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let declared = head.declared(None).unwrap().unwrap();
     let read = async |blocks: usize, order: &str, pool: Arc<dyn MemoryPool>| {
-        let mut session = head.served(&declared, pool, Vec::new()).unwrap();
+        let mut session = head.served(&declared, pool).unwrap();
         let sql = format!(
             "SELECT block, value IS NULL FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
             4093 + blocks
@@ -1196,13 +1195,12 @@ async fn a_typed_read_projects_its_runtimes_once_for_all_its_files() {
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
     let head = Head::new(Arc::clone(&store));
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let declared = head.declared(None).unwrap().unwrap();
     let mut held = Vec::new();
     for (first, last) in [(33, 62), (1, 95)] {
         let pool =
             Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(64 << 20), NonZeroUsize::MIN));
-        let session =
-            head.served(&declared, Arc::<TrackConsumersPool<_>>::clone(&pool), Vec::new()).unwrap();
+        let session = head.served(&declared, Arc::<TrackConsumersPool<_>>::clone(&pool)).unwrap();
         let sql = format!("SELECT call FROM extrinsics WHERE block BETWEEN {first} AND {last}");
         let (plan, _statement) =
             session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -1401,8 +1399,7 @@ async fn table_columns_do_not_read_history() {
                 .collect::<Vec<_>>()
         );
         let before_server = Arc::strong_count(&store);
-        let server =
-            crate::flight::Server::new(Arc::new(Head::new(Arc::clone(&store))), 1, 1, None);
+        let server = crate::flight::Server::new(Arc::new(Head::new(Arc::clone(&store))), 1, None);
         let warm = CommandGetTables { include_schema: true, ..Default::default() };
         let _ = server
             .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -2026,8 +2023,7 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         let head =
             store.finalized(Some(&sp_runtime::generic::BlockId::Number(number))).unwrap().unwrap();
         assert_eq!(store.first_history_point().unwrap(), 4093);
-        let mut session =
-            Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+        let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
             .prepare("SELECT * FROM Visible.Value", ParamValues::List(Vec::new()), false)
             .await
@@ -2351,7 +2347,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
         ("SELECT count(*) FROM extrinsics WHERE block BETWEEN 1 AND 150", "extrinsics"),
         ("SELECT count(*) FROM table_changes('Kept.Value', 1, 150)", "table_changes"),
     ] {
-        let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
         let Err(error) = session.stream(sql, ParamValues::List(Vec::new())).await else {
             panic!("{sql} planned below the first kept state");
         };

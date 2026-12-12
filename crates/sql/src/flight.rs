@@ -1,4 +1,5 @@
-use crate::session::control::owned_permit;
+use crate::error::Refusal;
+use crate::flight::slots::{Claim, Reading, Slots};
 use crate::session::pool::Pool;
 use crate::session::{Declaration, Depth, Head, Session};
 use crate::{status, table};
@@ -49,13 +50,12 @@ use shukuzo_core::block::Block;
 use sp_runtime::generic::BlockId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::metadata::KeyRef;
 use tonic::{Request, Response, Status, Streaming};
 
+mod slots;
 #[cfg(test)]
 mod tests;
 
@@ -63,16 +63,11 @@ mod tests;
 pub const MAX_HANDLES: usize = 64;
 /// Concurrent Flight connections per process; each holds its own handles and stream.
 pub const MAX_CONNECTIONS: usize = 64;
-/// Unused result tickets per process; each pins a planned query until `DoGet` or disconnect.
-pub const MAX_TICKETS: usize = 16;
-/// Lifetime of an unused result ticket from the moment its result is ready, independent of the
-/// connection age.
-pub const TICKET_EXPIRATION: core::time::Duration = core::time::Duration::from_secs(30);
-/// Queries one connection holds at once, running results and unused tickets alike.
-///
-/// The node accepts a bounded share of connections per address, so one address holds at most half of
-/// `MAX_TICKETS` and of the query pools.
-pub const CONNECTION_QUERIES: usize = 2;
+/// Statements the node holds at once, each with its own pool, from planning until its reader
+/// has its last message.
+pub const SLOTS: usize = 16;
+/// The stack of each SQL serving thread, on which statements are planned.
+pub const PLANNING_STACK_BYTES: usize = 8 << 20;
 /// The Flight message limit and the combined wire and decoded prepared parameter budget.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Declared per-statement bookkeeping allowance; the SQL string and Arrow batch are charged separately.
@@ -82,14 +77,11 @@ const PREPARED_OVERHEAD: usize = 4096;
 /// and unused tickets. Handles cannot be reused on another connection.
 pub struct Connection {
     handles: Mutex<Handles>,
-    queries: Arc<Semaphore>,
     #[expect(
         clippy::disallowed_types,
         reason = "the connection's tasks set the flag while the timer reads it"
     )]
     requested: AtomicBool,
-    executing: Arc<Semaphore>,
-    changed: Arc<tokio::sync::Notify>,
     prepared: Arc<dyn MemoryPool>,
 }
 
@@ -103,7 +95,7 @@ impl core::fmt::Debug for Connection {
 #[derive(Default)]
 struct Handles {
     statements: BTreeMap<u64, PreparedStatement>,
-    queries: BTreeMap<u64, (SendableRecordBatchStream, OwnedSemaphorePermit, SystemTime)>,
+    queries: BTreeMap<u64, Claim>,
 }
 
 struct PreparedStatement {
@@ -152,27 +144,19 @@ impl Metrics {
 }
 
 /// The Flight SQL service: answers SQL and prepared statements over one store.
-/// Every request carries two extensions its transport inserts: the `Arc<Connection>` of its
-/// socket and the node's [`Clock`].
+/// Every request carries the extension its transport inserts: the `Arc<Connection>` of its socket.
 pub struct Server {
     /// The head every query's session starts from.
     head: Arc<Head>,
     metrics: Option<Metrics>,
     ipc_options: IpcWriteOptions,
     bytes: usize,
-    query_slots: usize,
-    pools: Arc<Semaphore>,
-    queries: Arc<Semaphore>,
-    /// The permits `queries` holds: how many statements, and calls sharing it, run at once.
-    serving: usize,
-    /// The admission sojourn bound; none refuses a request whose permits are not free.
-    target: Option<core::time::Duration>,
+    slots: Arc<Slots>,
     #[expect(
         clippy::disallowed_types,
         reason = "every connection's handlers draw handle numbers from the one count"
     )]
     sequence: AtomicU64,
-    tickets: Arc<Semaphore>,
 }
 
 impl core::fmt::Debug for Server {
@@ -186,31 +170,12 @@ impl Connection {
     pub fn new(bytes: usize) -> Self {
         Self {
             handles: Mutex::default(),
-            queries: Arc::new(Semaphore::new(CONNECTION_QUERIES)),
             #[expect(
                 clippy::disallowed_types,
                 reason = "the flag that the `requested` field declares"
             )]
             requested: AtomicBool::new(false),
-            executing: Arc::new(Semaphore::new(1)),
-            changed: Arc::new(tokio::sync::Notify::new()),
             prepared: Arc::new(GreedyMemoryPool::new(bytes)),
-        }
-    }
-
-    /// The earliest unused ticket deadline and its change notification for the node's timer.
-    pub fn deadline(&self) -> (Option<SystemTime>, Arc<tokio::sync::Notify>) {
-        let handles = self.handles.lock();
-        (handles.queries.values().map(|(_, _, expires)| *expires).min(), Arc::clone(&self.changed))
-    }
-
-    /// Removes expired tickets without needing another protocol request.
-    pub fn expire(&self, now: SystemTime) {
-        let mut handles = self.handles.lock();
-        let before = handles.queries.len();
-        handles.queries.retain(|_, (_, _, expires)| now < *expires);
-        if handles.queries.len() != before {
-            self.changed.notify_waiters();
         }
     }
 
@@ -306,44 +271,22 @@ impl Connection {
 }
 
 impl Server {
-    /// Each query this server runs holds its own pool of `bytes`, and at most `queries` are held
-    /// at once, unused tickets and running results alike; a query beyond them, or beyond its
-    /// connection's `CONNECTION_QUERIES`, is refused. `MAX_TICKETS` bounds unused tickets
-    /// across the process. A query whose permits are not free is refused at once unless
-    /// `with_serving` supplies a sojourn bound. With `metrics`, it times each statement and call.
-    pub fn new(head: Arc<Head>, bytes: usize, queries: usize, metrics: Option<Metrics>) -> Self {
+    /// Each statement this server holds has its own pool of `bytes`, from planning until its
+    /// reader has its last message, and at most `SLOTS` are held at once. With `metrics`, it
+    /// times each statement and call.
+    pub fn new(head: Arc<Head>, bytes: usize, metrics: Option<Metrics>) -> Self {
         Self {
             head,
             metrics,
             ipc_options: IpcWriteOptions::default(),
             bytes,
-            query_slots: queries,
-            pools: Arc::new(Semaphore::new(queries)),
-            queries: Arc::new(Semaphore::new(queries)),
-            serving: queries,
-            target: None,
+            slots: Arc::default(),
             #[expect(
                 clippy::disallowed_types,
                 reason = "the count that the `sequence` field declares"
             )]
             sequence: AtomicU64::new(0),
-            tickets: Arc::new(Semaphore::new(MAX_TICKETS)),
         }
-    }
-
-    /// Uses the serving owner's process semaphore of `serving` permits and admission sojourn
-    /// bound. A result stream acquires its execution permits on first poll and holds them until it
-    /// ends.
-    pub fn with_serving(
-        mut self,
-        queries: Arc<Semaphore>,
-        serving: usize,
-        target: core::time::Duration,
-    ) -> Self {
-        self.queries = queries;
-        self.serving = serving;
-        self.target = Some(target);
-        self
     }
 
     /// One observation of `operation`'s histogram, from now to the timer's drop, where the server
@@ -370,80 +313,42 @@ impl Server {
     }
 
     /// The tables and declarations at the finalized block `at`, the latest when `None`.
-    async fn declared(
-        &self,
-        at: Option<&BlockId<Block>>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
-    ) -> Result<Arc<Declaration>, Status> {
-        let declared = self.head.declared(at, work).await.map_err(|error| sql_error(&error))?;
+    fn declared(&self, at: Option<&BlockId<Block>>) -> Result<Arc<Declaration>, Status> {
+        let declared = self.head.declared(at).map_err(|error| sql_error(&error))?;
         let Some(declared) = declared else {
             return Err(Status::failed_precondition("store has no committed finalized head"));
         };
         Ok(declared)
     }
 
-    /// A session with its own pool and permits shared with its planning and execution tasks.
-    async fn session(
-        &self,
-        connection: &Connection,
-        at: Option<&BlockId<Block>>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
-    ) -> Result<Session, Status> {
-        let held = held(connection)?;
-        let Ok(slot) = Arc::clone(&self.pools).try_acquire_owned() else {
-            return Err(Status::resource_exhausted(format!(
-                "Flight query slot limit {} reached",
-                self.query_slots
-            )));
-        };
-        let capacity = [Arc::new(held), Arc::new(slot)];
-        let mut permits = work.clone();
-        permits.extend(capacity.iter().map(Arc::clone));
-        let declared = self.declared(at, permits).await?;
-        let pool = Arc::new(Pool::new(self.bytes));
+    /// A session with its own pool.
+    fn session(&self, at: Option<&BlockId<Block>>) -> Result<Session, Status> {
+        let declared = self.declared(at)?;
         self.head
-            .served(&declared, pool, work)
-            .map(|session| {
-                session.with_flight_options(capacity, at).with_control(
-                    crate::session::control::StatementControl::new(Some((
-                        Arc::clone(&self.queries),
-                        Arc::clone(&connection.executing),
-                    ))),
-                )
-            })
+            .served(&declared, Arc::new(Pool::new(self.bytes)))
+            .map(|session| session.with_flight_options(at))
             .map_err(|error| sql_error(&error))
     }
 
     async fn execute(
         &self,
-        request: &Request<FlightDescriptor>,
+        query: Query,
         at: Option<&BlockId<Block>>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
     ) -> Result<SendableRecordBatchStream, Status> {
-        let connection = connection(request)?;
-        match query(request)? {
+        match query {
             Either::Left((sql, parameters, memory)) => {
                 let statement = self.timer(|metrics| &metrics.statement);
-                let session = self.session(&connection, at, work.clone()).await?;
-                let batches =
-                    session.stream(&sql, parameters).await.map_err(|error| sql_error(&error))?;
+                let batches = self
+                    .session(at)?
+                    .stream(&sql, parameters)
+                    .await
+                    .map_err(|error| sql_error(&error))?;
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     batches.schema(),
                     table::holding(batches, (statement, memory)),
                 )))
             }
-            Either::Right(command) => {
-                // reason: a discovery result is one of the connection's queries until it is
-                // read, as a statement's is, so its unused ticket counts against the same share.
-                let held = Arc::new(held(&connection)?);
-                let mut permits = work.clone();
-                permits.push(Arc::clone(&held));
-                let batches = self.discovery(command, at, permits).await?;
-                Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    batches.schema(),
-                    table::holding(batches, held),
-                )))
-            }
+            Either::Right(command) => self.discovery(command, at).await,
         }
     }
 
@@ -451,7 +356,6 @@ impl Server {
         &self,
         command: Command,
         at: Option<&BlockId<Block>>,
-        work: Vec<Arc<OwnedSemaphorePermit>>,
     ) -> Result<SendableRecordBatchStream, Status> {
         let (batch, declared) = {
             #[expect(
@@ -462,7 +366,7 @@ impl Server {
                 Command::CommandGetTableTypes(command) => {
                     let mut builder = command.into_builder();
                     builder.append("VIEW");
-                    (builder.build(), self.declared(at, work.clone()).await?)
+                    (builder.build(), self.declared(at)?)
                 }
                 Command::CommandGetSqlInfo(command) => {
                     let mut builder = SqlInfoDataBuilder::new();
@@ -484,15 +388,15 @@ impl Server {
                     builder.append(SqlInfo::FlightSqlServerBulkIngestion, false);
                     let data =
                         builder.build().map_err(|error| Status::internal(format!("{error}")))?;
-                    (command.into_builder(&data).build(), self.declared(at, work.clone()).await?)
+                    (command.into_builder(&data).build(), self.declared(at)?)
                 }
                 listing @ (Command::CommandGetCatalogs(_)
                 | Command::CommandGetDbSchemas(_)
                 | Command::CommandGetTables(_)) => {
-                    let declared = self.declared(at, work.clone()).await?;
+                    let declared = self.declared(at)?;
                     (catalog(&declared.catalog, self.head.catalog(), listing).await?, declared)
                 }
-                _ => return Err(Status::unimplemented("unsupported Flight SQL command")),
+                other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
             }
         };
         let batch = batch.map_err(|error| Status::internal(format!("{error}")))?;
@@ -503,16 +407,6 @@ impl Server {
             .map_err(|error| Status::internal(format!("{error}")))?;
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter([Ok(batch)]))))
     }
-}
-
-/// One of the connection's `CONNECTION_QUERIES`, held by a running result or an unused ticket.
-fn held(connection: &Connection) -> Result<OwnedSemaphorePermit, Status> {
-    let Ok(permit) = Arc::clone(&connection.queries).try_acquire_owned() else {
-        return Err(Status::resource_exhausted(format!(
-            "a Flight connection holds at most {CONNECTION_QUERIES} queries, unused tickets included"
-        )));
-    };
-    Ok(permit)
 }
 
 /// The answer to a catalog `command` from the head's declarations.
@@ -555,7 +449,7 @@ async fn catalog(
             }
             builder.build()
         }
-        _ => return Err(Status::unimplemented("unsupported Flight SQL command")),
+        other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
     })
 }
 
@@ -638,13 +532,10 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
     Ok(output)
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "SQL, parameters and their memory reservation travel together in the native Either"
-)]
-fn query(
-    request: &Request<FlightDescriptor>,
-) -> Result<Either<(String, ParamValues, Option<MemoryReservation>), Command>, Status> {
+/// A statement's SQL, parameters and their memory reservation, or a discovery command.
+type Query = Either<(String, ParamValues, Option<MemoryReservation>), Command>;
+
+fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
     let command = descriptor(request.get_ref())?;
     let statement = {
         #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
@@ -681,21 +572,10 @@ impl FlightService for Server {
     ) -> Result<Response<FlightInfo>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_flight_info);
         let connection = connection(&request)?;
-        let clock = clock(&request)?;
-        let Ok(ticket) = Arc::clone(&self.tickets).try_acquire_owned() else {
-            return Err(Status::unavailable(format!(
-                "the process holds at most {MAX_TICKETS} unused result tickets"
-            )));
-        };
         let at = at(request.metadata())?;
-        let work = execution(
-            Arc::clone(&self.queries),
-            self.serving,
-            Some(Arc::clone(&connection.executing)),
-            self.target,
-        )
-        .await?;
-        let batches = Box::pin(self.execute(&request, at.as_ref(), work)).await?;
+        let query = query(&request)?;
+        let claim = self.slots.claim(self.bytes)?;
+        let batches = Box::pin(self.execute(query, at.as_ref())).await?;
         representable(batches.schema().fields(), "", Depth::ROOT)?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: Session and discovery attach result status before a stream enters Flight; the
@@ -708,27 +588,15 @@ impl FlightService for Server {
             .try_with_schema(&schema)
             .map_err(|error| Status::internal(format!("{error}")))?
             .with_app_metadata(status);
-        // reason: a ticket's lifetime starts once its result is ready, so a statement planned
-        // longer than the lifetime is still fetched.
-        let Some(expires) = clock.now().checked_add(TICKET_EXPIRATION) else {
-            return Err(Status::internal("Flight ticket deadline exceeds the node clock range"));
-        };
-        let id = connection.insert(
-            &self.sequence,
-            |handles| &mut handles.queries,
-            (batches, ticket, expires),
-        )?;
-        connection.changed.notify_one();
-        let result_ticket =
-            TicketStatementQuery { statement_handle: Bytes::from(Ticket::encode(&id, expires)?) };
+        claim.park(Box::pin(encode(batches, self.ipc_options.clone())));
+        let id = connection.insert(&self.sequence, |handles| &mut handles.queries, claim)?;
+        let result_ticket = TicketStatementQuery { statement_handle: Bytes::from(id) };
         Ok(Response::new(
             info.with_descriptor(request.into_inner())
                 .with_endpoint(
-                    FlightEndpoint::new()
-                        .with_ticket(arrow_flight::Ticket::new(
-                            result_ticket.as_any().encode_to_vec(),
-                        ))
-                        .with_expiration_time(prost_types::Timestamp::from(expires)),
+                    FlightEndpoint::new().with_ticket(arrow_flight::Ticket::new(
+                        result_ticket.as_any().encode_to_vec(),
+                    )),
                 )
                 .with_ordered(true),
         ))
@@ -740,30 +608,22 @@ impl FlightService for Server {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
         let _timer_guard = self.timer(|metrics| &metrics.get_schema);
-        let connection = connection(&request)?;
         let at = at(request.metadata())?;
-        let work = execution(
-            Arc::clone(&self.queries),
-            self.serving,
-            Some(Arc::clone(&connection.executing)),
-            self.target,
-        )
-        .await?;
-        let (schema, _owners) = match query(&request)? {
+        let query = query(&request)?;
+        let _slot_guard = self.slots.claim(self.bytes)?;
+        let (schema, _owners) = match query {
             Either::Left((sql, parameters, _memory)) => {
-                let session = self.session(&connection, at.as_ref(), work.clone()).await?;
-                let result =
-                    session.schema(&sql, parameters).await.map_err(|error| sql_error(&error))?;
+                let result = self
+                    .session(at.as_ref())?
+                    .schema(&sql, parameters)
+                    .await
+                    .map_err(|error| sql_error(&error))?;
                 (Arc::clone(result.fields()), Some(result))
             }
             Either::Right(command) => {
                 // reason: a described statement has no result yet, so its schema states no status.
-                let mut schema = self
-                    .discovery(command, at.as_ref(), work.clone())
-                    .await?
-                    .schema()
-                    .as_ref()
-                    .clone();
+                let mut schema =
+                    self.discovery(command, at.as_ref()).await?.schema().as_ref().clone();
                 let _ = schema.metadata.remove(status::STATUS);
                 (Arc::new(schema), None)
             }
@@ -783,28 +643,15 @@ impl FlightService for Server {
         let Command::TicketStatementQuery(ticket) = command(&request.get_ref().ticket)? else {
             return Err(Status::invalid_argument("expected a result ticket"));
         };
-        let (id, advertised) = Ticket::decode(&ticket.statement_handle)?;
-        let work = execution(
-            Arc::clone(&self.queries),
-            self.serving,
-            Some(Arc::clone(&connection.executing)),
-            self.target,
-        )
-        .await?;
-        let now = clock(&request)?.now();
-        // reason: the held ticket's own deadline decides whether it is served; the handle's
-        // deadline only tells a ticket the connection's timer removed from another connection's.
+        let id = handle(&ticket.statement_handle)?;
         let held = connection.handles.lock().queries.remove(&id);
-        let batches = match held {
-            Some((batches, _ticket, expires)) if now < expires => batches,
-            Some(_) => return Err(expired()),
-            None if now >= advertised => return Err(expired()),
-            None => {
-                return Err(Status::not_found("unused ticket does not belong to this connection"));
-            }
+        let Some(claim) = held else {
+            return Err(Status::not_found("unused ticket does not belong to this connection"));
         };
-        drop(work);
-        Ok(Response::new(Box::pin(table::holding(encode(batches, self.ipc_options.clone()), call))))
+        let Some(messages) = claim.resume() else {
+            return Err(Status::from(Refusal::unfetched()));
+        };
+        Ok(Response::new(Box::pin(table::holding(Reading::new(claim, messages), call))))
     }
 
     async fn do_put(
@@ -916,7 +763,7 @@ impl FlightService for Server {
         &self,
         _request: Request<Streaming<HandshakeRequest>>,
     ) -> Result<Response<Self::HandshakeStream>, Status> {
-        Err(Status::unimplemented("Flight authentication handshake is not configured"))
+        Err(Status::from(Refusal::login()))
     }
 
     async fn list_flights(
@@ -956,7 +803,7 @@ fn cancel_tickets(connection: &Connection, body: Bytes) -> Result<Vec<u8>, Statu
         let Command::TicketStatementQuery(ticket) = command(&ticket.ticket)? else {
             return Err(Status::invalid_argument("expected a result ticket"));
         };
-        ids.push(Ticket::decode(&ticket.statement_handle)?.0);
+        ids.push(handle(&ticket.statement_handle)?);
     }
     let mut handles = connection.handles.lock();
     if ids.is_empty() || !ids.iter().all(|id| handles.queries.contains_key(id)) {
@@ -987,16 +834,9 @@ fn descriptor(descriptor: &FlightDescriptor) -> Result<Command, Status> {
 /// Refuses a transaction; read-only Flight SQL has none.
 fn read_only<T>(transaction: Option<&T>) -> Result<(), Status> {
     match transaction {
-        Some(_) => Err(Status::unimplemented("read-only Flight SQL has no transactions")),
+        Some(_) => Err(Status::from(Refusal::transaction())),
         None => Ok(()),
     }
-}
-
-fn expired() -> Status {
-    Status::not_found(format!(
-        "unused result ticket expired after {} seconds",
-        TICKET_EXPIRATION.as_secs()
-    ))
 }
 
 fn command(bytes: &[u8]) -> Result<Command, Status> {
@@ -1388,56 +1228,6 @@ fn compact_view<T: ByteViewType>(
     Ok(Arc::new(array.gc()))
 }
 
-/// Takes the request's connection and process capacity within the configured wait; `serving`
-/// is the process semaphore's width.
-async fn execution(
-    pool: Arc<Semaphore>,
-    serving: usize,
-    connection: Option<Arc<Semaphore>>,
-    target: Option<core::time::Duration>,
-) -> Result<Vec<Arc<OwnedSemaphorePermit>>, Status> {
-    let waited = target.unwrap_or(core::time::Duration::ZERO);
-    let deadline = target.map(|target| tokio::time::Instant::now() + target);
-    let mut work = Vec::new();
-    if let Some(connection) = connection {
-        let Some(held) = permit(connection, deadline).await else { return Err(running(waited)) };
-        work.push(Arc::new(held));
-    }
-    let Some(held) = permit(pool, deadline).await else { return Err(busy(serving, waited)) };
-    work.push(Arc::new(held));
-    Ok(work)
-}
-
-/// `semaphore`'s permit if it is free now, or with a `deadline`, once it is free before then.
-async fn permit(
-    semaphore: Arc<Semaphore>,
-    deadline: Option<tokio::time::Instant>,
-) -> Option<OwnedSemaphorePermit> {
-    let Some(deadline) = deadline else { return semaphore.try_acquire_owned().ok() };
-    // reason: Tokio's semaphore spends the caller's cooperative budget, and a spent budget
-    // would let the sojourn bound elapse while a permit is free.
-    tokio::time::timeout_at(deadline, tokio::task::coop::unconstrained(owned_permit(&semaphore)))
-        .await
-        .ok()
-}
-
-fn running(waited: core::time::Duration) -> Status {
-    Status::unavailable(format!(
-        "this connection is running another statement, the most a connection runs at once, and it \
-         did not end within {} ms; send this statement again when it has ended, or over another \
-         connection",
-        waited.as_millis()
-    ))
-}
-
-fn busy(serving: usize, waited: core::time::Duration) -> Status {
-    Status::unavailable(format!(
-        "SQL statements and JSON-RPC calls are running {serving} at once, the most this node runs, \
-         and none ended within {} ms; send this statement again when one has ended",
-        waited.as_millis()
-    ))
-}
-
 fn encode(
     batches: SendableRecordBatchStream,
     options: IpcWriteOptions,
@@ -1499,9 +1289,7 @@ fn at(metadata: &tonic::metadata::MetadataMap) -> Result<Option<BlockId<Block>>,
         .filter(|name| name.starts_with("shukuzo-") && *name != "shukuzo-at")
         .min();
     if let Some(name) = unsupported {
-        return Err(Status::invalid_argument(format!(
-            "unknown request metadata {name}; Flight SQL reads shukuzo-at"
-        )));
+        return Err(Status::from(Refusal::header(name)));
     }
     let Some(value) = metadata.get("shukuzo-at") else { return Ok(None) };
     let value = value.to_str().map_err(|error| Status::invalid_argument(format!("{error}")))?;
@@ -1511,79 +1299,4 @@ fn at(metadata: &tonic::metadata::MetadataMap) -> Result<Option<BlockId<Block>>,
         ));
     };
     Ok(Some(at))
-}
-
-/// The node's wall clock, which its Flight transport attaches to every request: a new ticket's
-/// deadline is read from it when the ticket's result is ready, and a fetch compares it.
-#[derive(Clone)]
-pub struct Clock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
-
-impl core::fmt::Debug for Clock {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Clock").field(&self.now()).finish()
-    }
-}
-
-impl Clock {
-    /// The clock reading `now`.
-    pub fn new<Now: Fn() -> SystemTime + Send + Sync + 'static>(now: Now) -> Self {
-        Self(Arc::new(now))
-    }
-
-    fn now(&self) -> SystemTime {
-        (self.0)()
-    }
-}
-
-fn clock<T>(request: &Request<T>) -> Result<Clock, Status> {
-    let Some(clock) = request.extensions().get::<Clock>() else {
-        return Err(Status::internal("Flight node supplied no clock"));
-    };
-    Ok(clock.clone())
-}
-
-/// Nanoseconds in one second; a ticket deadline's sub-second part is below it.
-const NANOS_PER_SECOND: u32 = 1_000_000_000;
-
-/// A result ticket's handle: the connection's handle and the deadline its endpoint advertises.
-struct Ticket;
-
-impl Ticket {
-    fn encode(id: &[u8], expires: SystemTime) -> Result<Vec<u8>, Status> {
-        let Ok(since) = expires.duration_since(SystemTime::UNIX_EPOCH) else {
-            return Err(Status::internal("Flight ticket deadline precedes the Unix epoch"));
-        };
-        Ok([id, &since.as_secs().to_be_bytes(), &since.subsec_nanos().to_be_bytes()].concat())
-    }
-
-    fn decode(bytes: &[u8]) -> Result<(u64, SystemTime), Status> {
-        let Some((id, deadline)) = bytes.split_at_checked(8) else { return Err(refused_handle()) };
-        let Some((seconds, nanos)) = deadline.split_at_checked(8) else {
-            return Err(refused_handle());
-        };
-        let Ok(seconds) = <[u8; size_of::<u64>()]>::try_from(seconds) else {
-            return Err(refused_handle());
-        };
-        let seconds = u64::from_be_bytes(seconds);
-        let Ok(nanos) = <[u8; size_of::<u32>()]>::try_from(nanos) else {
-            return Err(refused_handle());
-        };
-        let nanos = u32::from_be_bytes(nanos);
-        if nanos >= NANOS_PER_SECOND {
-            return Err(refused_handle());
-        }
-        let Some(since) = core::time::Duration::from_secs(seconds)
-            .checked_add(core::time::Duration::from_nanos(u64::from(nanos)))
-        else {
-            return Err(refused_handle());
-        };
-        let Some(expires) = SystemTime::UNIX_EPOCH.checked_add(since) else {
-            return Err(refused_handle());
-        };
-        Ok((handle(id)?, expires))
-    }
-}
-
-fn refused_handle() -> Status {
-    Status::invalid_argument("result ticket handle must contain twenty bytes")
 }

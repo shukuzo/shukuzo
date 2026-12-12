@@ -1,5 +1,6 @@
 use core::{error, fmt};
 
+use crate::flight::SLOTS;
 use crate::session::{Depth, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
 use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
@@ -231,6 +232,69 @@ pub struct Refusal {
 }
 
 impl Refusal {
+    /// A statement past the slots, each of whose `bytes` pools is at work or being read.
+    pub(crate) fn full(bytes: usize) -> Self {
+        Self::new(
+            Code::ResourceExhausted,
+            format!(
+                "this statement: {SLOTS} statements are at work or being read, the most this node holds at once, each with {bytes} bytes. Send it again when one has ended."
+            ),
+        )
+    }
+
+    /// A result whose slot went to another statement before its reader fetched it.
+    pub(crate) fn unfetched() -> Self {
+        Self::new(
+            Code::Aborted,
+            String::from(
+                "this result was planned and not fetched, and its place went to another statement; send the statement again.",
+            ),
+        )
+    }
+
+    /// A result whose slot went to another statement while its reader did not read it.
+    pub(crate) fn unread() -> Self {
+        Self::new(
+            Code::Aborted,
+            String::from(
+                "this result was being fetched and not read further, and its place went to another statement; send the statement again.",
+            ),
+        )
+    }
+
+    /// A request header `name` the node does not read.
+    pub(crate) fn header(name: &str) -> Self {
+        Self::new(
+            Code::InvalidArgument,
+            format!(
+                "header {name}: the node reads one header, shukuzo-at (a block number or hash)."
+            ),
+        )
+    }
+
+    /// A client that logs in.
+    pub(crate) fn login() -> Self {
+        Self::new(
+            Code::Unimplemented,
+            String::from("the node has no users or passwords; connect without them."),
+        )
+    }
+
+    /// A Flight SQL command the node does not answer, named by its message type `url`.
+    pub(crate) fn unanswered(url: &str) -> Self {
+        // reason: a type URL without a dot is its own name.
+        let name = url.rsplit_once('.').map(|(_, name)| name).unwrap_or(url);
+        Self::new(Code::Unimplemented, format!("the node does not answer {name}."))
+    }
+
+    /// A transaction.
+    pub(crate) fn transaction() -> Self {
+        Self::new(
+            Code::Unimplemented,
+            String::from("the node's tables are read-only; there are no transactions."),
+        )
+    }
+
     const fn new(code: Code, text: String) -> Self {
         Self { code, text }
     }

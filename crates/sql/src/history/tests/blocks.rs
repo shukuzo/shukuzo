@@ -79,7 +79,7 @@ async fn preserve_captured_values() {
     let genesis = block::table(
         &tests::prepared(&store, &initial.tables().head),
         0..=0,
-        &StatementControl::new(None),
+        &Arc::new(StatementControl::default()),
     )
     .unwrap();
     assert_eq!(tests::close(&store), Some(0..=0));
@@ -90,7 +90,7 @@ async fn preserve_captured_values() {
     let blocks = block::table(
         &tests::prepared(&store, &session.tables().head),
         0..=2,
-        &StatementControl::new(None),
+        &Arc::new(StatementControl::default()),
     )
     .unwrap();
     let schema = blocks.schema();
@@ -191,7 +191,7 @@ async fn preserve_captured_values() {
         block::table(
             &tests::prepared(&store, &session.tables().head),
             0..=3,
-            &StatementControl::new(None),
+            &Arc::new(StatementControl::default()),
         ),
         ErrorKind::Unavailable,
         |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 3 }),
@@ -200,7 +200,7 @@ async fn preserve_captured_values() {
         block::table(
             &tests::prepared(&store, &session.tables().head),
             RangeInclusive::new(2, 1),
-            &StatementControl::new(None),
+            &Arc::new(StatementControl::default()),
         ),
         ErrorKind::Request,
         |error| matches!(error, shukuzo_store::StoreError::InvalidRange),
@@ -239,7 +239,7 @@ async fn block_columns_are_lazy() {
     let blocks = block::table(
         &tests::prepared(&store, &session.tables().head),
         0..=1,
-        &StatementControl::new(None),
+        &Arc::new(StatementControl::default()),
     )
     .unwrap();
     let context = tests::context(&session);
@@ -375,7 +375,6 @@ async fn preserve_closed_bodies() {
             proven.blocks().last().unwrap().clone(),
             64 << 20,
         )
-        .await
         .unwrap();
         let captured = store.blocks(&session.tables().head, 4095..=4095, None).unwrap();
         let active = core::cell::Cell::new((true, true));
@@ -488,7 +487,7 @@ async fn preserve_closed_bodies() {
             block::table(
                 &tests::prepared(&store, &session.tables().head),
                 1..=4091,
-                &StatementControl::new(None),
+                &Arc::new(StatementControl::default()),
             ),
             ErrorKind::Unavailable,
             |error| matches!(error, shukuzo_store::StoreError::MissingHeader { block: 1 }),
@@ -511,7 +510,6 @@ async fn block_batches_stay_within_batch_bytes() {
         proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
-    .await
     .unwrap();
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4095);
@@ -534,7 +532,6 @@ async fn in_number_order_are_not_sorted() {
         proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
-    .await
     .unwrap();
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4095);
@@ -656,7 +653,7 @@ async fn block_timestamps_follow_merkle_values() {
         block::table(
             &tests::prepared(&store, &session.tables().head),
             RangeInclusive::new(2, 1),
-            &StatementControl::new(None),
+            &Arc::new(StatementControl::default()),
         ),
         ErrorKind::Request,
         |error| matches!(error, shukuzo_store::StoreError::InvalidRange),
@@ -665,7 +662,7 @@ async fn block_timestamps_follow_merkle_values() {
         block::table(
             &tests::prepared(&store, &session.tables().head),
             0..=5,
-            &StatementControl::new(None),
+            &Arc::new(StatementControl::default()),
         ),
         ErrorKind::Unavailable,
         |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 5 }),
@@ -804,7 +801,6 @@ async fn block_timestamps_preserve_closed_sources() {
             authority.head().unwrap().clone(),
             64 << 20,
         )
-        .await
         .unwrap();
         let context = tests::context(&session);
         register(&context, &session, "blocks", 4093..=4096);
@@ -819,7 +815,6 @@ async fn block_timestamps_preserve_closed_sources() {
     let _ = store.prune().unwrap();
     let session =
         Session::new(&Head::new(Arc::clone(&store)), authority.head().unwrap().clone(), 64 << 20)
-            .await
             .unwrap();
     let context = tests::context(&session);
     register(&context, &session, "head", 4096..=4096);
@@ -1534,7 +1529,6 @@ async fn block_gather_emits_oversized_bodies_before_reading_the_range() {
         proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
-    .await
     .unwrap();
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4095);
@@ -1785,7 +1779,7 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
 
 fn register(context: &SessionContext, session: &Session, name: &str, blocks: RangeInclusive<u32>) {
     let prepared = tests::prepared(&session.tables().store, &session.tables().head);
-    let control = StatementControl::new(None);
+    let control = Arc::new(StatementControl::default());
     let table = block::table(&prepared, blocks, &control).unwrap();
     let _ = context.register_table(name, Arc::new(table)).unwrap();
 }
@@ -1859,11 +1853,11 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
     for query in
         [sql, "SELECT value FROM Timestamp.Now TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:00.020'"]
     {
-        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
         let rows = tests::rows(&mut session, query).await;
         assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
     }
-    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
     timestamp_parameters(&session).await;
     for (time, expected) in [
         ("'1970-01-01T00:00:00.019Z'", "at or after block 1"),
@@ -1888,7 +1882,7 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
     for point in 3..states.len() {
         append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
     }
-    let newest = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let newest = head.session(None, 64 << 20).unwrap().unwrap();
     let error = Box::pin(newest.execute(sql, ParamValues::List(Vec::new()))).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains("blocks 2 and 3"), "{error}");
     assert_eq!(record_times(&store), BlockTimeOrder::FirstBad(3));
@@ -1897,10 +1891,10 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
     assert_eq!(reopened.block_time_order().unwrap(), BlockTimeOrder::FirstBad(3));
     let reopened_head = Head::new(reopened);
     let at = sp_runtime::generic::BlockId::Number(2);
-    let mut pinned = reopened_head.session(Some(&at), 64 << 20).await.unwrap().unwrap();
+    let mut pinned = reopened_head.session(Some(&at), 64 << 20).unwrap().unwrap();
     let fixed_rows = tests::rows(&mut pinned, sql).await;
     assert_eq!(fixed_rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
-    let mut current = reopened_head.session(None, 64 << 20).await.unwrap().unwrap();
+    let mut current = reopened_head.session(None, 64 << 20).unwrap().unwrap();
     let versioned =
         tests::rows(&mut current, "SELECT value FROM Timestamp.Now VERSION AS OF 3").await;
     assert_eq!(versioned.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[29]);
@@ -1923,7 +1917,7 @@ async fn a_date_is_its_first_instant_in_utc() {
         ("'1970-01-02'", DAY),
         ("'1970-01-02T00:00:00Z'", DAY),
     ] {
-        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let mut session = head.session(None, 64 << 20).unwrap().unwrap();
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
         let rows = tests::rows(&mut session, &query).await;
         assert_eq!(

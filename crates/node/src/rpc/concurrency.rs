@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
-pub const TARGET: Duration = Duration::from_secs(1);
+pub(crate) const TARGET: Duration = Duration::from_secs(1);
 /// A permit of `semaphore`, waited for; no path closes an RPC semaphore.
 pub(crate) async fn permit(semaphore: &Semaphore) -> SemaphorePermit<'_> {
     semaphore.acquire().await.expect("no path closes an RPC semaphore")

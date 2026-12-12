@@ -112,7 +112,7 @@ async fn prepared_import_skips_queued_without_import_existing() {
         partial.parts.import_queue,
         partial.parts.keystore_container,
         partial.parts.transaction_pool,
-        (partial.parts.link, partial.parts.serving, partial.parts.consensus),
+        (partial.parts.link, partial.parts.consensus),
     ));
     shukuzo_test_support::service::shutdown(partial.task_manager).await;
 }
@@ -317,50 +317,6 @@ fn global_pool_has_an_owner() {
         assert!(rayon::ThreadPoolBuilder::new().build_global().is_err());
         assert_eq!(rayon::current_num_threads(), 1);
     });
-}
-
-#[tokio::test]
-async fn sql_planning_uses_the_received_pool() {
-    let (_directory, store, _) = crate::tests::closing_store();
-    let pool = crate::service::planning_pool().unwrap();
-    let threads = Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
-    let named_calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&threads);
-    let named = Arc::clone(&named_calls);
-    let worker = shukuzo_sql::session::control::PlanningWorker::new(move |job| {
-        let observed = Arc::clone(&observed);
-        let named = Arc::clone(&named);
-        pool.spawn(move || {
-            let thread = std::thread::current();
-            if let Some(name) = thread.name()
-                && name.starts_with("sql-plan-")
-            {
-                let _ = named.fetch_add(1, Ordering::SeqCst);
-                let _ = observed.lock().insert((String::from(name), rayon::current_num_threads()));
-            }
-            job();
-        });
-    });
-    let head = shukuzo_sql::session::Head::new(store).with_planning_worker(worker);
-    for sql in
-        ["SELECT 7 AS value", "SELECT number FROM blocks", "EXPLAIN SELECT number FROM blocks"]
-    {
-        let before = named_calls.load(Ordering::SeqCst);
-        let session = head.session(None, 64 << 20).await.unwrap().unwrap();
-        let batches = session
-            .execute(sql, shukuzo_sql::ParamValues::List(Vec::new()))
-            .await
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>() > 0, "{sql}");
-        assert!(named_calls.load(Ordering::SeqCst) > before, "{sql}");
-    }
-    let threads = threads.lock();
-    assert!(!threads.is_empty(), "no planning ran on the received pool");
-    for (name, width) in threads.iter() {
-        assert_eq!(*width, crate::service::SERVING, "{name}");
-    }
 }
 
 /// The single authority of set `set_id` over the generated chain `warped` changes: the generated

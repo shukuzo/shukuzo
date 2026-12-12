@@ -1,4 +1,4 @@
-use crate::rpc::system::{signed, start_code, start_code_with_serving};
+use crate::rpc::system::{signed, start_code};
 use crate::rpc::{Node, writes};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use sc_client_api::backend::NewBlockState;
@@ -71,25 +71,6 @@ fn expected(method: &str, bytes: &[u8]) -> Value {
         json!({"inclusionFee": inclusion.map(|(base, length, weight)| json!({
             "baseFee":base, "lenFee":length, "adjustedWeightFee":weight,
         }))})
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn payment_queries_answer_uncached_with_one_serving_permit() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let extrinsics = extrinsics();
-    let node = start_code_with_serving(directory.path(), code(&extrinsics, 7), 1);
-    let best = node.client.info().best_hash;
-    let encoded = &extrinsics[0];
-    let mut answers = Vec::new();
-    for (rpc, api, _) in METHODS {
-        let expected = expected(api, &runtime(&node, api, encoded, best));
-        let answer = node.call(rpc, json!([format!("0x{}", hex::encode(encoded))])).await;
-        answers.push((rpc, answer, expected));
-    }
-    node.shutdown().await;
-    for (rpc, answer, expected) in answers {
-        assert_eq!(answer["result"], expected, "{rpc}: {answer}");
     }
 }
 

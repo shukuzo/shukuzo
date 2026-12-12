@@ -13,7 +13,7 @@ use sp_state_machine::InMemoryBackend;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
-use crate::rpc::system::{start_code, start_code_with_serving};
+use crate::rpc::system::start_code;
 use crate::rpc::{Node, writes};
 
 mod bytes;
@@ -227,24 +227,6 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
     assert_eq!(served.len(), expected.len());
     assert_eq!(served.into_iter().collect::<BTreeSet<_>>(), expected);
     node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subtensor_numbers_answer_uncached_with_one_serving_permit() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let node = start_code_with_serving(directory.path(), code(&cases, 100), 1);
-    let best = node.client.info().best_hash;
-    let mut results = Vec::new();
-    for case in &cases {
-        let expected = answer(&node, case, best);
-        let actual = node.call(case.method, parameters(case, None, false)).await;
-        results.push((case.method, expected, actual));
-    }
-    node.shutdown().await;
-    for (method, expected, actual) in results {
-        assert_eq!(actual, json!({"jsonrpc":"2.0", "id":1, "result":expected}), "{method}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

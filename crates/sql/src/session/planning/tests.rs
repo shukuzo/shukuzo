@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 impl Planning {
     pub(crate) fn plan(plan: &LogicalPlan) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self { admitted: Shape::plan(plan)?, statement: StatementControl::new(None) }))
+        Ok(Arc::new(Self {
+            admitted: Shape::plan(plan)?,
+            statement: Arc::new(StatementControl::default()),
+        }))
     }
 
     pub(crate) fn work(&self) -> usize {
@@ -12,7 +15,7 @@ impl Planning {
     }
 
     pub(crate) fn statement(statement: &Statement) -> Result<Arc<Self>> {
-        Self::controlled_statement(statement, StatementControl::new(None), None)
+        Self::controlled_statement(statement, Arc::new(StatementControl::default()), None)
             .map(|(control, _)| control)
     }
 }

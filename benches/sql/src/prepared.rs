@@ -7,7 +7,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use arrow_flight::Action;
 use arrow_flight::flight_service_server::FlightService as _;
@@ -20,7 +19,8 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use futures::TryStreamExt as _;
 use parking_lot::Mutex;
 use prost::Message as _;
-use shukuzo_sql::flight::{Clock, Connection, Server};
+use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use tonic::Request;
 
@@ -30,10 +30,9 @@ const ITERATIONS: u32 = 16;
 
 type Statements = Mutex<BTreeMap<u64, (String, ParamValues, MemoryReservation, MemoryReservation)>>;
 
-fn request(action: Action, connection: &Arc<Connection>, clock: &Clock) -> Request<Action> {
+fn request(action: Action, connection: &Arc<Connection>) -> Request<Action> {
     let mut request = Request::new(action);
     let _ = request.extensions_mut().insert(Arc::clone(connection));
-    let _ = request.extensions_mut().insert(clock.clone());
     request
 }
 
@@ -97,10 +96,9 @@ fn close_action(response: &[arrow_flight::Result]) -> Action {
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let server = Server::new(Arc::new(query::head(store)), memory::QUERY_BYTES, 2, None);
+    let server = Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, None);
     let runtime = query::runtime();
     let sequence = AtomicU64::new(0);
-    let clock = Clock::new(|| SystemTime::UNIX_EPOCH);
     let served = |request| {
         runtime.block_on(async {
             server
@@ -125,17 +123,13 @@ pub(crate) fn run() {
         let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
         let statements = Statements::default();
         let pool = memory::pool();
-        let actual = served(request(action.clone(), &connection, &clock));
+        let actual = served(request(action.clone(), &connection));
         let expected = insert(action.clone(), &statements, &pool, &sequence);
         assert_eq!(actual, expected);
         let close = close_action(&actual);
-        assert_eq!(
-            served(request(close.clone(), &connection, &clock)),
-            remove(close.clone(), &statements)
-        );
+        assert_eq!(served(request(close.clone(), &connection)), remove(close.clone(), &statements));
         assert_eq!(pool.reserved(), 0);
-        let Err(error) = runtime.block_on(server.do_action(request(close, &connection, &clock)))
-        else {
+        let Err(error) = runtime.block_on(server.do_action(request(close, &connection))) else {
             panic!("a closed statement has no handle");
         };
         assert_eq!(error.code(), tonic::Code::NotFound);
@@ -145,7 +139,7 @@ pub(crate) fn run() {
             .collect::<Vec<_>>();
         let mut requests = connections
             .iter()
-            .map(|connection| request(action.clone(), connection, &clock))
+            .map(|connection| request(action.clone(), connection))
             .collect::<Vec<_>>()
             .into_iter();
         bench(&format!("prepare {bytes} SQL bytes through Flight"), ITERATIONS, || {
@@ -174,8 +168,8 @@ pub(crate) fn run() {
         let mut requests = connections
             .iter()
             .map(|connection| {
-                let response = served(request(action.clone(), connection, &clock));
-                request(close_action(&response), connection, &clock)
+                let response = served(request(action.clone(), connection));
+                request(close_action(&response), connection)
             })
             .collect::<Vec<_>>()
             .into_iter();

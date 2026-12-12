@@ -1,4 +1,3 @@
-use core::net::SocketAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -680,7 +679,7 @@ async fn every_socket(occupancy: Occupancy) {
             let client = TcpStream::connect(socket.local_addr().unwrap()).await.unwrap();
             let (stream, peer) = socket.accept().await.unwrap();
             let (mut connection, stop) = super::connection(stream, peer, wait::START);
-            share(&mut connection, &peer, &mut endpoint, &mut shared, &root);
+            share(&mut connection, &mut endpoint, &mut shared, &root);
             connection.methods = Arc::clone(&methods);
             let id = listener * SOCKETS + place + 1;
             let transport = if place == 1 { Transport::WebSocket } else { Transport::Http };
@@ -697,7 +696,7 @@ async fn every_socket(occupancy: Occupancy) {
             stops.push(stop);
         }
         let endpoint = endpoint.unwrap();
-        assert!(endpoint.sockets.admit(&"127.0.0.1".parse().unwrap()).is_none());
+        assert!(endpoint.sockets.admit().is_none());
         endpoints.push(endpoint);
     }
     let observed = shukuzo_test_utils::allocations::peak(crate::rpc::server::input::READ_BYTES);
@@ -725,7 +724,6 @@ async fn every_socket(occupancy: Occupancy) {
 /// each creating them, and takes its socket place.
 fn share(
     connection: &mut Connection,
-    peer: &SocketAddr,
     endpoint: &mut Option<Arc<Endpoint>>,
     shared: &mut Option<Arc<Shared>>,
     root: &Arc<Budget>,
@@ -735,16 +733,11 @@ fn share(
         None => {
             let configuration = Arc::get_mut(&mut connection.endpoint).unwrap();
             configuration.max_body = MAX_BODY;
-            configuration.sockets = Sockets::new(
-                SOCKETS,
-                SOCKETS,
-                wait::START,
-                shukuzo_store::SeedableRandomState::fixed(),
-            );
+            configuration.sockets = Sockets::new(SOCKETS, wait::START);
             *endpoint = Some(Arc::clone(&connection.endpoint));
         }
     }
-    connection.socket = connection.endpoint.sockets.admit(&peer.ip()).unwrap();
+    connection.socket = connection.endpoint.sockets.admit().unwrap();
     match shared.as_ref() {
         Some(shared) => connection.shared = Arc::clone(shared),
         None => {

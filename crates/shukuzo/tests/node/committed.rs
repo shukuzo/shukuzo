@@ -437,7 +437,6 @@ async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<Recor
         let block = at.map(sp_runtime::generic::BlockId::Number);
         let head = store.finalized(block.as_ref()).unwrap().unwrap();
         let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
-            .await
             .unwrap()
             .execute(&sql, HashMap::<String, _>::new().into())
             .await
@@ -601,7 +600,6 @@ async fn sql(built: &Built) {
     let owner = Head::new(Arc::clone(store));
     let finalized = store.finalized(None).unwrap().unwrap();
     let refused = Session::new(&owner, finalized, 64 << 20)
-        .await
         .unwrap()
         .execute(
             &format!(

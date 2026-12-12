@@ -3,7 +3,6 @@ use shukuzo_core::merkle::StorageBytes;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal128Array,
@@ -33,11 +32,7 @@ use parity_scale_codec::Encode;
 use prost::Message;
 use scale_info::{TypeInfo, meta_type};
 use shukuzo_node::flight;
-use shukuzo_node::flight::PEER_CONNECTIONS;
-use shukuzo_sql::flight::{
-    CONNECTION_QUERIES, Clock, Connection, MAX_CONNECTIONS, MAX_HANDLES, MAX_MESSAGE_BYTES,
-    MAX_TICKETS, Server,
-};
+use shukuzo_sql::flight::{Connection, MAX_HANDLES, MAX_MESSAGE_BYTES, SLOTS, Server};
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
@@ -47,7 +42,6 @@ use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use tokio::io::AsyncReadExt as _;
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -240,15 +234,10 @@ async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Servi
     let task = Serving::new(async move {
         flight::serve(
             vec![listener],
-            Server::new(Arc::new(Head::new(store)), bytes, MAX_TICKETS, None).with_serving(
-                Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
-                MAX_TICKETS,
-                shukuzo_node::service::TARGET,
-            ),
+            Server::new(Arc::new(Head::new(store)), bytes, None),
             Duration::from_secs(10),
             age,
             16 << 20,
-            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();
@@ -283,28 +272,6 @@ async fn prepare(
 /// The transport failure of a connection the server ended, however it surfaces: a reset, a broken
 /// pipe or a cancelled request.
 const TRANSPORT: &str = "tonic::transport::Error(Transport";
-
-/// A new connection to `uri` and its first query.
-async fn attempt(
-    uri: &str,
-    sql: &str,
-    serving: &Serving,
-) -> Result<(FlightSqlServiceClient<Channel>, FlightInfo), String> {
-    serving
-        .wait("the Flight connection answers its first query", async {
-            let channel = Channel::from_shared(uri.to_owned())
-                .unwrap()
-                .connect_timeout(shukuzo_test_utils::process::PROGRESS)
-                .timeout(shukuzo_test_utils::process::PROGRESS)
-                .connect()
-                .await
-                .map_err(|error| error.to_string())?;
-            let mut client = FlightSqlServiceClient::new(channel);
-            let info = client.execute(sql.into(), None).await.map_err(|error| error.to_string())?;
-            Ok((client, info))
-        })
-        .await
-}
 
 fn ticket(info: &FlightInfo) -> Ticket {
     assert_eq!(info.endpoint.len(), 1);
@@ -357,7 +324,7 @@ async fn flight_sql() {
     let (table_schema, expected_schema, expected) =
         wait::completed("the local query returns its rows", async {
             let head = Head::new(Arc::clone(&store));
-            let local = Session::new(&head, heads[0].clone(), 64 << 20).await.unwrap();
+            let local = Session::new(&head, heads[0].clone(), 64 << 20).unwrap();
             let full = local
                 .execute("SELECT * FROM \"Ledger\".\"Packets\"", HashMap::<String, _>::new().into())
                 .await
@@ -374,7 +341,6 @@ async fn flight_sql() {
                 "{refusal}"
             );
             let projected = Session::new(&head, heads[0].clone(), 64 << 20)
-                .await
                 .unwrap()
                 .execute(sql, HashMap::<String, _>::new().into())
                 .await
@@ -706,7 +672,6 @@ async fn flight_connection_age_ends_a_connection_and_its_tickets() {
         )
         .await
         .unwrap();
-    let expires = SystemTime::try_from(info.endpoint[0].expiration_time.unwrap()).unwrap();
     let mut prepared = prepare(&mut client, "SELECT 1".into(), &task).await.unwrap();
     let ended = connection_ended(&task, async || {
         let probe = prepared.execute().await?;
@@ -721,12 +686,6 @@ async fn flight_connection_age_ends_a_connection_and_its_tickets() {
         "{ended}"
     );
     let result = task.wait("the Flight result stream opens", client.do_get(ticket(&info))).await;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test compares the advertised ticket expiration with the server's wall clock"
-    )]
-    let now = SystemTime::now();
-    assert!(now < expires, "the ticket expired before its connection's closure was observed");
     assert!(result.is_err(), "maximum connection age must end the connection that held the ticket");
     drop(client);
     task.abort();
@@ -1089,7 +1048,7 @@ async fn flight_selects_authenticated_heads() {
         assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(
             status.message(),
-            "unknown request metadata shukuzo-after; Flight SQL reads shukuzo-at"
+            "header shukuzo-after: the node reads one header, shukuzo-at (a block number or hash)."
         );
     }
     drop(client);
@@ -1097,320 +1056,37 @@ async fn flight_selects_authenticated_heads() {
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
-/// The first-request deadline `flight_kept_queries_leave_capacity_for_other_connections` waits out; its idle
-/// sockets expire independently of active connections from the same address.
-const FIRST_REQUEST: Duration = Duration::from_millis(500);
-
+/// Past every slot, a new statement takes the oldest unused ticket's: fetching that ticket says
+/// so through the transport, and every newer ticket still answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_kept_queries_leave_capacity_for_other_connections() {
+async fn flight_new_statements_take_the_oldest_unused_ticket() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = restored(directory.path());
-    // reason: a dual-stack listener sees the IPv4 and IPv6 loopback clients as two peers.
-    let listener = TcpListener::bind("[::]:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = Serving::new(async move {
-        flight::serve(
-            vec![listener],
-            Server::new(Arc::new(Head::new(store)), 64 << 20, MAX_TICKETS, None).with_serving(
-                Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
-                MAX_TICKETS,
-                shukuzo_node::service::TARGET,
-            ),
-            FIRST_REQUEST,
-            Duration::from_secs(600),
-            16 << 20,
-            shukuzo_store::SeedableRandomState::fixed(),
-        )
-        .await
-        .unwrap();
-    });
-    let (holder, other) = (format!("http://127.0.0.1:{port}"), format!("http://[::1]:{port}"));
-    let mut idle = Vec::new();
-    // reason: the idle sockets, two kept connections and one more fill the address's share.
-    for _ in 0..PEER_CONNECTIONS - 3 {
-        idle.push(
-            task.wait(
-                "the idle Flight socket connects",
-                tokio::net::TcpStream::connect(("127.0.0.1", port)),
-            )
-            .await
-            .unwrap(),
-        );
-    }
-    let mut held = Vec::new();
-    let mut tickets = Vec::new();
-    for _ in 0..2 {
-        let mut connection = client(&holder, &task).await;
-        for _ in 0..CONNECTION_QUERIES {
-            tickets.push(
-                task.wait("the Flight query executes", connection.execute("SELECT 1".into(), None))
-                    .await
-                    .unwrap(),
-            );
-        }
-        let refused = task
-            .wait("the Flight query executes", connection.execute("SELECT 1".into(), None))
-            .await
-            .unwrap_err();
-        assert!(
-            refused.to_string().contains(&format!(
-                "a Flight connection holds at most {CONNECTION_QUERIES} queries, unused tickets included"
-            )),
-            "{refused}"
-        );
-        held.push(connection);
-    }
-    let (mut same_address, same_info) = attempt(&holder, "SELECT 9", &task).await.unwrap();
-    assert_eq!(rows(&mut same_address, same_info, &task).await.len(), 1);
-    drop(same_address);
-    let mut served = client(&other, &task).await;
-    let info = task
-        .wait("the Flight query executes", served.execute("SELECT 7 AS value".into(), None))
-        .await
-        .unwrap();
-    assert_eq!(
-        rows(&mut served, info, &task).await[0]
-            .column(0)
-            .as_primitive::<arrow::datatypes::Int64Type>()
-            .value(0),
-        7
-    );
-    // reason: a socket that sends no request is closed at the first-request deadline.
-    // The server's own HTTP/2 settings arrive first; a close or reset follows at the deadline.
-    for socket in &mut idle {
-        let mut received = Vec::new();
-        if let Err(error) =
-            tokio::time::timeout(FIRST_REQUEST * 2, socket.read_to_end(&mut received))
-                .await
-                .expect("an idle socket outlived its first-request deadline")
-        {
-            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-        }
-    }
-    drop(idle);
-    // reason: an ended idle socket leaves connection capacity available.
-    let mut returned = None;
-    wait::eventually(
-        "the idle sockets' share returned",
-        shukuzo_test_utils::process::PROGRESS,
-        || "the last capacity request was refused".to_owned(),
-        task.died(),
-        async || {
-            match attempt(&holder, "SELECT 8 AS value", &task).await {
-                Ok(attempted) => returned = Some(attempted),
-                Err(error) => assert!(error.contains(TRANSPORT), "{error}"),
-            }
-            returned.is_some()
-        },
-    )
-    .await;
-    let (mut returned, info) = returned.unwrap();
-    assert_eq!(rows(&mut returned, info, &task).await.len(), 1);
-    drop((tickets, held, served, returned));
-    task.abort();
-}
-
-/// One address takes connections and tickets until a connection beyond its share is refused in
-/// words; it holds its share, and another address is served beside it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_peers_cannot_exhaust_the_process() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    // reason: one listener per family, as the node binds them, sees the IPv4 and IPv6 loopback
-    // clients as two addresses.
-    let (ipv4, ipv6) = (
-        TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        TcpListener::bind("[::1]:0").await.unwrap(),
-    );
-    let holder_address = ipv4.local_addr().unwrap();
-    let (holder, other) =
-        (format!("http://{holder_address}"), format!("http://{}", ipv6.local_addr().unwrap()));
-    let task = Serving::new(async move {
-        flight::serve(
-            vec![ipv4, ipv6],
-            Server::new(Arc::new(Head::new(store)), 64 << 20, MAX_TICKETS, None).with_serving(
-                Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
-                MAX_TICKETS,
-                shukuzo_node::service::TARGET,
-            ),
-            Duration::from_secs(10),
-            Duration::from_secs(600),
-            16 << 20,
-            shukuzo_store::SeedableRandomState::fixed(),
-        )
-        .await
-        .unwrap();
-    });
-    let mut held = Vec::new();
-    let mut tickets = Vec::new();
-    let issued = core::cell::Cell::new(0_usize);
-    let share = format!("this address has {PEER_CONNECTIONS} Flight connections open");
-    let refused = wait::value(
-        "the peer reaches its connection or ticket share",
-        shukuzo_test_utils::process::PROGRESS,
-        || format!("{} tickets issued without a refusal", issued.get()),
-        task.died(),
-        async {
-            loop {
-                assert!(held.len() < MAX_CONNECTIONS, "one address held every connection");
-                let channel =
-                    Channel::from_shared(holder.clone()).unwrap().connect().await.unwrap();
-                let mut connection = FlightSqlServiceClient::new(channel);
-                let ended = loop {
-                    match connection.execute("SELECT 1".into(), None).await {
-                        Ok(info) => {
-                            tickets.push(info);
-                            issued.set(tickets.len());
-                        }
-                        Err(error) => break error.to_string(),
-                    }
-                };
-                if ended.contains(TRANSPORT) || ended.contains(&share) {
-                    break ended;
-                }
-                held.push(connection);
-            }
-        },
-    )
-    .await;
-    assert!(refused.contains(&share), "{refused}");
-    assert_eq!(held.len(), PEER_CONNECTIONS);
-    assert!(
-        tickets.len() <= MAX_TICKETS / 2,
-        "one address held {} of {MAX_TICKETS} tickets",
-        tickets.len()
-    );
-    let mut served = client(&other, &task).await;
-    let info = task
-        .wait("the Flight query executes", served.execute("SELECT 7 AS value".into(), None))
-        .await
-        .unwrap();
-    assert_eq!(
-        rows(&mut served, info, &task).await[0]
-            .column(0)
-            .as_primitive::<arrow::datatypes::Int64Type>()
-            .value(0),
-        7
-    );
-    drop((tickets, held));
-    // reason: the server returns a closed connection's place once it reads the close, so a
-    // connection that arrives first is refused in words.
-    let mut returned = None;
-    wait::eventually(
-        "the closed connections' share returned",
-        shukuzo_test_utils::process::PROGRESS,
-        || "the last capacity request was refused".to_owned(),
-        task.died(),
-        async || {
-            match attempt(&holder, "SELECT 8 AS value", &task).await {
-                Ok(attempted) => returned = Some(attempted),
-                Err(error) => assert!(error.contains(&share), "{error}"),
-            }
-            returned.is_some()
-        },
-    )
-    .await;
-    let (mut returned, info) = returned.unwrap();
-    assert_eq!(rows(&mut returned, info, &task).await.len(), 1);
-    drop((served, returned));
-    task.abort();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_permits_queries_by_their_pools() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = restored(directory.path());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let uri = format!("http://{}", listener.local_addr().unwrap());
-    let task = Serving::new(async move {
-        flight::serve(
-            vec![listener],
-            Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None),
-            Duration::from_secs(10),
-            Duration::from_secs(60),
-            16 << 20,
-            shukuzo_store::SeedableRandomState::fixed(),
-        )
-        .await
-        .unwrap();
-    });
+    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
-    let held = task
-        .wait("the Flight query executes", client.execute("SELECT 1".into(), None))
-        .await
-        .unwrap();
+    let mut tickets = Vec::with_capacity(SLOTS + 1);
+    for _ in 0..=SLOTS {
+        tickets.push(
+            task.wait("the Flight query executes", client.execute("SELECT 1".into(), None))
+                .await
+                .unwrap(),
+        );
+    }
     let refused = task
-        .wait("the Flight query executes", client.execute("SELECT 2".into(), None))
+        .wait("the Flight result stream opens", client.do_get(ticket(&tickets[0])))
         .await
         .unwrap_err();
-    let assert_slot_limit = |refused: FlightError| {
-        let FlightError::Tonic(status) = refused else {
-            panic!("query admission preserves the Flight status: {refused}")
-        };
-        assert_eq!(status.code(), Code::ResourceExhausted);
-        assert_eq!(status.message(), "Flight query slot limit 1 reached");
+    let FlightError::Tonic(status) = refused else {
+        panic!("the refusal keeps its Flight status: {refused}")
     };
-    assert_slot_limit(refused);
-    // reason: a call the head's declarations answer plans no query, so it holds no pool.
-    let info = task
-        .wait(
-            "the Flight SQL information returns",
-            client.get_sql_info(vec![SqlInfo::FlightSqlServerReadOnly]),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
-    let info = task.wait("the Flight table types return", client.get_table_types()).await.unwrap();
-    assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
-    let info = task.wait("the Flight catalogs return", client.get_catalogs()).await.unwrap();
-    assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
-    let info = task
-        .wait(
-            "the Flight database schemas return",
-            client.get_db_schemas(CommandGetDbSchemas {
-                catalog: None,
-                db_schema_filter_pattern: None,
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(rows(&mut client, info, &task).await[0].num_rows() > 0);
-    for include_schema in [false, true] {
-        let info = task
-            .wait(
-                "the Flight tables return",
-                client.get_tables(CommandGetTables {
-                    catalog: None,
-                    db_schema_filter_pattern: None,
-                    table_name_filter_pattern: None,
-                    table_types: Vec::new(),
-                    include_schema,
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(rows(&mut client, info, &task).await[0].num_rows() > 0);
+    assert_eq!(status.code(), Code::Aborted);
+    assert_eq!(
+        status.message(),
+        "this result was planned and not fetched, and its place went to another statement; send the statement again."
+    );
+    for info in tickets.drain(1..) {
+        assert_eq!(rows(&mut client, info, &task).await.len(), 1);
     }
-    assert_eq!(rows(&mut client, held, &task).await.len(), 1);
-    // reason: the server drops a finished result's stream, and with it its permit, after the
-    // client has read the stream's end; until then the one refusal answers.
-    let mut released = None;
-    wait::eventually(
-        "a finished result releases its permit",
-        shukuzo_test_utils::process::PROGRESS,
-        || "the last capacity request was refused".to_owned(),
-        task.died(),
-        async || {
-            match client.execute("SELECT 3".into(), None).await {
-                Ok(info) => released = Some(info),
-                Err(error) => assert_slot_limit(error),
-            }
-            released.is_some()
-        },
-    )
-    .await;
-    let released = released.unwrap();
-    assert_eq!(rows(&mut client, released, &task).await.len(), 1);
     drop(client);
     task.abort();
 }
@@ -1649,19 +1325,16 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
 async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
     use arrow_flight::decode::FlightRecordBatchStream;
 
-    fn clocked<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
+    fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
         let mut request = Request::new(value);
         let _ = request.extensions_mut().insert(Arc::clone(connection));
-        let _ = request
-            .extensions_mut()
-            .insert(Clock::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1000)));
         request
     }
 
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, 4, None);
+        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, None);
         let owner = Arc::new(Connection::new(16 << 20));
         let other = Arc::new(Connection::new(16 << 20));
         let describe = |query| {
@@ -1670,12 +1343,12 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
             )
         };
         let owned = server
-            .get_flight_info(clocked(describe("SELECT 7 AS value".into()), &owner))
+            .get_flight_info(connected(describe("SELECT 7 AS value".into()), &owner))
             .await
             .unwrap()
             .into_inner();
         let foreign = server
-            .get_flight_info(clocked(describe("SELECT 9 AS value".into()), &other))
+            .get_flight_info(connected(describe("SELECT 9 AS value".into()), &other))
             .await
             .unwrap()
             .into_inner();
@@ -1695,11 +1368,9 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
         short.endpoint[0].ticket = Some(Ticket::new(
             TicketStatementQuery { statement_handle: vec![0].into() }.as_any().encode_to_vec(),
         ));
-        let mut unknown_handle = vec![0; 20];
-        unknown_handle[..8].copy_from_slice(&u64::MAX.to_be_bytes());
         let mut unknown = owned.clone();
         unknown.endpoint[0].ticket = Some(Ticket::new(
-            TicketStatementQuery { statement_handle: unknown_handle.into() }
+            TicketStatementQuery { statement_handle: u64::MAX.to_be_bytes().to_vec().into() }
                 .as_any()
                 .encode_to_vec(),
         ));
@@ -1720,7 +1391,7 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
             (Some(mixed(&short)), Code::InvalidArgument),
         ] {
             let result = server
-                .do_action(clocked(
+                .do_action(connected(
                     Action::new(
                         "CancelFlightInfo",
                         CancelFlightInfoRequest { info }.encode_to_vec(),
@@ -1735,7 +1406,7 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
         }
         for (connection, info, expected) in [(&owner, owned, "7"), (&other, foreign, "9")] {
             let response =
-                server.do_get(clocked(ticket(&info), connection)).await.unwrap().into_inner();
+                server.do_get(connected(ticket(&info), connection)).await.unwrap().into_inner();
             let batches =
                 FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from))
                     .try_collect::<Vec<_>>()
@@ -1749,13 +1420,13 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
             );
         }
         let info = server
-            .get_flight_info(clocked(describe("SELECT 11".into()), &owner))
+            .get_flight_info(connected(describe("SELECT 11".into()), &owner))
             .await
             .unwrap()
             .into_inner();
         let cancelled = ticket(&info);
         let mut result = server
-            .do_action(clocked(
+            .do_action(connected(
                 Action::new("CancelFlightInfo", CancelFlightInfoRequest::new(info).encode_to_vec()),
                 &owner,
             ))
@@ -1769,7 +1440,7 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
             CancelStatus::Cancelled as i32,
         );
         assert!(result.try_next().await.unwrap().is_none());
-        let Err(error) = server.do_get(clocked(cancelled, &owner)).await else {
+        let Err(error) = server.do_get(connected(cancelled, &owner)).await else {
             panic!("cancelled ticket remained usable");
         };
         assert_eq!(error.code(), Code::NotFound);
@@ -1780,12 +1451,9 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
 
 #[tokio::test]
 async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
-    fn clocked<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
+    fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
         let mut request = Request::new(value);
         let _ = request.extensions_mut().insert(Arc::clone(connection));
-        let _ = request
-            .extensions_mut()
-            .insert(Clock::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1000)));
         request
     }
 
@@ -1794,7 +1462,10 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
             (Ok(_), false) => {}
             (Err(error), true) => {
                 assert_eq!(error.code(), Code::Unimplemented);
-                assert_eq!(error.message(), "read-only Flight SQL has no transactions");
+                assert_eq!(
+                    error.message(),
+                    "the node's tables are read-only; there are no transactions."
+                );
             }
             (Ok(_), true) => panic!("statement accepted a transaction"),
             (Err(error), false) => panic!("statement without a transaction was refused: {error}"),
@@ -1804,7 +1475,7 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
-        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, 4, None);
+        let server = Server::new(Arc::new(Head::new(store)), 4 << 20, None);
         let connection = Arc::new(Connection::new(16 << 20));
         for transaction_id in
             [None, Some(bytes::Bytes::new()), Some(bytes::Bytes::from_static(&[1, 2, 3])), None]
@@ -1819,15 +1490,18 @@ async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
                 .encode_to_vec(),
             );
             checked(
-                server.get_schema(clocked(descriptor.clone(), &connection)).await,
+                server.get_schema(connected(descriptor.clone(), &connection)).await,
                 transactional,
             );
-            checked(server.get_flight_info(clocked(descriptor, &connection)).await, transactional);
+            checked(
+                server.get_flight_info(connected(descriptor, &connection)).await,
+                transactional,
+            );
             let prepared =
                 ActionCreatePreparedStatementRequest { query: "SELECT 1".into(), transaction_id };
             checked(
                 server
-                    .do_action(clocked(
+                    .do_action(connected(
                         Action::new("CreatePreparedStatement", prepared.as_any().encode_to_vec()),
                         &connection,
                     ))

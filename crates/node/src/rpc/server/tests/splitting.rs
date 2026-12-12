@@ -47,9 +47,7 @@ async fn changes_no_answer() {
         Vec::new(),
         None,
         Arc::new(tokio::sync::Semaphore::new(4)),
-        2,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     splitting(&served.0.listen_addrs()[0]);

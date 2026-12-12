@@ -152,7 +152,6 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
             registry,
             first_request,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();

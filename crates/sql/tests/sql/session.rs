@@ -68,7 +68,7 @@ async fn session_pins_one_head() {
     let mut authorities = store.authority_set();
     let first = authorities.advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &first);
-    let session = Session::new(&Head::new(Arc::clone(&store)), first, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&store)), first, 64 << 20).unwrap();
     let second = authorities.advance(&[second], None).unwrap().unwrap();
     {
         let _closing = store.import_lock().upgradable_read();
@@ -97,9 +97,8 @@ async fn session_planning_is_read_only() {
     let (store, [first, _]) = store(directory.path());
     let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &finalized);
-    let session = async || {
-        Session::new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).await.unwrap()
-    };
+    let session =
+        async || Session::new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap();
     for sql in [
         "CREATE TABLE example AS SELECT 1",
         "SET datafusion.execution.target_partitions = 200",
@@ -199,7 +198,7 @@ async fn session_statement_refusals_pin_exact_answers() {
     bootstrap(&store, &finalized);
     let head = Head::new(store);
     for (sql, expected) in STATEMENT_ANSWERS {
-        let session = Session::new(&head, finalized.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&head, finalized.clone(), 64 << 20).unwrap();
         let actual = match session.execute(sql, ParamValues::List(Vec::new())).await {
             Ok(_) => String::from("OK"),
             Err(error) => format!("{error:?}"),
@@ -235,7 +234,7 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     .unzip();
     let mut answers = Vec::new();
     for sql in statements {
-        let session = Session::new(&head, finalized.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&head, finalized.clone(), 64 << 20).unwrap();
         let read = match session.execute(sql, ParamValues::List(Vec::new())).await {
             Ok(reader) => {
                 tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -267,7 +266,7 @@ async fn session_returns_status_with_native_fields() {
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
     let hash = format!("{:x}", head.header().hash());
-    let session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let reader = {
         let sql = String::from("SELECT $1 AS amount");
         let parameter = ScalarAndMetadata::new(
@@ -354,7 +353,7 @@ async fn decimal_division_streams() {
     ) {
         let sql = statement.replace("FREE", "(CAST(number AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session =
-            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
+            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let reader = session
             .execute(&sql, ParamValues::List(parameters))
             .await
@@ -387,7 +386,6 @@ fn reader_completes_outside_an_entered_runtime() {
             ("SELECT number FROM blocks WHERE number=100 UNION ALL SELECT number FROM blocks WHERE number=100", 2),
         ] {
             let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
-                .await
                 .unwrap()
                 .execute(sql, ParamValues::List(Vec::new()))
                 .await
@@ -444,7 +442,6 @@ fn reader_completes_inside_an_entered_runtime() {
     bootstrap(&store, &head);
     let rows = runtime.block_on(async move {
         let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
-            .await
             .unwrap()
             .execute(
                 "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",

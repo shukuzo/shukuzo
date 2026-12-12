@@ -121,7 +121,9 @@ async fn block_limit_completes_with_bounded_batches() {
     let _ = context
         .register_table(
             "blocks",
-            Arc::new(block::table(&prepared, 1..=LAST, &StatementControl::new(None)).unwrap()),
+            Arc::new(
+                block::table(&prepared, 1..=LAST, &Arc::new(StatementControl::default())).unwrap(),
+            ),
         )
         .unwrap();
     let rows =
@@ -223,7 +225,8 @@ async fn header_scans_grow_per_batch_and_file() {
             )
             .build(),
     );
-    let blocks = block::table(&prepared, scanned.clone(), &StatementControl::new(None)).unwrap();
+    let blocks =
+        block::table(&prepared, scanned.clone(), &Arc::new(StatementControl::default())).unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     pool.grows.lock().clear();
     let batches =
@@ -249,7 +252,6 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
             proven.blocks().last().unwrap().clone(),
             64 << 20,
         )
-        .await
         .unwrap();
         let context = SessionContext::new_with_state(
             SessionStateBuilder::new_from_existing(tests::context(&session).state())

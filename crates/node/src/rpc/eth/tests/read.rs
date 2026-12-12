@@ -449,9 +449,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         Vec::new(),
         None,
         Arc::clone(&node.pool),
-        1,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];

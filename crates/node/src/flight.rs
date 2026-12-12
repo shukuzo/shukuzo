@@ -3,15 +3,12 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use arrow_flight::flight_service_server::FlightServiceServer;
 use futures::{StreamExt as _, stream};
 use http_body_util::BodyExt as _;
 use hyper::body::Body as _;
-use shukuzo_sql::flight::{
-    CONNECTION_QUERIES, Clock, Connection, MAX_CONNECTIONS, MAX_MESSAGE_BYTES, MAX_TICKETS, Server,
-};
+use shukuzo_sql::flight::{Connection, MAX_CONNECTIONS, MAX_MESSAGE_BYTES, Server};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::body::Body;
@@ -19,30 +16,20 @@ use tonic::codegen::Service;
 use tonic::server::NamedService;
 use tonic::transport::server::Connected;
 
-/// Open connections per peer address; a connection beyond its address's share answers its calls
-/// with the refusal until its first-request deadline.
-pub const PEER_CONNECTIONS: usize = 4;
-// reason: one address's connections hold at most half the process's unused tickets and query
-// pools, and a sixteenth of its connections, so another address is always served.
-const _: () = assert!(PEER_CONNECTIONS * CONNECTION_QUERIES * 2 <= MAX_TICKETS);
-const _: () = assert!(PEER_CONNECTIONS * 16 <= MAX_CONNECTIONS);
-/// Connections open at once beyond their addresses' shares, as many as the addresses that can
-/// hold a whole share at once; one address may take them all.
-const REFUSALS: usize = MAX_CONNECTIONS / PEER_CONNECTIONS;
 /// Concurrent HTTP/2 streams per Flight connection.
 const STREAMS: u32 = 64;
 
 /// Accepts the next connection on any of `listeners`, of which there is at least one.
-async fn accept(listeners: &[TcpListener]) -> (TcpStream, core::net::SocketAddr) {
+async fn accept(listeners: &[TcpListener]) -> TcpStream {
     loop {
-        let ((socket, peer), ..) = futures::future::select_all(
+        let ((socket, _), ..) = futures::future::select_all(
             listeners.iter().map(|listener| Box::pin(crate::listener::accept(listener))),
         )
         .await;
         // reason: tonic's own incoming sets this, and small request-response frames need it;
         // a connection whose socket refuses it is dropped like any other per-connection failure.
         match socket.set_nodelay(true) {
-            Ok(()) => return (socket, peer),
+            Ok(()) => return socket,
             Err(error) => {
                 let cause: &dyn core::error::Error = &error;
                 tracing::debug!(error = cause, "TCP_NODELAY failed, connection dropped");
@@ -53,18 +40,9 @@ async fn accept(listeners: &[TcpListener]) -> (TcpStream, core::net::SocketAddr)
 
 struct Socket {
     io: TcpStream,
-    /// None for a connection beyond its address's share, which answers every call with the
-    /// refusal.
-    served: Option<Served>,
-    /// The socket's places and its first-request deadline.
-    socket: crate::sockets::Socket,
-}
-
-/// A served connection and the timer that expires its unused tickets.
-#[clippy::has_significant_drop]
-struct Served {
     connection: Arc<Connection>,
-    expiry: tokio::task::JoinHandle<()>,
+    /// The socket's place and its first-request deadline.
+    socket: crate::sockets::Socket,
 }
 
 #[derive(Clone)]
@@ -115,12 +93,8 @@ impl Requests {
         }
     }
 
-    fn request(mut request: http::Request<Body>) -> (http::Request<Body>, Option<Arc<Connection>>) {
-        let _ = request.extensions_mut().insert(Clock::new(|| {
-            #[expect(clippy::disallowed_methods, reason = "the node owns Flight's ticket clock")]
-            SystemTime::now()
-        }));
-        // reason: `call` attaches the served socket's connection to each request.
+    fn request(request: http::Request<Body>) -> (http::Request<Body>, Option<Arc<Connection>>) {
+        // reason: serve accepts only Socket, whose Connected value Tonic attaches to each request.
         let connection = request
             .extensions()
             .get::<Arc<Connection>>()
@@ -186,13 +160,7 @@ impl Service<http::Request<Body>> for Requests {
         Service::<http::Request<Body>>::poll_ready(&mut self.service, cx)
     }
 
-    fn call(&mut self, mut req: http::Request<Body>) -> Self::Future {
-        // reason: serve accepts only Socket, whose Connected value Tonic attaches to each request.
-        let attached = req.extensions_mut().remove::<Option<Arc<Connection>>>();
-        let Some(served) = attached.expect("the Flight socket attaches its connection") else {
-            return Box::pin(core::future::ready(Ok(refused().into_http())));
-        };
-        let _ = req.extensions_mut().insert(served);
+    fn call(&mut self, req: http::Request<Body>) -> Self::Future {
         let (request, connection) = Self::request(req);
         let response = self.service.call(request);
         match connection {
@@ -202,22 +170,6 @@ impl Service<http::Request<Body>> for Requests {
             None => response,
         }
     }
-}
-
-/// The answer to every call on a connection beyond its address's share.
-fn refused() -> tonic::Status {
-    tonic::Status::resource_exhausted(format!(
-        "this address has {PEER_CONNECTIONS} Flight connections open, the most one address may \
-         hold; send this call over one of them, each holds {CONNECTION_QUERIES} queries at once, \
-         or close one and connect again"
-    ))
-}
-
-fn sockets(
-    first_request: Duration,
-    hasher: shukuzo_store::SeedableRandomState,
-) -> crate::sockets::Sockets {
-    crate::sockets::Sockets::new(MAX_CONNECTIONS, PEER_CONNECTIONS, first_request, hasher)
 }
 
 /// Serves Flight on `listeners` until the transport fails.
@@ -231,15 +183,12 @@ pub async fn serve(
     first_request: Duration,
     age: Duration,
     prepared_bytes: usize,
-    hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<(), tonic::transport::Error> {
-    let sockets = Arc::new(sockets(first_request, hasher));
-    let refusals = Arc::new(tokio::sync::Semaphore::new(REFUSALS));
+    let sockets = Arc::new(crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request));
     let incoming = stream::unfold(listeners, move |listeners| {
         let sockets = Arc::clone(&sockets);
-        let refusals = Arc::clone(&refusals);
         async move {
-            let socket = admitted(&listeners, &sockets, &refusals, prepared_bytes).await;
+            let socket = admitted(&listeners, &sockets, prepared_bytes).await;
             Some((Ok::<_, io::Error>(socket), listeners))
         }
     });
@@ -253,74 +202,27 @@ pub async fn serve(
         .await
 }
 
-/// The next accepted connection that a place admits or one of `refusals` answers.
+/// The next accepted connection that a place admits; a socket beyond the listener's limit closes
+/// unread.
 async fn admitted(
     listeners: &[TcpListener],
     sockets: &crate::sockets::Sockets,
-    refusals: &Arc<tokio::sync::Semaphore>,
     prepared_bytes: usize,
 ) -> Socket {
     loop {
-        let (io, address) = accept(listeners).await;
+        let io = accept(listeners).await;
         // reason: a held place bounds the memory held by prepared statements.
-        if let Some(socket) = sockets.admit(&address.ip()) {
-            let connection = Arc::new(Connection::new(prepared_bytes));
-            let expiry = expire(Arc::downgrade(&connection));
-            return Socket { io, served: Some(Served { connection, expiry }), socket };
-        }
-        // reason: a gRPC status reaches a client only on a stream, so a connection beyond its
-        // address's share is told at its first call; a socket the listener's limit refuses, or
-        // one beyond every refusal place, closes unread.
-        if let Some(socket) = sockets.refusal(&address.ip(), refusals) {
-            return Socket { io, served: None, socket };
+        if let Some(socket) = sockets.admit() {
+            return Socket { io, connection: Arc::new(Connection::new(prepared_bytes)), socket };
         }
     }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.expiry.abort();
-    }
-}
-
-/// The timer owns no connection; a socket drop aborts an idle timer immediately.
-#[expect(clippy::disallowed_types, reason = "the timer must not keep its connection alive")]
-fn expire(connection: std::sync::Weak<Connection>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let Some(owner) = connection.upgrade() else { return };
-            let (deadline, changed) = owner.deadline();
-            let changed = changed.notified_owned();
-            drop(owner);
-            let Some(deadline) = deadline else {
-                changed.await;
-                continue;
-            };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the node owns the Flight ticket expiry clock"
-            )]
-            let now = SystemTime::now();
-            let delay = match deadline.duration_since(now) {
-                Ok(delay) => delay,
-                Err(_) => Duration::ZERO,
-            };
-            tokio::select! {
-                _ = changed => {},
-                _ = tokio::time::sleep(delay) => {
-                    #[expect(clippy::disallowed_methods, reason = "the node supplies Flight's expiry clock")]
-                    if let Some(current) = connection.upgrade() { current.expire(SystemTime::now()); }
-                }
-            }
-        }
-    })
 }
 
 impl Connected for Socket {
-    type ConnectInfo = Option<Arc<Connection>>;
+    type ConnectInfo = Arc<Connection>;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.served.as_ref().map(|served| Arc::clone(&served.connection))
+        Arc::clone(&self.connection)
     }
 }
 
@@ -330,7 +232,7 @@ impl AsyncRead for Socket {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.served.as_ref().is_some_and(|served| served.connection.requested()) {
+        if self.connection.requested() {
             self.socket.requested();
         } else if self.socket.poll_expired(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
@@ -374,11 +276,10 @@ impl AsyncWrite for Socket {
 
 #[cfg(test)]
 mod tests {
-    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::net::SocketAddr;
     use core::time::Duration;
     use std::io;
     use std::sync::Arc;
-    use std::time::SystemTime;
 
     use arrow_flight::decode::FlightRecordBatchStream;
     use arrow_flight::flight_service_client::FlightServiceClient;
@@ -397,7 +298,7 @@ mod tests {
     use tonic::body::Body;
     use tonic::codegen::Service as _;
 
-    use crate::flight::{PEER_CONNECTIONS, REFUSALS, Requests, sockets};
+    use crate::flight::Requests;
 
     async fn body(chunks: &[Bytes], trailers: Option<HeaderMap>) -> Body {
         let mut frames = Vec::new();
@@ -426,7 +327,6 @@ mod tests {
             .body(body)
             .unwrap();
         let _ = request.extensions_mut().insert(Arc::clone(connection));
-        let _ = request.extensions_mut().insert(Some(Arc::clone(connection)));
         request
     }
 
@@ -541,10 +441,9 @@ mod tests {
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
             Arc::clone(&head),
             64 << 20,
-            1,
             None,
         ));
-        let mut observed = Requests::new(Server::new(head, 64 << 20, 1, None));
+        let mut observed = Requests::new(Server::new(head, 64 << 20, None));
         for method in ["GetSchema", "DoPut", "Handshake", "DoExchange"] {
             for trailers in [false, true] {
                 let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
@@ -591,10 +490,9 @@ mod tests {
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
             Arc::clone(&head),
             64 << 20,
-            1,
             None,
         ));
-        let mut observed = Requests::new(Server::new(head, 64 << 20, 1, None));
+        let mut observed = Requests::new(Server::new(head, 64 << 20, None));
         for method in ["Handshake", "DoExchange", "Unknown"] {
             let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
             let message = Bytes::from_static(&[0, 0, 0, 0, 0]);
@@ -643,16 +541,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            crate::flight::serve(
-                vec![listener],
-                server,
-                first_request,
-                age,
-                16 << 20,
-                shukuzo_store::SeedableRandomState::fixed(),
-            )
-            .await
-            .unwrap();
+            crate::flight::serve(vec![listener], server, first_request, age, 16 << 20)
+                .await
+                .unwrap();
         });
         (address, task)
     }
@@ -750,8 +641,7 @@ mod tests {
         const ROWS: usize = 4096;
         const WINDOW: u32 = 4096;
         let (_directory, store, _) = crate::tests::closing_store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None);
+        let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let age = Duration::from_secs(5);
         assert!(age < crate::sockets::KEEPALIVE);
         let (address, task) = start(server, crate::sockets::FIRST_REQUEST, age).await;
@@ -869,7 +759,7 @@ mod tests {
         let (_directory, store, _) = crate::tests::closing_store();
         let first_request = Duration::from_millis(500);
         let (address, task) = start(
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None),
+            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None),
             first_request,
             AGE,
         )
@@ -908,7 +798,7 @@ mod tests {
     async fn first_complete_message_keeps_a_stream_open() {
         let (_directory, store, _) = crate::tests::closing_store();
         let (address, task) = start(
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None),
+            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None),
             Duration::from_millis(500),
             AGE,
         )
@@ -945,8 +835,7 @@ mod tests {
     #[tokio::test]
     async fn answered_streams_keep_the_connection_for_a_later_request() {
         let (_directory, store, _) = crate::tests::closing_store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None);
+        let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
         let mut request = tonic::Request::new(descriptor.clone());
@@ -996,8 +885,7 @@ mod tests {
     async fn complete_request_keeps_its_connection_and_schema() {
         let (_directory, store, _) = crate::tests::closing_store();
         let first_request = Duration::from_millis(500);
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None);
+        let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
         let mut request = tonic::Request::new(descriptor.clone());
@@ -1031,173 +919,18 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
     }
 
-    /// The socket's timer expires a ticket with no subsequent request or DoGet.
     #[tokio::test]
-    async fn timer_expires_unused_ticket() {
-        let (_directory, store, _) = crate::tests::closing_store();
-        let server =
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None);
-        let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
-        let descriptor = FlightDescriptor::new_cmd(
-            CommandStatementQuery { query: "SELECT 1".into(), transaction_id: None }
-                .as_any()
-                .encode_to_vec(),
+    async fn flight_connection_limit_holds_its_places() {
+        let sockets = crate::sockets::Sockets::new(
+            shukuzo_sql::flight::MAX_CONNECTIONS,
+            crate::sockets::FIRST_REQUEST,
         );
-        let mut request = tonic::Request::new(descriptor);
-        let _ = request.extensions_mut().insert(Arc::clone(&connection));
-        let _ = request
-            .extensions_mut()
-            .insert(shukuzo_sql::flight::Clock::new(|| SystemTime::UNIX_EPOCH));
-        let _ = shukuzo_test_utils::wait::completed(
-            "the unused ticket is created",
-            server.get_flight_info(request),
-        )
-        .await
-        .unwrap();
-        let (_, changed) = connection.deadline();
-        shukuzo_test_utils::wait::completed(
-            "the first ticket deadline is announced",
-            changed.notified(),
-        )
-        .await;
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        let _ = notified.as_mut().enable();
-        let mut timer = crate::flight::expire(Arc::downgrade(&connection));
-        shukuzo_test_utils::wait::value(
-            "the unused ticket expires",
-            shukuzo_test_utils::process::PROGRESS,
-            || format!("ticket deadline: {:?}", connection.deadline().0),
-            async { format!("ticket expiry task ended: {:?}", (&mut timer).await) },
-            notified,
-        )
-        .await;
-        assert_eq!(connection.deadline().0, None);
-        drop(connection);
-        timer.abort();
-        assert!(
-            shukuzo_test_utils::wait::completed("the expiry task stops", timer)
-                .await
-                .unwrap_err()
-                .is_cancelled()
-        );
-    }
-
-    async fn client(address: SocketAddr) -> FlightServiceClient<tonic::transport::Channel> {
-        let endpoint =
-            tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
-        let channel = tokio::time::timeout(Duration::from_secs(3), endpoint.connect())
-            .await
-            .expect("the Flight connection did not open")
-            .unwrap();
-        FlightServiceClient::new(channel)
-    }
-
-    async fn schema(
-        client: &mut FlightServiceClient<tonic::transport::Channel>,
-    ) -> Result<(), tonic::Status> {
-        let descriptor =
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        tokio::time::timeout(Duration::from_secs(3), client.get_schema(descriptor))
-            .await
-            .expect("the Flight call was not answered")
-            .map(drop)
-    }
-
-    #[tokio::test]
-    async fn flight_answers_a_connection_beyond_its_share_with_the_refusal() {
-        let (_directory, store, _) = crate::tests::closing_store();
-        let (address, task) = start(
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, 1, None),
-            Duration::from_millis(500),
-            AGE,
-        )
-        .await;
-        let mut held = Vec::new();
-        for _ in 0..PEER_CONNECTIONS {
-            let mut client = client(address).await;
-            schema(&mut client).await.unwrap();
-            held.push(client);
-        }
-        let refused = schema(&mut client(address).await).await.unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(refused.message(), crate::flight::refused().message());
-
-        let mut beyond = open(address).await;
-        ping(&mut beyond).await;
-        closed(&mut beyond).await;
-
-        drop(held.pop());
-        shukuzo_test_utils::wait::eventually(
-            "the full peer retakes its released place",
-            shukuzo_test_utils::process::PROGRESS,
-            || String::from("the next connection is refused"),
-            core::future::pending(),
-            async || match schema(&mut client(address).await).await {
-                Ok(()) => true,
-                Err(status) => {
-                    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status}");
-                    false
-                }
-            },
-        )
-        .await;
-        drop(held);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn flight_refusals_hold_no_place_and_are_bounded() {
-        let sockets =
-            sockets(crate::sockets::FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed());
-        let places = Arc::new(tokio::sync::Semaphore::new(REFUSALS));
-        let (full, other) = (IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::from(1)));
-        let mut held =
-            (0..PEER_CONNECTIONS).map(|_| sockets.admit(&full).unwrap()).collect::<Vec<_>>();
-        assert!(sockets.admit(&full).is_none());
-        let _other = sockets.admit(&other).unwrap();
-        assert!(
-            sockets.refusal(&other, &places).is_none(),
-            "an address below its share is refused"
-        );
-        let free = sockets.permits().available_permits();
-        let mut refusals =
-            (0..REFUSALS).map(|_| sockets.refusal(&full, &places).unwrap()).collect::<Vec<_>>();
-        assert_eq!(sockets.permits().available_permits(), free);
-        assert!(sockets.refusal(&full, &places).is_none());
-
-        drop(held.pop().unwrap());
-        held.push(sockets.admit(&full).unwrap());
-        drop(refusals.pop().unwrap());
-        refusals.push(sockets.refusal(&full, &places).unwrap());
-    }
-
-    #[tokio::test]
-    async fn flight_connection_limit_counts_distinct_peer_addresses() {
-        let sockets =
-            sockets(crate::sockets::FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed());
-        let address = |number| IpAddr::V4(Ipv4Addr::from(number));
-        let mut held = (1..=shukuzo_sql::flight::MAX_CONNECTIONS)
-            .map(|number| sockets.admit(&address(number as u32)).unwrap())
+        let mut held = (0..shukuzo_sql::flight::MAX_CONNECTIONS)
+            .map(|_| sockets.admit().unwrap())
             .collect::<Vec<_>>();
-        let other = address(u32::MAX);
-        assert!(sockets.admit(&other).is_none());
-
+        assert!(sockets.admit().is_none());
         drop(held.pop().unwrap());
-        let replacement = sockets.admit(&other).unwrap();
-        assert!(sockets.admit(&other).is_none());
-        assert!(sockets.admit(&address(1)).is_none());
-        drop(replacement);
-        held.push(sockets.admit(&address(1)).unwrap());
-        assert_eq!(held.len(), shukuzo_sql::flight::MAX_CONNECTIONS);
-        assert!(sockets.admit(&other).is_none());
-
-        drop(held);
-        let held = (1..=shukuzo_sql::flight::MAX_CONNECTIONS)
-            .map(|number| sockets.admit(&address(number as u32)).unwrap())
-            .collect::<Vec<_>>();
-        assert!(sockets.admit(&other).is_none());
-        drop(held);
+        held.push(sockets.admit().unwrap());
+        assert!(sockets.admit().is_none());
     }
 }

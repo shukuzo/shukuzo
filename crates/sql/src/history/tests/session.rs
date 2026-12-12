@@ -43,7 +43,7 @@ async fn runtime_services_are_built_once() {
     let owner = Head::new(Arc::clone(&store));
     let mut runtimes = Vec::new();
     for _ in 0..4 {
-        let session = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
         runtimes.push(Arc::clone(session.state().runtime_env()));
     }
     let pools: BTreeSet<_> = runtimes
@@ -80,11 +80,11 @@ async fn sessions_share_configuration_independent_definitions_and_execution_omit
     let (_directory, store, _, _) = store(1, None);
     let finalized = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let first = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+    let first = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
     let registered = registry_definitions(first.state());
     assert!(!registered.is_empty());
     for statement in 0..4 {
-        let session = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
         let expected = first.state().scalar_functions();
         let actual = session.state().scalar_functions();
         assert_eq!(actual.len(), expected.len());
@@ -110,7 +110,7 @@ async fn runtime_services_preserve_query_pools_and_answers() {
     let (_directory, store) = super::genesis_store(1);
     let finalized = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let mut session = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+    let mut session = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
     let full = rows(&mut session, "SELECT number FROM blocks").await;
     let reference = SessionContext::new();
     let _ = reference
@@ -124,7 +124,7 @@ async fn runtime_services_preserve_query_pools_and_answers() {
             "SELECT number, abs(CAST(number AS BIGINT)-4094) AS distance, sum(number) OVER () AS total, row_number() OVER (ORDER BY number DESC) AS position FROM blocks ORDER BY number",
             "SELECT count(*) AS count, sum(number) AS total FROM blocks",
         ] {
-            let session = Session::new(&owner, finalized.clone(), bytes).await.unwrap();
+            let session = Session::new(&owner, finalized.clone(), bytes).unwrap();
             let pool = Arc::clone(&session.state().runtime_env().memory_pool);
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();
@@ -145,23 +145,23 @@ async fn native_session_reuse_requires_release_of_the_previous_runtime() {
     let (_directory, store, _, _) = store(1, None);
     let finalized = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
-    let first = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+    let first = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
     let definition = Arc::clone(&first.state().scalar_functions()["to_timestamp"]);
     finish(first).await;
 
-    let describing = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+    let describing = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
     assert!(Arc::ptr_eq(&definition, &describing.state().scalar_functions()["to_timestamp"]));
     let schema =
         describing.schema("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
     assert_eq!(schema.fields().field(0).name(), "value");
     drop(schema);
 
-    let reused = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
+    let reused = Session::new(&owner, finalized.clone(), 64 << 20).unwrap();
     assert!(Arc::ptr_eq(&definition, &reused.state().scalar_functions()["to_timestamp"]));
     let runtime = Arc::clone(reused.state().runtime_env());
     finish(reused).await;
 
-    let fresh = Session::new(&owner, finalized, 64 << 20).await.unwrap();
+    let fresh = Session::new(&owner, finalized, 64 << 20).unwrap();
     assert!(!Arc::ptr_eq(&runtime, fresh.state().runtime_env()));
     assert!(!Arc::ptr_eq(&definition, &fresh.state().scalar_functions()["to_timestamp"]));
 }

@@ -13,6 +13,7 @@ use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::Encode;
+use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{BATCH_BYTES, Direction, HeaderProof};
@@ -114,7 +115,7 @@ pub(crate) fn run() {
     assert!(*unclosed.start() > shukuzo_test_support::slice::slice().first.0.number);
     let complete = recorded(unclosed.clone());
     assert_eq!(complete.num_rows(), BLOCKS_PER_FILE as usize);
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
     let run = |place: &str| {

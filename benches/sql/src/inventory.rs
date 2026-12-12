@@ -10,6 +10,7 @@ use arrow::array::{
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
+use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_test_utils::bench::bench;
@@ -87,7 +88,7 @@ pub(crate) fn run() {
     let last = head.header().number;
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |at: &Finalized, sql: &str| query::answer(&runtime, &owner, at, sql);
     for (place, block) in [

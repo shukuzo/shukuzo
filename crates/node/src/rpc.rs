@@ -54,6 +54,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
+/// How many JSON-RPC calls run at once: the server serves on as many threads and its pool admits
+/// as many calls.
+pub(crate) const SERVING: usize = 2;
+
 /// Reasons a JSON-RPC call of the node's own fails. Each answers the client once, as the error
 /// object that [`ErrorObjectOwned::from`] renders with the SDK's code and message.
 #[derive(Debug)]
@@ -306,7 +310,6 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>>
 pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     params: SpawnTasksParams<'_, Block, Client, TransactionPool, TRpc, Store>,
     listeners: Serving,
-    serving: Arc<tokio::sync::Semaphore>,
     status: &tokio::sync::watch::Receiver<Option<Arc<crate::informant::Status>>>,
     consensus: &tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
     sync_transitions: Arc<crate::warp::syncing::Syncing>,
@@ -346,6 +349,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         )?;
     }
     let hasher = *backend.hasher();
+    let serving = Arc::new(tokio::sync::Semaphore::new(SERVING));
     if let Some((socket, registry)) = listeners.prometheus {
         let listener = crate::listener::listen(socket).map_err(application)?;
         crate::cli::logging::event::Serving::Prometheus {
@@ -363,7 +367,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
                     registry,
                     crate::sockets::FIRST_REQUEST,
                     Arc::clone(&serving),
-                    hasher,
                 ),
             )
             .boxed(),
@@ -491,9 +494,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         entries,
         id_provider,
         serving,
-        crate::service::SERVING,
         crate::sockets::FIRST_REQUEST,
-        hasher,
     )
     .map_err(sc_service::Error::Application)?;
     let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();

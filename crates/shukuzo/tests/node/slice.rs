@@ -132,7 +132,7 @@ fn parent_code_hashes_include_finalized_and_held_upgrades() {
         drop((
             service.parts.import_queue,
             service.parts.transaction_pool,
-            (service.parts.link, service.parts.serving, service.parts.consensus),
+            (service.parts.link, service.parts.consensus),
         ));
         shukuzo_test_support::service::shutdown(service.task_manager).await;
     });

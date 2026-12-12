@@ -441,7 +441,7 @@ async fn runtime_history_preserves_substitutes() {
             0,
         );
         let head = authority.head().unwrap().clone();
-        let initial = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+        let initial = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let initial = inventory(initial.tables()).unwrap();
         append_remaining(&store, &mut authority, &headers, &states);
         let session = tests::session(&store, 64 << 20).await;
@@ -633,7 +633,7 @@ async fn sql_relations_use_configured_batch_size() {
                     block::table(
                         &tests::prepared(&store, &session.tables().head),
                         0..=7,
-                        &StatementControl::new(None),
+                        &Arc::new(StatementControl::default()),
                     )
                     .unwrap(),
                 ),

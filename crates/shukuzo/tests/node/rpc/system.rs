@@ -19,7 +19,7 @@ use sp_storage::well_known_keys::CODE;
 use substrate_frame_rpc_system::{System, SystemApiServer};
 
 use crate::node;
-use crate::rpc::{Node, configured_with_serving};
+use crate::rpc::{Node, configured};
 
 const NONCE: u32 = 7;
 
@@ -48,14 +48,6 @@ fn start(directory: &std::path::Path) -> Node {
 }
 
 pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
-    start_code_with_serving(directory, code, shukuzo_node::service::SERVING)
-}
-
-pub(crate) fn start_code_with_serving(
-    directory: &std::path::Path,
-    code: Vec<u8>,
-    permits: usize,
-) -> Node {
     let root = BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1);
     let genesis = history::header(0, H256::zero(), root);
     let mut fork = spec::fork(0, (genesis.hash(), 0));
@@ -65,7 +57,7 @@ pub(crate) fn start_code_with_serving(
         serde_json::to_vec(&spec::document("generated", [(CODE.to_vec(), code)], &[fork])).unwrap();
     let (config, command) =
         node::configuration(&document, directory, &["--sync=full", "--rpc-methods=unsafe"], 32);
-    configured_with_serving(config, command, &document, permits)
+    configured(config, command, &document)
 }
 
 fn sdk(node: &Node, deny: DenyUnsafe) -> RpcModule<()> {

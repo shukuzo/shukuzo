@@ -12,6 +12,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use frame_decode::storage::encode_storage_key_prefix;
 use shukuzo_core::merkle::Entry;
+use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::finality::Finalized;
@@ -252,7 +253,7 @@ pub(crate) fn run() {
     assert_eq!(encoded(&account, &map, Some(&arrays[0]), POINTS), present);
     let absent = encoded(&account, &map, Some(&arrays[1]), POINTS);
     assert!(absent.iter().all(|key| !state.contains_key(key)));
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::batches(&runtime, &owner, &head, sql);
     let cases = [

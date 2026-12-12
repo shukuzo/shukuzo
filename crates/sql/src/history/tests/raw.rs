@@ -970,9 +970,7 @@ async fn storage_diff_reads_change_rows_only() {
     assert_eq!(tests::count(&context, "SELECT count(*) FROM difference a JOIN difference b ON a.child_trie_key = b.child_trie_key AND a.key = b.key").await, 6);
     // reason: the proof's first block is the bootstrap block 4092.
     let earlier =
-        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[2].clone(), 64 << 20)
-            .await
-            .unwrap();
+        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[2].clone(), 64 << 20).unwrap();
     let (_, earlier_state) =
         state::table(&tests::statement(&earlier), 4092..=earlier.head().header().number).unwrap();
     let context = tests::context(&earlier);
@@ -982,9 +980,7 @@ async fn storage_diff_reads_change_rows_only() {
     assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 4095);
 
     let initial =
-        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20)
-            .await
-            .unwrap();
+        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20).unwrap();
     let (_, plan) = history::read(
         &crate::tables::Statement::capture(
             initial.tables(),
@@ -1235,7 +1231,7 @@ async fn history_preserves_authenticated_absence() {
     });
     assert_eq!(tests::forget(directory.path(), &kinds), 2);
     let store = tests::reopen(directory.path(), &document);
-    let session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let (_, table) = state::diff(&tests::statement(&session), 4093..=4095).unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("difference", Arc::new(table)).unwrap();
@@ -1739,11 +1735,11 @@ async fn state_projections_hold_only_their_columns() {
         tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let head = Head::new(store);
-    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let declared = head.declared(None).unwrap().unwrap();
     let scan = async |sql: &str| {
         let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
         let memory = Arc::clone(&pool);
-        let mut session = head.served(&declared, memory, Vec::new()).unwrap();
+        let mut session = head.served(&declared, memory).unwrap();
         (tests::rows(&mut session, sql).await, pool.peak_reserved())
     };
     let (full, full_peak) = scan("SELECT * FROM state").await;

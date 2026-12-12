@@ -20,7 +20,6 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 #[derive(Encode, TypeInfo)]
 struct Record<E: TypeInfo + 'static> {
@@ -671,8 +670,7 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
         "SELECT column_name, is_nullable, data_type FROM information_schema.columns          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' AND ordinal_position >= 8          ORDER BY ordinal_position",
     ).await;
     let connection = Arc::new(crate::flight::Connection::new(16 << 20));
-    let clock = crate::flight::Clock::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
-    let server = crate::flight::Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let server = crate::flight::Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let request = CommandStatementQuery {
         query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
         transaction_id: None,
@@ -691,11 +689,9 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
     let mut descriptor =
         tonic::Request::new(FlightDescriptor::new_cmd(request.as_any().encode_to_vec()));
     let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
-    let _ = descriptor.extensions_mut().insert(clock.clone());
     let mut reply = server.get_flight_info(descriptor).await.unwrap().into_inner();
     let mut ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
     let _ = ticket.extensions_mut().insert(connection);
-    let _ = ticket.extensions_mut().insert(clock);
     let response = server.do_get(ticket).await.unwrap().into_inner();
     let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(
         response.map_err(arrow_flight::error::FlightError::from),
@@ -868,7 +864,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
         WHERE b.number = 4093 AND e.block = 4094
           AND e.signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'";
     let params = || ParamValues::List(Vec::new());
-    let before = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let before = head.session(None, 64 << 20).unwrap().unwrap();
     let missing_before = before.stream(sql, params()).await.err().unwrap();
     assert!(
         shukuzo_core::error::report(&missing_before).contains("block 4093"),
@@ -895,7 +891,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
     let config = head.template_mut().config().take().unwrap();
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
 
-    let during = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let during = head.session(None, 64 << 20).unwrap().unwrap();
     let missing_during = during.stream(sql, params()).await.err().unwrap();
     assert!(hook.0.lock().is_none());
     assert!(
@@ -903,7 +899,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
         "{missing_during}"
     );
 
-    let after = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let after = head.session(None, 64 << 20).unwrap().unwrap();
     let batches: Vec<_> = after.stream(sql, params()).await.unwrap().try_collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let batch = batches.iter().find(|batch| batch.num_rows() != 0).unwrap();

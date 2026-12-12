@@ -407,9 +407,7 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
         Vec::new(),
         None,
         Arc::clone(&pool),
-        1,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -458,9 +456,7 @@ fn subscription_server(
         Vec::new(),
         None,
         Arc::clone(&node.pool),
-        2,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap()
 }

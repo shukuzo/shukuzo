@@ -7,6 +7,7 @@ use crate::{query, slice};
 
 use arrow::record_batch::RecordBatchWriter as _;
 use shukuzo_sql::export::{Format, Writer};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ pub(crate) fn run() {
     // while the calling thread reads its batches, so the runtime keeps one worker of its own.
     let runtime = query::runtime();
     // reason: the node holds one owner of the head's declarations for every statement it serves.
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let export = |format: Option<Format>| {
         let reader = query::plan(&runtime, &owner, &head, SQL);
         let _entered = runtime.enter();

@@ -49,8 +49,7 @@ async fn preserve_accepted_input() {
             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
         });
         shukuzo_store::testing::bootstrap(&store, rows, &head);
-        let session =
-            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
+        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let context = tests::context(&session);
         let _ = context
             .register_table("chains", Arc::new(table::chains(session.tables()).unwrap()))

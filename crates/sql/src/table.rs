@@ -7,8 +7,7 @@ use arrow::datatypes::{DataType, SchemaRef};
 use core::pin::Pin;
 use datafusion::catalog::MemTable;
 use datafusion::catalog::view::ViewTable;
-use datafusion::common::runtime::SpawnedTask;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -17,7 +16,6 @@ use datafusion::functions::core::expr_fn::get_field;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::col;
-use futures::TryStreamExt as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use std::sync::Arc;
@@ -85,7 +83,6 @@ struct Batches<F, I> {
     source: Source<F, I>,
     pending: Arc<MemoryReservation>,
     context: Arc<TaskContext>,
-    active: Arc<dyn Fn() -> bool + Send + Sync>,
     observation: Observation,
 }
 
@@ -97,22 +94,6 @@ cfg_select! {
     _ => {
         /// Nothing: production keeps nothing of a production.
         type Observation = ();
-    }
-}
-
-#[clippy::has_significant_drop]
-struct Cancellation(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the consumer's drop clears the flag that the producing task polls"
-    )]
-    Arc<core::sync::atomic::AtomicBool>,
-);
-
-impl Drop for Cancellation {
-    fn drop(&mut self) {
-        // reason: the flag only stops the producer, which publishes no memory through it.
-        self.0.store(false, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -179,61 +160,38 @@ pub(crate) fn published_stream<I: Iterator<Item = Result<RecordBatch>> + Send + 
     + 'static,
 ) -> SendableRecordBatchStream {
     let pending = Arc::new(MemoryConsumer::new(name).register(context.memory_pool()));
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the stream's drop clears the flag that the producing task polls"
-    )]
-    let alive = Arc::new(core::sync::atomic::AtomicBool::new(true));
-    let cancellation = Cancellation(Arc::clone(&alive));
-    // reason: the flag only stops the producer, which reads no memory published through it.
     let initial: Batches<_, I> = Batches {
         source: Source::New(initialize),
         pending,
         context,
-        active: Arc::new(move || alive.load(core::sync::atomic::Ordering::Acquire)),
         observation: Observation::default(),
     };
-    let batches = futures::stream::try_unfold(initial, async move |mut state| {
-        let control = state
-            .context
-            .session_config()
-            .get_extension::<crate::session::control::StatementControl>();
-        let permit = match state.context.session_config().get_extension::<tokio::sync::Semaphore>()
-        {
-            Some(reads) => Some(crate::session::control::owned_permit(&reads).await),
-            None => None,
+    let batches =
+        futures::stream::try_unfold(initial, |state| core::future::ready(state.advance()));
+    Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+}
+
+impl<
+    F: FnOnce(&Arc<MemoryReservation>, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<I>,
+    I: Iterator<Item = Result<RecordBatch>>,
+> Batches<F, I>
+{
+    /// The next batch, made in the poll that asks for it, and the state after it.
+    fn advance(mut self) -> Result<Option<(RecordBatch, Self)>> {
+        let mut source = match self.source {
+            Source::New(start) => {
+                self.observation = observe_start(&self.context);
+                // reason: each batch is made inside its reader's poll, so the reader is there
+                // for as long as the source runs.
+                start(&self.pending, Arc::new(|| true))?
+            }
+            Source::Rows(source) => source,
         };
-        SpawnedTask::spawn_blocking(move || {
-            let _permit_guard = permit;
-            if let Some(control) = &control {
-                control.check()?;
-            }
-            if !(state.active)() {
-                return Ok(None);
-            }
-            if matches!(state.source, Source::New(_)) {
-                state.observation = observe_start(&state.context);
-            }
-            let mut source = match state.source {
-                Source::New(start) => start(&state.pending, Arc::clone(&state.active))?,
-                Source::Rows(source) => source,
-            };
-            let Some(batch) = source.next().transpose()? else { return Ok(None) };
-            state.source = Source::Rows(source);
-            state.observe_rows(batch.num_rows());
-            Ok(Some((batch, state)))
-        })
-        .join_unwind()
-        .await
-        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
-    });
-    Box::pin(RecordBatchStreamAdapter::new(
-        schema,
-        batches.map_ok(move |batch| {
-            let _cancellation_guard = &cancellation;
-            batch
-        }),
-    ))
+        let Some(batch) = source.next().transpose()? else { return Ok(None) };
+        self.source = Source::Rows(source);
+        self.observe_rows(batch.num_rows());
+        Ok(Some((batch, self)))
+    }
 }
 
 /// Records the start of a production, for the tests that count them.
@@ -395,71 +353,5 @@ pub(crate) mod tests {
         if let Some(record) = observation {
             record(rows);
         }
-    }
-
-    fn started(observations: &Arc<Observations>) -> Production {
-        // reason: the count is a statistic; no other memory is published through it.
-        let _ = observations.starts.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        Production(Arc::clone(observations))
-    }
-
-    /// The stream of batches `produce` emits from a blocking task. Each batch is charged to the
-    /// query's pool until the consumer takes it. The callback's reservation also owns any returned
-    /// buffers it builds, so enqueueing them does not charge those buffers again. The producer waits
-    /// before constructing another batch; `emit` returns false once the consumer has gone.
-    pub(crate) fn produce(
-        name: &'static str,
-        schema: SchemaRef,
-        context: &TaskContext,
-        produce: impl FnOnce(
-            &mut dyn FnMut(RecordBatch) -> Result<bool>,
-            &(dyn Fn() -> bool + Sync),
-            &Arc<MemoryReservation>,
-        ) -> Result<()>
-        + Send
-        + 'static,
-    ) -> SendableRecordBatchStream {
-        let mut output = datafusion::physical_plan::stream::RecordBatchReceiverStream::builder(
-            Arc::clone(&schema),
-            IN_FLIGHT_BATCHES,
-        );
-        let (released, mut consumed) = tokio::sync::mpsc::channel(IN_FLIGHT_BATCHES);
-        let sender = output.tx();
-        let pending = Arc::new(MemoryConsumer::new(name).register(context.memory_pool()));
-        let observations = context.session_config().get_extension::<Observations>();
-        // reason: the producer blocks while its one batch awaits the consumer, and ends at its next
-        // emit after the consumer drops the stream.
-        output.spawn_blocking(move || {
-            let _production_guard = observations.as_ref().map(started);
-            produce(
-                &mut |batch| {
-                    if let Some(observations) = &observations {
-                        // reason: the count is a statistic; no other memory is published through it.
-                        let _ = observations
-                            .rows
-                            .fetch_add(batch.num_rows(), core::sync::atomic::Ordering::SeqCst);
-                    }
-                    let retained = pending.size();
-                    let bytes = batch_bytes(&batch);
-                    pending.try_resize(retained.max(bytes))?;
-                    // reason: tokio mpsc: blocking_send fails only when the consumer dropped the stream, which stops the producer.
-                    let open = sender.blocking_send(Ok(batch)).is_ok()
-                        && consumed.blocking_recv().is_some();
-                    pending.try_resize(retained)?;
-                    Ok(open)
-                },
-                &|| sender.is_closed(),
-                &pending,
-            )
-        });
-        Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            output.build().map_ok(move |batch| {
-                // reason: the sole producer waits for this acknowledgement; a dropped producer
-                // needs none. The producer then releases its queue charge before constructing the next batch.
-                released.try_send(()).unwrap_or(());
-                batch
-            }),
-        ))
     }
 }

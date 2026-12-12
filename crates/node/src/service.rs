@@ -10,15 +10,10 @@
     reason = "`pool`, `prepared`, `rpc`, `consensus`, `engines` and `runtime_apis` have their external interface at the service path, which main, the benches and the integration tests use"
 )]
 
-/// How many served computations run at once: JSON-RPC serves on as many threads and admits as
-/// many calls, and Flight SQL statements and their planning hold the same permits.
-pub const SERVING: usize = 2;
-
 pub use crate::informant::Moment;
 pub use crate::pool::TransactionPool;
 pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
-pub use crate::rpc::concurrency::TARGET;
 pub use crate::rpc::{Listeners, reserve};
 pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown};
 pub use engines::Engines;
@@ -32,7 +27,6 @@ use std::sync::Arc;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
-use rayon::ThreadPool;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::execution_extensions::ExecutionExtensions;
@@ -61,7 +55,6 @@ use sc_service::{
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
-use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use shukuzo_store::chain::{Chain, Persisted, Request};
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
@@ -149,7 +142,6 @@ pub struct Parts {
     pub import_queue: BasicQueue<Block>,
     pub transaction_pool: Arc<TransactionPool>,
     pub link: GrandpaLinkHalf,
-    pub serving: Arc<tokio::sync::Semaphore>,
     pub consensus: Consensus,
     pub head_executing: HeadExecuting,
 }
@@ -248,22 +240,6 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
-
-/// The process's SQL planning pool, `SERVING` threads named `sql-plan-{i}`, separate from async
-/// serving and native source workers. Jobs retain their resources until they end, including after
-/// cancellation.
-pub fn planning_worker() -> Result<PlanningWorker, std::io::Error> {
-    let pool = planning_pool()?;
-    Ok(PlanningWorker::new(move |job| pool.spawn(job)))
-}
-
-fn planning_pool() -> Result<Arc<ThreadPool>, std::io::Error> {
-    let builder = rayon::ThreadPoolBuilder::new()
-        .num_threads(SERVING)
-        .thread_name(|index| format!("sql-plan-{index}"))
-        .stack_size(PLANNING_STACK_BYTES);
-    builder.build().map(Arc::new).map_err(std::io::Error::other)
-}
 
 /// Builds rayon's global pool once, with one thread.
 ///
@@ -802,7 +778,6 @@ pub fn new_partial(
             import_queue,
             transaction_pool,
             link,
-            serving: Arc::new(tokio::sync::Semaphore::new(SERVING)),
             consensus,
             head_executing,
         },
@@ -902,7 +877,6 @@ fn new_full(
         import_queue,
         transaction_pool,
         link,
-        serving,
         consensus: engines,
         head_executing,
     } = parts;
@@ -1276,7 +1250,6 @@ fn new_full(
             telemetry: None,
         },
         listeners,
-        serving,
         &status,
         &consensus,
         sync_transitions,

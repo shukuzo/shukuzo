@@ -547,10 +547,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                     Vec::new(),
                     None,
                     Arc::clone(&pool),
-                    1,
-                    crate::sockets::FIRST_REQUEST,
-shukuzo_store::SeedableRandomState::fixed() ,
-                )
+                    crate::sockets::FIRST_REQUEST)
                 .unwrap();
                 let address = server.listen_addrs()[0];
                 let host = address.to_string();
@@ -690,9 +687,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
         Vec::new(),
         None,
         pool,
-        1,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let id = "a".repeat(MAX_RESPONSE_BYTES - 128);
@@ -1784,9 +1779,7 @@ async fn runtime_version_answers_the_declared_version() {
         entries,
         None,
         Arc::new(tokio::sync::Semaphore::new(2)),
-        2,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let expected =
@@ -1989,9 +1982,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
         Vec::new(),
         None,
         Arc::clone(&pool),
-        POOL_PERMITS,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -2079,9 +2070,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         crate::rpc::keys::Keys::new(Arc::clone(&client)).entries(),
         None,
         Arc::clone(&pool),
-        POOL as usize,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let hash = store.chain().genesis_hash();
@@ -2617,9 +2606,7 @@ fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
         Vec::new(),
         None,
         Arc::new(tokio::sync::Semaphore::new(1)),
-        1,
         crate::sockets::FIRST_REQUEST,
-        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     serving.block_on(async {

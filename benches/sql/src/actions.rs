@@ -16,10 +16,10 @@ use arrow_flight::sql::{
 use arrow_flight::{Action, ActionType, Criteria, Empty, FlightDescriptor, Ticket};
 use futures::TryStreamExt as _;
 use prost::Message as _;
-use shukuzo_sql::flight::{Clock, Connection, Server};
+use shukuzo_sql::flight::{Connection, Server};
+use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
-use std::time::SystemTime;
 use tonic::{Code, Request, Response, Status};
 
 const ITERATIONS: u32 = 64;
@@ -27,7 +27,6 @@ const ITERATIONS: u32 = 64;
 struct Calls {
     server: Server,
     connection: Arc<Connection>,
-    clock: Clock,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -47,7 +46,6 @@ impl Calls {
     fn request<T>(&self, body: T) -> Request<T> {
         let mut request = Request::new(body);
         let _ = request.extensions_mut().insert(Arc::clone(&self.connection));
-        let _ = request.extensions_mut().insert(self.clock.clone());
         request
     }
 
@@ -84,9 +82,8 @@ impl Calls {
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let calls = Calls {
-        server: Server::new(Arc::new(query::head(store)), memory::QUERY_BYTES, 2, None),
+        server: Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, None),
         connection: Arc::new(Connection::new(memory::QUERY_BYTES)),
-        clock: Clock::new(|| SystemTime::UNIX_EPOCH),
         runtime: query::runtime(),
     };
     let listed = |request| {
@@ -209,7 +206,7 @@ pub(crate) fn run() {
                     panic!("a statement query command");
                 };
                 assert!(statement.transaction_id.is_some());
-                Status::unimplemented("read-only Flight SQL has no transactions")
+                Status::unimplemented("the node's tables are read-only; there are no transactions.")
             },
         );
         bench(&format!("decode a {bytes}-SQL-byte Flight command with prost"), ITERATIONS, || {

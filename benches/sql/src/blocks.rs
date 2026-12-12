@@ -9,6 +9,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
 use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
+use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, HeaderProof};
@@ -59,7 +60,7 @@ pub(crate) fn run() {
     let last = head.header().number;
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
-    let owner = query::head(Arc::clone(&store));
+    let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
     for count in [1, 8, 16] {

@@ -86,27 +86,16 @@ fn start(path: &Path, first: (H256, u32), args: &[&str], registry: Option<Regist
 }
 
 fn configured(config: sc_service::Configuration, command: node::Command, document: &[u8]) -> Node {
-    configured_with_serving(config, command, document, service::SERVING)
-}
-
-fn configured_with_serving(
-    config: sc_service::Configuration,
-    command: node::Command,
-    document: &[u8],
-    permits: usize,
-) -> Node {
     let (store, genesis) = node::store(&config, &command, document).unwrap();
-    configured_store(config, store, genesis, permits)
+    configured_store(config, store, genesis)
 }
 
 fn configured_store(
     config: sc_service::Configuration,
     store: Arc<Store>,
     genesis: sp_storage::Storage,
-    permits: usize,
 ) -> Node {
-    let mut partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    partial.parts.serving = Arc::new(tokio::sync::Semaphore::new(permits));
+    let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let consensus = partial.parts.consensus.clone();
     let (client, pool) =
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
@@ -1583,7 +1572,6 @@ async fn storage_diff_is_the_sdk_states_difference() {
             node.store.finalized(None).unwrap().unwrap(),
             64 << 20,
         )
-        .await
         .unwrap();
         let reader = session
             .execute(
@@ -3344,7 +3332,6 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                         node.store.finalized(None).unwrap().unwrap(),
                         64 << 20,
                     )
-                    .await
                     .unwrap();
                     let reader = session
                         .execute(
