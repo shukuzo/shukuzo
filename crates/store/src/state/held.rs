@@ -176,10 +176,16 @@ fn nodes<T>(
     let mut rest = items.into_iter();
     for piece in 0..pieces {
         let size = total / pieces + usize::from(piece < total % pieces);
-        let taken: Arc<[T]> = rest.by_ref().take(size).collect();
-        let first = taken.first().expect("as many pieces as items or fewer leave none empty");
-        out.push(Slot { least: least(first).clone(), node: node(taken) });
+        let taken = rest.by_ref().take(size).collect();
+        out.push(
+            slot(taken, least, node).expect("as many pieces as items or fewer leave none empty"),
+        );
     }
+}
+
+/// The node of `items` under its least write, or none where there are no items.
+fn slot<T>(items: Arc<[T]>, least: fn(&T) -> &Write, node: fn(Arc<[T]>) -> Node) -> Option<Slot> {
+    Some(Slot { least: least(items.first()?).clone(), node: node(items) })
 }
 
 /// Pushes the leaves of `writes` onto `out`.
@@ -278,13 +284,22 @@ impl Insertion<'_> {
     }
 }
 
+/// What a sweep makes of one node.
+#[derive(Clone)]
+enum Swept {
+    /// The node holds no write to drop and stays as it is.
+    Kept,
+    /// The node of the writes it keeps, or none where it keeps none.
+    Left(Option<Slot>),
+}
+
 /// The nodes of one drain's maps brought to one base, each swept once: every map that shares a
 /// node shares what takes its place.
 struct Sweep {
     base: u32,
-    /// What takes the place of each swept node, by the node's address, or none where it holds no
-    /// write to drop. The blocks being drained hold those nodes, so no address names two of them.
-    swept: HashMap<usize, Option<Vec<Slot>>, FixedState>,
+    /// What takes the place of each swept node, by the node's address. The blocks being drained
+    /// hold those nodes, so no address names two of them.
+    swept: HashMap<usize, Swept, FixedState>,
     /// What is left of each run that the base cuts, by the run's address, likewise.
     cut: HashMap<usize, Run, FixedState>,
 }
@@ -317,13 +332,13 @@ impl Sweep {
     /// The trie at `root` without the writes at or below the base.
     fn trie(&mut self, root: &Node) -> Option<Node> {
         match self.node(root, Depth::ROOT) {
-            Some(slots) => rooted(slots),
-            None => Some(root.clone()),
+            Swept::Kept => Some(root.clone()),
+            Swept::Left(slot) => slot.map(|slot| slot.node),
         }
     }
 
-    /// What takes the place of `node`, or none where it holds no write to drop.
-    fn node(&mut self, node: &Node, depth: Depth) -> Option<Vec<Slot>> {
+    /// What takes the place of `node`.
+    fn node(&mut self, node: &Node, depth: Depth) -> Swept {
         if let Some(swept) = self.swept.get(&node.address()) {
             return swept.clone();
         }
@@ -347,33 +362,31 @@ impl Sweep {
         write.place.number() > self.base
     }
 
-    /// What takes the place of the leaf of `writes`, or none where each is kept.
-    fn kept_leaf(&self, writes: &[Write]) -> Option<Vec<Slot>> {
+    /// What takes the place of the leaf of `writes`.
+    fn kept_leaf(&self, writes: &[Write]) -> Swept {
         if writes.iter().all(|write| self.keeps(write)) {
-            return None;
+            return Swept::Kept;
         }
-        let mut out = Vec::with_capacity(1);
-        leaves(writes.iter().filter(|write| self.keeps(write)).cloned().collect(), &mut out);
-        Some(out)
+        let kept = writes.iter().filter(|write| self.keeps(write)).cloned().collect();
+        Swept::Left(slot(kept, |write| write, Node::Leaf))
     }
 
     /// What takes the place of the inner node of `slots`, `below` being what takes the place of
-    /// each child, or none where each child stays as it is.
-    fn kept_inner(slots: &[Slot], below: Vec<Option<Vec<Slot>>>) -> Option<Vec<Slot>> {
-        if below.iter().all(Option::is_none) {
-            return None;
+    /// each child.
+    fn kept_inner(slots: &[Slot], below: Vec<Swept>) -> Swept {
+        if below.iter().all(|swept| matches!(swept, Swept::Kept)) {
+            return Swept::Kept;
         }
-        let mut left = Vec::with_capacity(slots.len());
         // reason: the caller pushed one item to `below` for each slot of `slots`.
-        for (slot, swept) in slots.iter().zip(below) {
-            match swept {
-                Some(nodes) => left.extend(nodes),
-                None => left.push(slot.clone()),
-            }
-        }
-        let mut out = Vec::with_capacity(1);
-        inner(left, &mut out);
-        Some(out)
+        let left = slots
+            .iter()
+            .zip(below)
+            .filter_map(|(slot, swept)| match swept {
+                Swept::Kept => Some(slot.clone()),
+                Swept::Left(left) => left,
+            })
+            .collect();
+        Swept::Left(slot(left, |slot| &slot.least, Node::Inner))
     }
 }
 

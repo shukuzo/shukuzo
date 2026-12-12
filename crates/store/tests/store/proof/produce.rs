@@ -320,10 +320,9 @@ fn closed() -> Closed {
         assert_eq!(merkle.blocks(), Some(4089..=4089));
         let Either::Right(proven) = decode(&proof, store.chain()) else { panic!("interval") };
         assert_eq!(proven.blocks().len(), 1);
-        for (_, finalized) in proven.blocks() {
-            let (merkle, _charge) = proven.merkle(finalized.header().number).unwrap();
+        for finalized in proven.blocks() {
             assert_eq!(
-                merkle.root(),
+                proven.values().root(),
                 headers[(finalized.header().number - 4087) as usize].state_root
             );
         }

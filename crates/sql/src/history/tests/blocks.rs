@@ -372,7 +372,7 @@ async fn preserve_closed_bodies() {
         let (directory, store, proven, bodies) = closed_bodies(typed, 0..257);
         let session = Session::new(
             &Head::new(Arc::clone(&store)),
-            proven.blocks().last().unwrap().1.clone(),
+            proven.blocks().last().unwrap().clone(),
             64 << 20,
         )
         .await
@@ -508,7 +508,7 @@ async fn block_batches_stay_within_batch_bytes() {
     );
     let session = Session::new(
         &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().1.clone(),
+        proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
     .await
@@ -531,7 +531,7 @@ async fn in_number_order_are_not_sorted() {
     let (_directory, store, proven, _) = closed_bodies(false, 0..2);
     let session = Session::new(
         &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().1.clone(),
+        proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
     .await
@@ -1226,7 +1226,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let bodies = [Vec::new(), Vec::new(), body.clone()];
     let (_sender_directory, sender, proven, document) =
         closed(states.clone(), bodies.clone(), None, &[], &[]);
-    let headers = proven.blocks().iter().map(|(_, head)| head.header().clone()).collect::<Vec<_>>();
+    let headers = proven.blocks().iter().map(|head| head.header().clone()).collect::<Vec<_>>();
     let states = core::iter::once(states[0].clone()).chain(states).collect::<Vec<_>>();
     let bodies = core::iter::once(Vec::new()).chain(bodies).collect::<Vec<_>>();
     let (_receiver_directory, receiver) =
@@ -1365,7 +1365,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     let state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
     let (_source_directory, source, proven, document) =
         closed(vec![state.clone(); 3], [Vec::new(), Vec::new(), Vec::new()], None, &[], &[]);
-    let headers = proven.blocks().iter().map(|(_, head)| head.header().clone()).collect::<Vec<_>>();
+    let headers = proven.blocks().iter().map(|head| head.header().clone()).collect::<Vec<_>>();
     assert_eq!(headers.len(), 4);
     let key = AuthorityPair::from_seed(&[1; 32]);
     let mut document: Value = serde_json::from_slice(&document).unwrap();
@@ -1531,7 +1531,7 @@ async fn block_gather_emits_oversized_bodies_before_reading_the_range() {
     );
     let session = Session::new(
         &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().1.clone(),
+        proven.blocks().last().unwrap().clone(),
         64 << 20,
     )
     .await

@@ -481,7 +481,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     let either::Either::Right(proven) = proof.verify(store.chain(), &budget).unwrap() else {
         panic!("interval");
     };
-    assert!(proven.covering(30..=31).unwrap().iter().map(|(_, header)| header).eq(&finalized[1..]));
+    assert!(proven.covering(30..=31).unwrap().iter().eq(&finalized[1..]));
 
     std::fs::write(&path, b"previous").unwrap();
     let error = parse(&["--from", "30", "--to", "31", "--entry", "unknown::Type"])

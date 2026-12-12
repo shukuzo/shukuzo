@@ -120,7 +120,7 @@ fn an_interval_commits_to_exactly_its_blocks() {
             else {
                 panic!("interval proof")
             };
-            assert!(proven.blocks().iter().map(|(_, at)| at.header().number).eq(blocks.clone()));
+            assert!(proven.blocks().iter().map(|at| at.header().number).eq(blocks.clone()));
             eprintln!("interval {blocks:?} files={length} bytes={}", proof.encode().len());
             carried.push((merkle.first, merkle.values.clone(), merkle.changes.clone()));
         }
@@ -182,7 +182,7 @@ fn proves(
     else {
         panic!("interval proof")
     };
-    assert!(proven.blocks().iter().map(|(_, at)| at.header().number).eq(blocks), "proven blocks");
+    assert!(proven.blocks().iter().map(|at| at.header().number).eq(blocks), "proven blocks");
 }
 
 /// Merkle commitments inside one changes file, across two, from one into a drained segment,
@@ -636,7 +636,7 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
                         if proven
                             .blocks()
                             .iter()
-                            .map(|(_, at)| at.header().number)
+                            .map(|at| at.header().number)
                             .eq(blocks.clone()) => {}
                     Ok(_) => {
                         failures.push(format!("{name}: interval {offsets:?} proves other blocks"))

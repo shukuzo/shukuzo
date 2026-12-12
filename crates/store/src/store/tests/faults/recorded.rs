@@ -1206,22 +1206,18 @@ fn drain_publications_are_atomic() {
     let project = indexed_history;
     let reference = shukuzo_test_utils::directory::scratch();
     let store = prepare(reference.path());
-    assert_eq!(store.overlay.read().frozen_generations().count(), GENERATIONS as usize);
+    assert_eq!(store.overlay.read().frozen().count(), GENERATIONS as usize);
     let mut prefixes = vec![(store.core.published.load().published.drained(), project(&store))];
-    for remaining in (0..GENERATIONS).rev() {
-        let crate::store::LiveGeneration { ordinal: _, blocks, generation: _ } =
-            store.overlay.read().frozen().unwrap();
-        let commit = store.core.published.load().commit;
-        {
-            let closing = store.closing.lock();
-            assert!(store.drain(&closing, None).unwrap());
-        }
-        assert_eq!(store.core.published.load().commit, commit + 1);
-        assert_eq!(store.core.published.load().published.drained(), *blocks.end());
-        assert_eq!(store.overlay.read().undrained().0, remaining as usize);
-        prefixes.push((*blocks.end(), project(&store)));
+    let commit = store.core.published.load().commit;
+    {
+        let closing = store.closing.lock();
+        assert!(store.drain(&closing, None).unwrap());
     }
-    assert_eq!(prefixes.last().unwrap().0, headers.last().unwrap().number);
+    assert_eq!(store.core.published.load().commit, commit + 1);
+    let last = headers.last().unwrap().number;
+    assert_eq!(store.core.published.load().published.drained(), last);
+    assert_eq!(store.overlay.read().undrained().0, 0);
+    prefixes.push((last, project(&store)));
     assert!(
         prefixes[0].1.1.is_empty() && !prefixes[1].1.1.is_empty(),
         "the first segment gives the open range its key index"
@@ -1235,16 +1231,14 @@ fn drain_publications_are_atomic() {
     assert_eq!(project(&store), prefixes[0].1);
     let mut power = PowerLoss::new(source.path());
     let checked = Arc::new(AtomicU64::new(0));
-    let segment = Arc::new(AtomicUsize::new(0));
     let sites = Arc::new(Mutex::new(BTreeMap::<_, u64>::new()));
     let capture: Observer = {
-        let (disk, checked, chain, headers, prefixes, segment, sites) = (
+        let (disk, checked, chain, headers, prefixes, sites) = (
             Arc::clone(&power.disk),
             Arc::clone(&checked),
             Arc::clone(&chain),
             Arc::clone(&headers),
             Arc::clone(&prefixes),
-            Arc::clone(&segment),
             Arc::clone(&sites),
         );
         Arc::new(move |_, _, site| {
@@ -1255,12 +1249,11 @@ fn drain_publications_are_atomic() {
             restore(restored.path(), &image);
             let recovered = open_gap(chain.chain(), restored.path());
             history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
-            let at = segment.load(Ordering::SeqCst);
             let drained = recovered.core.published.load().published.drained();
             let actual = (drained, project(&recovered));
             assert!(
-                actual == prefixes[at] || actual == prefixes[at + 1],
-                "segment {at} sync cut {call} recovered a partial recording"
+                actual == prefixes[0] || actual == prefixes[1],
+                "sync cut {call} recovered a partial recording"
             );
             assert_eq!(
                 recovered.overlay.read().undrained().0,
@@ -1271,30 +1264,23 @@ fn drain_publications_are_atomic() {
         })
     };
     let capturing = power.before(capture);
-    for at in 0..GENERATIONS as usize {
-        segment.store(at, Ordering::SeqCst);
-        {
-            let closing = store.closing.lock();
-            assert!(store.drain(&closing, None).unwrap());
-        }
-        assert_eq!(project(&store), prefixes[at + 1].1);
-        let completed = image(&power.disk, 6 * SITE_SEED + at as u64);
-        let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), &completed);
-        let recovered = open_gap(chain.chain(), restored.path());
-        history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
-        let drained = recovered.core.published.load().published.drained();
-        assert_eq!(
-            (drained, project(&recovered)),
-            prefixes[at + 1],
-            "a kill after segment {at} keeps exactly its recorded prefix"
-        );
-        assert_eq!(
-            recovered.overlay.read().undrained().0,
-            GENERATIONS as usize - at - 1,
-            "a kill between segments keeps the rest held"
-        );
+    {
+        let closing = store.closing.lock();
+        assert!(store.drain(&closing, None).unwrap());
     }
+    assert_eq!(project(&store), prefixes[1].1);
+    let completed = image(&power.disk, 6 * SITE_SEED);
+    let restored = shukuzo_test_utils::directory::scratch();
+    restore(restored.path(), &completed);
+    let recovered = open_gap(chain.chain(), restored.path());
+    history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
+    let drained = recovered.core.published.load().published.drained();
+    assert_eq!(
+        (drained, project(&recovered)),
+        prefixes[1],
+        "a kill after the record keeps exactly its recorded prefix"
+    );
+    assert_eq!(recovered.overlay.read().undrained().0, 0, "a kill after the record holds nothing");
     drop(capturing);
     let calls = power.calls();
     let sites = sites.lock();
@@ -1304,18 +1290,16 @@ fn drain_publications_are_atomic() {
         paths
     });
     assert_eq!(paths.len(), 2, "drain synchronization census: {sites:?}");
-    // reason: each segment synchronizes both files and their directory before recording.
-    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(3 * u64::from(GENERATIONS))));
+    // reason: each segment synchronizes both its files, and the drain their directory once,
+    // before recording.
+    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(2 * u64::from(GENERATIONS) + 1)));
     let database_calls =
         paths.get("crates/store/src/store.rs").copied().expect("drain database synchronization");
-    assert!(
-        database_calls >= 2 * u64::from(GENERATIONS),
-        "two-phase database synchronization per segment: {sites:?}"
-    );
+    assert!(database_calls >= 2, "two-phase database synchronization per record: {sites:?}");
     assert_eq!(checked.load(Ordering::SeqCst), calls);
     assert_eq!(project(&store), prefixes.last().unwrap().1);
     println!(
-        "{GENERATIONS} segment records: {calls} explicit pre-sync cuts, including {database_calls} database synchronization calls; each completed prefix durable"
+        "{GENERATIONS} segments in one record: {calls} explicit pre-sync cuts, including {database_calls} database synchronization calls; the completed record durable"
     );
 }
 
@@ -1642,7 +1626,7 @@ fn closing_drops_the_key_index_atomically() {
         let store = open_range(&chain, &headers, path, false);
         // The range's blocks form one generation, so one drain keeps all of them.
         crate::store::tests::drain(&store);
-        assert!(store.overlay.read().frozen().is_none());
+        assert!(store.overlay.read().frozen().next().is_none());
         store
     };
     let close = |store: &Store| {

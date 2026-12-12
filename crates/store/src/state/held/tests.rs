@@ -460,6 +460,53 @@ fn a_drain_keeps_what_maps_share() {
     assert_eq!(root(&same, &fourth), root(&drained, &fourth));
 }
 
+/// One drain through three segments leaves every held block, its base, its path and its map as
+/// draining them one segment at a time does, forks that leave in each of them included.
+#[test]
+fn one_drain_equals_successive_drains() {
+    let mut random = Random(0x0BAD_F00D);
+    let mut record = Record::new();
+    let mut names = BTreeSet::new();
+    let mut held = HeldBlocks::new(&GENESIS, None);
+    let mut commit = |parent: &block::Key| {
+        let made = writes(&mut random);
+        names.extend(made.keys().cloned());
+        let (next, at) = record.commit(&held, parent, &made);
+        held = next;
+        at
+    };
+    let mut chain = vec![GENESIS];
+    for _ in 0..100_u32 {
+        let at = commit(chain.last().unwrap());
+        chain.push(at);
+    }
+    for (from, length) in [(29, 5), (60, 6), (90, 8), (97, 2)] {
+        let mut parent = chain[from];
+        for _ in 0..length {
+            parent = commit(&parent);
+        }
+    }
+    let tip = chain[100];
+    let mut successive = held.clone();
+    for end in [31, 63, 95] {
+        successive = record.drain(&successive, &tip, end);
+    }
+    let once = held.drain(&tip, 95);
+    record.check(&once);
+    record.check(&successive);
+    assert!(once.tree.keys().eq(successive.tree.keys()));
+    assert!(once.displaced.keys().eq(successive.displaced.keys()));
+    assert_eq!(once.displaced.size(), 5 + 6 + 8);
+    for at in once.blocks() {
+        let (one, each) = (once.branch(&at).unwrap(), successive.branch(&at).unwrap());
+        assert_eq!(one.base(), each.base());
+        assert_eq!(blocks_of(&one.path), blocks_of(&each.path));
+        assert_eq!(written(&one.map), written(&each.map));
+        record.check_reads(&at, one, &names, &mut Random(at.number));
+        record.check_reads(&at, each, &names, &mut Random(at.number));
+    }
+}
+
 /// A path finds the block at every height above its base and at no other. A child shares every
 /// run but its parent's last, and a drain cuts the run its base lies in once for all paths.
 #[test]

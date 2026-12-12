@@ -47,7 +47,7 @@ fn drain_repositions_equal_bytes_from_different_depths() {
     }
     let blocks = {
         let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
-            history.store.overlay.read().frozen().unwrap();
+            history.store.overlay.read().frozen().next().unwrap();
         generation.payloads().unwrap()
     };
     let before = &parent[prefix.as_slice()];
@@ -212,7 +212,7 @@ fn drain_merkle_rows_and_files_match_native_successors() {
         assert_eq!(parent.root(), history.states[0].0.state_root);
         commit_blocks(&mut history, case, &child, &keys.neighbor);
         let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
-            history.store.overlay.read().frozen().unwrap();
+            history.store.overlay.read().frozen().next().unwrap();
         let blocks = generation.payloads().unwrap();
         let mut expected = parent.clone();
         // reason: each payload is one block committed after the genesis state, so the headers

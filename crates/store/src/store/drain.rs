@@ -1,6 +1,6 @@
 use crate::close::{Flush, Removed, Written};
+use crate::store::DRAINED;
 use crate::store::blockchain::HASH_LEN;
-use crate::store::{DRAINED, LiveGeneration};
 use crate::{Store, StoreError};
 use parking_lot::MutexGuard;
 use std::sync::Arc;
@@ -10,42 +10,52 @@ use std::sync::Arc;
     reason = "the drain is one stage of the store's close path and lives with its tests"
 )]
 impl Store {
-    /// Records the oldest frozen generation if it ends at or before `through`. Its segments
-    /// reach stable storage before one transaction records them with the drained state. Its
-    /// blocks are released after installation, before another drain can start. Flat rows wait
-    /// for the range's close. The closing owner admits nothing.
+    /// Records every frozen generation that ends at or before `through` in one transaction. Each
+    /// generation's segments reach stable storage before the next is prepared, so the workspace
+    /// stays one segment; the transaction then records them all with one sweep of the held maps.
+    /// Their blocks are released after installation, before another drain can start. Flat rows
+    /// wait for the range's close. The closing owner admits nothing.
     pub(crate) fn drain(
         &self,
         _closing: &MutexGuard<'_, Option<crate::store::CommittedHead>>,
         through: Option<u32>,
     ) -> Result<bool, StoreError> {
-        let frozen = self
+        let frozen: Vec<_> = self
             .overlay
             .read()
             .frozen()
-            .filter(|live| through.is_none_or(|last| *live.blocks.end() <= last));
-        let Some(LiveGeneration { ordinal, blocks, generation }) = frozen else {
+            .take_while(|live| through.is_none_or(|last| *live.blocks.end() <= last))
+            .collect();
+        let (Some(oldest), Some(newest)) = (frozen.first(), frozen.last()) else {
             return Ok(false);
         };
-        let first = *blocks.start();
-        crate::probe::count(crate::probe::Site::DrainSelected, 1);
+        let (first, end, ordinal) = (*oldest.blocks.start(), *newest.blocks.end(), newest.ordinal);
+        crate::probe::count(crate::probe::Site::DrainSelected, frozen.len());
         let published = self.core.published.load_full();
-        // reason: only the closing owner clears a frozen generation, after recording it.
-        let payloads =
-            generation.payloads().expect("a frozen generation keeps its payloads until its drain");
-        let base = &published.published.drained_merkle;
-        let written = crate::close::segment::write(
-            self,
-            &self.core.directory,
-            Flush::Synced,
-            &payloads,
-            base,
-        )?;
-        let mut drained = base.clone();
-        for changes in &payloads {
-            drained = crate::state::successor(&drained, changes.merkle_delta())?;
+        let mut drained = published.published.drained_merkle.clone();
+        let mut written = Vec::new();
+        for live in &frozen {
+            // reason: only the closing owner clears a frozen generation, after recording it.
+            let payloads = live
+                .generation
+                .payloads()
+                .expect("a frozen generation keeps its payloads until its drain");
+            let segment = crate::close::segment::write(
+                self,
+                &self.core.directory,
+                Flush::Synced,
+                &payloads,
+                &drained,
+            )?;
+            crate::probe::count(crate::probe::Site::DrainBlocks, payloads.len());
+            crate::probe::count(crate::probe::Site::DrainOutputs, segment.len());
+            written.extend(segment);
+            for changes in &payloads {
+                drained = crate::state::successor(&drained, changes.merkle_delta())?;
+            }
         }
-        self.sync_prepared(payloads.len(), written.len());
+        crate::probe::reach(crate::probe::Site::DrainPreparing);
+        crate::close::synced(&self.core.directory, &self.core.writes);
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their
         // publications, so a drain excludes none of them.
@@ -58,28 +68,23 @@ impl Store {
             }
             let head = next.committed.expect("a frozen generation holds only finalized blocks");
             let head = crate::block::Key { number: head.number(), hash: head.hash().0 };
-            next.held = next.held.drain(&head, *blocks.end());
+            next.held = next.held.drain(&head, end);
             next.generations = Arc::new(
-                next.generations.iter().filter(|live| live.ordinal != ordinal).cloned().collect(),
+                next.generations.iter().filter(|live| live.ordinal > ordinal).cloned().collect(),
             );
             next.drained_merkle = drained.clone();
-            record_drained(write, ordinal, *blocks.end())?;
+            record_drained(write, ordinal, end)?;
             Ok(Vec::new())
         })?;
-        drop(payloads);
-        self.overlay.write().drained(ordinal);
+        let mut overlay = self.overlay.write();
+        for live in &frozen {
+            overlay.drained(live.ordinal);
+        }
+        drop(overlay);
         drop(writing);
         drop(files);
         self.progress.notify();
         Ok(true)
-    }
-
-    /// Reports the prepared `blocks` and `segments`, then brings the segments to stable storage.
-    fn sync_prepared(&self, blocks: usize, segments: usize) {
-        crate::probe::count(crate::probe::Site::DrainBlocks, blocks);
-        crate::probe::count(crate::probe::Site::DrainOutputs, segments);
-        crate::probe::reach(crate::probe::Site::DrainPreparing);
-        crate::close::synced(&self.core.directory, &self.core.writes);
     }
 
     /// The identities each of `written` replaces.

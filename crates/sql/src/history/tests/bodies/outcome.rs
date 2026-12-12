@@ -852,8 +852,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
     let bodies = [Vec::new(), Vec::new(), indexed.clone(), Vec::new()];
     let (_source, sender, proven, document) =
         tests::closed(Vec::from(&states[1..]), [Vec::new(), indexed, Vec::new()], None, &[], &[]);
-    let headers =
-        proven.blocks().iter().map(|(_, block)| block.header().clone()).collect::<Vec<_>>();
+    let headers = proven.blocks().iter().map(|block| block.header().clone()).collect::<Vec<_>>();
     let (_target, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 1, |_| Pruning::default());
     let mut head = Head::new(Arc::clone(&receiver));

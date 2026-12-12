@@ -189,7 +189,7 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
         let (_directory, store, proven, bodies) = blocks::closed_bodies(typed, [17]);
         let session = Session::new(
             &Head::new(Arc::clone(&store)),
-            proven.blocks().last().unwrap().1.clone(),
+            proven.blocks().last().unwrap().clone(),
             64 << 20,
         )
         .await

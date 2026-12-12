@@ -294,7 +294,7 @@ fn resolve_in(
     let numbers = substituted.chain(
         proven
             .into_iter()
-            .flat_map(|proven| proven.blocks().iter().map(|(_, block)| block.header().number)),
+            .flat_map(|proven| proven.blocks().iter().map(|block| block.header().number)),
     );
     for number in numbers {
         if states.contains(&number) {
@@ -373,8 +373,8 @@ fn identity_at(
         Ok((latest.1, Answer::History))
     } else {
         let proof = proven.filter(|proven| {
-            proven.blocks().first().is_some_and(|(_, first)| first.header().number <= number)
-                && proven.blocks().last().is_some_and(|(_, last)| number <= last.header().number)
+            proven.blocks().first().is_some_and(|first| first.header().number <= number)
+                && proven.blocks().last().is_some_and(|last| number <= last.header().number)
         });
         let answer = if proof.is_some() { Answer::Proof } else { Answer::History };
         Ok((proof.map(|proof| proof.code_hash(number)).transpose()?.flatten(), answer))
@@ -700,10 +700,10 @@ impl Blob {
 /// The header hash `proven` authenticates at state `number`.
 fn proven_hash(proven: &Proven, number: u32) -> H256 {
     let blocks = proven.blocks();
-    let found = blocks.binary_search_by_key(&number, |(_, header)| header.header().number);
+    let found = blocks.binary_search_by_key(&number, |header| header.header().number);
     // reason: a Proven's runs cover only its own headers' ranges.
     let index = found.expect("a proven run covers only its own headers");
-    let Some((_, header)) = blocks.get(index) else {
+    let Some(header) = blocks.get(index) else {
         unreachable!("a binary search returns an index inside the headers");
     };
     header.hash()

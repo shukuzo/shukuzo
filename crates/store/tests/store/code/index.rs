@@ -1600,7 +1600,7 @@ fn index_sources_in_interval_proof() {
             unreachable!()
         };
         // reason: the files it names reach back to the code at 29; the proof commits to 31 alone.
-        assert!(proven.blocks().iter().map(|(_, at)| at.header().number).eq([31]));
+        assert!(proven.blocks().iter().map(|at| at.header().number).eq([31]));
         let proof::kind::Kind::Interval { files, entries, blocks: _, merkle: _ } = proof.kind
         else {
             unreachable!()

@@ -42,7 +42,7 @@ async fn preserve_accepted_input() {
             Some(Pruning::default()),
             shukuzo_store::sync::testing::observed,
         );
-        let head = proven.blocks()[0].1.clone();
+        let head = proven.blocks()[0].clone();
         let rows = storage.top.iter().map(|(key, value)| shukuzo_store::Row {
             child: None,
             key: key.clone(),

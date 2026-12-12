@@ -87,7 +87,7 @@ pub(crate) fn run() {
                 let rows = core::mem::take(rows);
                 let _import = store.import_lock().write();
                 let proven = store.bootstrap(rows.into_iter().map(Ok), finalized, None).unwrap();
-                assert_eq!(proven.first().0.root(), finalized.header().state_root);
+                assert_eq!(proven.values().root(), finalized.header().state_root);
                 proven
             },
         );

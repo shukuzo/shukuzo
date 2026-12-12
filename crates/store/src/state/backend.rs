@@ -2301,7 +2301,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), headers[1].state_root);
 
-        assert!(store.overlay().read().frozen().is_some());
+        assert!(store.overlay().read().frozen().next().is_some());
         let old = reference.as_ref().unwrap();
         let old_nodes = requested(old, &[]);
         let next_nodes = requested(&sdk, &[]);
@@ -4335,7 +4335,7 @@ pub(crate) mod tests {
         assert_eq!(published.published.drained(), first);
         drop(published);
         let frozen =
-            store.overlay().read().frozen().map(
+            store.overlay().read().frozen().next().map(
                 |crate::store::LiveGeneration { ordinal: _, blocks: range, generation: _ }| range,
             );
         assert_eq!(frozen, Some(first + 1..=BLOCKS_PER_FILE - 1));
@@ -4348,7 +4348,7 @@ pub(crate) mod tests {
         drop(published);
         compare(&store, "reopened", first..=last);
         let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
-            store.overlay().read().frozen().unwrap();
+            store.overlay().read().frozen().next().unwrap();
         {
             let closing = store.closing().lock();
             while store.drain(&closing, None).unwrap() {}

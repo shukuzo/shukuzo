@@ -75,15 +75,14 @@ fn proven_merkle_values_requires_every_root() {
     };
     let proven = verify::merkle_values(rows(), &finalized, charge()).unwrap();
     assert_eq!(proven.blocks().len(), 3);
-    for ((_, finalized), header) in proven.blocks().iter().zip(&headers) {
-        let (merkle, _charge) = proven.merkle(finalized.header().number).unwrap();
+    for (finalized, header) in proven.blocks().iter().zip(&headers) {
         assert_eq!(finalized.header(), header);
-        assert_eq!(merkle.root(), header.state_root);
     }
+    assert_eq!(proven.values().root(), headers[2].state_root);
     let covered = |range: core::ops::RangeInclusive<u32>| {
         proven
             .covering(range)
-            .map(|blocks| blocks.iter().map(|(_, block)| block.header().number).collect::<Vec<_>>())
+            .map(|blocks| blocks.iter().map(|block| block.header().number).collect::<Vec<_>>())
     };
     assert_eq!(covered(2..=3).unwrap(), [2, 3]);
     for range in [0..=1, 3..=4] {
@@ -347,7 +346,8 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
     assert_eq!(budget.remaining(), budget.limit());
 }
 
-/// Computed roots need no workspace, so only code identities grow the existing rows' charge.
+/// Every block's header and code identity slots are charged before the first block is folded,
+/// and the fold holds at most two blocks' values at once: computed roots need no workspace.
 #[test]
 fn proven_code_identities_are_charged_before_the_fold() {
     let code = |value: u8| {
@@ -386,16 +386,16 @@ fn proven_code_identities_are_charged_before_the_fold() {
                 .map(|header| (header.clone(), code(header.number as u8)))
                 .collect::<Vec<_>>()
         };
-        let slots = count as usize * size_of::<(MerkleValues, Finalized)>();
-        let identities = count as usize * size_of::<(u32, Option<H256>)>();
-        let peak = slots + identities;
+        let slots = count as usize * (size_of::<Finalized>() + size_of::<(u32, Option<H256>)>());
+        let retained = verify::retained(code(1).elements()).unwrap();
+        let peak = slots + retained * count.min(2) as usize;
         let budget = Arc::new(shukuzo_core::memory::Budget::new(peak).unwrap());
         let proven = verify::merkle_values(rows(), &finalized, budget.charge(0).unwrap()).unwrap();
         assert_eq!(proven.code.len(), count as usize);
         assert_eq!(proven.code.capacity(), count as usize);
-        assert!(core::ptr::eq(proven.first(), &proven.blocks()[0]));
         assert_eq!(proven.blocks.capacity(), count as usize);
-        assert_eq!(proven.charge.bytes(), slots + identities);
+        assert_eq!(proven.charge.bytes(), slots);
+        assert_eq!(proven.held.bytes(), retained);
         drop(proven);
         let tight = Arc::new(shukuzo_core::memory::Budget::new(peak - 1).unwrap());
         assert_eq!(
@@ -405,22 +405,24 @@ fn proven_code_identities_are_charged_before_the_fold() {
         let calls = Arc::new(AtomicUsize::new(usize::MAX));
         let observed = Arc::clone(&calls);
         let admitted = Arc::new(
-            shukuzo_core::memory::Budget::with_reservation(peak - 1, move |bytes| {
-                if bytes == peak {
+            shukuzo_core::memory::Budget::with_reservation(slots - 1, move |bytes| {
+                if bytes == slots {
                     observed.store(crate::tests::calls(), Ordering::Relaxed);
                 }
                 Ok(())
             })
             .unwrap(),
         );
-        let linked = verify::linked(rows(), &finalized).unwrap();
-        let charge = admitted.charge(slots).unwrap();
-        let (result, _) = crate::tests::allocated(|| verify::charged_roots(linked, charge));
+        let (values, first) = verify::linked(rows(), &finalized).unwrap().swap_remove(0);
+        let (step, charge) = (admitted.charge(0).unwrap(), admitted.charge(0).unwrap());
+        let (result, _) = crate::tests::allocated(|| {
+            verify::Proven::new(values, first, step, count as usize, charge)
+        });
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Exhausted);
         assert_eq!(
             calls.load(Ordering::Relaxed),
             0,
-            "code identities must not allocate before their refused admission"
+            "slots must not allocate before their refused admission"
         );
         assert_eq!(admitted.remaining(), admitted.limit());
         assert_eq!(tight.remaining(), tight.limit());

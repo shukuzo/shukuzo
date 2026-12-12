@@ -134,7 +134,7 @@ fn block_timestamps_are_exact() {
 #[test]
 fn block_batches_stop_before_cancelled_headers() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
-    let head = &proven.blocks().last().unwrap().1;
+    let head = proven.blocks().last().unwrap();
     let preparation =
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let private_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
@@ -176,7 +176,7 @@ fn block_batches_stop_before_cancelled_headers() {
 #[test]
 fn blocks_push_exact_ranges_and_inexact_hulls() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
-    let head = &proven.blocks().last().unwrap().1;
+    let head = proven.blocks().last().unwrap();
     let preparation =
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let source = BlocksTable {
@@ -225,7 +225,7 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
 #[test]
 fn selected_numbers_follow_the_reading_order_and_the_limit() {
     let (_directory, store, proven, _) = crate::history::tests::store(1, None);
-    let head = &proven.blocks().last().unwrap().1;
+    let head = proven.blocks().last().unwrap();
     let preparation =
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let scan = |range, reverse| BlocksTable {

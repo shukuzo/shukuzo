@@ -411,7 +411,7 @@ fn commits_in_one_transaction() {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(header1.number..=header1.number));
         let closing = store.closing.lock();
-        let frozen = store.overlay.read().frozen().unwrap();
+        let frozen = store.overlay.read().frozen().next().unwrap();
         assert_eq!(store.core.published.load().published.drained(), header0.number);
         assert_eq!(
             frozen

@@ -3,6 +3,7 @@ use core::task::{Context, Poll, Waker};
 use std::io::Write as _;
 use std::sync::Arc;
 
+use redb::ReadableDatabase as _;
 use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
 use sp_runtime::traits::BlakeTwo256;
@@ -140,7 +141,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     let inventory_rows = parent.len();
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
     let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
-        held.store.overlay.read().frozen().unwrap();
+        held.store.overlay.read().frozen().next().unwrap();
     let payloads = generation.payloads().unwrap();
     let expected = super::merkle::successor(&parent, &payloads);
     let changes = payloads
@@ -212,11 +213,17 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
     let closing = store.closing.lock();
     let mut samples = Vec::new();
     loop {
-        let frozen = store.overlay.read().frozen();
-        let Some(crate::store::LiveGeneration { ordinal, blocks: _, generation }) = frozen else {
+        let frozen: Vec<_> = store.overlay.read().frozen().collect();
+        let Some(crate::store::LiveGeneration { ordinal, blocks: _, generation: _ }) =
+            frozen.first()
+        else {
             break;
         };
-        let payloads: Vec<_> = generation.blocks().iter().map(Arc::downgrade).collect();
+        let payloads: Vec<_> = frozen
+            .iter()
+            .flat_map(|live| live.generation.blocks())
+            .map(|payload| Arc::downgrade(&payload))
+            .collect();
         let commit = store.core.published.load().commit;
         let mut changed = store.changed().unwrap();
         let mut context = Context::from_waker(Waker::noop());
@@ -238,7 +245,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         )
         .unwrap();
         assert_eq!(store.core.published.load().commit, commit + 1);
-        assert!(generation.payloads().is_none());
+        assert!(frozen.iter().all(|live| live.generation.payloads().is_none()));
         assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
         let Poll::Ready(woken) = Pin::new(&mut changed).poll(&mut context) else {
             panic!("a recorded segment did not wake progress");
@@ -275,12 +282,11 @@ fn drain_workspace_is_one_segment_after_finality() {
     let measurements = [0_u64, 64 << 20_i32].map(segment_samples);
     for (control, runs) in measurements {
         for (blocks, samples) in runs {
-            assert_eq!(
-                samples.len(),
-                if blocks == 16 { 1 } else { usize::try_from(blocks).unwrap() / segment() }
-            );
+            let generations =
+                if blocks == 16 { 1 } else { usize::try_from(blocks).unwrap() / segment() };
+            assert_eq!(samples.len(), 1);
             for sample in samples {
-                assert_eq!(sample.generations, 1, "{blocks} blocks: {sample:?}");
+                assert_eq!(sample.generations, generations, "{blocks} blocks: {sample:?}");
                 assert!(sample.blocks <= segment(), "{sample:?}");
                 assert!(sample.outputs <= control.outputs, "{sample:?}");
                 // A writer's fixed workspace also covers initialization beside a segment's
@@ -295,6 +301,35 @@ fn drain_workspace_is_one_segment_after_finality() {
             }
         }
     }
+}
+
+/// Three generations finalized at once drain in one record: one commit, the drained row of the
+/// last, no generation left, the Merkle values the generations lead to one after another, and
+/// every read as before.
+#[test]
+fn a_finality_jump_drains_in_one_record() {
+    let held = held(3 * SEGMENT_BLOCKS, SEGMENT_BLOCKS - 1, 4096, 64 << 20);
+    let store = &held.store;
+    let frozen: Vec<_> = store.overlay.read().frozen().collect();
+    assert_eq!(frozen.len(), 3);
+    let mut expected = super::merkle::inventory(store);
+    for live in &frozen {
+        expected = super::merkle::successor(&expected, &live.generation.payloads().unwrap());
+    }
+    let crate::store::LiveGeneration { ordinal, blocks, generation: _ } = frozen.last().unwrap();
+    let commit = store.core.published.load().commit;
+    let closing = store.closing.lock();
+    assert!(store.drain(&closing, None).unwrap());
+    assert_eq!(store.core.published.load().commit, commit + 1);
+    let read = store.core.db.begin_read().unwrap();
+    let drained = read.open_table(crate::store::DRAINED).unwrap().get(()).unwrap().unwrap().value();
+    assert_eq!(drained, (*blocks.end(), ordinal + 1));
+    assert!(store.overlay.read().generations.is_empty());
+    assert!(store.core.published.load().published.generations.is_empty());
+    assert_eq!(super::merkle::inventory(store), expected);
+    assert!(!store.drain(&closing, None).unwrap());
+    drop(closing);
+    verify(&held);
 }
 
 #[test]

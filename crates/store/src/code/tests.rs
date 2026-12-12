@@ -755,12 +755,10 @@ fn code_identity_reads_code_history_only() {
     let (_other_path, other, _) = alternating(&[], 4092);
     let other_head = other.authority_set().head().unwrap().clone();
     let other_state = other.state().unwrap();
-    let proof = crate::verify::roots(
-        crate::verify::linked(
-            vec![(other_head.header().clone(), other_state.merkle().unwrap().clone())],
-            &other_head,
-        )
-        .unwrap(),
+    let proof = crate::verify::merkle_values(
+        vec![(other_head.header().clone(), other_state.merkle().unwrap().clone())],
+        &other_head,
+        shukuzo_core::memory::Charge::default(),
     )
     .unwrap();
     let (sources, _charge) =

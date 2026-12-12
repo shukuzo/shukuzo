@@ -318,7 +318,7 @@ impl Verify {
             }),
             Either::Right(proven) => serde_json::json!({
                 "genesis_hash": chain.genesis().hash(),
-                "blocks": proven.blocks().iter().map(|(_, head)| head.header().number).collect::<Vec<_>>(),
+                "blocks": proven.blocks().iter().map(|head| head.header().number).collect::<Vec<_>>(),
                 "chain_specification_hash": chain.hash(),
             }),
         };

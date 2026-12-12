@@ -183,7 +183,7 @@ fn drained(store: &Store) -> BTreeSet<H256> {
     )
     .unwrap()
     .map(|range| *range.end());
-    while store.overlay().read().frozen().is_some_and(
+    while store.overlay().read().frozen().next().is_some_and(
         |crate::store::LiveGeneration { ordinal: _, blocks, generation: _ }| {
             end.is_none_or(|last| *blocks.end() <= last)
         },

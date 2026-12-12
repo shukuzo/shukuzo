@@ -64,9 +64,9 @@ pub(crate) enum Site<'at> {
     DiffLoaded,
     /// The blocks a tree update displaced, after the writer published it.
     Displaced(Seen<'at, Vec<std::sync::Arc<crate::unfinalized::Imported>>>),
-    /// The blocks a drain prepared, counted in blocks.
+    /// The blocks of one generation a drain prepared, counted in blocks.
     DrainBlocks,
-    /// The outputs a drain prepared, counted in outputs.
+    /// The outputs of one generation a drain prepared, counted in outputs.
     DrainOutputs,
     /// A drain that prepared its blocks and outputs, before it synchronizes them.
     DrainPreparing,

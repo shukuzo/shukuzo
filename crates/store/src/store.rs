@@ -2874,13 +2874,9 @@ impl GenerationQueue {
         self.released.notify(usize::MAX);
     }
 
-    pub(crate) fn frozen(&self) -> Option<LiveGeneration> {
-        self.generations
-            .front()
-            .filter(|LiveGeneration { ordinal, blocks: _, generation: _ }| {
-                self.active != Some(*ordinal)
-            })
-            .cloned()
+    /// Every generation before the active one, oldest first.
+    pub(crate) fn frozen(&self) -> impl Iterator<Item = LiveGeneration> {
+        self.generations.iter().take_while(|live| self.active != Some(live.ordinal)).cloned()
     }
 
     /// The caller has installed the matching current catalogue before retiring its map.
@@ -4102,7 +4098,7 @@ impl Store {
         let ((proven, head), authorities, recorder) =
             self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
         // reason: write_state verifies exactly one header and keeps its merkle values.
-        next.merkle = proven.first().0.clone();
+        next.merkle = proven.values().clone();
         let at = crate::block::Key { number, hash: hash.0 };
         next.held = HeldBlocks::new(&at, None);
         next.view = Arc::new(view::View::new(&self.core.state)?);
@@ -4951,7 +4947,13 @@ impl Store {
                 .open_table(view::APPLIED)?
                 .insert((), (header.number, finalized.hash().0))?;
             let _ = write.open_table(DRAINED)?.insert((), (header.number, 0))?;
-            let proven = crate::verify::roots(vec![(merkle, finalized.clone())])?;
+            let proven = Proven::new(
+                merkle,
+                finalized.clone(),
+                shukuzo_core::memory::Charge::default(),
+                1,
+                shukuzo_core::memory::Charge::default(),
+            )?;
             let heap_pages =
                 imported(&flat.main, sp_storage::well_known_keys::HEAP_PAGES, |stored| {
                     Ok(HeapPages::identity(stored))
@@ -5658,7 +5660,7 @@ impl Store {
             **closing = head;
         }
         let closed = close::close(self)?;
-        if closed.is_some() && self.overlay.read().frozen().is_some() {
+        if closed.is_some() && self.overlay.read().frozen().next().is_some() {
             **closing = None;
         }
         if let Some(file::Range::Changes(blocks)) = &closed {

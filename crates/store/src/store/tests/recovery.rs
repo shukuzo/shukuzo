@@ -755,7 +755,7 @@ mod tests {
         let expected = recovery.pairs(&held);
         let before = snapshot(&store);
         let crate::store::LiveGeneration { ordinal, blocks, generation } =
-            store.overlay.read().frozen().unwrap();
+            store.overlay.read().frozen().next().unwrap();
         let write = store.core.state.begin_write().unwrap();
         crate::state::flat::tests::insert(
             &write,
@@ -771,7 +771,7 @@ mod tests {
 
         let closing = store.closing.lock();
         let crate::store::LiveGeneration { ordinal: same, blocks: range, generation: retained } =
-            store.overlay.read().frozen().unwrap();
+            store.overlay.read().frozen().next().unwrap();
         assert_eq!((same, range), (ordinal, blocks.clone()));
         assert!(Arc::ptr_eq(&generation, &retained));
         assert!(store.drain(&closing, None).unwrap());
@@ -821,7 +821,7 @@ mod tests {
                 .get_or_insert_with(|| (store.state().unwrap(), store.core.published.load_full()));
             if index > 0 {
                 // The drain stays one generation behind finality, as a closing task does.
-                assert!(store.drain(&store.closing.lock(), None).unwrap());
+                crate::store::tests::drain(&store);
             }
         }
         drop(held);
@@ -970,9 +970,9 @@ mod tests {
         let head = store.head();
         let closed = store.close().unwrap().unwrap();
         assert_eq!(*closed.end(), recovery.headers[2].number);
-        assert!(store.overlay.read().frozen().is_some());
+        assert!(store.overlay.read().frozen().next().is_some());
         assert_eq!(store.close().unwrap(), None);
-        assert!(store.overlay.read().frozen().is_none());
+        assert!(store.overlay.read().frozen().next().is_none());
         assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);
         assert_eq!(store.head(), head);
     }
@@ -995,7 +995,7 @@ mod tests {
         store.overlay.write().active = None;
         assert_eq!(store.close().unwrap(), None);
         assert_eq!(store.core.published.load().published.drained(), drained);
-        assert!(store.overlay.read().frozen().is_some());
+        assert!(store.overlay.read().frozen().next().is_some());
         recovery.commit(&store, 3).unwrap();
         assert_eq!(store.close().unwrap(), None);
         assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);

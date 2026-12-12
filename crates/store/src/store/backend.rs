@@ -4824,7 +4824,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each frozen generation records in its own transaction and releases before the next one.
+    /// Each finality step's frozen generation records in its own transaction and releases before
+    /// the next step.
     #[test]
     fn frozen_generations_drain_one_transaction_each() {
         let chain = Signed::new();
@@ -4834,24 +4835,22 @@ pub(crate) mod tests {
         for header in &headers {
             finalize(&store, &[header], chain.justify(header), Vec::new()).unwrap();
             crate::store::tests::freeze(&store);
-        }
-        assert_eq!(store.overlay.read().generations.len(), 2);
-        let commit = store.core.published.load().commit;
-        let closing = store.closing.lock();
-        for (index, header) in headers.iter().enumerate() {
+            assert_eq!(store.overlay.read().generations.len(), 1);
+            let commit = store.core.published.load().commit;
+            let closing = store.closing.lock();
             assert!(store.drain(&closing, None).unwrap());
             let published = store.core.published.load();
             assert_eq!(published.published.drained(), header.number);
-            assert_eq!(store.overlay.read().generations.len(), headers.len() - index - 1);
-            assert_eq!(published.commit, commit + index as u64 + 1);
+            assert!(store.overlay.read().generations.is_empty());
+            assert_eq!(published.commit, commit + 1);
+            assert!(!store.drain(&closing, None).unwrap());
+            assert_eq!(store.core.published.load().commit, commit + 1);
         }
-        assert!(!store.drain(&closing, None).unwrap());
-        assert_eq!(store.core.published.load().commit, commit + 2);
     }
 
     /// One finality batch ending two or three file ranges commits once; closing then drains
-    /// each segment through a range's end in its own transaction and closes that range before
-    /// it drains past it, and the generation above the last end stays active.
+    /// the segments through a range's end in one transaction and closes that range before it
+    /// drains past it, and the generation above the last end stays active.
     #[test]
     fn batch_ending_several_ranges_drains_up_to_each_end() {
         for (count, ranges) in [(40, 2), (70, 3)] {
@@ -4897,7 +4896,7 @@ pub(crate) mod tests {
                 ends.iter().map(|end| (*end, *end)).collect::<Vec<_>>(),
                 "each drain stops at the range awaiting closing"
             );
-            assert_eq!(store.overlay.read().frozen_generations().count(), 0);
+            assert_eq!(store.overlay.read().frozen().count(), 0);
             assert_eq!(store.core.published.load().published.drained(), *ends.last().unwrap());
         }
     }

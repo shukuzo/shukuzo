@@ -7,13 +7,6 @@ mod writes;
 
 pub(crate) use crate::store::tests::faults::PowerLoss;
 
-impl GenerationQueue {
-    /// The frozen generations, oldest first: every queued one but the active.
-    pub(crate) fn frozen_generations(&self) -> impl Iterator<Item = &LiveGeneration> {
-        self.generations.iter().filter(|generation| self.active != Some(generation.ordinal))
-    }
-}
-
 /// Whether the tests' logger writes the records no [`logged`] keeps to stderr.
 static STDERR: AtomicBool = AtomicBool::new(false);
 
@@ -391,6 +384,7 @@ pub(crate) fn drain(store: &Store) {
         .overlay
         .read()
         .frozen()
+        .next()
         .map(|LiveGeneration { ordinal: _, blocks, generation: _ }| *blocks.end());
     let closing = store.closing.lock();
     assert!(store.drain(&closing, oldest).unwrap());
@@ -2352,11 +2346,8 @@ fn flat_state_serves_backend() {
         store.bootstrap(rows.iter().cloned().map(Ok), &finalized, None).unwrap()
     };
     assert_eq!(proven.blocks().len(), 1);
-    assert_eq!(proven.blocks()[0].1.header(), header);
-    assert_eq!(
-        proven.merkle(proven.blocks()[0].1.header().number).unwrap().0.root(),
-        header.state_root
-    );
+    assert_eq!(proven.blocks()[0].header(), header);
+    assert_eq!(proven.values().root(), header.state_root);
     let root = {
         let state = store.state().unwrap();
         state
@@ -2962,10 +2953,10 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
     let ((proven, entries), peak) = crate::tests::allocated(|| {
         let _import_guard = store.import_lock().write();
         let proven = store.bootstrap(rows, &finalized, None).unwrap();
-        let entries = proven.first().0.elements().len();
+        let entries = proven.values().elements().len();
         (proven, entries)
     });
-    assert_eq!(proven.first().0.root(), root);
+    assert_eq!(proven.values().root(), root);
     assert_eq!(entries, 1 + usize::from(child.is_some()));
     let child_rows = if child.is_some() { count } else { 0 };
     #[expect(

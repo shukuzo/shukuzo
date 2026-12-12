@@ -962,7 +962,7 @@ async fn storage_diff_reads_change_rows_only() {
     assert_eq!(tests::count(&context, "SELECT count(*) FROM difference a JOIN difference b ON a.child_trie_key = b.child_trie_key AND a.key = b.key").await, 6);
     // reason: the proof's first block is the bootstrap block 4092.
     let earlier =
-        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[2].1.clone(), 64 << 20)
+        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[2].clone(), 64 << 20)
             .await
             .unwrap();
     let (_, earlier_state) =
@@ -974,7 +974,7 @@ async fn storage_diff_reads_change_rows_only() {
     assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 4095);
 
     let initial =
-        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].1.clone(), 64 << 20)
+        Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20)
             .await
             .unwrap();
     let (_, plan) = history::read(

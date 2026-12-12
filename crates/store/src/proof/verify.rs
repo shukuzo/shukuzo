@@ -67,15 +67,15 @@ pub(crate) fn verify(
 fn interval(
     merkle: &Merkle,
     headers: &BTreeMap<u32, Finalized>,
-    mut charge: shukuzo_core::memory::Charge,
+    charge: shukuzo_core::memory::Charge,
 ) -> Result<Proven, StoreError> {
     // reason: Proof::validate requires the merkle range to be the proven blocks, so the
     // finalized headers it names prove it.
     let count = merkle.changes.len() + 1;
-    charge.grow(3 * count * size_of::<(MerkleValues, Finalized)>())?;
+    let mut base = crate::import::charge(charge.budget(), 0)?;
     let decoded: Vec<Row> = shukuzo_core::scale::decode_all_with(
         &merkle.values,
-        |bytes| charge.grow(bytes).map_err(StoreError::from),
+        |bytes| base.grow(bytes).map_err(StoreError::from),
         crate::error::scale,
     )?;
     #[expect(
@@ -89,15 +89,15 @@ fn interval(
                 usize,
                 std::sync::OnceLock<(bool, trie_db::ChildReference<sp_core::H256>)>,
             )>());
-    charge.grow(cost)?;
-    let mut values = MerkleValues::new(charged_values(&mut charge, decoded)?)?;
+    base.grow(cost)?;
+    let values = MerkleValues::new(charged_values(&mut base, decoded)?)?;
     let mut block = merkle.first;
-    let mut rows = Vec::with_capacity(count);
-    rows.push((values.clone(), finalized(headers, block)?));
+    let mut proven = Proven::new(values, finalized(headers, block)?, base, count, charge)?;
     for change in &merkle.changes {
+        let mut step = crate::import::charge(proven.budget(), 0)?;
         let stored: Vec<Change> = shukuzo_core::scale::decode_all_with(
             change,
-            |bytes| charge.grow(bytes).map_err(StoreError::from),
+            |bytes| step.grow(bytes).map_err(StoreError::from),
             crate::error::scale,
         )?;
         let changes = stored
@@ -106,11 +106,11 @@ fn interval(
                 (key, value.map(|(hashed, bytes)| StorageBytes { hashed, bytes }))
             })
             .collect();
-        values = verify::apply(&values, changes, &mut charge)?;
+        let next = verify::apply(proven.values(), changes, &mut step)?;
         block += 1;
-        rows.push((values.clone(), finalized(headers, block)?));
+        proven.push(next, finalized(headers, block)?, step)?;
     }
-    verify::charged_roots(rows, charge)
+    Ok(proven)
 }
 
 /// The finalized header the proof names at `block`.
@@ -292,19 +292,61 @@ mod tests {
             values(&[8], Some(&[2; 5])),
             values(&[9], None),
         ];
-        let (chain, proof) = proof_over(&states);
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-        let decoded = Proof::from_bytes(&proof.encode()).unwrap();
-        let Either::Right(proven) = decoded.verify(&chain, &budget).unwrap() else {
-            panic!("an interval yields proven merkle values")
-        };
-        assert_eq!(proven.blocks().len(), states.len());
-        for ((values, finalized), state) in proven.blocks().iter().zip(&states) {
-            assert_eq!(values, state);
-            assert_eq!(values.root(), finalized.header().state_root);
+        for last in 0..states.len() {
+            let (chain, proof) = proof_over(&states[..=last]);
+            let decoded = Proof::from_bytes(&proof.encode()).unwrap();
+            let Either::Right(proven) = decoded.verify(&chain, &budget).unwrap() else {
+                panic!("an interval yields proven merkle values")
+            };
+            assert_eq!(proven.blocks().len(), last + 1);
+            assert_eq!(proven.values(), &states[last]);
+            assert_eq!(proven.values().root(), proven.blocks()[last].header().state_root);
+            drop(proven);
+            assert_eq!(budget.remaining(), budget.limit());
         }
-        drop(proven);
-        assert_eq!(budget.remaining(), budget.limit());
+    }
+
+    /// Verifying an interval holds one block's values beside its headers, whatever its length,
+    /// and charges at least what it holds at its peak.
+    #[test]
+    fn interval_verification_holds_one_block() {
+        let states: Vec<MerkleValues> = (0..64_u8)
+            .map(|block| {
+                let rows = (0..64_u8)
+                    .map(|key| {
+                        let value = vec![if key == 0 { block } else { key }; 16];
+                        (Entry::of(&[0x10, key]).into_owned(), Some(StorageBytes::inline(value)))
+                    })
+                    .collect();
+                MerkleValues::new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
+            })
+            .collect();
+        let held = 2 * size_of::<Header>()
+            + size_of::<crate::finality::Finalized>()
+            + size_of::<(u32, Option<H256>)>();
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+        let mut measured = Vec::new();
+        for count in [8, 64] {
+            let (chain, proof) = proof_over(&states[..count]);
+            let decoded = Proof::from_bytes(&proof.encode()).unwrap();
+            let (verified, peak) =
+                crate::tests::allocated(|| decoded.verify(&chain, &budget).unwrap());
+            let Either::Right(proven) = verified else { panic!("interval") };
+            assert_eq!(proven.values(), &states[count - 1]);
+            drop(proven);
+            measured.push((chain, decoded, peak, peak - count * held));
+        }
+        let [(_, _, _, eight), (chain, decoded, peak, sixty_four)] = measured.as_slice() else {
+            unreachable!("two lengths are measured")
+        };
+        assert!(
+            *sixty_four <= 2 * *eight,
+            "eight and sixty-four blocks hold one block's values: {eight} {sixty_four}"
+        );
+        let tight = std::sync::Arc::new(shukuzo_core::memory::Budget::new(peak * 9 / 10).unwrap());
+        assert!(matches!(decoded.verify(chain, &tight), Err(StoreError::InsufficientMemory)));
+        assert_eq!(tight.remaining(), tight.limit());
     }
 
     /// A forged, dropped, reordered or noncanonical change, a missing or surplus block and

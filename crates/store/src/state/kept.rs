@@ -1564,19 +1564,8 @@ fn merkle_values(
     }
     let merkle_values = crate::verify::apply(base, changes, &mut charge)?;
     let _ = crate::verify::root(&merkle_values, &mut charge)?;
-    retain(&merkle_values, &mut charge)?;
+    crate::verify::retain(&merkle_values, &mut charge)?;
     Ok((merkle_values, charge))
-}
-
-/// Leaves `charge` holding what `values` retain.
-fn retain(values: &MerkleValues, charge: &mut Charge) -> Result<(), StoreError> {
-    let retained = crate::verify::retained(values.elements())?;
-    if retained > charge.bytes() {
-        charge.grow(retained - charge.bytes())?;
-    } else {
-        charge.shrink(charge.bytes() - retained);
-    }
-    Ok(())
 }
 
 /// Hands `each` the merkle values of every block of `blocks` in block order, each after the
@@ -1669,7 +1658,7 @@ fn advance(
 ) -> Result<(), StoreError> {
     let mut charge = crate::import::charge(budget, 0)?;
     let next = crate::verify::apply(&current.0, delta, &mut charge)?;
-    retain(&next, &mut charge)?;
+    crate::verify::retain(&next, &mut charge)?;
     each(Some(&current.0), &next)?;
     *current = (next, charge);
     Ok(())

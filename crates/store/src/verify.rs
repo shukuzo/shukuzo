@@ -1,5 +1,5 @@
 use crate::finality::Finalized;
-use crate::{StoreError, finality, import};
+use crate::{StoreError, finality};
 use core::ops::RangeInclusive;
 #[cfg(any(test, feature = "testing"))]
 use shukuzo_core::block::Header;
@@ -40,14 +40,67 @@ impl Read {
 
 /// Canonical boundary nodes authenticated against a contiguous range of finalized headers.
 ///
+/// Each block's values are checked against its header's state root as they are folded in; only
+/// the last block's are kept.
 #[derive(Debug)]
 pub struct Proven {
-    blocks: Vec<(MerkleValues, Finalized)>,
+    blocks: Vec<Finalized>,
+    values: MerkleValues,
+    held: shukuzo_core::memory::Charge,
     code: Vec<(u32, Option<H256>)>,
     charge: shukuzo_core::memory::Charge,
 }
 
 impl Proven {
+    /// The first of `count` blocks, `finalized`, whose `values` fold to its state root. `step`,
+    /// which admitted `values`, then holds what they retain; `charge` admits every block's slots
+    /// before they are allocated.
+    pub(crate) fn new(
+        values: MerkleValues,
+        finalized: Finalized,
+        mut step: shukuzo_core::memory::Charge,
+        count: usize,
+        mut charge: shukuzo_core::memory::Charge,
+    ) -> Result<Self, StoreError> {
+        let Some(slots) =
+            count.checked_mul(size_of::<Finalized>() + size_of::<(u32, Option<H256>)>())
+        else {
+            return Err(StoreError::CountOverflow);
+        };
+        charge.grow(slots)?;
+        authenticate(&values, &finalized, &mut step)?;
+        let mut code = Vec::with_capacity(count);
+        code.push((
+            finalized.header().number,
+            crate::code::history::authenticated_value(code_value(&values).as_ref()),
+        ));
+        let mut blocks = Vec::with_capacity(count);
+        blocks.push(finalized);
+        Ok(Self { blocks, values, held: step, code, charge })
+    }
+
+    /// Folds in the next block, `finalized`, whose `values`, admitted under `step`, fold to its
+    /// state root and replace the last block's.
+    pub(crate) fn push(
+        &mut self,
+        values: MerkleValues,
+        finalized: Finalized,
+        mut step: shukuzo_core::memory::Charge,
+    ) -> Result<(), StoreError> {
+        authenticate(&values, &finalized, &mut step)?;
+        let value = code_value(&values);
+        if code_value(&self.values) != value {
+            let hash = crate::code::history::authenticated_value(value.as_ref());
+            if self.code.last().is_none_or(|(_, before)| *before != hash) {
+                self.code.push((finalized.header().number, hash));
+            }
+        }
+        self.blocks.push(finalized);
+        self.values = values;
+        self.held = step;
+        Ok(())
+    }
+
     /// Code identities computed where the proof's state roots were authenticated.
     pub(crate) fn code_hash(&self, number: u32) -> Result<Option<H256>, StoreError> {
         let _ = self.covering(number..=number)?;
@@ -62,22 +115,19 @@ impl Proven {
         self.charge.budget()
     }
 
-    /// The authenticated inventories and finalized headers, in order.
-    pub fn blocks(&self) -> &[(MerkleValues, Finalized)] {
+    /// The authenticated finalized headers, in order.
+    pub fn blocks(&self) -> &[Finalized] {
         &self.blocks
     }
 
-    /// The first authenticated block and its canonical inventory.
-    pub fn first(&self) -> &(MerkleValues, Finalized) {
-        self.blocks.first().expect("roots refuses an empty range")
+    /// The last authenticated block's canonical inventory.
+    pub fn values(&self) -> &MerkleValues {
+        &self.values
     }
 
-    /// The authenticated inventories and headers of `range`, in order.
-    pub fn covering(
-        &self,
-        range: RangeInclusive<u32>,
-    ) -> Result<&[(MerkleValues, Finalized)], StoreError> {
-        let first = self.first().1.header().number;
+    /// The authenticated headers of `range`, in order.
+    pub fn covering(&self, range: RangeInclusive<u32>) -> Result<&[Finalized], StoreError> {
+        let first = self.blocks.first().expect("new holds the first block").header().number;
         if let (Some(from), Some(to)) =
             (range.start().checked_sub(first), range.end().checked_sub(first))
             && let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to))
@@ -87,18 +137,28 @@ impl Proven {
         }
         Err(StoreError::MissingAncestry)
     }
+}
 
-    /// Owns a complete point inventory and its allocation charge.
-    pub fn merkle(
-        &self,
-        number: u32,
-    ) -> Result<(MerkleValues, shukuzo_core::memory::Charge), StoreError> {
-        let [(values, _)] = self.covering(number..=number)? else {
-            unreachable!("a single number covers one block")
-        };
-        let charge = import::charge(self.budget(), retained(values.elements())?)?;
-        Ok((values.clone(), charge))
+/// Checks that `values` fold to `finalized`'s state root under `step`, which then holds what
+/// they retain.
+fn authenticate(
+    values: &MerkleValues,
+    finalized: &Finalized,
+    step: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    let found = root(values, step)?;
+    let header = finalized.header();
+    if found != header.state_root {
+        return Err(StoreError::StateRootMismatch { block: header.number, found });
     }
+    retain(values, step)
+}
+
+/// The `:code` value `values` hold.
+fn code_value(values: &MerkleValues) -> Option<StorageBytes<&[u8]>> {
+    values
+        .position(sp_storage::well_known_keys::CODE)
+        .map(|at| values.elements().get(at).expect("position indexes the elements").value())
 }
 
 /// Reads values out of a verified state proof.
@@ -137,13 +197,17 @@ pub(crate) fn body(
 pub fn merkle_values(
     rows: Vec<(Header, MerkleValues)>,
     finalized: &Finalized,
-    mut charge: shukuzo_core::memory::Charge,
+    charge: shukuzo_core::memory::Charge,
 ) -> Result<Proven, StoreError> {
-    let Some(bytes) = rows.len().checked_mul(size_of::<(MerkleValues, Finalized)>()) else {
-        return Err(StoreError::CountOverflow);
-    };
-    charge.grow(bytes)?;
-    charged_roots(linked(rows, finalized)?, charge)
+    let count = rows.len();
+    let mut blocks = linked(rows, finalized)?.into_iter();
+    let Some((base, first)) = blocks.next() else { return Err(StoreError::ProofRangeMismatch) };
+    let step = crate::import::charge(charge.budget(), 0)?;
+    let mut proven = Proven::new(base, first, step, count, charge)?;
+    for (values, block) in blocks {
+        proven.push(values, block, crate::import::charge(proven.budget(), 0)?)?;
+    }
+    Ok(proven)
 }
 
 /// `rows` ending at `finalized`, each header authenticated as its child's parent.
@@ -165,61 +229,6 @@ pub(crate) fn linked(
     }
     blocks.reverse();
     Ok(blocks)
-}
-
-/// [`roots`] under the rows' `charge`: the largest root workspace and code identities, at most
-/// one per block, are charged before the fold; the identities stay charged after it.
-pub(crate) fn charged_roots(
-    blocks: Vec<(MerkleValues, Finalized)>,
-    mut charge: shukuzo_core::memory::Charge,
-) -> Result<Proven, StoreError> {
-    let mut workspace_peak: usize = 0;
-    for (merkle, _) in &blocks {
-        workspace_peak = workspace_peak.max(workspace(merkle)?);
-    }
-    let Some(code) = blocks.len().checked_mul(size_of::<(u32, Option<H256>)>()) else {
-        return Err(StoreError::CountOverflow);
-    };
-    let Some(peak) = workspace_peak.checked_add(code) else {
-        return Err(StoreError::CountOverflow);
-    };
-    charge.grow(peak)?;
-    let mut proven = roots(blocks)?;
-    charge.shrink(peak - code);
-    proven.charge = charge;
-    Ok(proven)
-}
-
-/// Mints `Proven` from consecutive finalized blocks whose merkle values fold to their state roots.
-pub(crate) fn roots(blocks: Vec<(MerkleValues, Finalized)>) -> Result<Proven, StoreError> {
-    if blocks.is_empty() {
-        return Err(StoreError::ProofRangeMismatch);
-    }
-    for (merkle, finalized) in &blocks {
-        let actual = merkle.root();
-        let expected = finalized.header().state_root;
-        if actual != expected {
-            return Err(StoreError::StateRootMismatch {
-                block: finalized.header().number,
-                found: actual,
-            });
-        }
-    }
-    let mut code = Vec::with_capacity(blocks.len());
-    let mut previous = None;
-    for (merkle, header) in &blocks {
-        let value = merkle
-            .position(sp_storage::well_known_keys::CODE)
-            .map(|at| merkle.elements().get(at).expect("position indexes the elements").value());
-        if code.is_empty() || previous != value {
-            let hash = crate::code::history::authenticated_value(value.as_ref());
-            if code.last().is_none_or(|(_, before)| *before != hash) {
-                code.push((header.header().number, hash));
-            }
-        }
-        previous = value;
-    }
-    Ok(Proven { blocks, code, charge: shukuzo_core::memory::Charge::default() })
 }
 
 /// Admits `trie_visit`'s depth stack and its encoded/substituted node buffers before folding.
@@ -345,6 +354,14 @@ pub(crate) fn retained(values: &[shukuzo_core::merkle::Element]) -> Result<usize
         return Err(StoreError::SizeOverflow);
     };
     Ok(bytes)
+}
+
+/// Leaves `charge` holding what `values` retain.
+pub(crate) fn retain(
+    values: &MerkleValues,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    Ok(charge.resize(retained(values.elements())?)?)
 }
 
 /// The full kept payload, before either an address-sized budget or a cache admits it.

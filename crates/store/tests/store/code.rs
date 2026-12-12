@@ -2807,7 +2807,7 @@ fn code_pruning_is_required() {
                         value: StorageBytes::hashed(value.clone()),
                     })
                 }),
-                &proven.blocks()[0].1,
+                &proven.blocks()[0],
                 None,
             )
             .unwrap();

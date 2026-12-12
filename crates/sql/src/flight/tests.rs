@@ -2069,8 +2069,7 @@ fn backfill_fixture() -> BackfillFixture {
         &[],
         &[],
     );
-    let headers =
-        proven.blocks().iter().map(|(_, block)| block.header().clone()).collect::<Vec<_>>();
+    let headers = proven.blocks().iter().map(|block| block.header().clone()).collect::<Vec<_>>();
     let (target, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 2, |_| Pruning::default());
     BackfillFixture { source, target, sender, receiver, proven, body }
