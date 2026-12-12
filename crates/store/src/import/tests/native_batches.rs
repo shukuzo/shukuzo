@@ -15,11 +15,12 @@ impl crate::import::Changes {
         allowance: usize,
     ) -> Result<Option<Row>, StoreError> {
         let mut pages = self.pin.raw(allowance)?;
+        let mut decoding = crate::file::raw::paged::Decoding::default();
         let Some(row) = allowance.checked_sub(pages.row_required()?) else {
             return Err(StoreError::InsufficientMemory);
         };
-        let Some(selected) = pages.select(key, block)? else { return Ok(None) };
-        Ok(Some(pages.row(key, &selected, row)?))
+        let Some(selected) = pages.select(&mut decoding, key, block)? else { return Ok(None) };
+        Ok(Some(pages.row(&mut decoding, key, &selected, row)?))
     }
 }
 

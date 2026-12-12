@@ -2391,8 +2391,8 @@ fn unchanged_code_across_pruned_witnesses_is_proven_in_the_window() {
     }
     let head = crate::proof::produce::interval(&store, 96..=96, &entries, None);
     assert!(
-        matches!(head, Err(StoreError::MissingHistory { .. })),
-        "the committed head stays refused as missing history: {head:?}"
+        matches!(head, Err(StoreError::UnclosedHistory { last: 95 })),
+        "the committed head stays refused, in the range still open: {head:?}"
     );
     crate::availability::tests::assert_intervals(&store);
 }

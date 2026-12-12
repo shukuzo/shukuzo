@@ -102,6 +102,7 @@ pub fn interval(
     let serving = *blocks.start();
     let admit = &mut allowance()?;
     let published = capture(store, &blocks, &entries)?;
+    availability::closed_through(store, &published, &blocks)?;
     let metadata = published.metadata()?;
     let first = crate::import::index::first_point(metadata)?;
     let catalogue = published.public_catalogue();

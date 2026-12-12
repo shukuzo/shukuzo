@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::StoreError;
 use crate::file::Row;
+use crate::file::raw::paged::Decoding;
 use crate::file::raw::{KeyRow, RowFacts, StorageRow};
 use crate::import::history::point::{FlatPosition, Handed, Input, Source};
 use crate::state::held::Branch;
@@ -13,6 +14,7 @@ pub(crate) trait Handout<R: StorageRow>: Sized {
         input: &mut Input<'_>,
         index: usize,
         bytes: usize,
+        decoding: &mut Decoding,
         reserve: &mut F,
     ) -> Result<Self, StoreError>;
     /// The key the batch groups it under.
@@ -28,9 +30,10 @@ impl Handout<Self> for Row {
         input: &mut Input<'_>,
         _: usize,
         _: usize,
+        decoding: &mut Decoding,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
-        input.take(reserve)
+        input.take(decoding, reserve)
     }
     fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8] {
         RowFacts::key(self)
@@ -48,9 +51,10 @@ impl Handout<Self> for KeyRow {
         input: &mut Input<'_>,
         _: usize,
         _: usize,
+        decoding: &mut Decoding,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
-        input.take(reserve)
+        input.take(decoding, reserve)
     }
     fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8] {
         RowFacts::key(self)
@@ -68,6 +72,7 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
         input: &mut Input<'_>,
         index: usize,
         bytes: usize,
+        decoding: &mut Decoding,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
         match &mut input.source {
@@ -83,7 +88,7 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
                 source: index,
                 run: keys.head.take().expect("a merge source holds a row"),
             }),
-            Source::Fenced(_) | Source::Indexed(_) => Ok(Self::Row(input.take(reserve)?)),
+            Source::Fenced(_) | Source::Indexed(_) => Ok(Self::Row(input.take(decoding, reserve)?)),
         }
     }
     fn key<'key>(&'key self, branch: &'key Branch) -> &'key [u8] {

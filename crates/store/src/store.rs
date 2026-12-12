@@ -5826,10 +5826,11 @@ impl Store {
         Ok(())
     }
 
-    /// Derives the index files of the next file range that an earlier version left to a lookup or
-    /// the upgrade forgot, in ascending order after an upgrade, and returns the closed blocks the fill has yet to
-    /// reach, or `None` once it has reached them all, while closing has work, or while its next
-    /// range waits for the finalized head.
+    /// Derives the index files of the next unit, genesis or the rest of a file range as closing
+    /// writes them, that an earlier version left to a lookup or the upgrade forgot, in ascending
+    /// order after an upgrade, and returns the closed blocks the fill has yet to reach, or `None`
+    /// once it has reached them all, while closing has work, or while its next unit waits for the
+    /// finalized head.
     pub fn fill(self: &Arc<Self>) -> Result<Option<RangeInclusive<u32>>, StoreError> {
         let closing = self.closing.lock();
         let published = self.core.published.load_full();

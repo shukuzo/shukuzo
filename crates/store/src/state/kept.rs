@@ -1419,7 +1419,16 @@ pub(crate) struct Opened {
     file: Arc<crate::pin::RangeFile>,
     /// The account the reader's workspace is charged to while it is held open.
     budget: Option<Arc<Budget>>,
-    open: Option<(Arc<crate::pin::CheckedRegion>, file::raw::paged::Pages<'static>, Charge)>,
+    open: Option<Open>,
+}
+
+/// An opened file's region, its reader, the decoding that reader alone uses, and the charge for
+/// their workspace.
+struct Open {
+    region: Arc<crate::pin::CheckedRegion>,
+    pages: file::raw::paged::Pages<'static>,
+    decoding: file::raw::paged::Decoding,
+    _workspace: Charge,
 }
 
 impl Opened {
@@ -1439,13 +1448,13 @@ impl Opened {
         self.file.row()
     }
 
-    /// The file's region and reader, found and opened by the file's first read, which charges
-    /// the reader's workspace with its counter record to the holder's account before either is
-    /// allocated, for as long as the reader is held.
+    /// The file's reader and its decoding, found and opened by the file's first read, which
+    /// charges the reader's workspace with its counter record to the holder's account before
+    /// either is allocated, for as long as the reader is held.
     pub(crate) fn open(
         &mut self,
         core: &Core,
-    ) -> Result<(&crate::pin::CheckedRegion, &mut file::raw::paged::Pages<'static>), StoreError>
+    ) -> Result<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding), StoreError>
     {
         // reason: an unconditional opening accepts every region.
         Ok(self
@@ -1463,12 +1472,12 @@ impl Opened {
             &mut file::raw::Reads,
         ) -> Result<bool, StoreError>,
     ) -> Result<
-        Option<(&crate::pin::CheckedRegion, &mut file::raw::paged::Pages<'static>)>,
+        Option<(&mut file::raw::paged::Pages<'static>, &mut file::raw::paged::Decoding)>,
         StoreError,
     > {
-        let (region, reader, _) = match &mut self.open {
+        let open = match &mut self.open {
             Some(open) => {
-                if !accept(&open.0, open.1.reads_mut())? {
+                if !accept(&open.region, open.pages.reads_mut())? {
                     return Ok(None);
                 }
                 open
@@ -1491,12 +1500,13 @@ impl Opened {
                     return Err(StoreError::SizeOverflow);
                 };
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
-                let reader = pin.into_region(&region, opening, bytes)?;
+                let pages = pin.into_region(&region, opening, bytes)?;
                 crate::probe::count(crate::probe::Site::ReaderOpen, 1);
-                slot.insert((region, reader, charge))
+                let decoding = file::raw::paged::Decoding::default();
+                slot.insert(Open { region, pages, decoding, _workspace: charge })
             }
         };
-        Ok(Some((region, reader)))
+        Ok(Some((&mut open.pages, &mut open.decoding)))
     }
 }
 

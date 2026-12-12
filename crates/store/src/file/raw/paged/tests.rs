@@ -16,8 +16,8 @@ use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
     ARRAY_INDEX, ARRAY_PAGE, ARRAY_ROW, ARRAYS, Array, ArrayIndex, At, Cached, Choice, Counts,
-    DICTIONARY_FROM, Descriptor, INDEX, Keys, Layout, Maxima, PAGE, PAGES, PageIndex, PageRow,
-    Pages, Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
+    DICTIONARY_FROM, Decoding, Descriptor, INDEX, Keys, Layout, Maxima, PAGE, PAGES, PageIndex,
+    PageRow, Pages, Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
 };
 use crate::file::raw::tests::{ENCODE_BYTES, reads};
 use crate::file::raw::{DECODE_BYTES, Encoder, PayloadKind, Row, storage};
@@ -477,11 +477,12 @@ fn runs_written_once_read_their_one_value_and_refuse_another_version() {
     );
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 4_095 });
     let mut pages = open(&file, &descriptor);
+    let mut decoding = Decoding::default();
     let index = pages.index();
     assert!((0..index.len()).any(|page| index.part(page) == Part::Header), "a long run");
     for block in [3_u32, 4, 5, 6] {
         let key = block.to_be_bytes();
-        let read = pages.written(&key, block, |stored| Ok(stored.to_vec())).unwrap();
+        let read = pages.written(&mut decoding, &key, block, |stored| Ok(stored.to_vec())).unwrap();
         let expected = pages.version(&key, block).unwrap().unwrap().1.0;
         assert_eq!(read, Some(expected), "block {block}");
         let StorageBytes { hashed, bytes: value } = model[&key[..]][0].1.as_ref().unwrap();
@@ -490,13 +491,19 @@ fn runs_written_once_read_their_one_value_and_refuse_another_version() {
         assert_eq!(read.as_deref(), Some(stored.as_slice()), "block {block}");
         for wrong in [block - 1, block + 1] {
             assert!(
-                refused(pages.written(&key, wrong, |_| Ok(())), StoreError::MalformedPage),
+                refused(
+                    pages.written(&mut decoding, &key, wrong, |_| Ok(())),
+                    StoreError::MalformedPage
+                ),
                 "a singleton at {block} cannot answer at {wrong}"
             );
         }
     }
-    assert!(pages.written(&7_u32.to_be_bytes(), 7, |_| Ok(())).unwrap().is_none());
-    assert!(refused(pages.written(&9_u32.to_be_bytes(), 9, |_| Ok(())), StoreError::MalformedPage));
+    assert!(pages.written(&mut decoding, &7_u32.to_be_bytes(), 7, |_| Ok(())).unwrap().is_none());
+    assert!(refused(
+        pages.written(&mut decoding, &9_u32.to_be_bytes(), 9, |_| Ok(())),
+        StoreError::MalformedPage
+    ));
 }
 
 /// A cold open and point read of an incompressible key well over a page fits the reader's
@@ -521,6 +528,7 @@ fn long_key_reads_fit_their_workspace() {
     let workspace = descriptor.workspace().unwrap() as usize;
     let input = file.try_clone().unwrap();
     let (selected, peak) = crate::tests::allocated(|| {
+        let mut decoding = Decoding::default();
         let mut pages = Pages::open(
             crate::file::Input::Shared(Arc::new(input)),
             0,
@@ -530,7 +538,7 @@ fn long_key_reads_fit_their_workspace() {
             None,
         )
         .unwrap();
-        pages.select(&key, 9).unwrap().map(|selected| selected.block)
+        pages.select(&mut decoding, &key, 9).unwrap().map(|selected| selected.block)
     });
     assert_eq!(selected, Some(2));
     assert!(peak <= workspace, "{peak} > {workspace}");
@@ -628,6 +636,7 @@ fn wrong_places_refuse_without_marking_damage() {
     let identity = crate::File::import(&mut b"paged places".as_slice()).unwrap();
     let checked = Arc::new(parking_lot::Mutex::new(crate::pin::Checked::default()));
     checked.lock().insert(&identity.hash());
+    let mut decoding = Decoding::default();
     let mut pages = Pages::open(
         crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
         0,
@@ -657,11 +666,14 @@ fn wrong_places_refuse_without_marking_damage() {
     }
     assert!(tables > 0 && wrong.len() > 3);
     for at in wrong {
-        let error = pages.run_at(at).err().expect("refused");
+        let error = pages.run_at(&mut decoding, at).err().expect("refused");
         assert_eq!(error.kind(), ErrorKind::Damaged, "{at:?}");
         assert!(!checked.lock().is_damaged(&identity.hash()));
     }
-    assert!(pages.run_at(At { page: 0, run: 0 }).is_ok() || index.part(0) == Part::Values);
+    assert!(
+        pages.run_at(&mut decoding, At { page: 0, run: 0 }).is_ok()
+            || index.part(0) == Part::Values
+    );
 }
 
 /// A region's PageIndex is checked when its bytes are read from the file; every later open
@@ -870,9 +882,10 @@ fn cached_pages_are_shared_without_copying() {
     };
     let mut first = open();
     let mut second = open();
-    let decoded = first.page(0).unwrap();
+    let mut decoding = Decoding::default();
+    let decoded = first.page(&mut decoding, 0).unwrap();
     let before = second.reads.clone();
-    let shared = second.page(0).unwrap();
+    let shared = second.page(&mut decoding, 0).unwrap();
     let (decoded_bytes, decoded_runs) = decoded.payload();
     let (shared_bytes, shared_runs) = shared.payload();
     assert!(Arc::ptr_eq(&decoded_bytes, &shared_bytes), "the cache holds a copy");
@@ -918,15 +931,16 @@ fn array_versions_read_their_page_once() {
     }
     assert_eq!(pages.reads.span_requests, before.span_requests);
     assert_eq!(pages.reads.requested_bytes, before.requested_bytes);
-    let walk = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
+    let mut decoding = Decoding::default();
+    let walk = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
     let mut spare = Vec::new();
     for block in domain.blocks() {
-        let position = pages.walk(walk, block).unwrap();
+        let position = pages.walk(&mut decoding, walk, block).unwrap();
         assert!(matches!(
             position.chosen,
             Some((super::Version::Array { array: _, index: _ }, _, _))
         ));
-        let value = pages.walked_position(&position, &mut spare).unwrap().unwrap();
+        let value = pages.walked_position(&mut decoding, &position, &mut spare).unwrap().unwrap();
         let (_, expected) = latest_of(&model, b"array", block).unwrap();
         assert_eq!(value.value(), expected.as_ref().unwrap().as_slice());
         spare = value.into_value().bytes;
@@ -1567,8 +1581,9 @@ fn array_versions_round_trip() {
     assert_eq!(descriptor.counts.arrays, 3);
     assert!(descriptor.counts.array_pages >= 2, "a 4,092-byte array is alone on its page");
     let mut pages = open(&file, &descriptor);
+    let mut decoding = Decoding::default();
     for (key, array) in &expected {
-        let loaded = pages.find(key).unwrap().unwrap();
+        let loaded = pages.find(&mut decoding, key).unwrap().unwrap();
         assert_eq!(!loaded.arrays.is_empty(), *array, "{}", String::from_utf8_lossy(key));
     }
     assert!(pages.version(b"partial", 68).unwrap().is_none(), "before the first version");
@@ -2282,9 +2297,10 @@ fn every_payload_kind_round_trips_through_pages() {
         chronological.reverse();
         assert_eq!(read_all(reverse), chronological, "{kind:?} in reverse");
         let mut pages = open(&file, &descriptor);
+        let mut decoding = Decoding::default();
         for row in &rows {
-            let selected = pages.select(row.key(), row.block).unwrap().unwrap();
-            let found: Row = pages.row(row.key(), &selected, BUDGET).unwrap();
+            let selected = pages.select(&mut decoding, row.key(), row.block).unwrap().unwrap();
+            let found: Row = pages.row(&mut decoding, row.key(), &selected, BUDGET).unwrap();
             assert_eq!(&found, row, "{kind:?} selected");
         }
         if kind == PayloadKind::Extrinsic {
@@ -2477,6 +2493,7 @@ fn a_walk_checks_its_bound_once_per_runs_page() {
         .collect();
     let (file, descriptor, _) = written(&rows, Domain { first: 100, last: 100 });
     let mut reader = open(&file, &descriptor);
+    let mut decoding = Decoding::default();
     let pages =
         (0..reader.index.len()).filter(|&page| reader.index.part(page) == Part::Runs).count();
     assert!(pages > 1);
@@ -2485,12 +2502,12 @@ fn a_walk_checks_its_bound_once_per_runs_page() {
         calls.set(calls.get() + 1);
         false
     };
-    let mut next = reader.walk_from(&Bound::Unbounded).unwrap();
+    let mut next = reader.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
     let mut bounds = None;
     let mut actual = Vec::new();
     while let Some(at) = next {
         let walked = reader
-            .pass(at, Window { lower: 100, block: 100 }, stop, &mut bounds, None)
+            .pass(&mut decoding, at, Window { lower: 100, block: 100 }, stop, &mut bounds, None)
             .unwrap()
             .unwrap();
         assert!(walked.chosen().is_some());
@@ -2506,12 +2523,14 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
     let rows = [storage(b"key", 100, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
     let (file, descriptor, _) = written(&rows, Domain { first: 100, last: 105 });
     let mut reader = open(&file, &descriptor);
+    let mut decoding = Decoding::default();
     assert_eq!(reader.index.len(), 1);
     assert_eq!(reader.index.part(0), Part::Runs);
     let decodes = reader.reads.unit_decodes;
     assert!(
         reader
             .pass(
+                &mut decoding,
                 At { page: 0, run: 0 },
                 Window { lower: 105, block: 105 },
                 |_| false,
@@ -2525,6 +2544,7 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
     let mut bounded = open(&file, &descriptor);
     let walked = bounded
         .pass(
+            &mut decoding,
             At { page: 0, run: 0 },
             Window { lower: 105, block: 105 },
             |key| key >= b"key".as_slice(),
@@ -2545,15 +2565,16 @@ fn passed_runs_load_no_entry() {
     let model = model(&mut random, Domain { first: 0, last: 4_095 }, 2_000, 60);
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 4_095 });
     assert!(descriptor.counts.pages > 3);
+    let mut decoding = Decoding::default();
     for (lower, block) in [(0, 4_095), (1_000, 1_200), (3_000, 4_095), (4_095, 4_095), (0, 0)] {
         let window = Window { lower, block };
         let mut all = open(&file, &descriptor);
         let mut kept = Vec::new();
-        let mut next = all.walk_from(&Bound::Unbounded).unwrap();
+        let mut next = all.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
         while let Some(at) = next {
-            let walked = all.walk(at, window.block).unwrap();
+            let walked = all.walk(&mut decoding, at, window.block).unwrap();
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                kept.push(all.walked_row::<Row>(&walked, BUDGET).unwrap());
+                kept.push(all.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
             }
             next = walked.next;
         }
@@ -2563,16 +2584,17 @@ fn passed_runs_load_no_entry() {
             crate::probe::tests::counted(crate::probe::Site::RunLoaded),
             passing.reads.unit_decodes,
         );
-        let mut next = passing.walk_from(&Bound::Unbounded).unwrap();
+        let mut next = passing.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
         let mut bounds = None;
         while let Some(at) = next {
-            let Some(walked) = passing.pass(at, window, |_| false, &mut bounds, None).unwrap()
+            let Some(walked) =
+                passing.pass(&mut decoding, at, window, |_| false, &mut bounds, None).unwrap()
             else {
                 break;
             };
             stops += 1;
             if walked.chosen().is_some_and(|(block, _)| block >= window.lower) {
-                reached.push(passing.walked_row::<Row>(&walked, BUDGET).unwrap());
+                reached.push(passing.walked_row::<Row>(&mut decoding, &walked, BUDGET).unwrap());
             }
             next = walked.next;
         }
@@ -2601,11 +2623,12 @@ fn passed_runs_load_no_entry() {
         let keys: Vec<&Vec<u8>> = model.keys().collect();
         let bound = keys[keys.len() / 2].clone();
         let mut bounded = open(&file, &descriptor);
-        let mut next = bounded.walk_from(&Bound::Unbounded).unwrap();
+        let mut next = bounded.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
         let mut bounds = None;
         while let Some(at) = next {
             let Some(walked) = bounded
                 .pass(
+                    &mut decoding,
                     at,
                     Window { lower: 1, block: 0 },
                     |key| key >= bound.as_slice(),
@@ -2636,12 +2659,19 @@ fn passed_runs_load_no_entry() {
     }
     // A window after every version passes every page through the page index unread.
     let mut unread = open(&file, &descriptor);
-    let mut next = unread.walk_from(&Bound::Unbounded).unwrap();
+    let mut next = unread.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
     let mut bounds = None;
     while let Some(at) = next {
         let decodes = unread.reads.unit_decodes;
         let passed = unread
-            .pass(at, Window { lower: 4_096, block: 4_096 }, |_| false, &mut bounds, None)
+            .pass(
+                &mut decoding,
+                at,
+                Window { lower: 4_096, block: 4_096 },
+                |_| false,
+                &mut bounds,
+                None,
+            )
             .unwrap();
         assert_eq!(unread.reads.unit_decodes, decodes);
         let Some(walked) = passed else {
@@ -2826,7 +2856,8 @@ fn page_ordinals_and_first_key_fences_must_agree() {
     let (file, descriptor, _) = written(&rows, Domain { first: 0, last: 1 });
     assert_eq!(descriptor.counts.pages, 1);
     let mut pages = open(&file, &descriptor);
-    let decoded = pages.page(0).unwrap().payload().0;
+    let mut decoding = Decoding::default();
+    let decoded = pages.page(&mut decoding, 0).unwrap().payload().0;
     assert_eq!(pages.check_runs(0, &decoded).unwrap().len(), 2);
     pages.descriptor.counts.runs = 3;
     pages.index = PageIndex::check(Arc::clone(&pages.index.bytes), &pages.descriptor).unwrap();
@@ -2927,8 +2958,9 @@ fn positioned_inline_value_shares_the_walked_page() {
     ];
     let (file, descriptor, _) = written(&source, Domain { first: 1, last: 1 });
     let mut pages = open(&file, &descriptor);
-    let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
-    let walked = pages.walk(at, 1).unwrap();
+    let mut decoding = Decoding::default();
+    let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
+    let walked = pages.walk(&mut decoding, at, 1).unwrap();
     let super::Held::Page { page, range: _ } = &walked.loaded.held else {
         panic!("the first run is on a Runs page");
     };
@@ -2936,7 +2968,7 @@ fn positioned_inline_value_shares_the_walked_page() {
     let before = pages.reads.clone();
     let mut spare = Vec::new();
     let (position, bytes) = crate::tests::allocated_bytes(|| {
-        pages.walked_position(&walked, &mut spare).unwrap().unwrap()
+        pages.walked_position(&mut decoding, &walked, &mut spare).unwrap().unwrap()
     });
     assert_eq!(bytes, 0);
     let super::Held::Page { page: positioned, range: _ } = &position.bytes else {
@@ -2948,11 +2980,11 @@ fn positioned_inline_value_shares_the_walked_page() {
     let next = walked.next().unwrap();
     let key = walked.into_key();
 
-    let empty = pages.walk(next, 1).unwrap();
-    let empty_value = pages.walked_position(&empty, &mut spare).unwrap().unwrap();
+    let empty = pages.walk(&mut decoding, next, 1).unwrap();
+    let empty_value = pages.walked_position(&mut decoding, &empty, &mut spare).unwrap().unwrap();
     assert_eq!(empty_value.value(), StorageBytes::inline(b"".as_slice()));
-    let deleted = pages.walk(empty.next().unwrap(), 1).unwrap();
-    assert!(pages.walked_position(&deleted, &mut spare).unwrap().is_none());
+    let deleted = pages.walk(&mut decoding, empty.next().unwrap(), 1).unwrap();
+    assert!(pages.walked_position(&mut decoding, &deleted, &mut spare).unwrap().is_none());
     drop((empty, empty_value, deleted, pages));
 
     assert!(weak.strong_count() > 0);
@@ -2975,20 +3007,22 @@ fn positioned_multi_page_value_matches_the_appending_read() {
     let row = storage(b"a", 1, Some(StorageBytes::hashed(&data)), BUDGET).unwrap();
     let (file, descriptor, _) = written(&[row], Domain { first: 1, last: 1 });
     let select = |pages: &mut Pages<'_>| {
-        let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
-        pages.walk(at, 1).unwrap()
+        let mut decoding = Decoding::default();
+        let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
+        pages.walk(&mut decoding, at, 1).unwrap()
     };
+    let mut decoding = Decoding::default();
     let mut positioned = open(&file, &descriptor);
     let mut appending = open(&file, &descriptor);
     let left = select(&mut positioned);
     let right = select(&mut appending);
     let mut spare = Vec::with_capacity(data.len());
     let spare_ptr = spare.as_ptr();
-    let value = positioned.walked_position(&left, &mut spare).unwrap().unwrap();
+    let value = positioned.walked_position(&mut decoding, &left, &mut spare).unwrap().unwrap();
     assert_eq!(value.value(), StorageBytes::hashed(data.as_slice()));
     assert_eq!(value.value().bytes.as_ptr(), spare_ptr);
     let mut appended = Vec::from(b"before");
-    assert_eq!(appending.walked_value(&right, &mut appended).unwrap(), Some(true));
+    assert_eq!(appending.walked_value(&mut decoding, &right, &mut appended).unwrap(), Some(true));
     assert_eq!(&appended[..6], b"before");
     assert_eq!(&appended[6..], value.value().bytes);
     let counts = |pages: &Pages<'_>| {
@@ -3013,10 +3047,14 @@ fn positioned_multi_page_value_preserves_tag_failure_order() {
         (0..pages.index().len()).find(|&page| pages.index().part(page) == Part::Values).unwrap();
     let (damaged, descriptor) = rewritten(&file, &descriptor, first_value, |page| page[0] = 3);
     let mut pages = open(&damaged, &descriptor);
-    let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
-    let walked = pages.walk(at, 1).unwrap();
+    let mut decoding = Decoding::default();
+    let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
+    let walked = pages.walk(&mut decoding, at, 1).unwrap();
     let before = pages.reads.clone();
-    assert!(refused(pages.walked_position(&walked, &mut Vec::new()), StoreError::InvalidTag));
+    assert!(refused(
+        pages.walked_position(&mut decoding, &walked, &mut Vec::new()),
+        StoreError::InvalidTag
+    ));
     assert_eq!(pages.reads.unit_decodes, before.unit_decodes + 1);
     assert_eq!(pages.reads.logical_decodes, before.logical_decodes);
 }

@@ -51,12 +51,13 @@ pub(crate) struct CheckedRegion {
         reason = "the first reader to need the index builds it; concurrent readers share that one"
     )]
     index: std::sync::OnceLock<crate::file::raw::paged::PageIndex>,
-    /// The reader workspace of this region, computed by its first open.
+    /// The reader workspace of this region and what its reader holds between reads, computed by
+    /// its first open.
     #[expect(
         clippy::disallowed_types,
         reason = "the first open computes the workspace; concurrent opens share that one"
     )]
-    workspace: std::sync::OnceLock<usize>,
+    workspace: std::sync::OnceLock<(usize, usize)>,
     /// Where the Keys dictionary this region binds starts, `None` when it binds none: found
     /// and checked by its first open.
     #[expect(
@@ -506,7 +507,13 @@ impl<'publication> Pin<'publication> {
 
     /// The reader workspace of `region`, this pin's region its hold found.
     pub(crate) fn region_bytes(&self, region: &CheckedRegion) -> Result<usize, StoreError> {
-        workspace_bytes(self.kind(), &self.binding.range, region)
+        Ok(workspace_bytes(self.kind(), &self.binding.range, region)?.0)
+    }
+
+    /// What a reader of `region`, this pin's region its hold found, holds between reads: its
+    /// [`Pin::region_bytes`] without the decoding a merge lends its readers.
+    pub(crate) fn held_bytes(&self, region: &CheckedRegion) -> Result<usize, StoreError> {
+        Ok(workspace_bytes(self.kind(), &self.binding.range, region)?.1)
     }
 
     /// This pin's region, found through its file's checked directory, and the reads finding it
@@ -568,7 +575,7 @@ impl<'publication> Pin<'publication> {
         let (dictionary, found) = dictionary(identity.as_ref(), &binding, region)?;
         opening.span_requests += found.span_requests;
         opening.requested_bytes += found.requested_bytes;
-        if workspace_bytes(&binding.kind, &binding.range, region)? > budget {
+        if workspace_bytes(&binding.kind, &binding.range, region)?.0 > budget {
             return Err(StoreError::InsufficientMemory);
         }
         let (file, cache, checked) = (
@@ -604,24 +611,25 @@ fn binding_bytes(kind: &Kind, range: &crate::file::Range) -> Result<usize, Store
     Ok(bytes)
 }
 
-/// The reader workspace of `region`, a region of a native file of `kind` over `range`, kept
-/// with the region once computed.
+/// The reader workspace of `region`, a region of a native file of `kind` over `range`, and what
+/// its reader holds between reads without the decoding a merge lends it, kept with the region
+/// once computed.
 fn workspace_bytes(
     kind: &Kind,
     range: &crate::file::Range,
     region: &CheckedRegion,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, usize), StoreError> {
     if let Some(bytes) = region.workspace.get() {
         return Ok(*bytes);
     }
-    let workspace = region.region.read_bytes()?;
-    let Some(bytes) = binding_bytes(kind, range)?
-        .checked_add(workspace)
-        .map(|bytes| bytes.max(crate::file::READ_BYTES))
-    else {
+    let binding = binding_bytes(kind, range)?;
+    let (Some(workspace), Some(held)) = (
+        binding.checked_add(region.region.read_bytes()?),
+        binding.checked_add(region.region.held_bytes()?),
+    ) else {
         return Err(StoreError::SizeOverflow);
     };
-    Ok(*region.workspace.get_or_init(|| bytes))
+    Ok(*region.workspace.get_or_init(|| (workspace.max(crate::file::READ_BYTES), held)))
 }
 
 /// The workspace finding a region of a native file of `kind` over `range` holds.

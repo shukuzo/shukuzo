@@ -114,6 +114,15 @@ struct Merge {
     bytes: usize,
     /// The buffer the next handed value is read into, unless the value it last held was kept.
     spare: Vec<u8>,
+    lent: Lent,
+}
+
+/// The one decoding a merge lends its file sources, which decode one at a time, and the share of
+/// it the merge admitted: the most the reader of any file opened so far takes, admitted once.
+#[derive(Default)]
+struct Lent {
+    decoding: file::raw::paged::Decoding,
+    admitted: usize,
 }
 
 type FlatRows = Either<
@@ -291,7 +300,7 @@ struct Indexed {
     head: Option<file::raw::paged::Selected>,
     /// The open segment's first block, its file and its reader.
     reader: Option<(u32, crate::File, file::raw::paged::Pages<'static>)>,
-    /// The workspace admitted for the readers and the row.
+    /// What its readers hold between reads, admitted for the largest.
     workspace: usize,
     capacity: usize,
     /// The counters of the readers released.
@@ -411,7 +420,7 @@ impl<R: StorageRow> Rows<R> {
             unreachable!("a walked run's source walks Keys")
         };
         crate::probe::count(crate::probe::Site::MergeValueRead, 1);
-        keys.pages.walked_position(walked, &mut merge.spare)
+        keys.pages.walked_position(&mut merge.lent.decoding, walked, &mut merge.spare)
     }
 
     /// Gives back a value this cursor handed out and its reader did not keep, for the next.
@@ -463,7 +472,7 @@ impl<R: StorageRow> Rows<R> {
         let mut resumed =
             self.merge.take().filter(|merge| core::ptr::eq(Arc::as_ptr(&merge.tables), published));
         let counters = self.reads.capacity() * READ_ROW_BYTES;
-        let (carried, spare) = carried(resumed.as_deref_mut());
+        let (carried, spare, mut lent) = carried(resumed.as_deref_mut());
         let (mut used, mut handed) = (0_usize, 0_usize);
         batch_reserve(counters + carried, &mut used, &mut self.reserved, &mut self.admit)?;
         let (mut inputs, boundary, opened) = match resumed {
@@ -509,6 +518,7 @@ impl<R: StorageRow> Rows<R> {
             &mut inputs,
             opened,
             Limit { rows: self.rows, bytes: self.limit.bytes },
+            &mut lent,
             &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
             &mut handed,
         );
@@ -519,7 +529,7 @@ impl<R: StorageRow> Rows<R> {
         // ended source stays: a run it handed reads its value through it.
         if matches!(result, Ok(Some(_))) {
             let bytes = used - counters - handed;
-            self.merge = Some(Box::new(Merge { tables, boundary, inputs, bytes, spare }));
+            self.merge = Some(Box::new(Merge { tables, boundary, inputs, bytes, spare, lent }));
         } else if matches!(result, Ok(None)) {
             self.held_cursor = inputs.into_iter().find_map(Input::into_held);
         }
@@ -527,12 +537,13 @@ impl<R: StorageRow> Rows<R> {
     }
 }
 
-/// The bytes a resumed merge holds and the buffer its next handed value is read into.
-fn carried(resumed: Option<&mut Merge>) -> (usize, Vec<u8>) {
+/// The bytes a resumed merge holds, the buffer its next handed value is read into and the
+/// decoding it lends its sources.
+fn carried(resumed: Option<&mut Merge>) -> (usize, Vec<u8>, Lent) {
     // reason: a merge opened afresh has no handed value to reuse.
     match resumed {
-        Some(merge) => (merge.bytes, mem::take(&mut merge.spare)),
-        None => (0, Vec::new()),
+        Some(merge) => (merge.bytes, mem::take(&mut merge.spare), mem::take(&mut merge.lent)),
+        None => (0, Vec::new(), Lent::default()),
     }
 }
 
@@ -671,13 +682,14 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
     limit: Limit,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     handed: &mut usize,
 ) -> Result<Option<Vec<T>>, StoreError> {
-    open_sources(frame, inputs, opened, reserve)?;
+    open_sources(frame, inputs, opened, lent, reserve)?;
     for input in inputs.iter_mut() {
         if input.head().is_none() && !input.ended {
-            input.advance::<R>(frame, reserve)?;
+            input.advance::<R>(frame, lent, reserve)?;
         }
     }
     if let Some(lower) = frame.continue_at
@@ -689,7 +701,7 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     {
         return Ok(None);
     }
-    let output = drain::<R, T>(frame, inputs, limit, &mut *reserve, &mut *handed)?;
+    let output = drain::<R, T>(frame, inputs, limit, lent, &mut *reserve, &mut *handed)?;
     let Some(last) = output.last() else { return Ok(None) };
     // reason: the cursor's bound replaces the last one; it is not the sources' carried
     // workspace, so a later batch does not count it again.
@@ -706,10 +718,11 @@ fn step<R: StorageRow>(
     heap: &mut Heap,
     sources: &mut [Input<'static>],
     index: usize,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let input = sources.get_mut(index).expect("a settled heap entry indexes an input");
-    input.advance::<R>(frame, reserve)?;
+    input.advance::<R>(frame, lent, reserve)?;
     heap.replace(sources);
     Ok(())
 }
@@ -719,6 +732,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
     frame: &Frame<'_>,
     inputs: &mut [Input<'static>],
     bounds: Limit,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     handed: &mut usize,
 ) -> Result<Vec<T>, StoreError> {
@@ -741,7 +755,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
         // reason: a fenced source opens once its first key is the least head; its fence orders
         // it before every version of that key.
         if matches!(input.source, Source::Fenced(_)) {
-            step::<R>(frame, &mut heap, inputs, first, reserve)?;
+            step::<R>(frame, &mut heap, inputs, first, lent, reserve)?;
             continue;
         }
         // reason: the heap holds exactly the sources that have a row.
@@ -750,7 +764,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
             break;
         }
         let stop = output.len() + 1 >= rows || bytes.saturating_add(length) >= limit;
-        let row = T::take(input, first, length, reserve)?;
+        let row = T::take(input, first, length, &mut lent.decoding, reserve)?;
         // reason: the row holds what its source walked, so it is admitted before that source
         // walks its next head beside it.
         let holds = 3 * size_of::<T>() + row.capacity(output.last());
@@ -767,7 +781,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
         if stop {
             heap.pop(inputs);
         } else {
-            step::<R>(frame, &mut heap, inputs, first, reserve)?;
+            step::<R>(frame, &mut heap, inputs, first, lent, reserve)?;
         }
         // reason: the top orders the newest version of the least key first, so every other
         // source at this key holds an older version; a source whose next head is back on top
@@ -780,7 +794,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
             if stop {
                 heap.pop(inputs);
             } else {
-                step::<R>(frame, &mut heap, inputs, older, reserve)?;
+                step::<R>(frame, &mut heap, inputs, older, lent, reserve)?;
             }
         }
         bytes = bytes.checked_add(row.bytes()).ok_or(StoreError::SizeOverflow)?;
@@ -819,6 +833,7 @@ fn open_sources<'frame>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
     opened: Option<Opened<'frame>>,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let Some(Opened { snapshot, flat, held }) = opened else { return Ok(()) };
@@ -836,7 +851,7 @@ fn open_sources<'frame>(
             ended: false,
         });
     } else {
-        open_files(frame, inputs, snapshot, from_bytes, reserve)?;
+        open_files(frame, inputs, snapshot, from_bytes, lent, reserve)?;
     }
     open_held(frame, inputs, held, reserve)?;
     open_indexed(frame, inputs, from_bytes, reserve)
@@ -849,6 +864,7 @@ fn open_files<'frame>(
     inputs: &mut Vec<Input<'static>>,
     snapshot: Option<Catalogued<'frame>>,
     from_bytes: usize,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let (entry, block, from) = (frame.entry, frame.block, frame.from);
@@ -883,7 +899,8 @@ fn open_files<'frame>(
             };
             let window = file::raw::paged::Window { lower, block };
             let opened = (held, region, opening);
-            let source = file_source(opened, from, &frame.scope(), window, from_bytes, reserve)?;
+            let source =
+                file_source(opened, from, &frame.scope(), window, from_bytes, lent, reserve)?;
             if let Some(source) = source {
                 inputs.push(Input { source, ended: false });
             }
@@ -901,6 +918,7 @@ fn file_source(
     scope: &Scope<'_>,
     window: file::raw::paged::Window,
     from_bytes: usize,
+    lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<Option<Source<'static>>, StoreError> {
     let Scope { entry: _, prefix, to, active: _ } = *scope;
@@ -938,7 +956,7 @@ fn file_source(
         bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.clone(),
     };
     let (held, region, opening) = opened;
-    Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, reserve)?)))
+    Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, lent, reserve)?)))
 }
 
 /// Opens the held part as a source, unless it wrote nothing in the entry's trie.
@@ -1152,21 +1170,25 @@ fn files<'published>(
 
 impl Keys<'_> {
     /// A Keys source over `region` of `pin`'s file, found with the reads `opening`, its walk
-    /// starting at `from` and serving the versions in `window`.
+    /// starting at `from` and serving the versions in `window`, decoding with the merge's `lent`
+    /// decoding: the merge admits what the source holds and what its decoding takes beyond the
+    /// share it admitted.
     fn open(
         pin: crate::pin::Pin<'static>,
         region: &crate::pin::CheckedRegion,
         opening: file::raw::Reads,
         from: Bound<Vec<u8>>,
         window: file::raw::paged::Window,
+        lent: &mut Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<Keys<'static>, StoreError> {
-        let workspace = pin.region_bytes(region)?;
-        reserve(workspace)?;
+        let (workspace, held) = (pin.region_bytes(region)?, pin.held_bytes(region)?);
+        reserve(held)?;
+        grow(&mut lent.admitted, workspace - held, reserve)?;
         let identity = pin.file();
         let snapshot = matches!(pin.kind(), Kind::Storage(Storage::Snapshot(_)));
         let mut pages = pin.into_region(region, opening, workspace)?;
-        let next = pages.walk_from(&from.as_ref().map(Vec::as_slice))?;
+        let next = pages.walk_from(&mut lent.decoding, &from.as_ref().map(Vec::as_slice))?;
         Ok(Keys {
             identity,
             snapshot,
@@ -1181,7 +1203,11 @@ impl Keys<'_> {
     }
 
     /// Walks to the next run with a version this source serves.
-    fn advance(&mut self, scope: &Scope<'_>) -> Result<(), StoreError> {
+    fn advance(
+        &mut self,
+        scope: &Scope<'_>,
+        decoding: &mut file::raw::paged::Decoding,
+    ) -> Result<(), StoreError> {
         let Scope { entry: _, prefix, to, active } = *scope;
         let window = self.window;
         self.head = loop {
@@ -1190,6 +1216,7 @@ impl Keys<'_> {
             // unless its key ends the walk; the walk reaches only keys at or after the prefix, so
             // every key after one past the bounds is past them too.
             let Some(walked) = self.pages.pass(
+                decoding,
                 at,
                 window,
                 |key: &[u8]| past_bounds(key, prefix, &to),
@@ -1245,6 +1272,7 @@ impl Keys<'_> {
 
     fn take<R: StorageRow>(
         &mut self,
+        decoding: &mut file::raw::paged::Decoding,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<R, StoreError> {
         // reason: the merge takes only a source that has a head.
@@ -1259,7 +1287,7 @@ impl Keys<'_> {
             .ok_or(StoreError::SizeOverflow)?;
         grow(&mut self.capacity, required, reserve)?;
         crate::probe::count(crate::probe::Site::MergeValueRead, 1);
-        let row = self.pages.walked_row::<R>(&walked, required)?;
+        let row = self.pages.walked_row::<R>(decoding, &walked, required)?;
         Ok(if self.snapshot { row.seed() } else { row })
     }
 }
@@ -1280,11 +1308,12 @@ impl Fenced {
     /// Opens the source's Keys walk from its first key.
     fn open(
         &mut self,
+        lent: &mut Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<Keys<'static>, StoreError> {
         // reason: a fenced source holds its opening until it opens, once.
         let (held, region, reads) = self.opening.take().expect("a fenced source's opening");
-        Keys::open(held, &region, reads, Bound::Unbounded, self.window, reserve)
+        Keys::open(held, &region, reads, Bound::Unbounded, self.window, lent, reserve)
     }
 }
 
@@ -1479,6 +1508,7 @@ impl Indexed {
         &mut self,
         frame: &Frame<'_>,
         segment: u32,
+        lent: &mut Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let key = (Kind::Storage(Storage::Changes(frame.entry.clone())), segment);
@@ -1497,8 +1527,9 @@ impl Indexed {
         // reason: the source outlives this call's borrow of the publication, so its reader keeps
         // a clone of the segment's identity.
         let pin = kept.held(&chain, kind).owned();
-        let bytes = pin.region_bytes(&region)?;
-        grow(&mut self.workspace, bytes, reserve)?;
+        let (bytes, held) = (pin.region_bytes(&region)?, pin.held_bytes(&region)?);
+        grow(&mut self.workspace, held, reserve)?;
+        grow(&mut lent.admitted, bytes - held, reserve)?;
         let file = pin.file();
         self.reader = Some((segment, file, pin.into_region(&region, opening, bytes)?));
         Ok(())
@@ -1509,6 +1540,7 @@ impl Indexed {
     fn advance(
         &mut self,
         frame: &Frame<'_>,
+        lent: &mut Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let block = frame.block;
@@ -1554,13 +1586,13 @@ impl Indexed {
                 continue;
             };
             if self.reader.as_ref().is_none_or(|(held, _, _)| *held != place.segment) {
-                self.open_segment(frame, place.segment, reserve)?;
+                self.open_segment(frame, place.segment, lent, reserve)?;
             }
             // reason: opened above for this place's segment.
             let (_, _, pages) = self.reader.as_mut().expect("the place's segment reader");
             let chosen = match place.array {
-                Some(array) => pages.select_array(array, block)?,
-                None => pages.select_at(place.at, block)?,
+                Some(array) => pages.select_array(&mut lent.decoding, array, block)?,
+                None => pages.select_at(&mut lent.decoding, place.at, block)?,
             };
             let Some(chosen) =
                 chosen.filter(|chosen| boundary.is_none_or(|at| chosen.block() > at))
@@ -1587,6 +1619,7 @@ impl Indexed {
 
     fn take<R: StorageRow>(
         &mut self,
+        decoding: &mut file::raw::paged::Decoding,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<R, StoreError> {
         // reason: the merge takes only a source that has a head, whose key is the walk's last
@@ -1603,7 +1636,7 @@ impl Indexed {
             .ok_or(StoreError::SizeOverflow)?;
         grow(&mut self.capacity, required, reserve)?;
         crate::probe::count(crate::probe::Site::MergeValueRead, 1);
-        pages.row(key, &selected, required)
+        pages.row(decoding, key, &selected, required)
     }
 }
 
@@ -1638,6 +1671,7 @@ impl Input<'_> {
     fn advance<R: StorageRow>(
         &mut self,
         frame: &Frame<'_>,
+        lent: &mut Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         match &mut self.source {
@@ -1653,13 +1687,13 @@ impl Input<'_> {
                     Ok(boundary.is_none_or(|at| newest.number() > at))
                 })?;
             }
-            Source::Keys(keys) => keys.advance(&frame.scope())?,
+            Source::Keys(keys) => keys.advance(&frame.scope(), &mut lent.decoding)?,
             Source::Fenced(fenced) => {
-                let mut keys = fenced.open(reserve)?;
-                keys.advance(&frame.scope())?;
+                let mut keys = fenced.open(lent, reserve)?;
+                keys.advance(&frame.scope(), &mut lent.decoding)?;
                 self.source = Source::Keys(keys);
             }
-            Source::Indexed(indexed) => indexed.advance(frame, reserve)?,
+            Source::Indexed(indexed) => indexed.advance(frame, lent, reserve)?,
         }
         self.ended = self.head().is_none();
         Ok(())
@@ -1690,13 +1724,14 @@ impl Input<'_> {
     /// The row of the key this source won the merge with, its value read now.
     fn take<R: StorageRow>(
         &mut self,
+        decoding: &mut file::raw::paged::Decoding,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<R, StoreError> {
         match &mut self.source {
             Source::Flat(flat) => flat.take(reserve),
             Source::Held(held) => held.take(reserve),
-            Source::Keys(keys) => keys.take(reserve),
-            Source::Indexed(indexed) => indexed.take(reserve),
+            Source::Keys(keys) => keys.take(decoding, reserve),
+            Source::Indexed(indexed) => indexed.take(decoding, reserve),
             // reason: the merge opens a fenced source before its first key can win.
             Source::Fenced(_) => unreachable!("a merge takes an opened source"),
         }
@@ -1823,6 +1858,8 @@ pub(crate) struct Catalogued<'catalogue> {
 pub(crate) struct Reader<'file> {
     /// The file's pages.
     pub pages: file::raw::paged::Pages<'file>,
+    /// The decoding the file's reads use.
+    pub decoding: file::raw::paged::Decoding,
     /// The version the key index chose, none where it holds no version of the key.
     pub chosen: Option<file::raw::paged::Selected>,
 }
@@ -2016,13 +2053,13 @@ impl<'catalogue> Reading<'_, 'catalogue> {
             }
             crate::probe::count(crate::probe::Site::FileCandidate, 1);
             let file = kept.record().file;
-            let Some((_, reader)) = opened.open_if(self.core, |region, reads| {
+            let Some((reader, decoding)) = opened.open_if(self.core, |region, reads| {
                 reader_wanted(region, key, &file, reads, tally)
             })?
             else {
                 continue;
             };
-            let found = reader.select(key, below);
+            let found = reader.select(decoding, key, below);
             counted(tally, &file, &mem::take(reader.reads_mut()))?;
             if let Some(version) = found?
                 && chosen.as_ref().is_none_or(|(_, held)| version.block() > held.block())
@@ -2244,8 +2281,8 @@ impl<'catalogue> Reading<'_, 'catalogue> {
         crate::probe::count(crate::probe::Site::PositionedCandidate, 1);
         let opened = files.get_mut(file).expect("a searched segment is among the files");
         let identity = opened.row().1.record().file;
-        let (_, reader) = opened.open(self.core)?;
-        let chosen = indexed_version(reader, place, self.block);
+        let (reader, decoding) = opened.open(self.core)?;
+        let chosen = indexed_version(reader, decoding, place, self.block);
         let recorded = counted(stats, &identity, &mem::take(reader.reads_mut()));
         let chosen = chosen?;
         recorded?;
@@ -2364,10 +2401,11 @@ fn ranged<'ranges>(
             crate::finality::admission(admit, retained)?;
             let mut reader = pin.into_region(region, opening, bytes)?;
             crate::probe::count(crate::probe::Site::ReaderOpen, 1);
-            let selected = reader.select(key, block);
-            Ok::<_, StoreError>(Some((reader, selected)))
+            let mut decoding = file::raw::paged::Decoding::default();
+            let selected = reader.select(&mut decoding, key, block);
+            Ok::<_, StoreError>(Some((reader, decoding, selected)))
         })();
-        let (reader, found) = match read {
+        let (reader, decoding, found) = match read {
             Ok(Some(read)) => read,
             Ok(None) => continue,
             Err(error) => return Err(dropped(error, chosen, stats)),
@@ -2384,9 +2422,12 @@ fn ranged<'ranges>(
         match found {
             Some(version) if chosen.as_ref().is_none_or(|(_, held, _)| version.block() > *held) => {
                 let written = version.block();
-                let reader = Reader { pages: reader, chosen: Some(version) };
-                if let Some((Catalogued { key: _, held }, _, Reader { pages: reader, chosen: _ })) =
-                    chosen.replace((source, written, reader))
+                let reader = Reader { pages: reader, decoding, chosen: Some(version) };
+                if let Some((
+                    Catalogued { key: _, held },
+                    _,
+                    Reader { pages: reader, decoding: _, chosen: _ },
+                )) = chosen.replace((source, written, reader))
                 {
                     counted(stats, &held.record().file, reader.reads())?;
                 }
@@ -2418,11 +2459,13 @@ fn dropped(
     stats: &mut Option<&mut Reads>,
 ) -> StoreError {
     match chosen {
-        Some((Catalogued { key: _, held }, _, Reader { pages: reader, chosen: _ })) => {
-            failing(error, reader, &mut |closing| {
-                counted(stats, &held.record().file, closing.reads())
-            })
-        }
+        Some((
+            Catalogued { key: _, held },
+            _,
+            Reader { pages: reader, decoding: _, chosen: _ },
+        )) => failing(error, reader, &mut |closing| {
+            counted(stats, &held.record().file, closing.reads())
+        }),
         None => error,
     }
 }
@@ -2453,8 +2496,9 @@ fn indexed<'catalogue>(
     crate::finality::admission(admit, retained)?;
     let mut reader = pin.into_region(&region, opening, bytes)?;
     crate::probe::count(crate::probe::Site::ReaderOpen, 1);
-    let chosen = indexed_version(&mut reader, place, block)?;
-    Ok((source, chosen.block(), Reader { pages: reader, chosen: Some(chosen) }))
+    let mut decoding = file::raw::paged::Decoding::default();
+    let chosen = indexed_version(&mut reader, &mut decoding, place, block)?;
+    Ok((source, chosen.block(), Reader { pages: reader, decoding, chosen: Some(chosen) }))
 }
 
 /// Whether a reader opens for `key` in `region`, which it does not where the region's kept fences
@@ -2476,12 +2520,13 @@ fn reader_wanted(
 
 pub(crate) fn indexed_version(
     reader: &mut file::raw::paged::Pages<'_>,
+    decoding: &mut file::raw::paged::Decoding,
     place: &crate::state::index::KeyLocation,
     block: u32,
 ) -> Result<file::raw::paged::Selected, StoreError> {
     let chosen = match place.array {
-        Some(array) => reader.select_array(array, block)?,
-        None => reader.select_at(place.at, block)?,
+        Some(array) => reader.select_array(decoding, array, block)?,
+        None => reader.select_at(decoding, place.at, block)?,
     };
     let Some(chosen) = chosen else {
         return Err(StoreError::MissingVersion { block: place.first });
@@ -2765,15 +2810,19 @@ fn selected_file(
     // A recorded changes file's point continues on the reader that read its Keys run, whose
     // workspace and counter record selection admitted. Each reader's admission includes its
     // record, so every exit after it records what the point read.
-    let (mut reader, chosen) = match keys {
-        Some(Reader { pages: reader, chosen }) => match crate::finality::admission(admit, length) {
-            Ok(()) => (reader, chosen),
-            Err(error) => {
-                return Err(failing(error, reader, &mut |closing: file::raw::paged::Pages<'_>| {
-                    counted(stats, &file, closing.reads())
-                }));
+    let (mut reader, mut decoding, chosen) = match keys {
+        Some(Reader { pages: reader, decoding, chosen }) => {
+            match crate::finality::admission(admit, length) {
+                Ok(()) => (reader, decoding, chosen),
+                Err(error) => {
+                    return Err(failing(error, reader, &mut |closing: file::raw::paged::Pages<
+                        '_,
+                    >| {
+                        counted(stats, &file, closing.reads())
+                    }));
+                }
             }
-        },
+        }
         None => {
             let pin = record.held(chain, kind);
             let found = pin.region()?;
@@ -2783,10 +2832,10 @@ fn selected_file(
             crate::finality::admission(admit, retained)?;
             let reader = pin.into_region(&found.0, found.1, bytes)?;
             crate::probe::count(crate::probe::Site::ReaderOpen, 1);
-            (reader, None)
+            (reader, file::raw::paged::Decoding::default(), None)
         }
     };
-    let result = read_version(&mut reader, chosen, answering, written, point, admit);
+    let result = read_version(&mut reader, &mut decoding, chosen, answering, written, point, admit);
     let recorded = counted(stats, &file, reader.reads());
     result.and_then(|row| recorded.map(|()| row))
 }
@@ -2805,9 +2854,9 @@ fn read_held(
     let (answering, file) = (Answering::of(kind), kept.record().file);
     crate::probe::count(crate::probe::Site::Answered(answering), 1);
     // reason: a snapshot's first read opens its reader here, admitting its workspace.
-    let (_, reader) = opened.open(core)?;
+    let (reader, decoding) = opened.open(core)?;
     crate::finality::admission(admit, point.key.len())?;
-    let result = read_version(reader, chosen, answering, written, point, admit);
+    let result = read_version(reader, decoding, chosen, answering, written, point, admit);
     let recorded = counted(stats, &file, &mem::take(reader.reads_mut()));
     result.and_then(|row| recorded.map(|()| row))
 }
@@ -2818,6 +2867,7 @@ fn read_held(
 /// snapshot's missing key is absence).
 fn read_version(
     reader: &mut file::raw::paged::Pages<'_>,
+    decoding: &mut file::raw::paged::Decoding,
     chosen: Option<file::raw::paged::Selected>,
     answering: Answering,
     written: u32,
@@ -2827,7 +2877,7 @@ fn read_version(
     let KeyAt { key, block } = *point;
     let found = match chosen {
         Some(chosen) => Some(chosen),
-        None => reader.select(key, block)?,
+        None => reader.select(decoding, key, block)?,
     };
     let found_block = found.as_ref().map(file::raw::paged::Selected::block);
     if answering == Answering::Changes && found_block != Some(written) {
@@ -2837,7 +2887,7 @@ fn read_version(
     let sum = key.len().checked_add(selected.payload());
     let bytes = sum.ok_or(StoreError::SizeOverflow)?;
     crate::finality::admission(admit, bytes)?;
-    let row = reader.row::<file::Row>(key, &selected, bytes)?;
+    let row = reader.row::<file::Row>(decoding, key, &selected, bytes)?;
     Ok(Some(if answering == Answering::Snapshot { row.seed() } else { row }))
 }
 
@@ -2977,7 +3027,7 @@ pub(crate) mod tests {
         let active = || crate::probe::tests::counted(crate::probe::Site::PassPageInspected) < 2;
         let scope =
             Scope { entry: &entry, prefix: &prefix, to: Bound::Unbounded, active: Some(&active) };
-        let result = keys.advance(&scope);
+        let result = keys.advance(&scope, &mut file::raw::paged::Decoding::default());
         assert!(
             matches!(&result, Err(error) if error.kind() == crate::ErrorKind::Request),
             "cancellation stops the sparse walk: {result:?}"
@@ -4083,6 +4133,132 @@ pub(crate) mod tests {
             drop(store);
             assert_eq!(budget.remaining(), budget.limit());
         }
+    }
+
+    /// A store whose entry under its prefix holds a snapshot at block 1 of every key and, above
+    /// it, a changes file at each block through `last`, each writing the keys its block names;
+    /// with the rows a read at `last` answers: the latest version of each key.
+    fn fan_in(
+        last: u32,
+    ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, Entry, Vec<u8>, Vec<file::Row>)
+    {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = vec![5; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let mut latest = std::collections::BTreeMap::new();
+        let mut published = store.core().facts();
+        for block in 1..=last {
+            let (storage, range) = match block {
+                1 => (Storage::Snapshot(entry.clone()), file::Range::Snapshot(1)),
+                _ => (Storage::Changes(entry.clone()), file::Range::Changes(block..=block)),
+            };
+            let kind = Kind::Storage(storage);
+            let rows = (0..256_u32)
+                .filter(|index| block == 1 || index % (last - 1) == block - 2)
+                .map(|index| {
+                    let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
+                    let value = [block.to_be_bytes().as_slice(), &[3; 60]].concat();
+                    let value = Some(StorageBytes::inline(value.as_slice()));
+                    let row = file::raw::storage(&key, block, value, 1024).unwrap();
+                    let _ = latest.insert(key, row.clone());
+                    row
+                })
+                .collect::<Vec<_>>();
+            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let claim = crate::tests::write_file(
+                output.as_file_mut(),
+                (&store, &kind, &range),
+                &rows,
+                8 << 20,
+            )
+            .unwrap();
+            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let record = file::Record {
+                file: claim.file,
+                range,
+                crc: claim.footer_crc,
+                writes: file::LogicalWrites::default(),
+            };
+            published.insert(store.core(), &(kind, block), &record).unwrap();
+        }
+        store.core().install(store.core().opened(published).unwrap());
+        (directory, store, entry, prefix, latest.into_values().collect())
+    }
+
+    /// The byte limit of a [`fan_in`] batch, which holds its rows and its sources' slots.
+    const FAN_IN_BATCH: usize = 512 << 10;
+
+    /// The batches of at most `rows` rows a read at the most files a snapshot allows above it
+    /// answers, admitted from a budget of what its files' readers hold between reads, the one
+    /// decoding the merge lends them and the batch, with the rows the read must answer.
+    fn read_fan_in(rows: usize) -> (Vec<Vec<file::Row>>, Vec<file::Row>) {
+        let last = u32::try_from(crate::close::SNAPSHOT_FILES).unwrap();
+        let (_directory, store, entry, prefix, expected) = fan_in(last);
+        let chain = store.chain().genesis_hash();
+        let committed = store.core().published.load_full();
+        let (mut held, mut decoding) = (0, 0);
+        for block in 1..=last {
+            let kind = Kind::Storage(match block {
+                1 => Storage::Snapshot(entry.clone()),
+                _ => Storage::Changes(entry.clone()),
+            });
+            let (_, kept) = committed.published.catalogue.row(&(kind.clone(), block)).unwrap();
+            let pin = kept.held(&chain, &kind);
+            let (region, _) = pin.region().unwrap();
+            let reader = pin.held_bytes(&region).unwrap();
+            held += reader;
+            decoding = core::cmp::max(decoding, pin.region_bytes(&region).unwrap() - reader);
+        }
+        drop(committed);
+        let budget =
+            Arc::new(shukuzo_core::memory::Budget::new(held + decoding + FAN_IN_BATCH).unwrap());
+        let mut cursor = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &chain,
+            Request {
+                entry,
+                block: last,
+                prefix,
+                limit: Limit { rows, bytes: FAN_IN_BATCH },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit: budget.charge(0).unwrap(),
+            },
+            crate::store::Hold::Work(store.core().lease(last)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+        );
+        let mut batches = Vec::new();
+        for (batch, _) in cursor.by_ref() {
+            let batch = batch.unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch);
+        }
+        drop(cursor);
+        assert_eq!(budget.remaining(), budget.limit(), "the read returns what it admitted");
+        (batches, expected)
+    }
+
+    /// A one-block read over a snapshot and the most changes files above it a snapshot allows
+    /// answers from a budget that admits one decoding for all of their readers.
+    #[test]
+    fn a_read_at_the_most_files_admits_one_decoding() {
+        let (batches, expected) = read_fan_in(1_024);
+        assert_eq!(batches, [expected]);
+    }
+
+    /// The same read in two batches resumes its merge, its sources and their one decoding, and
+    /// answers the same rows.
+    #[test]
+    fn a_resumed_read_at_the_most_files_keeps_its_one_decoding() {
+        let (batches, expected) = read_fan_in(128);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.concat(), expected);
     }
 
     #[test]

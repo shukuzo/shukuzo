@@ -1,12 +1,14 @@
 //! Replays the closed history of a store copy into a new store, as a node that received it from
 //! peers writes it: each closed range's Changes file is read through the reader of a received
 //! file, each of its blocks materialized on the new store's state and committed with the copy's
-//! header, finality and body, and each closed range's files must take the copy's names before the
-//! range is pruned. The first difference stops the replay.
+//! header, finality and body, and each closed range's files are compared with the copy's before
+//! the range is pruned. Each range whose file names differ is written and the replay goes on; it
+//! fails at the end where any did.
 //!
 //! `shukuzo-replay <chain spec> <source store> <target store>` admits the source as a reader does
 //! and creates the target with the spec's chain and the source's file length, pruned to the last
-//! 256 blocks. Run again on a target it left, it resumes from the target's durable head.
+//! 256 blocks. Run again on a target it left, it resumes from the target's durable head. It raises
+//! its open-file limit as the node does.
 
 #![forbid(unsafe_code)]
 
@@ -74,8 +76,9 @@ enum RunError {
     Absent { block: u32 },
     Client(Box<sp_blockchain::Error>),
     Closed { blocks: RangeInclusive<u32>, closed: Option<RangeInclusive<u32>> },
+    Descriptors(fdlimit::Error),
     Executor(WasmError),
-    Names { blocks: RangeInclusive<u32>, differing: Vec<String> },
+    Differing { ranges: usize },
     Output(io::Error),
     Read { path: PathBuf, source: io::Error },
     Store(StoreError),
@@ -114,6 +117,8 @@ struct Replay {
     catalogue: Snapshot,
     figures: Figures,
     stages: Stages,
+    /// The closed ranges whose file names differ from the source's.
+    differing: usize,
 }
 
 /// What a replay read.
@@ -163,7 +168,7 @@ struct Stages {
     trie: Duration,
     /// Committing the genesis and each block.
     commit: Duration,
-    /// Closing each range.
+    /// Closing after each commit, which drains the committed segments and closes each range.
     close: Duration,
     /// Comparing each closed range's file names with the source's.
     names: Duration,
@@ -196,7 +201,10 @@ fn main() -> ExitCode {
     )]
     let (arguments, output, mut diagnostics) =
         (std::env::args_os().skip(1).collect::<Vec<_>>(), io::stdout().lock(), io::stderr().lock());
-    match run(&arguments, clock, &mut BufWriter::new(output)) {
+    let ran = fdlimit::raise_fd_limit()
+        .map_err(RunError::Descriptors)
+        .and_then(|_| run(&arguments, clock, &mut BufWriter::new(output)));
+    match ran {
         Ok(_) => ExitCode::SUCCESS,
         Err(failure) => report(&failure, &mut diagnostics),
     }
@@ -219,7 +227,8 @@ fn run<W: Write>(
     drop(document);
     let opened = Reading::now(clock);
     writeln!(output, "source open: resident {} KiB", status(RESIDENT)?)?;
-    let closed = replay.start(storage)?;
+    let closed = replay.start(storage, output)?;
+    output.flush()?;
     for (blocks, file) in replay.ranges() {
         if *blocks.end() <= closed {
             continue;
@@ -228,7 +237,7 @@ fn run<W: Write>(
         let input =
             fs::File::open(&path).map_err(|error| RunError::Read { path, source: error })?;
         let (before, rows) = (Reading::now(clock), replay.figures.rows);
-        replay.range(input, &file, blocks.clone())?;
+        replay.range(input, &file, blocks.clone(), output)?;
         let after = Reading::now(clock);
         let (range_rows, range_cpu) = (
             replay.figures.rows.saturating_sub(rows),
@@ -260,7 +269,10 @@ fn run<W: Write>(
         status(PEAK)?,
     )?;
     output.flush()?;
-    Ok(replay)
+    match replay.differing {
+        0 => Ok(replay),
+        ranges => Err(RunError::Differing { ranges }),
+    }
 }
 
 /// Describes `failure` on `diagnostics` and returns the exit code for it.
@@ -278,12 +290,18 @@ fn report<W: Write>(failure: &RunError, diagnostics: &mut W) -> ExitCode {
             writeln!(diagnostics, "shukuzo-replay: the executor does not start: {source}"),
             ExitCode::FAILURE,
         ),
-        RunError::Store(source) => {
-            (writeln!(diagnostics, "shukuzo-replay: {source}"), ExitCode::FAILURE)
-        }
-        RunError::Client(source) => {
-            (writeln!(diagnostics, "shukuzo-replay: {source}"), ExitCode::FAILURE)
-        }
+        RunError::Descriptors(source) => (
+            writeln!(diagnostics, "shukuzo-replay: cannot raise the open-file limit: {source}"),
+            ExitCode::FAILURE,
+        ),
+        RunError::Store(source) => (
+            writeln!(diagnostics, "shukuzo-replay: {}", shukuzo_core::error::report(source)),
+            ExitCode::FAILURE,
+        ),
+        RunError::Client(source) => (
+            writeln!(diagnostics, "shukuzo-replay: {}", shukuzo_core::error::report(&**source)),
+            ExitCode::FAILURE,
+        ),
         RunError::Absent { block } => (
             writeln!(
                 diagnostics,
@@ -308,12 +326,11 @@ fn report<W: Write>(failure: &RunError, diagnostics: &mut W) -> ExitCode {
             ),
             ExitCode::FAILURE,
         ),
-        RunError::Names { blocks, differing } => (
+        RunError::Differing { ranges } => (
             writeln!(
                 diagnostics,
-                "shukuzo-replay: the files of blocks {} differ: {}",
-                Blocks(blocks),
-                differing.join("; ")
+                "shukuzo-replay: the files of {ranges} closed ranges differ from the source's, \
+                 each written on standard output"
             ),
             ExitCode::FAILURE,
         ),
@@ -344,7 +361,7 @@ impl Replay {
         let target = Store::open(into, request, Some(pruning), resources(), None, randomness)?;
         let catalogue = source.capture()?;
         let (figures, stages) = (Figures::default(), Stages::default());
-        Ok((Self { source, target, catalogue, figures, stages }, storage))
+        Ok((Self { source, target, catalogue, figures, stages, differing: 0 }, storage))
     }
 
     /// The source's closed Changes files in block order, each with the blocks it binds.
@@ -362,11 +379,16 @@ impl Replay {
         ranges.into_values().collect()
     }
 
-    /// Commits the target's genesis from `storage` where the target is new, or else takes the
-    /// target's last closed range, which a stopped replay may have left uncompared; compares the
-    /// files of either with the source's and returns its last block.
-    fn start(&mut self, storage: Storage) -> Result<u32, RunError> {
-        let blocks = if self.target.head().is_some() {
+    /// Commits the target's genesis from `storage` where the target is new, or else closes the
+    /// target and takes its last closed range, which a stopped replay may have left uncompared;
+    /// compares the files of either with the source's, writing a difference to `output` and a
+    /// resumed comparison, and returns its last block.
+    fn start<W: Write>(&mut self, storage: Storage, output: &mut W) -> Result<u32, RunError> {
+        let head = self.target.head().map(|(number, _)| number);
+        let blocks = if head.is_some() {
+            // reason: closing runs first, as the node's closing worker does when it starts, so a
+            // range whose last block a stopped replay committed closes and is compared here.
+            let _ = timed(&mut self.stages.close, || self.target.close())?;
             let target = self.target.capture()?;
             let closed = target.records().filter_map(|entry| match &entry.record.range {
                 Range::Changes(blocks) => Some(blocks.clone()),
@@ -379,24 +401,30 @@ impl Replay {
             0..=0
         };
         let end = *blocks.end();
-        self.names(blocks)?;
+        self.names(blocks.clone(), output)?;
+        if let Some(head) = head {
+            writeln!(output, "resumed after block {head}: blocks {} compared", Blocks(&blocks))?;
+        }
         Ok(end)
     }
 
     /// Replays the source's closed Changes file `file` over `blocks`, read from `input`, into
-    /// the target from the block after its head, closes the range, compares its files with the
-    /// source's and prunes the target.
-    fn range(
+    /// the target from the block after its head, closing after each commit, which closes the range
+    /// at its last block, compares its files with the source's, writing a difference to `output`,
+    /// and prunes the target.
+    fn range<W: Write>(
         &mut self,
         input: fs::File,
         file: &File,
         blocks: RangeInclusive<u32>,
+        output: &mut W,
     ) -> Result<(), RunError> {
         let chain = self.source.chain();
         let mut received =
             timed(&mut self.stages.read, || Received::open(input, file, blocks.clone(), chain))?;
         self.figures.measure(file, &blocks, received.workspace());
         let head = self.target.head().map(|(number, _)| number).unwrap_or(0);
+        let mut closed = None;
         for number in blocks.clone() {
             // reason: the reader reads blocks in order, so the rows of committed blocks are read
             // and dropped.
@@ -407,34 +435,44 @@ impl Replay {
             let (finalized, body) = timed(&mut self.stages.source, || block(&self.source, number))?;
             self.figures.block(number, &main, &children);
             let target = &self.target;
-            let _import_guard = target.import_lock().write();
+            let import_guard = target.import_lock().write();
             let header = finalized.header().clone();
             let block = timed(&mut self.stages.trie, || {
                 Materialized::received(&target.state()?, header, main, children)
             })?;
             timed(&mut self.stages.commit, || target.commit(block, body, &finalized))?;
+            drop(import_guard);
+            // reason: a commit waits for closing to drain the segments before it, so closing runs
+            // after each commit, as the node's closing worker does.
+            closed = timed(&mut self.stages.close, || target.close())?;
         }
-        let closed = timed(&mut self.stages.close, || self.target.close())?;
         if closed.as_ref() != Some(&blocks) {
             return Err(RunError::Closed { blocks, closed });
         }
-        self.names(blocks)
+        self.names(blocks, output)
     }
 
-    /// Requires the target's files that end in `blocks` to take the source's names, then prunes
-    /// the target.
-    fn names(&mut self, blocks: RangeInclusive<u32>) -> Result<(), RunError> {
+    /// Compares the names of the target's files that end in `blocks` with the source's, writing
+    /// and counting a difference, then prunes the target.
+    fn names<W: Write>(
+        &mut self,
+        blocks: RangeInclusive<u32>,
+        output: &mut W,
+    ) -> Result<(), RunError> {
         let (source, target) = timed(&mut self.stages.names, || {
             let target = self.target.capture()?;
             Ok::<_, StoreError>((names(&self.catalogue, &blocks), names(&target, &blocks)))
         })?;
         if source != target {
-            let source_alone =
-                source.difference(&target).map(|name| format!("the source's {name}"));
-            let target_alone =
-                target.difference(&source).map(|name| format!("the target's {name}"));
-            let differing = source_alone.chain(target_alone).collect();
-            return Err(RunError::Names { blocks, differing });
+            self.differing += 1;
+            write!(output, "blocks {} differ:", Blocks(&blocks))?;
+            for name in source.difference(&target) {
+                write!(output, " the source's {name};")?;
+            }
+            for name in target.difference(&source) {
+                write!(output, " the target's {name};")?;
+            }
+            writeln!(output)?;
         }
         let _ = timed(&mut self.stages.prune, || self.target.prune())?;
         Ok(())

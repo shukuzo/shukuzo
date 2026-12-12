@@ -10,7 +10,7 @@ use crate::file::raw::paged::rows::{BATCH_BYTES, BlockRows, KeyRows};
 use crate::file::raw::paged::tests::{
     BUDGET, PART, Random, model, open, read_all, region, rewritten, rows_of, written,
 };
-use crate::file::raw::paged::{Descriptor, INDEX, PAGE, Pages, Source};
+use crate::file::raw::paged::{Decoding, Descriptor, INDEX, PAGE, Pages, Source};
 use crate::file::raw::{PayloadKind, Row, storage};
 use crate::generation::Direction;
 use crate::tests::{RowReader, allocated};
@@ -134,13 +134,16 @@ fn block_order_passes_build_values_within_their_charged_workspace() {
     assert!(peak <= required, "a read of {required} bytes peaked at {peak}");
 
     let mut pages = open(&file, &descriptor);
-    let selected = pages.select(b"key", count / 2).unwrap().unwrap();
+    let mut decoding = Decoding::default();
+    let selected = pages.select(&mut decoding, b"key", count / 2).unwrap().unwrap();
     assert_eq!(selected.block, count / 2);
     let exact = b"key".len() + selected.payload;
-    let (error, peak) = allocated(|| pages.row::<Row>(b"key", &selected, exact - 1).unwrap_err());
+    let (error, peak) =
+        allocated(|| pages.row::<Row>(&mut decoding, b"key", &selected, exact - 1).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value, "a refused row allocated {peak} bytes");
-    let (row, peak) = allocated(|| pages.row::<Row>(b"key", &selected, exact).unwrap());
+    let (row, peak) =
+        allocated(|| pages.row::<Row>(&mut decoding, b"key", &selected, exact).unwrap());
     assert_eq!(row, source[count as usize / 2 - 1]);
     let charged = exact + pages.required().unwrap();
     assert!(peak <= charged, "a point row peaked at {peak} of {charged}");
@@ -213,13 +216,14 @@ fn damaged_pages_refuse_through_the_reader() {
             BUDGET,
             None,
         )?;
+        let mut decoding = Decoding::default();
         let mut rows = Vec::new();
-        let mut next = pages.walk_from(&Bound::Unbounded)?;
+        let mut next = pages.walk_from(&mut decoding, &Bound::Unbounded)?;
         while let Some(at) = next {
-            let walked = pages.walk(at, 2)?;
+            let walked = pages.walk(&mut decoding, at, 2)?;
             next = walked.next;
             if walked.chosen().is_some() {
-                rows.push(pages.walked_row::<Row>(&walked, BUDGET)?);
+                rows.push(pages.walked_row::<Row>(&mut decoding, &walked, BUDGET)?);
             }
         }
         Ok::<Vec<Row>, StoreError>(rows)
@@ -788,7 +792,12 @@ fn values_spanning_pages_are_read_within_their_charges() {
     let workspace = descriptor.workspace().unwrap() as usize;
     let (read, peak) = allocated(|| {
         let mut pages = open(&file, &descriptor);
-        pages.written(&number.to_be_bytes(), number, |stored| Ok(stored[1..] == body[..])).unwrap()
+        let mut decoding = Decoding::default();
+        pages
+            .written(&mut decoding, &number.to_be_bytes(), number, |stored| {
+                Ok(stored[1..] == body[..])
+            })
+            .unwrap()
     });
     assert_eq!(read, Some(true));
     assert!(peak <= workspace, "a body read peaked at {peak} of {workspace}");

@@ -265,9 +265,14 @@ impl<'store> Headers<'store> {
                 &mut held.insert((kept.record().range.blocks(), opened)).1
             }
         };
-        let (_, pages) = opened.open(self.store.core())?;
-        let payload =
-            file_payload(pages, number, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let (pages, decoding) = opened.open(self.store.core())?;
+        let payload = file_payload(
+            pages,
+            decoding,
+            number,
+            &mut shukuzo_core::memory::Charge::default(),
+            None,
+        )?;
         let (header, _) = payload_header(&payload, number)?;
         crate::probe::count(crate::probe::Site::FinalityHeaderDecoded, 1);
         Ok(Some(header))
@@ -286,11 +291,16 @@ pub(crate) struct HeaderWalk<'read> {
     through: Option<u32>,
     appended: Option<u64>,
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
-    held: Option<(
-        core::ops::RangeInclusive<u32>,
-        file::raw::Pages<'read>,
-        shukuzo_core::memory::Charge,
-    )>,
+    held: Option<Held<'read>>,
+}
+
+/// The Block file a walk holds: the blocks it holds, its reader, the decoding that reader alone
+/// uses, and the charge for their workspace.
+struct Held<'read> {
+    blocks: core::ops::RangeInclusive<u32>,
+    pages: file::raw::Pages<'read>,
+    decoding: file::raw::paged::Decoding,
+    _workspace: shukuzo_core::memory::Charge,
 }
 
 impl<'read> HeaderWalk<'read> {
@@ -314,8 +324,8 @@ impl<'read> HeaderWalk<'read> {
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
     ) -> Result<Option<Row>, StoreError> {
-        let pages = match &mut self.held {
-            Some((blocks, pages, _)) if blocks.contains(&number) => pages,
+        let file = match &mut self.held {
+            Some(file) if file.blocks.contains(&number) => file,
             held => {
                 // reason: a read outside the held file releases its workspace before another's.
                 *held = None;
@@ -330,11 +340,17 @@ impl<'read> HeaderWalk<'read> {
                 let workspace = pin.region_bytes(&region)?;
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
                 let pages = pin.into_region(&region, opening, workspace)?;
-                &mut held.insert((kept.record().range.blocks(), pages, charge)).1
+                held.insert(Held {
+                    blocks: kept.record().range.blocks(),
+                    pages,
+                    decoding: file::raw::paged::Decoding::default(),
+                    _workspace: charge,
+                })
             }
         };
         let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let payload = file_payload(pages, number, &mut working, reads)?;
+        let payload =
+            file_payload(&mut file.pages, &mut file.decoding, number, &mut working, reads)?;
         decoded_row_at(number, payload, self.appended, admit).map(Some)
     }
 }
@@ -591,7 +607,13 @@ pub(crate) fn pinned_header_payload(
     let workspace = pin.region_bytes(&region)?;
     let mut working = crate::import::charge(budget, workspace)?;
     let mut pages = pin.opened(&region, opening, workspace)?;
-    let payload = file_payload(&mut pages, number, &mut working, None)?;
+    let payload = file_payload(
+        &mut pages,
+        &mut file::raw::paged::Decoding::default(),
+        number,
+        &mut working,
+        None,
+    )?;
     Ok((payload, working))
 }
 
@@ -599,11 +621,12 @@ pub(crate) fn pinned_header_payload(
 /// counters move into `reads`, failed reads included, so a held reader reports each read once.
 fn file_payload(
     pages: &mut file::raw::Pages<'_>,
+    decoding: &mut file::raw::paged::Decoding,
     number: u32,
     working: &mut shukuzo_core::memory::Charge,
     reads: Option<&mut file::Reads>,
 ) -> Result<Vec<u8>, StoreError> {
-    let row = selected_row(pages, working, number);
+    let row = selected_row(pages, decoding, working, number);
     let taken = core::mem::take(pages.reads_mut());
     if let Some(reads) = reads {
         reads.span_requests += taken.span_requests;
@@ -622,15 +645,16 @@ fn file_payload(
 /// holds no row for it.
 fn selected_row(
     pages: &mut file::raw::Pages<'_>,
+    decoding: &mut file::raw::paged::Decoding,
     working: &mut shukuzo_core::memory::Charge,
     number: u32,
 ) -> Result<Option<file::raw::Row>, StoreError> {
     let key = number.to_be_bytes();
-    let Some(selected) = pages.select(&key, number)? else { return Ok(None) };
+    let Some(selected) = pages.select(decoding, &key, number)? else { return Ok(None) };
     // reason: the returned payload carries this charge.
     let bytes = key.len() + selected.payload();
     working.grow(bytes)?;
-    Ok(Some(pages.row(&key, &selected, bytes)?))
+    Ok(Some(pages.row(decoding, &key, &selected, bytes)?))
 }
 
 type Voters = VoterSet<AuthorityId>;

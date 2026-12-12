@@ -1038,11 +1038,12 @@ fn read_timestamps(
     let workspace = pin.region_bytes(&region)?;
     let mut working = crate::import::charge(admit.budget(), workspace)?;
     let start = *blocks.start();
-    let mut pages = pin.opened(&region, opening, workspace)?;
-    let seed = if let Some(selected) = pages.select(key, start)? {
+    let (mut pages, mut decoding) =
+        (pin.opened(&region, opening, workspace)?, file::raw::paged::Decoding::default());
+    let seed = if let Some(selected) = pages.select(&mut decoding, key, start)? {
         let bytes = key.len().checked_add(selected.payload()).ok_or(StoreError::SizeOverflow)?;
         finality::admission(&mut working, bytes)?;
-        Some(pages.row::<file::raw::Row>(key, &selected, bytes)?)
+        Some(pages.row::<file::raw::Row>(&mut decoding, key, &selected, bytes)?)
     } else {
         None
     };

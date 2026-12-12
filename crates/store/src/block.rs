@@ -235,10 +235,12 @@ impl<'row> Iterator for Extrinsics<'row> {
 /// state version tag and the body as the network encodes it, handed to `read` as it is kept.
 pub(crate) fn file_body<T>(
     pages: &mut crate::file::raw::Pages<'_>,
+    decoding: &mut crate::file::raw::paged::Decoding,
     number: u32,
     read: impl FnOnce(&[u8], Refuse) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    let found = pages.written(&number.to_be_bytes(), number, |stored| tagged(stored, read))?;
+    let found =
+        pages.written(decoding, &number.to_be_bytes(), number, |stored| tagged(stored, read))?;
     let Some(body) = found else { return Err(StoreError::MalformedBody) };
     Ok(body)
 }

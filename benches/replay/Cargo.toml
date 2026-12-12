@@ -12,6 +12,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
+fdlimit.workspace = true
 parity-scale-codec.workspace = true
 rustix = { workspace = true, features = ["time"] }
 sc-client-api.workspace = true

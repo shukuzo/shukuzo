@@ -1485,7 +1485,7 @@ fn closed_range_points_read_only_the_chosen_array() {
     };
     assert_eq!(written, blocks_per_file + 40);
     assert!(reads.is_empty(), "one file is read");
-    let crate::import::history::point::Reader { pages, chosen: _ } = reader.unwrap();
+    let crate::import::history::point::Reader { pages, decoding: _, chosen: _ } = reader.unwrap();
     assert_eq!(
         pages.reads().unit_decodes + pages.reads().cache_hits,
         2,

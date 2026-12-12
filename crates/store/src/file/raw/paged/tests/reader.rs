@@ -1,6 +1,6 @@
 use crate::cache::Cache;
 use crate::file::packed::{Location, RegionKey, find_region};
-use crate::file::raw::paged::{Array, Pages, Place, Run, empty, head};
+use crate::file::raw::paged::{Array, Decoding, Pages, Place, Run, empty, head};
 use crate::file::raw::{PayloadKind, size};
 use shukuzo_core::merkle::StorageBytes;
 use std::sync::Arc;
@@ -119,11 +119,12 @@ impl<'file> Pages<'file> {
         key: &[u8],
         block: u32,
     ) -> Result<Option<(u32, Stored)>, crate::StoreError> {
+        let decoding = &mut Decoding::default();
         let result = (|| {
-            let Some(mut loaded) = self.find(key)? else { return Ok(None) };
-            let chosen = self.pick(&mut loaded, block)?;
+            let Some(mut loaded) = self.find(decoding, key)? else { return Ok(None) };
+            let chosen = self.pick(decoding, &mut loaded, block)?;
             let Some((version, written)) = chosen else { return Ok(None) };
-            Ok(Some((written, Stored(Vec::from(self.held(&loaded, version)?.bytes())))))
+            Ok(Some((written, Stored(Vec::from(self.held(decoding, &loaded, version)?.bytes())))))
         })();
         result.map_err(|error| self.error(error))
     }
@@ -140,6 +141,6 @@ impl Run<'_, '_> {
     /// Version `version`'s stored value, its tag and bytes; may read the run's value pages.
     pub(crate) fn value(&mut self, version: usize) -> Result<Vec<u8>, crate::StoreError> {
         let version = self.loaded.at(version);
-        Ok(Vec::from(self.pages.held(&self.loaded, version)?.bytes()))
+        Ok(Vec::from(self.pages.held(self.decoding, &self.loaded, version)?.bytes()))
     }
 }

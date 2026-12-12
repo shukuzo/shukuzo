@@ -420,7 +420,12 @@ impl<'read> Read<'read> {
                     let pin = kept.held(&genesis, kind);
                     let workspace = pin.region_bytes(region)?;
                     let mut pages = pin.into_region(region, reads, workspace)?;
-                    crate::block::file_body(&mut pages, number, read)?
+                    crate::block::file_body(
+                        &mut pages,
+                        &mut crate::file::raw::paged::Decoding::default(),
+                        number,
+                        read,
+                    )?
                 }
                 either::Either::Left(FiledBody::Snapshot(record)) => {
                     let kind = Kind::Storage(crate::file::Storage::Snapshot(Entry::Extrinsics));
@@ -428,7 +433,12 @@ impl<'read> Read<'read> {
                     let (region, reads) = pin.region()?;
                     let workspace = pin.region_bytes(&region)?;
                     let mut pages = pin.into_region(&region, reads, workspace)?;
-                    crate::block::file_body(&mut pages, number, read)?
+                    crate::block::file_body(
+                        &mut pages,
+                        &mut crate::file::raw::paged::Decoding::default(),
+                        number,
+                        read,
+                    )?
                 }
                 either::Either::Right(row) => read(row.value(), crate::block::damaged)?,
             };

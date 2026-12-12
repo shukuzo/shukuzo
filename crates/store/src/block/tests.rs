@@ -404,23 +404,24 @@ fn body_reads_allocate_only_the_returned_extrinsics() {
             ));
             let pin = store.pin(&kind, header.number).unwrap();
             let mut pages = pin.sized().unwrap();
+            let mut decoding = crate::file::raw::paged::Decoding::default();
             assert_eq!(pages.index().len(), 1);
             assert_eq!(
-                pages.written(&header.number.to_be_bytes(), header.number, |stored| {
+                pages.written(&mut decoding, &header.number.to_be_bytes(), header.number, |stored| {
                     assert_eq!(&stored[1..], encoded_body.as_slice());
                     Ok(())
                 }).unwrap(),
                 Some(())
             );
             let ((), copied_bytes) = crate::tests::allocated_bytes(|| {
-                block::file_body(&mut pages, header.number, |bytes, _| {
+                block::file_body(&mut pages, &mut decoding, header.number, |bytes, _| {
                     assert_eq!(bytes, encoded_body.as_slice());
                     Ok(())
                 }).unwrap()
             });
             assert_eq!(copied_bytes, 0, "count={count}, length={length}");
             let (body, decoded_bytes) = crate::tests::allocated_bytes(|| {
-                block::file_body(&mut pages, header.number, |bytes, _| {
+                block::file_body(&mut pages, &mut decoding, header.number, |bytes, _| {
                     Ok(shukuzo_core::scale::decode_all::<Vec<OpaqueExtrinsic>>(bytes)?)
                 }).unwrap()
             });

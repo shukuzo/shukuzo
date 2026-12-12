@@ -10,7 +10,6 @@ use crate::{Store, StoreError};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_storage::ChildInfo;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The publication through which the close of the range ending at `end` reads: `published` with
@@ -107,14 +106,15 @@ pub(crate) fn latest(
     mut each: impl FnMut(&[u8], Option<StorageBytes<&[u8]>>, u32) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
-    let mut readers = BTreeMap::new();
+    let mut readers = crate::close::merge::Readers::default();
     for (key, places) in keys.iter() {
         let Some(place) = crate::state::index::latest(places, through) else { continue };
-        let pages = crate::close::merge::reader(&mut readers, place.segment, || {
-            pages(published, chain, &kind, place.segment)
-        })?;
-        let selected = crate::import::history::point::indexed_version(pages, place, through)?;
-        let row: crate::file::Row = pages.row(key, &selected, key.len() + selected.payload())?;
+        let (pages, decoding) =
+            readers.reader(place.segment, || pages(published, chain, &kind, place.segment))?;
+        let selected =
+            crate::import::history::point::indexed_version(pages, decoding, place, through)?;
+        let row: crate::file::Row =
+            pages.row(decoding, key, &selected, key.len() + selected.payload())?;
         each(key, crate::file::storage(row.payload())?, selected.block())?;
     }
     Ok(())

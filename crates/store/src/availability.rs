@@ -10,9 +10,9 @@ use crate::store::{Core, Published};
 use crate::{Store, StoreError, file};
 use shukuzo_core::memory::{Budget, Charge};
 
-/// The most ranges a main or child entry's check refuses: those below its floor, past the closed
-/// files and inside the unvalidated blocks.
-const REFUSED_RANGES: usize = 3;
+/// The most ranges a main or child entry's check refuses: those below its floor and inside the
+/// unvalidated blocks.
+const REFUSED_RANGES: usize = 2;
 
 /// A source boundary and the selected entries that are available or proved absent.
 #[derive(Debug, Clone, PartialEq)]
@@ -627,9 +627,9 @@ pub(crate) fn held(
 /// Refuses the first block of `blocks` at which `published` keeps no `entry` for the store's own
 /// reconstruction: the rule of [`held`] without the pruning window, whose prerequisites below it
 /// pruning keeps (SHUKUZO 3.13). Commitments name only main and child entries, so the store
-/// holds those from their [`floor`] through its closed files and at their kept snapshots, outside
-/// the blocks validation has not reached, and bodies and an Index only over their own files
-/// ([`filed`]).
+/// holds those from their [`floor`] and at their kept snapshots, outside the blocks validation
+/// has not reached, and bodies and an Index only over their own files ([`filed`]). The closed
+/// files bound every entry alike: [`closed_through`] checks that end once per proof.
 pub(crate) fn prerequisite(
     store: &Store,
     published: &crate::store::Committed,
@@ -640,21 +640,10 @@ pub(crate) fn prerequisite(
     let refused = match entry {
         Entry::Main(_) | Entry::Child(_) => {
             let (start, end) = (*blocks.start(), *blocks.end());
-            // reason: a reconstruction names closed files, which end at the open rows' first
-            // history point.
-            let last = closed(store.chain(), published)?;
             let mut refused = Vec::with_capacity(REFUSED_RANGES);
             match floor(store, published, catalogue, entry, start) {
                 Some(floor) if floor <= start => {}
                 Some(floor) => refused.push(start..=(floor - 1).min(end)),
-                None => refused.push(blocks.clone()),
-            }
-            match last {
-                Some(last) => {
-                    if let Some(after) = last.checked_add(1) {
-                        refused.push(after.max(start)..=end);
-                    }
-                }
                 None => refused.push(blocks.clone()),
             }
             if let Some(hidden) = &published.published.unvalidated {
@@ -782,6 +771,20 @@ fn filed_ranges<'map>(
 ) -> impl Iterator<Item = RangeInclusive<u32>> + use<'map> {
     let kind = Kind::Storage(storage);
     catalogue.overlapping(&kind, blocks).map(|(_, record)| record.record().range.blocks())
+}
+
+/// Refuses an interval proof over `blocks` that ends past the last block the closed files of
+/// `published` hold, the files every reconstruction names.
+pub(crate) fn closed_through(
+    store: &Store,
+    published: &crate::store::Committed,
+    blocks: &RangeInclusive<u32>,
+) -> Result<(), StoreError> {
+    match closed(store.chain(), published)? {
+        Some(last) if *blocks.end() <= last => Ok(()),
+        Some(last) => Err(StoreError::UnclosedHistory { last }),
+        None => Err(StoreError::MissingHistory { block: *blocks.start() }),
+    }
 }
 
 /// The last block the closed files of `published` hold: the open rows' first history point.

@@ -172,7 +172,8 @@ fn read_membership(
     last: u32,
 ) -> Result<Transitions, StoreError> {
     let mut changes = Vec::new();
-    let Some(mut run) = pages.run_of(key)? else { return Ok(changes) };
+    let mut decoding = file::raw::paged::Decoding::default();
+    let Some(mut run) = pages.run_of(&mut decoding, key)? else { return Ok(changes) };
     let mut previous = None;
     for version in 0..run.versions()? {
         let (block, deleted) = run.block(version);

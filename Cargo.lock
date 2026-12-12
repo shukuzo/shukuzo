@@ -9598,6 +9598,7 @@ dependencies = [
 name = "shukuzo-replay"
 version = "0.1.0"
 dependencies = [
+ "fdlimit",
  "frame-metadata",
  "parity-scale-codec",
  "rustix 1.1.6",

@@ -104,11 +104,12 @@ impl Indexed<'_> {
             let Some(pin) = self.segments.pins.get(&held.segment) else {
                 return Err(StoreError::MissingSegment { block: held.segment });
             };
-            let mut pages = pin.raw(self.allowance)?;
+            let (mut pages, mut decoding) =
+                (pin.raw(self.allowance)?, raw::paged::Decoding::default());
             // The allowance holds the segment's reader, which stays open while the rows are
             // built; the rows, each with its key and its place in their vector, take the rest.
             let output = self.allowance.saturating_sub(pages.row_required()?);
-            let mut run = pages.run_at(held.at)?;
+            let mut run = pages.run_at(&mut decoding, held.at)?;
             let versions = run.versions()?;
             let (mut taken, mut bytes) = (0, 0_usize);
             let mut next = versions;
@@ -389,16 +390,26 @@ pub(crate) struct Merged<'segments, 'observer, 'callback> {
     pub observe: Option<&'observer mut Observe<'callback>>,
 }
 
-/// The reader of the segment starting at `segment` that `readers` holds, opened by `open` first
-/// when it holds none.
-pub(crate) fn reader<'readers, 'pin>(
-    readers: &'readers mut BTreeMap<u32, raw::Pages<'pin>>,
-    segment: u32,
-    open: impl FnOnce() -> Result<raw::Pages<'pin>, StoreError>,
-) -> Result<&'readers mut raw::Pages<'pin>, StoreError> {
-    match readers.entry(segment) {
-        btree_map::Entry::Occupied(held) => Ok(held.into_mut()),
-        btree_map::Entry::Vacant(vacant) => Ok(vacant.insert(open()?)),
+/// The segment readers a pass opens, by first block, and the one decoding they use in turn.
+#[derive(Default)]
+pub(crate) struct Readers<'pin> {
+    pages: BTreeMap<u32, raw::Pages<'pin>>,
+    decoding: raw::paged::Decoding,
+}
+
+impl<'pin> Readers<'pin> {
+    /// The reader of the segment starting at `segment`, opened by `open` first when none is, and
+    /// the decoding it uses.
+    pub(crate) fn reader(
+        &mut self,
+        segment: u32,
+        open: impl FnOnce() -> Result<raw::Pages<'pin>, StoreError>,
+    ) -> Result<(&mut raw::Pages<'pin>, &mut raw::paged::Decoding), StoreError> {
+        let pages = match self.pages.entry(segment) {
+            btree_map::Entry::Occupied(held) => held.into_mut(),
+            btree_map::Entry::Vacant(vacant) => vacant.insert(open()?),
+        };
+        Ok((pages, &mut self.decoding))
     }
 }
 
@@ -407,7 +418,7 @@ impl<'segments> Merged<'segments, '_, '_> {
     /// the observer.
     fn array_place(
         &mut self,
-        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
+        readers: &mut Readers<'segments>,
         pin: &'segments Pin<'segments>,
         key: &[u8],
         place: &crate::state::index::KeyLocation,
@@ -419,16 +430,19 @@ impl<'segments> Merged<'segments, '_, '_> {
         let present = match (&mut self.observe, array.full) {
             (None, true) => u32::MAX,
             (None, false) => {
-                reader(readers, place.segment, || pin.raw(self.allowance))?.array_blocks(array)?
+                let (pages, decoding) =
+                    readers.reader(place.segment, || pin.raw(self.allowance))?;
+                pages.array_blocks(decoding, array)?
             }
             (Some(observe), _) => {
-                let pages = reader(readers, place.segment, || pin.raw(self.allowance))?;
-                let present = pages.array_blocks(array)?;
+                let (pages, decoding) =
+                    readers.reader(place.segment, || pin.raw(self.allowance))?;
+                let present = pages.array_blocks(decoding, array)?;
                 for bit in (0..segment).filter(|bit| (present & 1_u32.unbounded_shl(*bit)) != 0) {
                     let selected = pages
-                        .select_array(array, start + bit)?
+                        .select_array(decoding, array, start + bit)?
                         .expect("the array holds a version at each present block");
-                    let row = pages.row::<file::Row>(key, &selected, self.allowance)?;
+                    let row = pages.row::<file::Row>(decoding, key, &selected, self.allowance)?;
                     observe(&row)?;
                 }
                 present
@@ -440,13 +454,13 @@ impl<'segments> Merged<'segments, '_, '_> {
     /// One key's inline versions in a kept segment, streamed to `merging` a page at a time.
     fn inline_place(
         &mut self,
-        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
+        readers: &mut Readers<'segments>,
         pin: &'segments Pin<'segments>,
         place: &crate::state::index::KeyLocation,
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
-        let pages = reader(readers, place.segment, || pin.raw(self.allowance))?;
-        let mut run = pages.run_at(place.at)?;
+        let (pages, decoding) = readers.reader(place.segment, || pin.raw(self.allowance))?;
+        let mut run = pages.run_at(decoding, place.at)?;
         for version in 0..run.inline() {
             if let Some(observe) = &mut self.observe {
                 let row = run.row::<file::Row>(version, self.allowance)?;
@@ -468,7 +482,7 @@ impl<'segments> Merged<'segments, '_, '_> {
 
     fn place(
         &mut self,
-        readers: &mut BTreeMap<u32, raw::Pages<'segments>>,
+        readers: &mut Readers<'segments>,
         key: &[u8],
         place: &crate::state::index::KeyLocation,
         merging: &mut raw::paged::Merging<'_, '_>,
@@ -489,7 +503,7 @@ impl Merged<'_, '_, '_> {
         &mut self,
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         match &self.segments.index {
             SegmentIndex::Kept(index) => {
                 let Some(keys) = index.keys(self.entry) else { return Ok(()) };

@@ -447,6 +447,10 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     std::fs::write(&path, b"previous").unwrap();
     let error = parse(&interval).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap_err();
     assert_eq!(store_error(&error).kind(), ErrorKind::Unavailable);
+    assert_eq!(
+        error.to_string(),
+        "an interval proof can end at block 30 at the latest: later blocks are in the file range still open, and become provable once the store writes it"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     store.close_all().unwrap();
 

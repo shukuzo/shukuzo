@@ -93,7 +93,7 @@ struct Resolved {
     descriptors: Vec<Descriptor>,
 }
 
-const _: () = assert!(size_of::<Input>() == 888);
+const _: () = assert!(size_of::<Input>() == 832);
 
 /// The merge of a reader's open sources, kept between batches: the heap of the sources whose head
 /// is past the merged key, the sources holding that key and the key.
@@ -103,6 +103,7 @@ struct Merge {
     at: Vec<usize>,
     key: Vec<u8>,
     key_capacity: usize,
+    lent: point::Lent,
 }
 
 /// A source of the merge: point's walk of it in key order, the windows it serves and how far the
@@ -345,6 +346,7 @@ fn open(
         return Err(StoreError::OutOfMemory);
     };
     let mut heap = Heap::with_capacity(sources)?;
+    let mut lent = point::Lent::default();
     for Resolved { source, descriptors } in resolved {
         let source = match source {
             either::Either::Right(branch) => {
@@ -364,7 +366,8 @@ fn open(
                 let window = file::raw::paged::Window { lower, block };
                 let from = Bound::Unbounded;
                 let opened = (pin, region, opening);
-                let Some(file) = point::file_source(opened, &from, scope, window, 0, reserve)?
+                let Some(file) =
+                    point::file_source(opened, &from, scope, window, 0, &mut lent, reserve)?
                 else {
                     continue;
                 };
@@ -373,14 +376,14 @@ fn open(
         };
         let source = point::Input { source, ended: false };
         let mut input = Input { source, descriptors, versions: 0..0, places: Vec::new() };
-        input.advance(scope, reserve)?;
+        input.advance(scope, &mut lent, reserve)?;
         let holds = input.head().is_some();
         inputs.push(input);
         if holds {
             heap.push(&inputs, inputs.len() - 1);
         }
     }
-    Ok(Box::new(Merge { inputs, heap, at, key: Vec::new(), key_capacity: 0 }))
+    Ok(Box::new(Merge { inputs, heap, at, key: Vec::new(), key_capacity: 0, lent }))
 }
 
 impl Merge {
@@ -414,7 +417,7 @@ impl Merge {
             forget(&mut versions.slots);
             while let Some(index) = self.at.pop() {
                 let input = self.inputs.get_mut(index).expect("a merged source is an input");
-                input.advance(scope, reserve)?;
+                input.advance(scope, &mut self.lent, reserve)?;
                 if input.head().is_some() {
                     self.heap.push(&self.inputs, index);
                 }
@@ -432,7 +435,7 @@ impl Merge {
         while let Some(first) = self.heap.first() {
             let input = self.inputs.get_mut(first).expect("a heap entry indexes an input");
             if input.fenced() {
-                input.advance(scope, reserve)?;
+                input.advance(scope, &mut self.lent, reserve)?;
                 self.heap.replace(&self.inputs);
                 continue;
             }
@@ -453,7 +456,8 @@ impl Merge {
         // reason: at one key and block the source resolved first wins.
         self.at.sort_unstable();
         for &index in &self.at {
-            self.inputs.get_mut(index).expect("a merged source is an input").arrive()?;
+            let input = self.inputs.get_mut(index).expect("a merged source is an input");
+            input.arrive(&mut self.lent.decoding)?;
         }
         Ok(!self.at.is_empty())
     }
@@ -586,7 +590,7 @@ impl Versions {
             if input.version() != Some(block) {
                 continue;
             }
-            let row = input.take(reserve)?;
+            let row = input.take(&mut merge.lent.decoding, reserve)?;
             let direct = self.position.before(block)
                 && output.is_none()
                 && input
@@ -805,6 +809,7 @@ impl Input {
     fn advance(
         &mut self,
         scope: &Scope<'_>,
+        lent: &mut point::Lent,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         self.source.release();
@@ -823,10 +828,10 @@ impl Input {
                     Ok(!places.is_empty())
                 })?;
             }
-            Source::Keys(keys) => keys.advance(scope)?,
+            Source::Keys(keys) => keys.advance(scope, &mut lent.decoding)?,
             Source::Fenced(fenced) => {
-                let mut keys = fenced.open(reserve)?;
-                keys.advance(scope)?;
+                let mut keys = fenced.open(lent, reserve)?;
+                keys.advance(scope, &mut lent.decoding)?;
                 self.source.source = Source::Keys(keys);
             }
             // reason: history reads an unapplied range's segments and every snapshot as files.
@@ -839,10 +844,10 @@ impl Input {
 
     /// Readies the head key's versions: a Keys run's arrays are resolved and its versions start
     /// at the first its windows can hold.
-    fn arrive(&mut self) -> Result<(), StoreError> {
+    fn arrive(&mut self, decoding: &mut file::raw::paged::Decoding) -> Result<(), StoreError> {
         let Source::Keys(keys) = &mut self.source.source else { return Ok(()) };
         let Some(walked) = keys.head.as_mut() else { return Ok(()) };
-        let count = keys.pages.walked_versions(walked)?;
+        let count = keys.pages.walked_versions(decoding, walked)?;
         self.versions = keys.pages.walked_from(walked, keys.window.lower)..count;
         Ok(())
     }
@@ -872,6 +877,7 @@ impl Input {
     /// The row of the version [`Input::version`] found, its value read now.
     fn take(
         &mut self,
+        decoding: &mut file::raw::paged::Decoding,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<file::Row, StoreError> {
         match &mut self.source.source {
@@ -892,7 +898,7 @@ impl Input {
                     .and_then(|bytes| bytes.checked_add(payload))
                     .ok_or(StoreError::SizeOverflow)?;
                 point::grow(&mut keys.capacity, required, reserve)?;
-                keys.pages.walked_version(walked, version, required)
+                keys.pages.walked_version(decoding, walked, version, required)
             }
             Source::Flat(_) | Source::Fenced(_) | Source::Indexed(_) => {
                 unreachable!("a source hands a version only once open")

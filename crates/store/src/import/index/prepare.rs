@@ -556,10 +556,9 @@ pub(crate) fn prepare(
     Ok(Index { history, entry, blocks, catalogue, kinds, charge })
 }
 
-/// Derives the files of each closed file range of `blocks` at or above the fill's mark where
-/// `coverage` lacks one, as the fill derives the range, one range per hold of the closing slot. A
-/// file below the mark, or one whose sources or derivation refuse, is left for the caller to
-/// refuse.
+/// Derives the files of each closed unit of `blocks` at or above the fill's mark where `coverage`
+/// lacks one, as the fill derives the unit, one unit per hold of the closing slot. A file below
+/// the mark, or one whose sources or derivation refuse, is left for the caller to refuse.
 fn ensure(
     store: &Arc<Store>,
     coverage: &Coverage,

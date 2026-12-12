@@ -433,6 +433,11 @@ impl Region {
         size(self.descriptor()?.workspace()?)
     }
 
+    /// What one reader of this region holds between reads, without the decoding lent to it.
+    pub(crate) fn held_bytes(&self) -> Result<usize, StoreError> {
+        size(self.descriptor()?.held_workspace()?)
+    }
+
     fn decode(mut input: &[u8], domain: Domain) -> Result<Self, StoreError> {
         let region = Self::read(&mut input)?;
         if !input.is_empty() {

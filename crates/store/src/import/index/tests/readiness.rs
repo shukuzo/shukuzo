@@ -773,8 +773,8 @@ fn unfilled(store: &crate::Store) -> Option<u32> {
     crate::import::index::fill::mark(&store.core().published.load_full()).unwrap()
 }
 
-/// Runs the fill after an upgrade to its end, a file range a step after closing, as the closing
-/// worker does.
+/// Runs the fill after an upgrade to its end, a unit a step after closing, as the closing worker
+/// does.
 fn filled(store: &Arc<crate::Store>) {
     store.close_all().unwrap();
     while store.fill().unwrap().is_some() {}

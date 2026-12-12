@@ -11,8 +11,8 @@ use core::{fmt, mem};
 
 use crate::StoreError;
 use crate::file::raw::paged::{
-    ARRAY_PAGE, At, Descriptor, Loaded, PAGE, Pages, ROWS, SEGMENT, Version, chunk, native_len,
-    widen,
+    ARRAY_PAGE, At, Decoding, Descriptor, Loaded, PAGE, Pages, ROWS, SEGMENT, Version, chunk,
+    native_len, widen,
 };
 use crate::file::raw::{Reads, Row, StorageRow, Workspace, length, size};
 use crate::generation::Direction;
@@ -307,6 +307,7 @@ fn move_within(arena: &mut [u8], from: usize, len: usize, to: usize) -> usize {
 /// Key-ordered rows, with each key's versions in block order.
 pub struct KeyRows<'file> {
     pages: Pages<'file>,
+    decoding: Decoding,
     blocks: RangeInclusive<u32>,
     prefix: Option<Vec<u8>>,
     from_key: Bound<Vec<u8>>,
@@ -325,6 +326,7 @@ impl fmt::Debug for KeyRows<'_> {
 /// Block-ordered rows, with each block's rows in key order.
 pub struct BlockRows<'file> {
     pages: Pages<'file>,
+    decoding: Decoding,
     blocks: RangeInclusive<u32>,
     prefix: Option<Vec<u8>>,
     reverse: bool,
@@ -398,6 +400,10 @@ struct Parts {
     /// The arena bytes a pass of every row holds, estimated from the decoded pages, each run's
     /// key and each row's payload head.
     all: usize,
+    /// The arena bytes a pass of every row holds at most: `all` with each Array page counted at
+    /// [`SEGMENT`] times its bytes, since a pass rebuilds each of an array's at most [`SEGMENT`]
+    /// versions in full, each no larger than the bytes the array stores.
+    most: usize,
 }
 
 /// What a block-order pass over a region with `descriptor` is sized from.
@@ -409,18 +415,20 @@ fn parts(descriptor: &Descriptor) -> Result<Parts, StoreError> {
     let fixed = 2 * widen(maxima.key) + blocks * size_of::<u32>();
     let head = size(native_len(*kind, 1))?.saturating_sub(1);
     let rows = size(counts.rows)?;
-    let all = size(counts.pages)?
+    let arrays = size(counts.array_pages)?.saturating_mul(ARRAY_PAGE);
+    let rest = size(counts.pages)?
         .saturating_mul(PAGE)
-        .saturating_add(size(counts.array_pages)?.saturating_mul(ARRAY_PAGE))
         .saturating_add(size(counts.runs)?.saturating_mul(key))
         .saturating_add(rows.saturating_mul(head));
-    Ok(Parts { rows: rows.min(widen(u32::MAX)), row, fixed, all })
+    let (all, most) =
+        (rest.saturating_add(arrays), rest.saturating_add(arrays.saturating_mul(widen(SEGMENT))));
+    Ok(Parts { rows: rows.min(widen(u32::MAX)), row, fixed, all, most })
 }
 
 /// A block-order pass's room within `bound`: the rows it keeps at most, the arena bytes of their
 /// keys and payloads, never below its largest row's, and what it holds beside them.
 fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), StoreError> {
-    let Parts { rows, row, fixed, all } = parts(pages.descriptor())?;
+    let Parts { rows, row, fixed, all, most } = parts(pages.descriptor())?;
     let (capacity, arena) = match bound {
         PassBound::Batch => (rows.min(BATCH_ROWS), all.min(BATCH_BYTES).max(row)),
         PassBound::Budget => {
@@ -432,7 +440,7 @@ fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), S
             let Some(left) = spare.checked_sub(capacity * ENTRY) else {
                 return Err(StoreError::InsufficientMemory);
             };
-            (capacity, row + left)
+            (capacity, most.max(row).min(row + left))
         }
     };
     Ok((capacity, arena.min(widen(u32::MAX)), fixed))
@@ -441,7 +449,7 @@ fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), S
 /// What a budgeted block-order reader of a region with `descriptor` holds at least, its reader
 /// beside a pass of one row, and what a pass of every row adds by the descriptor's estimate.
 pub(crate) fn budget_need(descriptor: &Descriptor) -> Result<(usize, usize), StoreError> {
-    let Parts { rows, row, fixed, all } = parts(descriptor)?;
+    let Parts { rows, row, fixed, all, most: _ } = parts(descriptor)?;
     let Some(least) = size(descriptor.row_workspace()?)?.checked_add(fixed + row + ENTRY) else {
         return Err(StoreError::InsufficientMemory);
     };
@@ -496,6 +504,7 @@ impl<'file> KeyRows<'file> {
     ) -> Self {
         Self {
             pages,
+            decoding: Decoding::default(),
             blocks,
             prefix,
             from_key: Bound::Unbounded,
@@ -536,9 +545,14 @@ impl<'file> KeyRows<'file> {
             let Bound::Included(key) = &self.from_key else {
                 unreachable!("an exact cursor has an inclusive key bound")
             };
-            let found = self.pages.find(key).map_err(|error| self.pages.error(error))?;
+            let found = self
+                .pages
+                .find(&mut self.decoding, key)
+                .map_err(|error| self.pages.error(error))?;
             let Some(mut loaded) = found else { return Ok(None) };
-            self.pages.resolve(&mut loaded).map_err(|error| self.pages.error(error))?;
+            self.pages
+                .resolve(&mut self.decoding, &mut loaded)
+                .map_err(|error| self.pages.error(error))?;
             let at = loaded.at;
             self.keyed.run = Some(loaded);
             return Ok(Some(at));
@@ -572,7 +586,7 @@ impl<'file> KeyRows<'file> {
         if first > *self.blocks.end() || last < *self.blocks.start() {
             return Ok(Some(At { page: length(page)?, run: 0 }));
         }
-        self.pages.walk_from(&from)
+        self.pages.walk_from(&mut self.decoding, &from)
     }
 
     fn skip_run(&mut self) {
@@ -641,7 +655,7 @@ impl<'file> KeyRows<'file> {
             }
             // reason: the run walk just positioned this run within the key bounds.
             let run = self.keyed.run.as_ref().expect("the run walk positioned a run");
-            if run.changed(&mut self.pages, &self.blocks)? {
+            if run.changed(&mut self.pages, &mut self.decoding, &self.blocks)? {
                 let key = Vec::from(run.key());
                 self.skip_run();
                 return Ok(ControlFlow::Continue(Some(key)));
@@ -710,10 +724,12 @@ impl<'file> KeyRows<'file> {
                     self.keyed.index = 0;
                     continue;
                 }
-                let mut run = self.pages.placed(at)?;
+                let mut run = self.pages.placed(&mut self.decoding, at)?;
                 crate::probe::count(crate::probe::Site::KeyRunDecoded, 1);
                 if RESOLVE_ARRAYS {
-                    self.pages.resolve(&mut run).map_err(|error| self.pages.error(error))?;
+                    self.pages
+                        .resolve(&mut self.decoding, &mut run)
+                        .map_err(|error| self.pages.error(error))?;
                 }
                 self.keyed.run = Some(run);
             }
@@ -763,11 +779,11 @@ impl<'file> KeyRows<'file> {
 
     /// A merge reuses the decoder without evicting another stream's current page.
     pub(crate) fn take_decoder(&mut self) -> Option<zstd::zstd_safe::DCtx<'static>> {
-        self.pages.decoder.take()
+        self.decoding.context.take()
     }
 
     pub(crate) fn restore_decoder(&mut self, decoder: Option<zstd::zstd_safe::DCtx<'static>>) {
-        self.pages.decoder = decoder;
+        self.decoding.context = decoder;
     }
 
     /// The reader's workspace for filling rows: the current run borrows its page or assembled
@@ -872,7 +888,7 @@ impl<'file> KeyRows<'file> {
                 next.block,
                 size(native_len(self.pages.descriptor().kind, next.len))?,
                 output - used,
-                |out| self.pages.native_into(run, run.at(next.index), out),
+                |out| self.pages.native_into(&mut self.decoding, run, run.at(next.index), out),
             )?;
             used += key_len + row.bytes() + size_of::<R>();
             rows.push(row);
@@ -895,6 +911,7 @@ impl<'file> BlockRows<'file> {
     ) -> Self {
         Self {
             pages,
+            decoding: Decoding::default(),
             blocks,
             prefix,
             reverse: direction == Direction::Reverse,
@@ -1062,7 +1079,10 @@ impl<'file> BlockRows<'file> {
                 super::Part::Header | super::Part::More | super::Part::Values => 1,
             };
             for run in 0..runs {
-                let loaded = self.pages.load(at, run).map_err(|error| self.pages.error(error))?;
+                let loaded = self
+                    .pages
+                    .load(&mut self.decoding, at, run)
+                    .map_err(|error| self.pages.error(error))?;
                 let Some(loaded) = loaded else { break };
                 match self.prefix.as_deref() {
                     Some(prefix) if !loaded.key().starts_with(prefix) && loaded.key() > prefix => {
@@ -1099,7 +1119,9 @@ impl<'file> BlockRows<'file> {
             if first > last {
                 continue;
             }
-            self.pages.resolve_one(&mut loaded, array).map_err(|error| self.pages.error(error))?;
+            self.pages
+                .resolve_one(&mut self.decoding, &mut loaded, array)
+                .map_err(|error| self.pages.error(error))?;
             self.keep_versions::<COUNT>(pass, &loaded, Some(array), from, first, last)?;
         }
         Ok(())
@@ -1182,7 +1204,7 @@ impl<'file> BlockRows<'file> {
                 }
             };
             let payload = arena.len();
-            self.pages.native_into(loaded, version, arena)?;
+            self.pages.native_into(&mut self.decoding, loaded, version, arena)?;
             let stored = offset(arena.len() - payload);
             pass.scan.kept.push(Kept { block, key: run, payload: offset(payload), len: stored });
             pass.top = pass.top.max(rank);
@@ -1331,7 +1353,7 @@ mod tests {
         }
 
         pub(crate) fn decoded_bytes(&self) -> usize {
-            self.pages.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
+            self.decoding.context.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
                 + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()
                 + self.pages.last.iter().map(|(_, page)| page.len()).sum::<usize>()
                 + self.pages.last_array.iter().flatten().map(|(_, page)| page.len()).sum::<usize>()

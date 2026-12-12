@@ -173,9 +173,9 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     let (_, counts) = reads::tests::measure(|| {
         for _ in 0..2 {
             let (at, opened) = selected.snapshot_file().unwrap();
-            let (_, reader) = opened.open(history.store.core()).unwrap();
-            let place = reader.select(&key, at).unwrap().unwrap();
-            let row: crate::file::Row = reader.row(&key, &place, 1 << 20).unwrap();
+            let (reader, decoding) = opened.open(history.store.core()).unwrap();
+            let place = reader.select(decoding, &key, at).unwrap().unwrap();
+            let row: crate::file::Row = reader.row(decoding, &key, &place, 1 << 20).unwrap();
             assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, value);
         }
     });

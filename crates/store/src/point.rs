@@ -81,9 +81,10 @@ pub(crate) fn forget(
     let _working_guard =
         crate::import::charge(removed.budget.as_ref(), removed.keys.row_required()?)?;
     let mut runs = removed.keys.runs(&core::ops::Bound::Unbounded);
+    let mut decoding = file::raw::paged::Decoding::default();
     while let Some(run) = runs.next()? {
         let key = run.key();
-        if held(&mut kept, key)? {
+        if held(&mut kept, &mut decoding, key)? {
             continue;
         }
         match &child {
@@ -95,9 +96,13 @@ pub(crate) fn forget(
 }
 
 /// Whether any of `files` holds a run of `key`.
-fn held(files: &mut [file::raw::Pages<'_>], key: &[u8]) -> Result<bool, StoreError> {
+fn held(
+    files: &mut [file::raw::Pages<'_>],
+    decoding: &mut file::raw::paged::Decoding,
+    key: &[u8],
+) -> Result<bool, StoreError> {
     for pages in files {
-        if pages.run_of(key)?.is_some() {
+        if pages.run_of(decoding, key)?.is_some() {
             return Ok(true);
         }
     }

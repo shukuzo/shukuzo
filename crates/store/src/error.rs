@@ -581,6 +581,11 @@ pub enum StoreError {
     TrainDictionary(io::Error),
     /// A trie of the state holds a key below more branches than an update's walk enters.
     TrieTooDeep,
+    /// An interval proof ends past `last`, the last block the closed files hold.
+    UnclosedHistory {
+        /// The furthest end an interval proof can take.
+        last: u32,
+    },
     /// Bytes follow a value that must end its record.
     UnexpectedBytes,
     /// A record ends inside a value.
@@ -892,6 +897,7 @@ impl StoreError {
             | Self::MissingHistory { block: _ }
             | Self::MissingMetadata { block: _ }
             | Self::MissingParentState { block: _ }
+            | Self::UnclosedHistory { last: _ }
             | Self::UnknownBlock { hash: _ }
             | Self::UnknownCode { hash: _ }
             | Self::UnknownJustification { block: _ } => ErrorKind::Unavailable,
@@ -1245,6 +1251,10 @@ impl StoreError {
                 "a trie of the state holds a key below more than {} branches",
                 crate::nodes::head::MAX_LEVELS
             ),
+            Self::UnclosedHistory { last } => write!(
+                out,
+                "an interval proof can end at block {last} at the latest: later blocks are in the file range still open, and become provable once the store writes it"
+            ),
             Self::UnexpectedBytes => out.write_str("bytes follow the value"),
             Self::UnexpectedEnd => out.write_str("record ends inside a value"),
             Self::MissingEntry { name } => {
@@ -1480,6 +1490,7 @@ impl error::Error for StoreError {
             | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrieTooDeep
+            | Self::UnclosedHistory { last: _ }
             | Self::UnexpectedBytes
             | Self::UnexpectedEnd
             | Self::UnexpectedKey

@@ -1039,6 +1039,7 @@ pub(crate) fn assert_intervals(store: &Store) {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let entries = BTreeSet::from([code]);
+    let closed = super::closed(store.chain(), &published).unwrap();
     for span in published.published.states(head) {
         for number in span {
             if published.published.complete.is_some_and(|first| first <= number) {
@@ -1046,6 +1047,7 @@ pub(crate) fn assert_intervals(store: &Store) {
             }
             if let Some(proof) = proven_or_refused(
                 crate::proof::produce::interval(store, number..=number, &entries, None),
+                closed.filter(|last| number > *last),
                 || format!("the interval proof at {number}"),
             ) {
                 let _ = proof.verify(store.chain(), &budget).unwrap();
@@ -1062,16 +1064,22 @@ pub(crate) fn transition_into(store: &Store, number: u32) -> bool {
 }
 
 /// The value of `result`, which is either a value or the availability error of whichever step
-/// lacks what it needs: a proof or an Index preparation never fails with another error kind.
+/// lacks what it needs: a proof never fails with another error kind. A request ending past
+/// `unclosed`, the last block the closed files hold, is refused as the open range's.
 pub(crate) fn proven_or_refused<T>(
     result: Result<T, StoreError>,
+    unclosed: Option<u32>,
     request: impl FnOnce() -> String,
 ) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(error) => {
             assert!(
-                matches!(&error, StoreError::MissingHistory { .. }),
+                match unclosed {
+                    Some(last) =>
+                        matches!(error, StoreError::UnclosedHistory { last: named } if named == last),
+                    None => matches!(error, StoreError::MissingHistory { .. }),
+                },
                 "{} fails with another error kind: {error:?}",
                 request()
             );

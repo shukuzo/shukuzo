@@ -14,10 +14,11 @@ use sp_core::storage::ChildInfo;
 use sp_core::{Blake2Hasher, H256};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-/// The fixture's file range length: two segments, as a range of the chain spans many.
-const BLOCKS_PER_FILE: u32 = 2 * shukuzo_store::SEGMENT_BLOCKS;
-/// The fixture's last block, which ends its sixth range, so the first falls out of the window.
-const LAST: u32 = 6 * BLOCKS_PER_FILE - 1;
+/// The fixture's file range length: four segments, more than a commit leaves undrained, as a
+/// range of the chain spans many.
+const BLOCKS_PER_FILE: u32 = 4 * shukuzo_store::SEGMENT_BLOCKS;
+/// The fixture's last block, which ends its fourth range, so the first falls out of the window.
+const LAST: u32 = 4 * BLOCKS_PER_FILE - 1;
 /// The keys of the genesis state.
 const KEYS: u32 = 4096;
 /// The block that also deletes a key.
@@ -25,7 +26,7 @@ const DELETING: u32 = 50;
 /// The block writing the most rows.
 const LONGEST: u32 = 70;
 /// The block whose received rows a damaged file rewrites, in a range of these keys alone.
-const DAMAGED: u32 = 80;
+const DAMAGED: u32 = 400;
 /// The block writing the most key and value bytes.
 const HEAVIEST: u32 = 100;
 /// The block that also writes a child trie.
@@ -196,6 +197,37 @@ impl Fixture {
         arguments(self.directory.path())
     }
 
+    /// Replays the first two ranges into the target, then commits the first `count` blocks of the
+    /// third, closing after each but the last, as a replay stopped after that commit leaves it;
+    /// returns the third range.
+    fn stop(&self, count: usize) -> RangeInclusive<u32> {
+        let (mut replay, storage) =
+            Replay::open(&self.document, &self.source(), &self.target()).unwrap();
+        assert_eq!(replay.start(storage, &mut io::sink()).unwrap(), 0);
+        let ranges = replay.ranges();
+        for (blocks, file) in &ranges[..2] {
+            let input = fs::File::open(self.source().join(file.name())).unwrap();
+            replay.range(input, file, blocks.clone(), &mut io::sink()).unwrap();
+        }
+        let (blocks, file) = &ranges[2];
+        let input = fs::File::open(self.source().join(file.name())).unwrap();
+        let mut received =
+            Received::open(input, file, blocks.clone(), replay.source.chain()).unwrap();
+        for number in blocks.clone().take(count) {
+            let (finalized, body) = block(&replay.source, number).unwrap();
+            let (main, children) = received.rows(number).unwrap();
+            let header = finalized.header().clone();
+            let target = &replay.target;
+            let _ = target.close().unwrap();
+            shukuzo_store::testing::commit(target, header, main, children, body, &finalized)
+                .unwrap();
+        }
+        let closed = [replay.source.closed(), replay.target.closed()];
+        drop(replay);
+        assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+        blocks.clone()
+    }
+
     /// Requires `replay` to have replayed every block into a target that keeps some of the
     /// source's files and no other, and to have left the source as it was made.
     fn replayed(&self, replay: &Replay) {
@@ -235,7 +267,7 @@ fn clock() -> Instant {
 fn a_replay_closes_every_range_to_the_source_files_and_prunes() {
     let fixture = fixture();
     let mut output = Vec::new();
-    let replay = run(&fixture.arguments(), clock, &mut output).unwrap();
+    let mut replay = run(&fixture.arguments(), clock, &mut output).unwrap();
     fixture.replayed(&replay);
     let indexes = replay.catalogue.records().filter(|entry| {
         matches!(entry.kind, Kind::Storage(file::Storage::Changes(Entry::Index(_))))
@@ -253,32 +285,20 @@ fn a_replay_closes_every_range_to_the_source_files_and_prunes() {
     let output = String::from_utf8(output).unwrap();
     let lines = output.lines().filter(|line| line.starts_with("blocks ")).count();
     assert_eq!(lines, replay.ranges().len(), "{output}");
+    let mut pruned = Vec::new();
+    for (blocks, _) in replay.ranges() {
+        replay.names(blocks, &mut pruned).unwrap();
+    }
+    let pruned = String::from_utf8(pruned).unwrap();
+    let differing = pruned.lines().filter(|line| line.contains(" differ: the source's "));
+    assert_eq!(differing.count(), replay.differing, "{pruned}");
+    assert_ne!(replay.differing, 0, "{pruned}");
 }
 
 #[test]
 fn a_stopped_replay_resumes_from_the_target_head() {
     let fixture = fixture();
-    let (mut replay, storage) =
-        Replay::open(&fixture.document, &fixture.source(), &fixture.target()).unwrap();
-    assert_eq!(replay.start(storage).unwrap(), 0);
-    let ranges = replay.ranges();
-    for (blocks, file) in &ranges[..2] {
-        let input = fs::File::open(fixture.source().join(file.name())).unwrap();
-        replay.range(input, file, blocks.clone()).unwrap();
-    }
-    let (blocks, file) = &ranges[2];
-    let input = fs::File::open(fixture.source().join(file.name())).unwrap();
-    let mut received = Received::open(input, file, blocks.clone(), replay.source.chain()).unwrap();
-    for number in blocks.clone().take(STOPPED) {
-        let (finalized, body) = block(&replay.source, number).unwrap();
-        let (main, children) = received.rows(number).unwrap();
-        let header = finalized.header().clone();
-        let target = &replay.target;
-        shukuzo_store::testing::commit(target, header, main, children, body, &finalized).unwrap();
-    }
-    let closed = [replay.source.closed(), replay.target.closed()];
-    drop(replay);
-    assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+    let blocks = fixture.stop(STOPPED);
     let mut output = Vec::new();
     let replay = run(&fixture.arguments(), clock, &mut output).unwrap();
     fixture.replayed(&replay);
@@ -288,16 +308,40 @@ fn a_stopped_replay_resumes_from_the_target_head() {
 }
 
 #[test]
+fn a_replay_stopped_after_a_range_ends_compares_the_range_when_it_resumes() {
+    let fixture = fixture();
+    let blocks = fixture.stop(usize::MAX);
+    let mut output = Vec::new();
+    let replay = run(&fixture.arguments(), clock, &mut output).unwrap();
+    fixture.replayed(&replay);
+    let output = String::from_utf8(output).unwrap();
+    let resumed = format!("resumed after block {}: blocks {blocks:?} compared", blocks.end());
+    assert!(output.lines().any(|line| line == resumed), "{output}");
+}
+
+#[test]
+fn a_failure_that_ends_the_store_s_progress_is_reported_with_its_cause() {
+    let failure = RunError::Store(StoreError::ProgressClosed(Arc::new(StoreError::OutOfMemory)));
+    let mut diagnostics = Vec::new();
+    assert_eq!(report(&failure, &mut diagnostics), ExitCode::FAILURE);
+    let cause = StoreError::OutOfMemory;
+    assert_eq!(
+        String::from_utf8(diagnostics).unwrap(),
+        format!("shukuzo-replay: the store's progress ended by its own failure: {cause}\n"),
+    );
+}
+
+#[test]
 fn a_received_row_that_changes_nothing_is_refused_before_its_block_commits() {
     let fixture = fixture();
     let (mut replay, storage) =
         Replay::open(&fixture.document, &fixture.source(), &fixture.target()).unwrap();
-    let _ = replay.start(storage).unwrap();
+    let _ = replay.start(storage, &mut io::sink()).unwrap();
     let ranges = replay.ranges();
     let (blocks, file) = ranges.iter().find(|(blocks, _)| blocks.contains(&DAMAGED)).unwrap();
     for (earlier, file) in ranges.iter().take_while(|(earlier, _)| earlier.end() < blocks.start()) {
         let input = fs::File::open(fixture.source().join(file.name())).unwrap();
-        replay.range(input, file, earlier.clone()).unwrap();
+        replay.range(input, file, earlier.clone(), &mut io::sink()).unwrap();
     }
     let chain = replay.source.chain();
     let kind = Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
@@ -315,7 +359,7 @@ fn a_received_row_that_changes_nothing_is_refused_before_its_block_commits() {
     let pending = fixture.directory.path();
     let file = write_test(&mut damaged, pending, chain, &kind, &range, &rows, ALLOWANCE).unwrap();
     let input = fs::File::open(&path).unwrap();
-    let failure = replay.range(input, &file, blocks.clone()).unwrap_err();
+    let failure = replay.range(input, &file, blocks.clone(), &mut io::sink()).unwrap_err();
     assert_matches!(failure, RunError::Store(StoreError::InexactBlock { block: DAMAGED }));
     assert_eq!(replay.target.head().map(|(number, _)| number), Some(DAMAGED - 1));
 }
