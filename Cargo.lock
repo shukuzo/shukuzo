@@ -9533,6 +9533,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wat",
+ "zstd 0.13.4",
 ]
 
 [[package]]

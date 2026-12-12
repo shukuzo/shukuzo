@@ -187,6 +187,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
             },
         ),
     ];
+    let document = Chain::Finney.document().unwrap();
     for (name, arguments, expected) in cases {
         let line = [&["shukuzo"][..], &arguments].concat();
         let parsed = parse(&line).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -200,7 +201,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         assert_eq!(run.bootnodes.len(), 1, "{name}");
         let config = cli::configuration(
             &run,
-            cli::chain_spec(cli::FINNEY).unwrap(),
+            cli::chain_spec(&document).unwrap(),
             NonZeroUsize::new(8).unwrap(),
             tokio::runtime::Handle::current(),
         )

@@ -539,10 +539,10 @@ fn documented_metagraph_selects_the_current_finalized_head() {
 /// and builds no genesis storage itself.
 #[test]
 fn loaded_spec_answers_as_the_sdk_spec() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vectors/chain/finney/source.json");
-    let sdk = sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_file(path.into())
-        .unwrap();
-    let mut loaded = cli::chain_spec(&std::fs::read(path).unwrap()).unwrap();
+    let document = cli::Chain::Finney.document().unwrap();
+    let mut loaded = cli::chain_spec(&document).unwrap();
+    let sdk =
+        sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(document).unwrap();
     for spec in [&*loaded, &*loaded.cloned_box()] {
         assert_eq!(spec.name(), sdk.name());
         assert_eq!(spec.id(), sdk.id());
@@ -580,9 +580,10 @@ fn the_built_in_finney_spec_is_the_recorded_file() {
     let provenance: serde_json::Value =
         serde_json::from_str(include_str!("../../../../vectors/chain/finney/provenance.json"))
             .unwrap();
-    assert_eq!(provenance["bytes"], cli::FINNEY.len());
-    assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(cli::FINNEY)));
-    let spec = cli::chain_spec(&cli::Chain::Finney.document().unwrap()).unwrap();
+    let document = cli::Chain::Finney.document().unwrap();
+    assert_eq!(provenance["bytes"], document.len());
+    assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(&document)));
+    let spec = cli::chain_spec(&document).unwrap();
     assert_eq!(spec.id(), "bittensor");
 }
 
@@ -612,12 +613,13 @@ fn a_chain_that_is_no_file_names_both_answers() {
 async fn a_bare_command_line_configures_the_derived_values() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
+    let document = cli::Chain::Finney.document().unwrap();
     for parallelism in [1, 2, 16, 1024] {
         let parallelism = NonZeroUsize::new(parallelism).unwrap();
         let cli::Command::Run(run) = parsed(&["shukuzo", "-d", base]).command else {
             panic!("the service command")
         };
-        let spec = cli::chain_spec(cli::FINNEY).unwrap();
+        let spec = cli::chain_spec(&document).unwrap();
         let config =
             cli::configuration(&run, spec, parallelism, tokio::runtime::Handle::current()).unwrap();
         assert_eq!(config.network.sync_mode, SyncMode::Warp);
@@ -689,10 +691,11 @@ fn the_answer_limit_holds_finneys_largest_answers() {
 async fn listeners_follow_the_line() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
+    let document = cli::Chain::Finney.document().unwrap();
     let configured = |arguments: &[&str]| {
         let line = [&["shukuzo", "-d", base][..], arguments].concat();
         let cli::Command::Run(run) = parsed(&line).command else { panic!("the service command") };
-        let spec = cli::chain_spec(cli::FINNEY).unwrap();
+        let spec = cli::chain_spec(&document).unwrap();
         cli::configuration(&run, spec, NonZeroUsize::MIN, tokio::runtime::Handle::current())
             .unwrap()
     };
@@ -795,7 +798,7 @@ async fn listeners_follow_the_line() {
     };
     let error = cli::configuration(
         &run,
-        cli::chain_spec(cli::FINNEY).unwrap(),
+        cli::chain_spec(&document).unwrap(),
         NonZeroUsize::MIN,
         tokio::runtime::Handle::current(),
     )
@@ -823,7 +826,7 @@ async fn listeners_follow_the_line() {
     };
     let error = cli::configuration(
         &run,
-        cli::chain_spec(cli::FINNEY).unwrap(),
+        cli::chain_spec(&document).unwrap(),
         NonZeroUsize::MIN,
         tokio::runtime::Handle::current(),
     )

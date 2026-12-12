@@ -47,7 +47,7 @@ Expect version `0.1.0`. Keep the commit and executable SHA-256 to identify the b
 
 ## Chain spec
 
-Every command follows Finney unless `--chain PATH` names another chain's raw chain spec file; `--chain finney` names Finney too. Finney's raw spec is built into the binary: it is `vectors/chain/finney/source.json`, Subtensor's `chainspecs/raw_spec_finney.json` at commit `14cde6410fe8ec81a940e290c56f94a632a0988d` of `https://github.com/RaoFoundation/subtensor`, 12,144,055 bytes with SHA-256 `f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105`, as `provenance.json` beside it records.
+Every command follows Finney unless `--chain PATH` names another chain's raw chain spec file; `--chain finney` names Finney too. Finney's raw spec is built into the binary: it is `vectors/chain/finney/source.json.zst` decompressed, Subtensor's `chainspecs/raw_spec_finney.json` at commit `14cde6410fe8ec81a940e290c56f94a632a0988d` of `https://github.com/RaoFoundation/subtensor`, 12,144,055 bytes with SHA-256 `f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105`, as `provenance.json` beside it records.
 
 A plain (non-raw) spec is refused. The store refuses changes to its genesis, code substitutes, timestamp binding, index aliases and hard forks already used through its finalized head. Future hard forks can change. A changed trusted checkpoint at or below that head must agree with the stored canonical chain.
 

@@ -38,7 +38,6 @@ use shukuzo_sql::{DataFusionError, ParamValues};
 use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Stderr, Stdout, Write as _};
 use std::path::PathBuf;
@@ -525,7 +524,7 @@ fn located(
     location: &cli::Location,
     parallelism: NonZeroUsize,
     handle: tokio::runtime::Handle,
-) -> Result<(Configuration, Cow<'static, [u8]>), CommandError> {
+) -> Result<(Configuration, Vec<u8>), CommandError> {
     let run = location.run();
     let document = run.chain.document()?;
     let config = cli::configuration(&run, cli::chain_spec(&document)?, parallelism, handle)?;
@@ -696,8 +695,7 @@ struct Opened {
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
-    // plainstyle-allow(cow-position): the start keeps the document, built in and borrowed or read from a file and owned.
-    document: Cow<'static, [u8]>,
+    document: Vec<u8>,
     slots: NonZeroUsize,
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
@@ -1238,8 +1236,7 @@ mod tests {
         (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
         super::CommandError,
     > {
-        crate::serve(config, run, Vec::from(document).into(), PARALLELISM, opened, tasks, startup)
-            .await
+        crate::serve(config, run, Vec::from(document), PARALLELISM, opened, tasks, startup).await
     }
 
     fn startup() -> super::Startup {

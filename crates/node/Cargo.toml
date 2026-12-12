@@ -103,6 +103,7 @@ evm-core = { workspace = true, features = ["with-codec"] }
 rlp.workspace = true
 prost-sdk.workspace = true
 frame-decode.workspace = true
+zstd.workspace = true
 
 sp-trie.workspace = true
 smallvec.workspace = true

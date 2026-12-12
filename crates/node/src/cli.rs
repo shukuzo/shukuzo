@@ -48,13 +48,13 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use tracing_subscriber::filter::Directive;
 
-/// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, which the node follows
-/// where `--chain` is absent.
+/// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, zstd-compressed, which
+/// the node follows where `--chain` is absent.
 #[expect(
     clippy::large_include_file,
     reason = "Finney is the chain a bare command follows, and its raw spec holds its genesis state"
 )]
-pub static FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json");
+const FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json.zst");
 
 /// The largest chain spec file read, in bytes.
 pub const MAX_CHAIN_BYTES: usize = 256 << 20;
@@ -472,10 +472,13 @@ impl error::Error for ConfigurationError {
 }
 
 impl Chain {
-    /// The chain's raw spec: Finney's, built in, or the file's, read once within `MAX_CHAIN_BYTES`.
-    pub fn document(&self) -> Result<Cow<'static, [u8]>, ConfigurationError> {
+    /// The chain's raw spec: Finney's, decompressed, or the file's, read once within
+    /// `MAX_CHAIN_BYTES`.
+    pub fn document(&self) -> Result<Vec<u8>, ConfigurationError> {
         let path = match self {
-            Self::Finney => return Ok(Cow::Borrowed(FINNEY)),
+            Self::Finney => {
+                return Ok(zstd::decode_all(FINNEY).expect("the built-in Finney spec is zstd"));
+            }
             Self::File(path) => path,
         };
         let mut bytes = Vec::new();
@@ -486,7 +489,7 @@ impl Chain {
         if bytes.len() > MAX_CHAIN_BYTES {
             return Err(ConfigurationError::ChainTooLong { path: path.clone() });
         }
-        Ok(Cow::Owned(bytes))
+        Ok(bytes)
     }
 }
 
