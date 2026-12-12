@@ -62,7 +62,9 @@ struct Bodies {
 }
 
 /// Inserts one emitted batch into its wanted Index file's run builder.
-fn insert(builders: &[Mutex<RunBuilder>]) -> impl FnMut(usize, Batch) -> Result<bool, StoreError> {
+pub(crate) fn insert(
+    builders: &[Mutex<RunBuilder>],
+) -> impl FnMut(usize, Batch) -> Result<bool, StoreError> {
     move |at, batch| {
         // reason: the fold emits only for wanted files, and every one has a run builder.
         let builder = builders.get(at).expect("every wanted file has a run builder");

@@ -130,6 +130,9 @@ pub(crate) const FLAT_ROWS: u8 = 14;
 /// reference removal where no rows need forgetting. An open changing the window records
 /// its first kept block in the same transaction as the new block count.
 pub(crate) const FIRST_KEPT: u8 = 15;
+/// `metadata` key of the first block whose index files the fill after an upgrade has not reached,
+/// as [`crate::format::STORE_UPGRADED`] describes it.
+pub(crate) const UNFILLED: u8 = 27;
 const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
 /// The canonical configured genesis and interpretation inputs, including future hard forks.
 pub(crate) const CHAIN: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("chain");
@@ -314,7 +317,8 @@ type ChangesEntry<'guard> = Result<
 
 pub(crate) type IndexedRanges = Vec<(u32, RangeInclusive<u32>, Arc<crate::state::Lineage>)>;
 
-/// Which native rows a reader is allowed to use.
+/// Which native rows a test reader uses.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy)]
 pub(crate) enum FileAccess {
     Public,
@@ -794,13 +798,21 @@ impl Committed {
         }
     }
 
-    /// Opens the file catalogue for a reader of this publication.
-    pub(crate) fn file_catalogue(&self, access: FileAccess) -> FileCatalogue<'_> {
-        let floor = match access {
-            FileAccess::Public => self.published.first_kept,
-            FileAccess::Physical => 0,
-        };
+    /// Opens the public file catalogue for a reader of this publication.
+    pub(crate) fn public_catalogue(&self) -> FileCatalogue<'_> {
+        let floor = self.published.first_kept;
         FileCatalogue { rows: &self.published.catalogue, public: floor != 0, floor }
+    }
+
+    /// Opens the file catalogue `access` names for a test reader of this publication.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn file_catalogue(&self, access: FileAccess) -> FileCatalogue<'_> {
+        match access {
+            FileAccess::Public => self.public_catalogue(),
+            FileAccess::Physical => {
+                FileCatalogue { rows: &self.published.catalogue, public: false, floor: 0 }
+            }
+        }
     }
 
     /// Scope a history statement to the rows and native file identities its inputs can name.
@@ -1743,8 +1755,8 @@ pub(crate) enum Site {
     Written,
     /// A file range's close, after its record installs.
     Recorded,
-    /// A lookup's derive of an index file closing did not write, before it reads the closed
-    /// history, which an armed fault fails as a failed read.
+    /// A derive of an index file closing did not write, before it reads the closed history, which
+    /// an armed fault fails as a failed read.
     Derive,
 }
 
@@ -1980,11 +1992,13 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let held = &mut inventory;
     chain_tables!(held, open_required);
     // reason: an earlier version's store holds the Merkle table, and one an earlier binary left
-    // the staged table, until its upgrade deletes them.
+    // the staged table, until its upgrade deletes them; one before the declaration history lacks
+    // it until its upgrade derives it.
     if version < crate::format::STORE {
         let _ = held.names.insert(String::from(MERKLE.name()));
         let _ = held.names.insert(String::from(crate::unfinalized::STAGED.name()));
-    } else {
+    }
+    if version >= crate::format::DECLARED {
         open_required(held, code::declared::DECLARATIONS)?;
     }
     undeclared(
@@ -2221,13 +2235,19 @@ pub(crate) fn finalized_recorded(db: &Database) -> Result<WriteTransaction, Stor
 }
 
 /// The uncommitted transaction upgrading the chain database `db` from an earlier version: it
-/// deletes the Merkle table and the staged table. An upgrade stopped before its commit leaves the
-/// earlier version, and the next open repeats it; the state database is not written.
+/// deletes the Merkle table and the staged table, and leaves the index files of the closed history
+/// that an earlier version left to a lookup to the fill from block 0. An upgrade stopped before its
+/// commit leaves the earlier version, and the next open repeats it; the state database is not
+/// written.
 pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
     let _ = write.delete_table(MERKLE)?;
     let _ = write.delete_table(crate::unfinalized::STAGED)?;
-    let _ = write.open_table(METADATA)?.insert(0, crate::format::STORE)?;
+    {
+        let mut metadata = write.open_table(METADATA)?;
+        let _ = metadata.insert(0, crate::format::STORE)?;
+        let _ = metadata.insert(UNFILLED, 0)?;
+    }
     Ok(write)
 }
 
@@ -5465,12 +5485,12 @@ impl Store {
     }
 
     /// Upgrades the chain database from version `from` with [`upgraded`], deriving in its
-    /// transaction the declaration history of the codes the store records. Where an earlier
-    /// binary's staged table names any block, every held block is reverted first, with the SDK's
-    /// revert: that binary's node start emptied the table, so a non-empty one means its import
-    /// wrote last and no node has run since, and no SDK consensus state covers a staged block;
-    /// sync fetches them again. A stop in between leaves the earlier version, and the next open
-    /// repeats all of it.
+    /// transaction the declaration history of the codes the store records where `from` predates
+    /// it. Where an earlier binary's staged table names any block, every held block is reverted
+    /// first, with the SDK's revert: that binary's node start emptied the table, so a non-empty one
+    /// means its import wrote last and no node has run since, and no SDK consensus state covers a
+    /// staged block; sync fetches them again. A stop in between leaves the earlier version, and the
+    /// next open repeats all of it.
     fn upgrade(&self, from: u32) -> Result<(), StoreError> {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
         let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
@@ -5482,7 +5502,9 @@ impl Store {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
         let write = upgraded(&self.core.db)?;
-        code::declared::fold(&write, self)?;
+        if from < crate::format::DECLARED {
+            code::declared::fold(&write, self)?;
+        }
         self.commit_flushed(write, self.core.facts())
     }
 
@@ -5767,6 +5789,23 @@ impl Store {
             let _ = self.prune()?;
         }
         Ok(())
+    }
+
+    /// Derives the index files of the next file range that an earlier version left to a lookup,
+    /// in ascending order after an upgrade, and returns the closed blocks the fill has yet to
+    /// reach, or `None` once it has reached them all, while closing has work, or while its next
+    /// range waits for the finalized head.
+    pub fn fill(self: &Arc<Self>) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        let closing = self.closing.lock();
+        let published = self.core.published.load_full();
+        // reason: closing goes first, so closing, and a commit waiting on it for overlay room,
+        // waits on a fill for at most the one range a step holds the slot for; the closing worker
+        // closes and steps again after the commit that brought the work.
+        if *closing != published.published.committed || close::awaiting(self, &published)?.is_some()
+        {
+            return Ok(None);
+        }
+        import::index::fill::step(self, &published)
     }
 }
 

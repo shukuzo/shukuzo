@@ -373,6 +373,10 @@ pub(crate) fn validate(
     // for; a file another record still names stays.
     crate::prune::unlink(store, dropped)?;
     drop(files_guard);
+    if let Some(through) = next.filter(|_| next > previous) {
+        let from = previous.map(|previous| previous.saturating_add(1)).unwrap_or(0);
+        index::fill::fill(store, &(from..=through))?;
+    }
     store.progress().notify();
     // reason: only an advance can reach another range; a lowered prefix is one derivation, for the
     // pins it was derived under.

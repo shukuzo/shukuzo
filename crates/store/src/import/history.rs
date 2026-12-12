@@ -42,7 +42,6 @@ pub struct History {
     writes: Vec<RangeInclusive<u32>>,
     first: Option<u32>,
     rows: parking_lot::Mutex<Option<Arc<Rows>>>,
-    empty: parking_lot::Mutex<BTreeMap<Entry, Arc<Empty>>>,
     body_source: Arc<crate::import::blocks::Blocks>,
     /// Each entry's first file in the publication the capture read; a capture of named entries
     /// reads those alone.
@@ -50,12 +49,6 @@ pub struct History {
     indices: close::changes::Indices,
     declarations: close::changes::Schemas,
     below_window: Option<Arc<crate::store::Committed>>,
-    _charge: shukuzo_core::memory::Charge,
-}
-
-/// An entry's empty intervals, shared by the statement's planning and cursor.
-struct Empty {
-    blocks: Vec<RangeInclusive<u32>>,
     _charge: shukuzo_core::memory::Charge,
 }
 
@@ -255,7 +248,7 @@ fn pin(
     let mut selection = select(head, inputs, first, charge)?;
     let end = *selection.blocks.end();
     lookup_inputs(capture, &mut selection, charge, working)?;
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Public);
+    let catalogue = published.public_catalogue();
     let mut file_charge = crate::import::charge(budget, 0)?;
     let (mut inventory, mut from) = selection.files(&catalogue, &mut file_charge)?;
     let indexes = if selection.all { Some(&inventory) } else { None };
@@ -491,7 +484,6 @@ fn finish(
         writes,
         first: first_point,
         rows: parking_lot::Mutex::new(None),
-        empty: parking_lot::Mutex::new(BTreeMap::new()),
         body_source: Arc::new(body_source),
         inventory,
         indices,
@@ -557,7 +549,7 @@ impl History {
         )
     }
 
-    /// The first empty block of each known interval, from the capture's authenticated
+    /// The first empty block of each known interval in `blocks`, from the capture's authenticated
     /// commitment or named child root. Index and body sources have no such transitions.
     pub fn empty_points(
         &self,
@@ -565,40 +557,14 @@ impl History {
         blocks: &RangeInclusive<u32>,
         allocation: &mut shukuzo_core::memory::Charge,
     ) -> Result<Vec<u32>, StoreError> {
+        let window =
+            (*blocks.start()).max(*self.blocks.start())..=(*blocks.end()).min(*self.blocks.end());
+        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
+        let empty = self.empty_ranges(entry, &window, &mut working)?;
         let mut points = Vec::new();
-        if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
-            return Ok(points);
-        }
-        let empty = self.empty(entry, *blocks.end())?;
-        let first = empty.blocks.partition_point(|range| range.end() < blocks.start());
-        let after = empty.blocks.partition_point(|range| range.start() <= blocks.end());
-        let Some(selected) = empty.blocks.get(first..after) else { return Ok(points) };
-        allocation.reserve(&mut points, selected.len())?;
-        points.extend(selected.iter().map(|range| (*range.start()).max(*blocks.start())));
+        allocation.reserve(&mut points, empty.len())?;
+        points.extend(empty.iter().map(|range| *range.start()));
         Ok(points)
-    }
-
-    /// Resolves one named source through `end` against this History's fixed files and transaction.
-    /// A full answer can also serve narrower reads.
-    fn empty(&self, entry: &Entry, end: u32) -> Result<Arc<Empty>, StoreError> {
-        let mut cached = self.empty.lock();
-        if let Some(held) = cached.get(entry) {
-            return Ok(Arc::clone(held));
-        }
-        let entry_bytes = availability::entry_bytes(entry)?;
-        let node_bytes = availability::tree_bytes::<(Entry, Arc<Empty>)>(1)?;
-        let bytes = entry_bytes
-            .checked_add(node_bytes)
-            .and_then(|bytes| bytes.checked_add(size_of::<Empty>() + 2 * size_of::<usize>()))
-            .ok_or(StoreError::SizeOverflow)?;
-        let mut charge = crate::import::charge(self.budget.as_ref(), bytes)?;
-        let through = end.min(*self.blocks.end());
-        let blocks = self.empty_ranges(entry, &(*self.blocks.start()..=through), &mut charge)?;
-        let empty = Arc::new(Empty { blocks, _charge: charge });
-        if self.budget.is_some() && through == *self.blocks.end() {
-            let _ = cached.insert(entry.clone(), Arc::clone(&empty));
-        }
-        Ok(empty)
     }
 
     /// Authenticated absence of one named entry, bounded to this read's known states.
@@ -646,7 +612,28 @@ impl History {
             // The snapshot completely describes this point, including keys it omits.
             return Ok(None);
         }
-        Ok(self.empty_anchor(&self.empty(entry, block)?.blocks, entry, block))
+        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
+        let empty = self.anchor_ranges(entry, &(block..=block), &mut working)?;
+        Ok(self.empty_anchor(&empty, entry, block))
+    }
+
+    /// The empty ranges [`Self::empty_anchor`] reads for the points in `points`: from the start
+    /// of the component serving the first through the last.
+    fn anchor_ranges(
+        &self,
+        entry: &Entry,
+        points: &RangeInclusive<u32>,
+        working: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
+        let start = *points.start();
+        let first = self
+            .states
+            .iter()
+            .find(|range| range.contains(&start))
+            .map(|range| *range.start())
+            .unwrap_or(start);
+        let window = first.max(*self.blocks.start())..=(*points.end()).min(*self.blocks.end());
+        self.empty_ranges(entry, &window, working)
     }
 
     /// The start of the latest empty range in the component serving this block, else the kept
@@ -896,13 +883,13 @@ impl History {
             &self.core,
             Some(publication),
             &self.chain,
-            wanted,
+            &[wanted],
             declarations,
             first,
             budget,
             batch_rows,
             active,
-            emit,
+            &mut index::stream::rows_sink(emit),
         )
     }
 
@@ -1892,6 +1879,57 @@ mod tests {
             .unwrap();
         assert_eq!(emitted, vec![(Storage::Snapshot(Entry::Extrinsics), 4072..=4072)]);
         drop(rows);
+    }
+
+    /// The absence question over a window answers what the question over the capture's whole
+    /// span answers within it, for every window of the span: windows starting at its first block,
+    /// inside the child trie's empty interval and at its last block among them.
+    #[test]
+    fn windowed_absence_is_the_whole_span_answer_within_the_window() {
+        let code = crate::import::tests::kept::runtime(false);
+        let (_directory, store, _) =
+            crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
+        let head = store.authority_set().head().unwrap().clone();
+        let captured = store
+            .history(
+                &head,
+                &[crate::import::Requested { entries: None, blocks: 4092..=4095 }],
+                None,
+            )
+            .unwrap();
+        let span = captured.blocks.clone();
+        let kept = Entry::Child(b"kept".as_slice().into());
+        let entries = [
+            kept.clone(),
+            Entry::Child(b"never".as_slice().into()),
+            Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned()),
+        ];
+        let mut working = shukuzo_core::memory::Charge::default();
+        for entry in &entries {
+            let whole = captured.empty_ranges(entry, &span, &mut working).unwrap();
+            for start in span.clone() {
+                for end in start..=*span.end() {
+                    let window = start..=end;
+                    let within: Vec<_> = whole
+                        .iter()
+                        .map(|range| (*range.start()).max(start)..=(*range.end()).min(end))
+                        .filter(|range| !range.is_empty())
+                        .collect();
+                    let windowed = captured.empty_ranges(entry, &window, &mut working).unwrap();
+                    assert_eq!(windowed, within, "{entry:?} over {window:?}");
+                    let points = captured.empty_points(entry, &window, &mut working).unwrap();
+                    let starts: Vec<_> = within.iter().map(|range| *range.start()).collect();
+                    assert_eq!(points, starts, "{entry:?} over {window:?}");
+                }
+            }
+        }
+        // reason: the child trie is emptied at 4094, so a window starting inside that interval
+        // names its own first block.
+        assert_eq!(
+            captured.empty_ranges(&kept, &span, &mut working).unwrap(),
+            [core::ops::RangeInclusive::new(4094, 4095)]
+        );
+        assert_eq!(captured.empty_points(&kept, &(4095..=4095), &mut working).unwrap(), [4095]);
     }
 
     /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of 4095

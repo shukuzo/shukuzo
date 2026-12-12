@@ -104,7 +104,7 @@ pub fn interval(
     let published = capture(store, &blocks, &entries)?;
     let metadata = published.metadata()?;
     let first = crate::import::index::first_point(metadata)?;
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Public);
+    let catalogue = published.public_catalogue();
     let mut gathered = Gathered {
         files: BTreeMap::new(),
         pending: entries.iter().map(|entry| (entry.clone(), blocks.clone())).collect(),

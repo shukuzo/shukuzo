@@ -29,7 +29,7 @@ use crate::file::Kind;
 use crate::file::raw::Presence;
 use crate::schema::Storage;
 use crate::store::Lease;
-use crate::{BlockTrie, Store, StoreError, availability, close, file, import, pruning, runtime};
+use crate::{StoreError, availability, close, file, import, pruning, runtime};
 
 /// Bytes of a SCALE `Compact<u32>` at its widest.
 const COMPACT_LEN: usize = 5;
@@ -44,145 +44,6 @@ const PALLET_COUNT: usize = 256;
 const METADATA_HASH_LEN: usize = 32;
 
 pub(crate) type Sources = BTreeMap<Entry, (Arc<Storage>, Vec<usize>)>;
-
-/// One written index file awaiting publication.
-struct Prepared {
-    file: close::Replacement,
-    /// The file's identity, held so its publication shares it.
-    _identity: Arc<crate::pin::Identity>,
-}
-
-/// The canonical name this query installed and its cache entries until commit.
-#[clippy::has_significant_drop]
-struct StagedPath<'store> {
-    path: Option<tempfile::TempPath>,
-    hash: sp_core::H256,
-    core: &'store crate::store::Core,
-}
-
-impl StagedPath<'_> {
-    fn keep(&mut self) {
-        if let Some(mut path) = self.path.take() {
-            path.disable_cleanup(true);
-        }
-    }
-}
-
-impl Drop for StagedPath<'_> {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            if let Err(error) = path.close() {
-                log::warn!("could not remove staged index file {}: {error}", self.hash);
-            }
-            self.core.checked.lock().remove(&self.hash);
-        }
-    }
-}
-
-fn record<'store>(
-    store: &'store Store,
-    state: &BlockTrie,
-    kind: file::Storage,
-    blocks: RangeInclusive<u32>,
-    rows: &Rows<'_>,
-    unpublished: &mut Option<StagedPath<'store>>,
-) -> Result<Prepared, StoreError> {
-    let from = *blocks.start();
-    let range = match &kind {
-        file::Storage::Snapshot(_) => file::Range::Snapshot(from),
-        file::Storage::Changes(_) => file::Range::Changes(blocks.clone()),
-    };
-    let kind = Kind::Storage(kind);
-    let removed = close::removed(store.core(), &kind, range.blocks())?;
-    let mut cleanup_path = None;
-    let (claim, counts) = close::persist_at(
-        &store.core().directory,
-        &store.core().writes,
-        close::Flush::Flushed,
-        |output| {
-            let written = close::write(
-                store,
-                state,
-                close::Region { kind: &kind, rows: Some(rows) },
-                range.clone(),
-                output,
-                None,
-            )?;
-            if let Some((claim, _)) = &written {
-                let target = store.core().directory.join(claim.file.name());
-                if !target.try_exists().map_err(crate::error::access(&target))? {
-                    let mut path = tempfile::TempPath::try_from_path(target.as_path())
-                        .map_err(crate::error::access(&target))?;
-                    path.disable_cleanup(true);
-                    cleanup_path = Some(path);
-                }
-            }
-            Ok(written)
-        },
-        |_, data| Ok(data),
-    )?
-    // reason: close::write keeps Index files even when they contain no rows.
-    .expect("an index file is always written");
-    if let Some(mut path) = cleanup_path {
-        path.disable_cleanup(false);
-        *unpublished =
-            Some(StagedPath { path: Some(path), hash: claim.file.hash(), core: store.core() });
-    }
-    // The flushed file was hashed by the writer. Capture can read its directory now.
-    store.core().checked.lock().insert(&claim.file.hash());
-    let identity = {
-        let _files_guard = store.core().files.read();
-        crate::pin::identity(store.core(), &(kind.clone(), from), &claim.file)?
-    };
-    let file = close::Replacement::new(kind, range, &claim, &counts, removed)?;
-    Ok(Prepared { file, _identity: identity })
-}
-
-fn publish(
-    store: &Store,
-    state: BlockTrie,
-    mut records: Vec<Prepared>,
-    unpublished: &mut [Option<StagedPath<'_>>],
-) -> Result<bool, StoreError> {
-    crate::sync::directory(store.core().writes.effects, &store.core().directory);
-    store.core().writes.directory_syncs.inc();
-    let _files_guard = store.core().files.write();
-    let writing = store.core().writing.lock();
-    let transaction = store.core().db.begin_write()?;
-    let mut files = transaction.open_table(crate::store::FILES)?;
-    for prepared in &records {
-        if !prepared.file.removed.matches(&files)? {
-            drop(files);
-            drop(transaction);
-            drop(writing);
-            // Query staging owns cleanup of only its new names. Retirement here could
-            // queue deletion of a preexisting name or a later retry of the same hash.
-            return Ok(false);
-        }
-    }
-    let mut catalogue_revision = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
-    crate::store::files_changed(
-        &mut transaction.open_table(crate::store::METADATA)?,
-        &mut catalogue_revision,
-    )?;
-    let mut next = store.core().facts();
-    for prepared in &mut records {
-        prepared.file.install(store.core(), &mut files, &mut next)?;
-    }
-    drop(files);
-    drop(state);
-    drop(catalogue_revision);
-    // A commit error can follow a durable write. Reopen must decide which names are kept.
-    for path in unpublished.iter_mut().flatten() {
-        path.keep();
-    }
-    store.commit_flushed(transaction, next)?;
-    for prepared in records {
-        prepared.file.removed.retire_except(Some(&prepared.file.record.file));
-    }
-    drop(writing);
-    Ok(true)
-}
 
 /// The first history point, which every store holding history has.
 pub(crate) fn first_point(metadata: &redb::ReadOnlyTable<u8, u32>) -> Result<u32, StoreError> {
@@ -214,6 +75,11 @@ pub(crate) struct Writer<'held> {
     /// Holds the closing's files.
     pub lease: &'held Arc<Lease>,
 }
+
+/// Derives an index's snapshot at a block from its declarations alone: a closing from the state it
+/// applied, a fill from the state pruning kept with the block.
+pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<Sources>)], u32) -> Result<Snapshot, StoreError>
+    + 'full;
 
 pub(crate) enum SnapshotMode<'held> {
     Full(&'held Declarations),
@@ -248,28 +114,18 @@ impl<'held> SnapshotMode<'held> {
             .map(|_| Self::Full(declarations)))
     }
 
-    pub(crate) fn snapshot<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
+    /// The snapshot of `entry` at `end`: `full` derives a full one, a merged one reads `writer`.
+    pub(crate) fn snapshot(
         &self,
         writer: Writer<'_>,
-        state: &B,
+        full: &Full<'_>,
         entry: &Entry,
         end: u32,
         current: &BTreeMap<(Kind, u32), close::snapshot::Current>,
     ) -> Result<Snapshot, StoreError> {
         let Writer { writing, lease } = writer;
         match self {
-            Self::Full(declarations) => {
-                let builder = RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(lease))?;
-                snapshot_from_state(
-                    builder,
-                    state,
-                    entry,
-                    declarations,
-                    end,
-                    writing.extension(),
-                    None,
-                )
-            }
+            Self::Full(declarations) => full(entry, declarations.as_slice(), end),
             Self::Merged { previous, files, excluded } => Ok(close::snapshot::merged(
                 &close::snapshot::Merging { writing, files, lease },
                 entry,
@@ -331,75 +187,6 @@ pub(crate) fn occurrence_exclusions(
     Ok(Arc::new((excluded, charge)))
 }
 
-/// The rows of the index snapshot of `index` at `point`, the state `state` holds, from the flat
-/// rows of its declared sources. `state` supplies closing's captured flat rows; without it the
-/// existing logical snapshot cursor reconstructs each source at `point` from held history.
-pub(crate) fn snapshot(
-    store: &Store,
-    state: Option<&BlockTrie>,
-    index: &Entry,
-    schemas: &[(RangeInclusive<u32>, Option<Sources>)],
-    point: u32,
-    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    active: Option<&dyn Fn() -> bool>,
-) -> Result<Snapshot, StoreError> {
-    snapshot_from(store, state, index, schemas, point, budget, active)
-}
-
-pub(crate) fn snapshot_from<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
-    store: &Store,
-    state: Option<&B>,
-    index: &Entry,
-    schemas: &[(RangeInclusive<u32>, Option<Sources>)],
-    point: u32,
-    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    active: Option<&dyn Fn() -> bool>,
-) -> Result<Snapshot, StoreError> {
-    import::require_active(active)?;
-    let (Selection { runs, required }, mut metadata) =
-        snapshot_declarations(index, schemas, point, budget)?;
-    // reason: the publication is loaded under the lease, and the reads it admits resolve their
-    // files through it, which the lease keeps until it drops.
-    let (lease, published) = {
-        let _files_guard = store.core().files.read();
-        let lease = store.core().lease(point);
-        let published = store.core().published.load_full();
-        if state.is_none() {
-            let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
-            for entry in &required {
-                availability::held(store, &published.published, &(point..=point), entry)?;
-                availability::prerequisite(store, &published, &catalogue, &(point..=point), entry)?;
-            }
-        }
-        (lease, published)
-    };
-    let builder = RunBuilder::new(store, point, budget, Arc::new(lease))?;
-    let declared = runs.first().expect("a selection holds at least one declaration").sources;
-    let domain = snapshot_domain(index, declared, store.chain().extension(), &mut metadata)?;
-    snapshot_keys(builder, declared, &domain, budget, active, |entry, prefix, append| match state {
-        Some(state) => snapshot_state_keys(state, prefix, append),
-        None => {
-            let mut input = stream::Input::new(
-                store.core(),
-                &store.chain().genesis_hash(),
-                file::Storage::Snapshot(entry.clone()),
-                point..=point,
-                budget,
-                Arc::clone(&published),
-            )?;
-            while let Some(row) = input.take(active)? {
-                let Some(_) = row.key().strip_prefix(prefix) else {
-                    return Err(StoreError::UnexpectedKey);
-                };
-                if file::storage(row.payload())?.is_some() {
-                    append(row.key())?;
-                }
-            }
-            Ok(())
-        }
-    })
-}
-
 fn snapshot_declarations<'schemas>(
     index: &Entry,
     schemas: &'schemas [(RangeInclusive<u32>, Option<Sources>)],
@@ -416,20 +203,21 @@ fn snapshot_declarations<'schemas>(
     Ok((selection, metadata))
 }
 
-fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
+pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
     builder: RunBuilder,
     state: &B,
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<Sources>)],
-    point: u32,
     extension: &Extension,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    active: Option<&dyn Fn() -> bool>,
 ) -> Result<Snapshot, StoreError> {
+    import::require_active(active)?;
     let (Selection { runs, required: _ }, mut metadata) =
-        snapshot_declarations(index, declarations, point, budget)?;
+        snapshot_declarations(index, declarations, builder.point(), budget)?;
     let declared = runs.first().expect("a selection holds at least one declaration").sources;
     let domain = snapshot_domain(index, declared, extension, &mut metadata)?;
-    snapshot_keys(builder, declared, &domain, budget, None, |_, prefix, append| {
+    snapshot_keys(builder, declared, &domain, budget, active, |prefix, append| {
         snapshot_state_keys(state, prefix, append)
     })
 }
@@ -474,7 +262,6 @@ fn snapshot_keys(
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
     mut scan: impl FnMut(
-        &Entry,
         &[u8],
         &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
     ) -> Result<(), StoreError>,
@@ -487,7 +274,7 @@ fn snapshot_keys(
         import::require_active(active)?;
         // reason: pruning's candidates contain only FRAME storage prefixes and Extrinsics, which schema omits.
         let Entry::Main(Key::Prefix(prefix)) = entry else { unreachable!("index storage source") };
-        scan(entry, prefix.as_slice(), &mut |key: &[u8]| -> Result<(), StoreError> {
+        scan(prefix.as_slice(), &mut |key: &[u8]| -> Result<(), StoreError> {
             let suffix = key.get(prefix.len()..).expect("a scanned key starts with its prefix");
             import::require_active(active)?;
             let mut scratch = import::charge(budget, 0)?;
@@ -817,7 +604,12 @@ impl Folded {
         }
         let previous = self.selected;
         self.select(schemas, block);
+        let unchanged = before == self.present && previous == self.selected;
         if let Some(domains) = domains {
+            // A key present before and after under one declaration keeps its members.
+            if unchanged && before {
+                return Ok(());
+            }
             let before_declared = declared_at(schemas, previous, entry);
             let after_declared = declared_at(schemas, self.selected, entry);
             let before = if before { Presence::Present } else { Presence::Absent };
@@ -835,7 +627,7 @@ impl Folded {
             };
             return transition.rows(admit, output);
         }
-        if before == self.present && previous == self.selected {
+        if unchanged {
             return Ok(());
         }
         let mut scratch = admit.split(0);

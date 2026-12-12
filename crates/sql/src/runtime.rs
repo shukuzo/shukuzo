@@ -332,10 +332,12 @@ pub(crate) fn fields() -> SchemaRef {
 
 pub(crate) fn table(store: &Arc<Store>, source: &Arc<code::Capture>) -> Result<ViewTable> {
     let schema = Arc::new(fields().project(&[0])?);
+    // reason: `Capture::held` returns the hashes distinct and sorted.
     let table = StreamingTable::try_new(
         Arc::clone(&schema),
         vec![Arc::new(Code { source: Arc::clone(source), schema })],
-    )?;
+    )?
+    .with_sort_order(vec![col("code_hash").sort(true, false)]);
     let plan =
         LogicalPlanBuilder::scan("runtimes", provider_as_source(Arc::new(table)), None)?.build()?;
     columns(store, plan)

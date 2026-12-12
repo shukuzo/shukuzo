@@ -1339,6 +1339,7 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
     });
     async move {
         let Some(store) = store.upgrade() else { return };
+        let mut deriving = crate::cli::logging::event::Deriving::default();
         loop {
             // reason: a wait's error is an end the store already holds.
             let Ok(committed) = store.changed() else { break };
@@ -1352,6 +1353,19 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
             if let Err(error) = shukuzo_sql::record_finalized_order(&store) {
                 let _ = store.end(End::Failed(Arc::new(error)));
                 break;
+            }
+            // reason: a fill step starts only while closing has no work and derives one file
+            // range, so it delays closing, and import behind it, by at most one range.
+            match store.fill() {
+                Ok(Some(remaining)) => {
+                    deriving.announce(&remaining, Moment::now().instant);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = store.end(End::Failed(Arc::new(error)));
+                    break;
+                }
             }
             if committed.await.is_err() {
                 break;

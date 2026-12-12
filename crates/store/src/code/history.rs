@@ -10,6 +10,7 @@ use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 
+use crate::close::changes::{Typing, metadata_of};
 use crate::code::Source;
 use crate::file::{self, Kind, Storage};
 use crate::runtime::{Cache, Code, Metadata};
@@ -594,7 +595,8 @@ pub(crate) fn before_ethereum(
     Ok(true)
 }
 
-/// Types blocks using code from the caller's captured publication.
+/// Types blocks using code from the caller's captured publication for what they declare, none
+/// where their code has no Metadata API.
 #[expect(
     clippy::type_complexity,
     reason = "each typed interval carries its metadata and execution context"
@@ -617,7 +619,10 @@ pub(crate) fn typed_in(
         {
             let code = content.code(&value.hash, store.runtimes())?;
             let selected = code::Kind::new(store.chain(), store.runtimes(), *range.start(), code);
-            Some(selected.code().metadata()?)
+            let declared = Typing { entries: &BTreeSet::new(), indices: None };
+            metadata_of(Some(selected.code()), None, declared, &|block| {
+                heap_pages(&current.read, block)
+            })?
         } else {
             None
         };

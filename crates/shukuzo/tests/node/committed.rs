@@ -428,8 +428,14 @@ fn finality(built: &Built, blocks_per_file: u32) {
 }
 
 pub(crate) async fn query(store: &Arc<Store>, sql: String) -> Vec<RecordBatch> {
+    query_at(store, None, sql).await
+}
+
+/// The rows of `sql` at block `at`, the finalized head where `None`, within the 64 MB pool.
+async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<RecordBatch> {
     shukuzo_test_utils::wait::completed(&format!("the query {sql:?} returns its rows"), async {
-        let head = store.finalized(None).unwrap().unwrap();
+        let block = at.map(sp_runtime::generic::BlockId::Number);
+        let head = store.finalized(block.as_ref()).unwrap().unwrap();
         let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
             .await
             .unwrap()
@@ -635,11 +641,40 @@ async fn exercise(blocks_per_file: u32) -> Built {
     built
 }
 
-/// The slice at 32 blocks per file, then over the same build: the documented queries and the
-/// Index. One build serves every check, which only reads it.
+/// Decoded reads at an older block answer the slice replayed there: a plain value and a map of
+/// over half a million accounts counted whole. Their capture holds `:code`, whose latest snapshot is
+/// the first history point, so it starts there while each read resolves absence for its own block.
+async fn older_reads(built: &Built) {
+    let slice = slice::slice();
+    let at = *built.closed[1].start() + 8;
+    let replayed = usize::try_from(at - built.headers[0].number).unwrap();
+    let mut tries = slice.state.clone();
+    for changes in &slice.changes[..replayed] {
+        shukuzo_test_support::recorded::apply(&mut tries, changes.clone());
+    }
+    let prefix =
+        [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(b"Account")].concat();
+    let accounts = tries[&None]
+        .range(prefix.clone()..)
+        .take_while(|(key, _)| key.starts_with(&prefix))
+        .count();
+    for (sql, expected) in [
+        ("SELECT value FROM \"System\".\"Number\"", at.to_string()),
+        ("SELECT count(*) FROM \"System\".\"Account\"", accounts.to_string()),
+    ] {
+        let batches = query_at(&built.store, Some(at), sql.into()).await;
+        let [batch] = &batches[..] else { panic!("{sql}: {} batches", batches.len()) };
+        let found = arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap();
+        assert_eq!(found, expected, "{sql} at {at}");
+    }
+}
+
+/// The slice at 32 blocks per file, then over the same build: decoded reads at an older block, the
+/// documented queries and the Index. One build serves every check, which only reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice_at_32_blocks_per_file() {
     let built = exercise(32).await;
+    older_reads(&built).await;
     documented_queries_answer_over_the_slice(&built.store).await;
     // The bootstrap point has no held parent for key-membership changes.
     let first = built.headers[1].number + 1;

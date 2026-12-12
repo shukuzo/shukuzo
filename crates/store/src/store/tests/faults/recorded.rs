@@ -1047,11 +1047,9 @@ fn history_sites_survive_power_loss() {
     }
     assert_eq!(
         sites,
-        // reason: every closing and an open's removal of unreferenced files sync their
-        // directory through `close::synced`, one site; both databases sync through one backend,
-        // the state database's creation through its own. Closing's fill of index files it lacks
-        // syncs in `import::index::publish`, which this workload never needs;
-        // `process_stop_between_index_file_sync_and_catalogue_commit` cuts there.
+        // reason: every closing, the fill of index files closing lacks and an open's removal of
+        // unreferenced files sync their directory through `close::synced`, one site; both
+        // databases sync through one backend, the state database's creation through its own.
         BTreeMap::from([
             ("crates/store/src/close.rs", 2),
             ("crates/store/src/store.rs", 4),

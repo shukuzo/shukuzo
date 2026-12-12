@@ -1216,8 +1216,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     assert_eq!(expected.len(), 448);
     let state = crate::store::tests::state(&store).unwrap();
     let budget = Arc::new(Budget::new(32 << 20).unwrap());
-    let snapshot =
-        index::snapshot(&store, Some(&state), &index, &schemas, 10, Some(&budget), None).unwrap();
+    let snapshot = from_state(&store, &state, &index, &schemas, &budget, None).unwrap();
     let actual = index::Rows::Snapshot { snapshot: &snapshot }
         .native(crate::file::READ_BYTES)
         .unwrap()
@@ -1229,86 +1228,10 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     assert_eq!(snapshot.charge().bytes(), snapshot.held());
-    let mut publication = store.core().facts();
-    let write = store.core().db.begin_write().unwrap();
-    {
-        let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-        for (entry, suffixes) in &keys {
-            // reason: the generated declaration has only the three FRAME main-storage sources.
-            let Entry::Main(prefix) = entry else { panic!("generated main storage source") };
-            let rows = suffixes
-                .iter()
-                .map(|suffix| {
-                    crate::file::raw::storage(
-                        &[prefix.bytes(), suffix].concat(),
-                        10,
-                        Some(StorageBytes::inline(&[0_u8; 4])),
-                        crate::file::READ_BYTES,
-                    )
-                    .unwrap()
-                })
-                .collect::<Vec<_>>();
-            let kind = crate::file::Kind::Storage(Storage::Snapshot(entry.clone()));
-            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
-            let identity = crate::file::write_test(
-                output.as_file_mut(),
-                shukuzo_test_utils::directory::scratch().path(),
-                store.chain(),
-                &kind,
-                &crate::file::Range::Snapshot(10),
-                &rows,
-                32 << 20,
-            )
-            .unwrap();
-            let _ = output.persist(store.core().directory.join(identity.name())).unwrap();
-            let record = crate::file::tests::record(&store, identity, &kind, 10);
-            publication.insert(store.core(), &(kind.clone(), 10), &record).unwrap();
-            let _ = files.insert((kind, 10), record).unwrap();
-        }
-    }
-    let removed = [encode_storage_key_prefix("Keys", "First").as_slice(), &[0_u8; 32]].concat();
-    store.commit_flushed(write, publication).unwrap();
-    crate::store::tests::stated(&store, |write| {
-        let _ = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN)
-            .unwrap()
-            .head
-            .remove(removed.as_slice())
-            .unwrap();
-    });
-    let held = index::snapshot(&store, None, &index, &schemas, 10, Some(&budget), None).unwrap();
-    let from_files = index::Rows::Snapshot { snapshot: &held }
-        .native(crate::file::READ_BYTES)
-        .unwrap()
-        .map(|row| {
-            let row = row.unwrap();
-            assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
-            row
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(from_files, expected);
-    assert_eq!(held.charge().bytes(), held.held());
-    let before = budget.remaining();
-    let checks = core::cell::Cell::new(0_usize);
-    let active = || {
-        let checked = checks.get();
-        checks.set(checked + 1);
-        checked < 64
-    };
-    let cancelled =
-        index::snapshot(&store, None, &index, &schemas, 10, Some(&budget), Some(&active));
-    let error = match cancelled {
-        Err(error) => error,
-        Ok(_) => panic!("Index snapshot source rows must observe the received liveness predicate"),
-    };
-    assert_eq!(error.kind(), ErrorKind::Request);
-    assert!(checks.get() >= 65);
-    assert_eq!(budget.remaining(), before);
-    let held_directory = held.directory().path().to_path_buf();
     let directory = snapshot.directory().path().to_path_buf();
     let kind = crate::file::Kind::Storage(Storage::Snapshot(index.clone()));
     let mut original = tempfile::NamedTempFile::new().unwrap();
     let mut bounded = tempfile::NamedTempFile::new().unwrap();
-    let mut reconstructed = tempfile::NamedTempFile::new().unwrap();
     let slice = expected
         .iter()
         .map(|row| crate::import::Row {
@@ -1320,7 +1243,6 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     for (rows, output) in [
         (index::Rows::Slice(&slice), original.as_file_mut()),
         (index::Rows::Snapshot { snapshot: &snapshot }, bounded.as_file_mut()),
-        (index::Rows::Snapshot { snapshot: &held }, reconstructed.as_file_mut()),
     ] {
         assert!(
             crate::close::write(
@@ -1336,41 +1258,55 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         );
     }
     assert_eq!(std::fs::read(original.path()).unwrap(), std::fs::read(bounded.path()).unwrap());
-    assert_eq!(
-        std::fs::read(original.path()).unwrap(),
-        std::fs::read(reconstructed.path()).unwrap()
-    );
-    drop(held);
     drop(snapshot);
-    assert!(!held_directory.exists());
     assert!(!directory.exists());
     assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(
-        index::snapshot(&store, Some(&state), &index, &[], 10, Some(&budget), None)
-            .err()
-            .unwrap()
-            .kind(),
+        from_state(&store, &state, &index, &[], &budget, None).err().unwrap().kind(),
         ErrorKind::Unavailable
     );
     assert_eq!(budget.remaining(), budget.limit());
     let small = Arc::new(Budget::new(1024).unwrap());
     assert_eq!(
-        index::snapshot(&store, Some(&state), &index, &schemas, 10, Some(&small), None)
-            .err()
-            .unwrap()
-            .kind(),
+        from_state(&store, &state, &index, &schemas, &small, None).err().unwrap().kind(),
         ErrorKind::Exhausted
     );
     assert_eq!(small.remaining(), small.limit());
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (20, [0; 32])).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
-    let gap = [(11..=11, schemas[0].1.clone())];
-    assert!(matches!(
-        index::snapshot(&store, None, &index, &gap, 11, Some(&budget), None),
-        Err(error) if error.kind() == ErrorKind::Unavailable
-    ));
+    let checks = core::cell::Cell::new(0_usize);
+    let cancelled = from_state(
+        &store,
+        &state,
+        &index,
+        &schemas,
+        &budget,
+        Some(&|| {
+            let checked = checks.get();
+            checks.set(checked + 1);
+            checked < 64
+        }),
+    );
+    assert_eq!(cancelled.err().unwrap().kind(), ErrorKind::Request);
+    assert!(checks.get() >= 65);
     assert_eq!(budget.remaining(), budget.limit());
+}
+
+/// The snapshot at block 10 of `index` from the flat rows `state` holds, as closing derives it, or
+/// as a lookup derives it under `active`.
+fn from_state(
+    store: &crate::Store,
+    state: &crate::BlockTrie,
+    index: &Entry,
+    schemas: &[(RangeInclusive<u32>, Option<index::Sources>)],
+    budget: &Arc<Budget>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<index::Snapshot, StoreError> {
+    let lease = {
+        let _files_guard = store.core().files.read();
+        store.core().lease(10)
+    };
+    let builder = index::RunBuilder::new(store, 10, Some(budget), Arc::new(lease))?;
+    let extension = store.chain().extension();
+    index::snapshot_from_state(builder, state, index, schemas, extension, Some(budget), active)
 }
 
 #[test]
@@ -1852,10 +1788,18 @@ fn earlier_declaration_change_rederives_snapshot() {
             .unwrap()
             .unwrap();
         assert!(matches!(&mode, index::SnapshotMode::Full(_)));
+        let full = |entry: &Entry,
+                    declarations: &[(RangeInclusive<u32>, Option<index::Sources>)],
+                    end: u32| {
+            let builder =
+                index::RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(&lease))?;
+            let extension = writing.extension();
+            index::snapshot_from_state(builder, &state, entry, declarations, extension, None, None)
+        };
         let snapshot = mode
             .snapshot(
                 index::Writer { writing: &writing, lease: &lease },
-                &state,
+                &full,
                 &index,
                 8191,
                 &BTreeMap::new(),
@@ -2277,13 +2221,13 @@ fn closing_and_kept_file_index_rows_are_equal() {
             store.core(),
             None,
             store.chain(),
-            index::Wanted::new(&index, &schemas, blocks, occurrence),
+            &[index::Wanted::new(&index, &schemas, blocks, occurrence)],
             &declarations,
             history,
             Some(&budget),
             2,
             None,
-            &mut |rows, _charge| {
+            &mut index::stream::rows_sink(&mut |rows, _charge| {
                 assert!(rows.len() <= 2);
                 derived.extend(rows.into_iter().map(|row| {
                     let presence_of = if crate::file::storage(row.payload()).unwrap().is_some() {
@@ -2294,7 +2238,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
                     presence(row.key().to_vec(), row.block, presence_of)
                 }));
                 Ok(true)
-            },
+            }),
         )
         .unwrap();
         sort(&mut closed);

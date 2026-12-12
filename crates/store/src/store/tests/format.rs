@@ -34,11 +34,14 @@ fn recorded(path: &Path) -> (Option<u32>, Head, Head, bool) {
 }
 
 /// Rewrites the closed chain database at `path` as `version` records the same store: version 3
-/// with one head, and each with the Merkle table and without the declaration history.
+/// with one head, each with the Merkle table, and each before version 6 without the declaration
+/// history.
 fn downgrade(path: &Path, version: u32) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    let _ = write.delete_table(crate::code::declared::DECLARATIONS).unwrap();
+    if version < crate::format::DECLARED {
+        let _ = write.delete_table(crate::code::declared::DECLARATIONS).unwrap();
+    }
     if version == crate::format::STORE_UPGRADED {
         let _ = write.open_table(RESUME).unwrap().remove(FINALIZED).unwrap();
     }
@@ -71,10 +74,10 @@ fn finalized_at(version: u32, committed: Head) -> Head {
     if version == crate::format::STORE_UPGRADED { None } else { committed }
 }
 
-/// A version 3 or 4 chain database opens as the current version with one logged line: version
+/// A version 3 to 6 chain database opens as the current version with one logged line: version
 /// 3's finalized head is the head it committed, recorded before the store loads, and the Merkle
-/// table both kept is deleted. The upgrade writes the chain database alone and leaves the state
-/// database as it is.
+/// table versions 3 and 4 kept is deleted. The upgrade writes the chain database alone and leaves
+/// the state database as it is.
 #[test]
 fn an_earlier_store_opens_upgraded() {
     for version in crate::format::STORE_UPGRADED..crate::format::STORE {

@@ -31,7 +31,7 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// How often the status line is written, as sc-informant writes its own
 /// (`informant/src/lib.rs:55`).
-const STATUS: Duration = Duration::from_secs(5);
+pub(crate) const STATUS: Duration = Duration::from_secs(5);
 
 /// How long without best-block progress before the node warns that it has stalled: five of
 /// Subtensor's twelve-second slots.
@@ -331,7 +331,7 @@ fn millis(later: Instant, earlier: Instant) -> u64 {
 }
 
 /// The time `remaining` takes at `advanced` over `elapsed`, where `advanced` is positive.
-fn eta(remaining: u64, advanced: u64, elapsed: Duration) -> Option<u64> {
+pub(crate) fn eta(remaining: u64, advanced: u64, elapsed: Duration) -> Option<u64> {
     let elapsed_ms =
         u64::try_from(elapsed.as_millis()).expect("an interval in milliseconds fits in 64 bits");
     remaining.saturating_mul(elapsed_ms).checked_div(advanced)

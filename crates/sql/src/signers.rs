@@ -4,19 +4,19 @@ use crate::storage::Aligned;
 use crate::tables::Statement;
 use crate::{history, outcome, table};
 use arrow::array::{BooleanArray, RecordBatch, UInt32Array};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::streaming::PartitionStream;
 use parity_scale_codec::{Compact, Decode as _};
-use shukuzo_core::extrinsic::table::Table;
+use shukuzo_core::extrinsic::table::{Selection, Table};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::{Blocks, Direction, LookupMetadata, Occurrence};
@@ -45,6 +45,8 @@ pub(crate) fn plan(
         },
         None => history::Relation::AlignedBodies(Arc::clone(aligned)),
     };
+    let selections =
+        Arc::new(MemoryConsumer::new("indexed extrinsic selections").register(&statement.pool));
     let mut plans = Vec::new();
     let mut charge = history::charge(&history, 0).map_err(external("signed_account"))?;
     charge.reserve(&mut plans, runs.len()).map_err(lookup::memory)?;
@@ -76,7 +78,18 @@ pub(crate) fn plan(
         let plan = match entry {
             Some(entry) => {
                 let prepared = Prepared::new(statement, entry, Occurrence::Signers, literal, span)?;
-                indexed_relation(prepared, history.blocks(), declaration, aligned, &fields)?
+                let selection = selection(&declaration, aligned)?;
+                selections.try_grow(selection.size())?;
+                let relation = Relation {
+                    prepared: Arc::new(prepared),
+                    blocks: history.blocks(),
+                    declaration,
+                    selection: Arc::new(selection),
+                    aligned: Arc::clone(aligned),
+                    fields: fields.clone(),
+                    _selections: Arc::clone(&selections),
+                };
+                indexed_relation(relation)?
             }
             None => {
                 let first = *span.start();
@@ -108,23 +121,27 @@ fn representable(declaration: &Table, literal: &ScalarValue, charge: &mut Charge
     }
 }
 
-fn indexed_relation(
-    prepared: Prepared,
-    blocks: Arc<Blocks>,
-    declaration: Arc<Table>,
-    aligned: &Arc<Aligned>,
-    fields: &Fields,
-) -> Result<LogicalPlan> {
-    let source = StreamingTable::try_new(
-        Arc::clone(fields.full()),
-        vec![Arc::new(Relation {
-            prepared: Arc::new(prepared),
-            blocks,
-            declaration,
-            aligned: Arc::clone(aligned),
-            fields: fields.clone(),
-        })],
-    )?;
+/// The selection of `declaration` decoding the members `aligned` gives data: those the statement
+/// reads, as `bodies` types every other member Null.
+fn selection(declaration: &Table, aligned: &Aligned) -> Result<Selection> {
+    let fields = aligned.fields();
+    let value = fields.field_with_name("value")?;
+    let (DataType::Struct(read), DataType::Struct(native)) =
+        (value.data_type(), declaration.field().data_type())
+    else {
+        unreachable!("an extrinsic is a struct")
+    };
+    let paths: Vec<_> = read
+        .iter()
+        .filter(|member| member.data_type() != &DataType::Null)
+        .filter_map(|member| native.find(member.name()).map(|(position, _)| vec![position]))
+        .collect();
+    declaration.selection(&paths).map_err(external("indexed extrinsic"))
+}
+
+fn indexed_relation(relation: Relation) -> Result<LogicalPlan> {
+    let source =
+        StreamingTable::try_new(Arc::clone(relation.fields.full()), vec![Arc::new(relation)])?;
     LogicalPlanBuilder::scan("signed_accounts", provider_as_source(Arc::new(source)), None)?.build()
 }
 
@@ -133,8 +150,11 @@ struct Relation {
     prepared: Arc<Prepared>,
     blocks: Arc<Blocks>,
     declaration: Arc<Table>,
+    selection: Arc<Selection>,
     aligned: Arc<Aligned>,
     fields: Fields,
+    /// The statement's reservation of every run's selection, held for as long as the plan.
+    _selections: Arc<MemoryReservation>,
 }
 
 #[derive(Clone)]
@@ -265,11 +285,11 @@ impl Relation {
         }
         let values = self
             .declaration
-            .rows(&selected, &mut scratch)
+            .rows_selection(&selected, &self.selection, &mut scratch)
             .map_err(external("indexed extrinsic"))?;
         scratch.grow(4 * positions.len() * size_of::<u32>()).map_err(lookup::memory)?;
         let body = RecordBatch::try_new(
-            schema::extrinsics(self.declaration.field()),
+            schema::extrinsics(self.selection.field()),
             vec![
                 Arc::new(UInt32Array::from_iter_values(positions.iter().map(|(_, index)| *index))),
                 Arc::new(UInt32Array::from(vec![block; positions.len()])),

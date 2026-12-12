@@ -747,7 +747,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let metadata = main.open_table(METADATA).unwrap();
     let flat = metadata.get(14).unwrap().unwrap().value();
     assert_eq!(u32::as_bytes(&flat), [1, 0, 0, 0]);
-    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 6);
+    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 7);
     let versions = TableDefinition::<u8, u32>::new("state_metadata");
     assert_eq!(state.open_table(versions).unwrap().get(0).unwrap().unwrap().value(), 3);
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");

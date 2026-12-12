@@ -261,6 +261,8 @@ fn every_event_states_its_fields() {
         event::Settling::Recovering.emit();
         event::Settling::Finishing { from: 1023, to: 2047 }.emit();
         event::Settling::Validating.emit();
+        event::Deriving::default()
+            .announce(&(4096..=8191), crate::informant::Moment::now().instant);
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
         event::Network::Connected { peers: 1, ms: None }.emit();
         event::Network::Live { best: 11, finalized: 9 }.emit();
@@ -301,6 +303,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::store: Recovering",
             " INFO shukuzo::store: Finishing from=1023 to=2047",
             " INFO shukuzo::store: Validating",
+            " INFO shukuzo::store: Deriving block=4096 to=8191",
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",
             " INFO shukuzo::sync: Live best=11 finalized=9",
@@ -340,6 +343,28 @@ fn every_event_states_its_fields() {
         }
     }
     assert!(missing.is_empty(), "SHUKUZO.md section 10.1 has no row for {}", missing.join(", "));
+}
+
+/// The derivation of index files states its progress as it begins and then at most every 5
+/// seconds, with the time left at its rate so far.
+#[test]
+fn a_derivation_states_its_progress_every_five_seconds() {
+    let began = crate::informant::Moment::now().instant;
+    let written = capture(|| {
+        let mut deriving = event::Deriving::default();
+        for (block, seconds) in [(0, 0), (4096, 2), (8192, 6), (12_288, 9), (16_384, 12)] {
+            deriving.announce(&(block..=20_479), began + Duration::from_secs(seconds));
+        }
+    });
+    assert_eq!(
+        written.lines().collect::<Vec<_>>(),
+        [
+            " INFO shukuzo::store: Deriving block=0 to=20479",
+            " INFO shukuzo::store: Deriving block=8192 to=20479 eta_ms=9000",
+            " INFO shukuzo::store: Deriving block=16384 to=20479 eta_ms=3000",
+        ],
+        "{written}"
+    );
 }
 
 #[test]

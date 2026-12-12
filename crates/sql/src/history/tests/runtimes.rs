@@ -587,6 +587,25 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     assert!(states.iter().map(|state| state[CODE].len()).sum::<usize>() > MAX_QUERY_BYTES);
     drop(stream);
     assert_eq!(pool.reserved(), 0);
+    let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
+    let config = session.state().config().clone().with_batch_size(1);
+    *session.state_mut().config_mut() = config;
+    let sorted = "SELECT * FROM runtimes ORDER BY 1";
+    let (plan, _statement) = session
+        .prepare(sorted, datafusion::common::ParamValues::List(Vec::new()), false)
+        .await
+        .unwrap();
+    let plan = session.state().create_physical_plan(&plan).await.unwrap();
+    let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+    assert!(!text.contains("SortExec"), "{text}");
+    let mut stream =
+        session.stream(sorted, datafusion::common::ParamValues::List(Vec::new())).await.unwrap();
+    let mut ordered = Vec::new();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        let hashes = batch.column(0).as_fixed_size_binary();
+        ordered.extend((0..batch.num_rows()).map(|row| H256::from_slice(hashes.value(row))));
+    }
+    assert_eq!(ordered, expected);
 }
 
 #[tokio::test]

@@ -528,11 +528,11 @@ pub(crate) fn prepare(
             open,
             tail: Vec::new(),
         };
-        ensure(store, &entry, &coverage, &blocks, active)?;
+        ensure(store, &coverage, &blocks, active)?;
         kinds.push(coverage);
     }
     let latest = store.core().published.load_full();
-    let public = latest.file_catalogue(crate::store::FileAccess::Public);
+    let public = latest.public_catalogue();
     let catalogue = latest.published.catalogue.clone();
     for coverage in &mut kinds {
         let occurrence = coverage.occurrence;
@@ -541,7 +541,7 @@ pub(crate) fn prepare(
             require_active(Some(active))?;
             let Some((binding, held)) = covered(&catalogue, coverage.at(from), from) else {
                 history.lookup_sources(store, &entry, occurrence, &(from..=from), Some(budget))?;
-                return Err(StoreError::MissingHistory { block: from });
+                return Err(fill::refusal(store, &entry, occurrence, from, budget, active));
             };
             let _ = public.row(binding)?;
             next = held.record().range.blocks().end().checked_add(1);
@@ -556,11 +556,12 @@ pub(crate) fn prepare(
     Ok(Index { history, entry, blocks, catalogue, kinds, charge })
 }
 
-/// Derives each file of a closed range of `blocks` that `coverage` lacks, one file per hold of
-/// the closing slot. A range closing does not want is left for the caller to refuse.
+/// Derives the files of each closed file range of `blocks` at or above the fill's mark where
+/// `coverage` lacks one, as the fill derives the range, one range per hold of the closing slot. A
+/// file below the mark, or one whose sources or derivation refuse, is left for the caller to
+/// refuse.
 fn ensure(
     store: &Arc<Store>,
-    entry: &Entry,
     coverage: &Coverage,
     blocks: &RangeInclusive<u32>,
     active: &dyn Fn() -> bool,
@@ -569,13 +570,14 @@ fn ensure(
     let mut derived = None;
     while let Some(from) = next.filter(|from| blocks.contains(from) && coverage.filed(*from)) {
         let latest = store.core().published.load_full();
+        let Some(mark) = fill::mark(&latest)? else { return Ok(()) };
         if let Some((_, held)) = covered(&latest.published.catalogue, coverage.at(from), from) {
             next = held.record().range.blocks().end().checked_add(1);
-        } else if derived.replace(from) == Some(from) {
+        } else if from < mark || derived.replace(from) == Some(from) {
             return Ok(());
         } else {
             let _closing_guard = producer(store, active)?;
-            fill::derive(store, entry, coverage.occurrence, from)?;
+            fill::lookup(store, from)?;
         }
     }
     Ok(())

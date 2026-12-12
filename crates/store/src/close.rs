@@ -369,6 +369,11 @@ fn complete_range(
 pub(crate) fn close(store: &Store) -> Result<Option<file::Range>, StoreError> {
     loop {
         if let ControlFlow::Break(closed) = attempt(store)? {
+            if matches!(closed, Some(file::Range::Snapshot(0))) {
+                // reason: no changes closing covers genesis, so its snapshot's closing derives
+                // genesis's index files from the state it wrote.
+                index::fill::fill(store, &(0..=0))?;
+            }
             return Ok(closed);
         }
     }
@@ -441,7 +446,7 @@ fn write_files(
 }
 
 /// The first unclosed point, the head to close through and the range to close, when one awaits.
-fn awaiting(
+pub(crate) fn awaiting(
     store: &Store,
     published: &crate::store::Committed,
 ) -> Result<Option<(HistoryStart, u32, file::Range)>, StoreError> {
@@ -640,26 +645,19 @@ fn typed_schemas(
     )
 }
 
-/// Adds each index entry with an applicable range to `entries`, and returns the first block of
-/// each one's last range inside a changes `closing`.
-fn index_starts(
+/// The first block of each index's last applicable range inside a changes `closing`.
+pub(crate) fn index_starts(
     indices: &changes::Indices,
-    entries: &mut BTreeSet<Entry>,
     closing: &file::Range,
 ) -> BTreeMap<Entry, u32> {
-    let blocks = closing.blocks();
     let mut starts = BTreeMap::new();
+    if !matches!(closing, file::Range::Changes(_)) {
+        return starts;
+    }
+    let blocks = closing.blocks();
     for (entry, sources) in indices {
         let applicable = index::ranges(sources);
-        if applicable.is_empty() {
-            continue;
-        }
-        let _ = entries.insert(entry.clone());
-        if !matches!(closing, file::Range::Changes(_)) {
-            continue;
-        }
-        let last = applicable.last().filter(|last| last.start() >= blocks.start());
-        if let Some(last) = last {
+        if let Some(last) = applicable.last().filter(|last| last.start() >= blocks.start()) {
             let _ = starts.insert(entry.clone(), *last.start());
         }
     }
@@ -730,7 +728,13 @@ fn written_files(
         let first = index::first_point(captured.metadata()?)?;
         if origin.bootstrap { first.max(origin.history) } else { first }
     };
-    let starts = index_starts(&indices, &mut entries, closing);
+    entries.extend(
+        indices
+            .iter()
+            .filter(|(_, sources)| !index::ranges(sources).is_empty())
+            .map(|(entry, _)| entry.clone()),
+    );
+    let starts = index_starts(&indices, closing);
     let wanted = if matches!(closing, file::Range::Changes(_)) {
         wanted(store, &captured.published.catalogue, &indices, origin.changes()..=end, history)?
     } else {
@@ -755,12 +759,7 @@ fn written_files(
     let context = Closing {
         writing: &writing,
         published: &captured,
-        backing: Backing {
-            state: &state,
-            inventory: state.merkle()?,
-            flat: Some(&state),
-            spilled: None,
-        },
+        backing: Backing::applied(&state)?,
         range: closing,
         lease: &lease,
         starts: &starts,
@@ -1016,7 +1015,7 @@ fn extrinsics_changes(
 }
 
 /// One builder for each file of `wanted`, in the same order.
-fn run_builders(
+pub(crate) fn run_builders(
     writing: &Writing<'_>,
     wanted: &[index::Wanted<'_>],
     lease: &Arc<crate::store::Lease>,
@@ -1093,11 +1092,18 @@ fn sort_written(written: &mut [Written]) {
 
 /// The state a region's rows are read from, its Merkle inventory, the flat state that keeps its
 /// rows when there is one, and the execution run that spilled them.
-struct Backing<'source, B> {
+pub(crate) struct Backing<'source, B> {
     state: &'source B,
     inventory: &'source shukuzo_core::merkle::MerkleValues,
     flat: Option<&'source BlockTrie>,
     spilled: Option<&'source crate::execution::Run>,
+}
+
+impl<'source> Backing<'source, BlockTrie> {
+    /// The rows of the state `state` applied, which keeps them itself.
+    pub(crate) fn applied(state: &'source BlockTrie) -> Result<Self, StoreError> {
+        Ok(Self { state, inventory: state.merkle()?, flat: Some(state), spilled: None })
+    }
 }
 
 /// The shared inputs for closing an applied or executed range.
@@ -1113,7 +1119,7 @@ struct Closing<'output, B> {
 }
 
 /// The wanted Index changes files of a closing, each with the builder of its runs.
-type Built<'wanted> = core::iter::Peekable<
+pub(crate) type Built<'wanted> = core::iter::Peekable<
     core::iter::Zip<
         core::slice::Iter<'wanted, index::Wanted<'wanted>>,
         std::vec::IntoIter<parking_lot::Mutex<index::RunBuilder>>,
@@ -1229,132 +1235,6 @@ impl<
         finished(output, encoded)
     }
 
-    /// Writes the Index file of `range`: the changes of each index entry from its runs in `built`,
-    /// then the entry's snapshot region.
-    fn index_file(
-        &self,
-        range: file::Range,
-        mut built: Built<'_>,
-    ) -> Result<Vec<Written>, StoreError> {
-        let binding = file::packed::Binding {
-            chain: self.writing.chain,
-            kind: file::packed::Kind::Index,
-            range,
-        };
-        let mut encoded = Vec::new();
-        let output = write_kind(self.writing, &binding, |mut packed| {
-            for occurrence in Occurrence::ALL {
-                for entry in self.indices.keys() {
-                    packed =
-                        self.index_entry(entry, occurrence, &mut built, &mut encoded, packed)?;
-                }
-            }
-            Ok(packed)
-        })?;
-        finished(output, encoded)
-    }
-
-    /// Writes `entry`'s changes from its runs in `built`, then its snapshot region, into `packed`,
-    /// adding what it encoded to `encoded`.
-    fn index_entry<'packed>(
-        &self,
-        entry: &Entry,
-        occurrence: Occurrence,
-        built: &mut Built<'_>,
-        encoded: &mut Vec<Encoded>,
-        mut packed: file::packed::Packed<'packed>,
-    ) -> Result<file::packed::Packed<'packed>, StoreError> {
-        let Self {
-            writing,
-            published,
-            backing,
-            lease: _,
-            starts: _,
-            indices: _,
-            range: closing,
-            live: _,
-        } = self;
-        let physical = occurrence.entry(entry)?;
-        let mut current = BTreeMap::new();
-        while let Some((wanted_file, builder)) = built
-            .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)
-        {
-            let range = wanted_file.blocks();
-            let builder = builder.into_inner();
-            if builder.refused() {
-                continue;
-            }
-            let runs = Arc::new(builder.finish()?);
-            let kind = Kind::Storage(file::Storage::Changes(physical.clone()));
-            let rows = index::Rows::Runs { runs: &runs };
-            let (next, file) = Writer::prepare(
-                writing,
-                published,
-                backing,
-                &kind,
-                file::Range::Changes(range.clone()),
-            )?
-            .append(Some(&rows), packed, None)?;
-            packed = next;
-            if let Some(file) = file {
-                let _ = current.insert((kind, *range.start()), file.current(Some(runs)));
-                encoded.push(file);
-            }
-        }
-        if occurrence != Occurrence::Keys {
-            return Ok(packed);
-        }
-        let snapshot = self.index_snapshot(entry, &physical, &current);
-        let Some(source) = (match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) if error.kind() == crate::ErrorKind::Source => return Ok(packed),
-            Err(error) => return Err(error),
-        }) else {
-            return Ok(packed);
-        };
-        let kind = Kind::Storage(file::Storage::Snapshot(physical));
-        let rows = index::Rows::Snapshot { snapshot: &source };
-        let range = file::Range::Snapshot(*closing.blocks().end());
-        let (next, region) = Writer::prepare(writing, published, backing, &kind, range)?.append(
-            Some(&rows),
-            packed,
-            None,
-        )?;
-        encoded.extend(region);
-        Ok(next)
-    }
-
-    /// The snapshot of the index `entry` at the closing's end, where its rule selects one.
-    fn index_snapshot(
-        &self,
-        entry: &Entry,
-        physical: &Entry,
-        current: &BTreeMap<(Kind, u32), snapshot::Current>,
-    ) -> Result<Option<index::Snapshot>, StoreError> {
-        let Self { writing, published, backing, lease, starts, indices, range: closing, live: _ } =
-            self;
-        let state = backing.state;
-        let end = *closing.blocks().end();
-        let files = &published.published.catalogue;
-        let physical_starts =
-            starts.get(entry).map(|&start| BTreeMap::from([(physical.clone(), start)]));
-        let starts = physical_starts.as_ref().unwrap_or(starts);
-        snapshot::select_index(
-            &snapshot::Selecting { chain: writing.chain, blocks_per_file: writing.blocks_per_file },
-            &published.published,
-            physical,
-            starts,
-            current,
-            closing,
-            |previous| index::SnapshotMode::new(indices.get(entry), previous, files, end),
-            |mode| {
-                let selected =
-                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical };
-                mode.snapshot(index::Writer { writing, lease }, state, selected, end, current)
-            },
-        )
-    }
-
     /// Runs a closing's `tasks` in their order: its Merkle and block files, and each physical file
     /// of its entries over `range`.
     fn write_tasks(
@@ -1392,9 +1272,180 @@ impl<
         let current = current_runs(written);
         // reason: one builder was made for each wanted file, in the same order.
         let built = wanted.iter().zip(builders).peekable();
+        let Self { writing, published, backing, range: closing, lease, starts, indices, live: _ } =
+            self;
+        let state = backing.state;
+        let indexing = Indexing {
+            writing,
+            published,
+            backing,
+            range: closing,
+            lease,
+            starts,
+            indices,
+            full: &|entry: &Entry,
+                    declarations: &[(RangeInclusive<u32>, Option<index::Sources>)],
+                    end: u32| {
+                let builder =
+                    index::RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(lease))?;
+                index::snapshot_from_state(
+                    builder,
+                    state,
+                    entry,
+                    declarations,
+                    writing.extension(),
+                    None,
+                    None,
+                )
+            },
+        };
         written.extend(self.snapshot_file(entries, &current)?);
-        written.extend(self.index_file(range, built)?);
+        written.extend(indexing.file(range, built)?);
         Ok(())
+    }
+}
+
+/// What a closing writes its range's Index file from.
+pub(crate) struct Indexing<'output, B> {
+    pub writing: &'output Writing<'output>,
+    pub published: &'output crate::store::Committed,
+    pub backing: &'output Backing<'output, B>,
+    /// The closing's range, at whose end each index's snapshot is selected.
+    pub range: &'output file::Range,
+    pub lease: &'output Arc<crate::store::Lease>,
+    pub starts: &'output BTreeMap<Entry, u32>,
+    pub indices: &'output changes::Indices,
+    /// Derives an index's snapshot where no earlier one serves.
+    pub full: &'output index::Full<'output>,
+}
+
+impl<
+    B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>
+        + sp_state_machine::backend::AsTrieBackend<sp_runtime::traits::BlakeTwo256>,
+> Indexing<'_, B>
+{
+    /// Writes the Index file of `range`: the changes of each index entry from its runs in `built`,
+    /// then the entry's snapshot region.
+    pub(crate) fn file(
+        &self,
+        range: file::Range,
+        mut built: Built<'_>,
+    ) -> Result<Vec<Written>, StoreError> {
+        let binding = file::packed::Binding {
+            chain: self.writing.chain,
+            kind: file::packed::Kind::Index,
+            range,
+        };
+        let mut encoded = Vec::new();
+        let output = write_kind(self.writing, &binding, |mut packed| {
+            for occurrence in Occurrence::ALL {
+                for entry in self.indices.keys() {
+                    packed = self.entry(entry, occurrence, &mut built, &mut encoded, packed)?;
+                }
+            }
+            Ok(packed)
+        })?;
+        finished(output, encoded)
+    }
+
+    /// Writes `entry`'s changes from its runs in `built`, then its snapshot region, into `packed`,
+    /// adding what it encoded to `encoded`.
+    fn entry<'packed>(
+        &self,
+        entry: &Entry,
+        occurrence: Occurrence,
+        built: &mut Built<'_>,
+        encoded: &mut Vec<Encoded>,
+        mut packed: file::packed::Packed<'packed>,
+    ) -> Result<file::packed::Packed<'packed>, StoreError> {
+        let Self {
+            writing,
+            published,
+            backing,
+            range: closing,
+            lease: _,
+            starts: _,
+            indices: _,
+            full: _,
+        } = self;
+        let physical = occurrence.entry(entry)?;
+        let mut current = BTreeMap::new();
+        while let Some((wanted_file, builder)) = built
+            .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)
+        {
+            let range = wanted_file.blocks();
+            let builder = builder.into_inner();
+            if builder.refused() {
+                continue;
+            }
+            let runs = Arc::new(builder.finish()?);
+            let kind = Kind::Storage(file::Storage::Changes(physical.clone()));
+            let rows = index::Rows::Runs { runs: &runs };
+            let (next, file) = Writer::prepare(
+                writing,
+                published,
+                backing,
+                &kind,
+                file::Range::Changes(range.clone()),
+            )?
+            .append(Some(&rows), packed, None)?;
+            packed = next;
+            if let Some(file) = file {
+                let _ = current.insert((kind, *range.start()), file.current(Some(runs)));
+                encoded.push(file);
+            }
+        }
+        if occurrence != Occurrence::Keys {
+            return Ok(packed);
+        }
+        let snapshot = self.snapshot(entry, &physical, &current);
+        let Some(source) = (match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) if error.kind() == crate::ErrorKind::Source => return Ok(packed),
+            Err(error) => return Err(error),
+        }) else {
+            return Ok(packed);
+        };
+        let kind = Kind::Storage(file::Storage::Snapshot(physical));
+        let rows = index::Rows::Snapshot { snapshot: &source };
+        let range = file::Range::Snapshot(*closing.blocks().end());
+        let (next, region) = Writer::prepare(writing, published, backing, &kind, range)?.append(
+            Some(&rows),
+            packed,
+            None,
+        )?;
+        encoded.extend(region);
+        Ok(next)
+    }
+
+    /// The snapshot of the index `entry` at the closing's end, where its rule selects one.
+    fn snapshot(
+        &self,
+        entry: &Entry,
+        physical: &Entry,
+        current: &BTreeMap<(Kind, u32), snapshot::Current>,
+    ) -> Result<Option<index::Snapshot>, StoreError> {
+        let Self { writing, published, backing: _, range: closing, lease, starts, indices, full } =
+            self;
+        let end = *closing.blocks().end();
+        let files = &published.published.catalogue;
+        let physical_starts =
+            starts.get(entry).map(|&start| BTreeMap::from([(physical.clone(), start)]));
+        let starts = physical_starts.as_ref().unwrap_or(starts);
+        snapshot::select_index(
+            &snapshot::Selecting { chain: writing.chain, blocks_per_file: writing.blocks_per_file },
+            &published.published,
+            physical,
+            starts,
+            current,
+            closing,
+            |previous| index::SnapshotMode::new(indices.get(entry), previous, files, end),
+            |mode| {
+                let selected =
+                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical };
+                mode.snapshot(index::Writer { writing, lease }, full, selected, end, current)
+            },
+        )
     }
 }
 
@@ -2210,7 +2261,7 @@ pub(crate) fn write(
 ) -> Result<Option<(file::raw::Claim, snapshot::Counts)>, StoreError> {
     let writing = Writing::new(store)?;
     let published = store.core().published.load_full();
-    let backing = Backing { state, inventory: state.merkle()?, flat: Some(state), spilled: None };
+    let backing = Backing::applied(state)?;
     let written = Writer::prepare(&writing, &published, &backing, region.kind, range)?.write(
         region.rows,
         output,

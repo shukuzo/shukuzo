@@ -11,7 +11,7 @@ use crate::file::raw::Presence;
 use crate::file::{self, Kind};
 use crate::import::cursor;
 use crate::import::index::Wanted;
-use crate::import::index::fold::Fold;
+use crate::import::index::fold::{Batch, Emit, Fold};
 use crate::{StoreError, schema};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -109,45 +109,59 @@ impl Drop for Input {
     }
 }
 
-/// Derives one Index changes range from its sources through the shared membership fold. Each
-/// member source entry is one key-ordered merge of its parent state at the range's parent and
-/// its changes; event values and bodies arrive per row. Derived Index files are never read.
+/// Derives the Index changes ranges `wanted` from their sources in one pass through the shared
+/// membership fold, emitting each batch with the position of its range. Each member source entry
+/// is one key-ordered merge of its parent state at the earliest range's parent and its changes;
+/// event values and bodies arrive per row. Derived Index files are never read.
 #[expect(
     clippy::too_many_arguments,
-    reason = "index streaming receives the wanted region, the body declarations, the history boundary, and explicit resource and output owners"
+    reason = "index streaming receives the wanted regions, the body declarations, the history boundary, and explicit resource and output owners"
 )]
 pub(crate) fn rows(
     core: &Arc<crate::store::Core>,
     captured: Option<&Arc<crate::store::Committed>>,
     chain: &crate::chain::Chain,
-    wanted: Wanted<'_>,
+    wanted: &[Wanted<'_>],
     declarations: &[(RangeInclusive<u32>, Option<schema::FileSchema>)],
     history: u32,
     budget: Option<&Arc<Budget>>,
     batch_rows: usize,
     active: Option<&dyn Fn() -> bool>,
-    emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
+    emit: &mut Emit<'_>,
 ) -> Result<(), StoreError> {
-    let blocks = wanted.blocks().clone();
-    let parent = blocks.start().saturating_sub(1);
-    let point = parent.max(history);
-    let wanted = [wanted];
+    let (Some(start), Some(end)) = (
+        wanted.iter().map(|one| *one.blocks().start()).min(),
+        wanted.iter().map(|one| *one.blocks().end()).max(),
+    ) else {
+        return Ok(());
+    };
+    let point = start.saturating_sub(1).max(history);
     let read = Read { core, genesis: chain.genesis_hash(), point, budget };
     derive(
         &read,
         captured,
         Fold::new(
-            &wanted,
+            wanted,
             declarations,
             chain.extension(),
             history,
             crate::import::charge(budget, 0)?,
             batch_rows,
         )?,
-        blocks,
+        start..=end,
         active,
         emit,
     )
+}
+
+/// The sink of one wanted range: its batches go to `emit`, and its refusal fails the derivation.
+pub(crate) fn rows_sink(
+    emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
+) -> impl FnMut(usize, Batch) -> Result<bool, StoreError> {
+    move |_, batch| match batch {
+        Batch::Rows { rows, charge } => emit(rows, charge),
+        Batch::Refused(error) => Err(error),
+    }
 }
 
 /// Derives the Index rows of `blocks` through `fold`, every read going through `read`.
@@ -157,14 +171,10 @@ fn derive(
     mut fold: Fold<'_>,
     blocks: RangeInclusive<u32>,
     active: Option<&dyn Fn() -> bool>,
-    emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
+    emit: &mut Emit<'_>,
 ) -> Result<(), StoreError> {
     let Read { core, genesis, point, budget } = *read;
     let end = *blocks.end();
-    let emit = &mut |_, batch| match batch {
-        crate::import::index::fold::Batch::Rows { rows, charge } => emit(rows, charge),
-        crate::import::index::fold::Batch::Refused(error) => Err(error),
-    };
     // Every read goes through this one publication, loaded under the lease, so the parent
     // state's merkle values, base keys and carried event values, the changes and the bodies
     // answer one publication's view, whose files the lease keeps.
@@ -255,7 +265,7 @@ fn replay_entry(
     state: &Origin<'_>,
     source: &Source<'_>,
     fold: &mut Fold<'_>,
-    emit: &mut crate::import::index::fold::Emit<'_>,
+    emit: &mut Emit<'_>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<bool, StoreError> {
     let &Read { core, genesis, point, budget } = read;
@@ -313,7 +323,7 @@ fn replay_changed(
     parent: Option<&Origin<'_>>,
     merge: &mut Merge<'_>,
     fold: &mut Fold<'_>,
-    emit: &mut crate::import::index::fold::Emit<'_>,
+    emit: &mut Emit<'_>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<bool, StoreError> {
     let &Read { genesis, point, budget, core: _ } = read;
@@ -355,7 +365,7 @@ fn replay_bodies(
     blocks: RangeInclusive<u32>,
     published: Arc<crate::store::Committed>,
     fold: &mut Fold<'_>,
-    emit: &mut crate::import::index::fold::Emit<'_>,
+    emit: &mut Emit<'_>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<bool, StoreError> {
     let &Read { core, genesis, budget, point: _ } = read;
@@ -456,7 +466,7 @@ fn parent_base<'published>(
 fn replay(
     merge: &mut Merge<'_>,
     fold: &mut Fold<'_>,
-    emit: &mut crate::import::index::fold::Emit<'_>,
+    emit: &mut Emit<'_>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<bool, StoreError> {
     while let Some(row) = merge.next_role() {
@@ -487,7 +497,7 @@ fn replay(
 fn replay_changes(
     changes: &mut Input,
     fold: &mut Fold<'_>,
-    emit: &mut crate::import::index::fold::Emit<'_>,
+    emit: &mut Emit<'_>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<bool, StoreError> {
     while let Some(row) = changes.take(active)? {
@@ -663,13 +673,13 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys),
+            &[Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys)],
             &[],
             0,
             Some(&budget),
             2,
             None,
-            &mut |rows: Vec<file::Row>, _charge: Charge| {
+            &mut super::rows_sink(&mut |rows: Vec<file::Row>, _charge: Charge| {
                 assert!(rows.len() <= 2);
                 actual.extend(rows.into_iter().map(|row| {
                     let present = file::storage(row.payload()).unwrap().is_some();
@@ -680,7 +690,7 @@ mod tests {
                     }
                 }));
                 Ok(true)
-            },
+            }),
         )
         .unwrap();
         assert_eq!(budget.remaining(), before);
@@ -690,6 +700,69 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 5);
+    }
+
+    #[test]
+    fn an_overwrite_of_a_present_key_under_one_declaration_has_no_rows() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let source_entry = entry("First");
+        let Entry::Main(prefix) = &source_entry else { unreachable!() };
+        let alice = [3_u8; 32];
+        let bob = [5_u8; 32];
+        // Alice is present before the range and written twice in it; bob is written at 1 and
+        // overwritten at 2.
+        let rows: Vec<_> = [(&alice, 1, [1_u8]), (&alice, 2, [2]), (&bob, 1, [1]), (&bob, 2, [2])]
+            .into_iter()
+            .map(|(suffix, block, value)| {
+                file::raw::storage(
+                    &[prefix.bytes(), suffix.as_slice()].concat(),
+                    block,
+                    Some(StorageBytes::inline(&value[..])),
+                    usize::MAX,
+                )
+                .unwrap()
+            })
+            .collect();
+        crate::store::tests::stated(&store, |write| {
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                [prefix.bytes(), alice.as_slice()].concat().as_slice(),
+                Some(StorageBytes::inline(&[0][..])),
+                0,
+            );
+        });
+        let write = store.core().db.begin_write().unwrap();
+        let mut facts = store.core().facts();
+        inventory(&mut facts, prefix.bytes());
+        store.commit_flushed(write, facts).unwrap();
+        install(&store, &source_entry, 2, &rows);
+        let index = Entry::Index(path(AccountId32::type_info()));
+        let mut sources = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+        sources.retain(|entry, _| entry == &source_entry);
+        let schemas = [(0..=2, Some(sources))];
+        let mut actual = Vec::new();
+        super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            &[Wanted::new(&index, &schemas, 1..=2, Occurrence::Keys)],
+            &[],
+            0,
+            None,
+            2,
+            None,
+            &mut super::rows_sink(&mut |rows: Vec<file::Row>, _charge: Charge| {
+                actual.extend(rows.into_iter().map(|row| (row.key().to_vec(), row.block)));
+                Ok(true)
+            }),
+        )
+        .unwrap();
+        assert_eq!(actual, [((bob.to_vec(), &source_entry, bob.as_slice()).encode(), 1)]);
     }
 
     #[test]
@@ -764,18 +837,18 @@ mod tests {
                 store.core(),
                 None,
                 store.chain(),
-                Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys),
+                &[Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys)],
                 &[],
                 0,
                 Some(&budget),
                 17,
                 None,
-                &mut |rows: Vec<file::Row>, _charge: Charge| {
+                &mut super::rows_sink(&mut |rows: Vec<file::Row>, _charge: Charge| {
                     assert!(rows.len() <= 17);
                     count += rows.len();
                     calls += 1;
                     Ok(!cancel)
-                },
+                }),
             )
             .unwrap();
             assert_eq!(budget.remaining(), before);
@@ -804,13 +877,15 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys),
+            &[Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys)],
             &[],
             0,
             Some(&budget),
             17,
             None,
-            &mut |_: Vec<file::Row>, _: Charge| panic!("refused source emitted rows"),
+            &mut super::rows_sink(&mut |_: Vec<file::Row>, _: Charge| {
+                panic!("refused source emitted rows")
+            }),
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
@@ -982,13 +1057,13 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(index, schemas, blocks, Occurrence::Keys),
+            &[Wanted::new(index, schemas, blocks, Occurrence::Keys)],
             &[],
             0,
             Some(budget),
             1,
             None,
-            &mut |rows: Vec<file::Row>, _charge: Charge| {
+            &mut super::rows_sink(&mut |rows: Vec<file::Row>, _charge: Charge| {
                 assert_eq!(rows.len(), 1);
                 actual.extend(rows.into_iter().map(|row| {
                     let present = file::storage(row.payload()).unwrap().is_some();
@@ -1000,7 +1075,7 @@ mod tests {
                 }));
                 emitted();
                 Ok(true)
-            },
+            }),
         )
         .unwrap();
         assert_eq!(budget.remaining(), before);
@@ -1093,18 +1168,18 @@ mod tests {
                 store.core(),
                 None,
                 store.chain(),
-                match under {
+                &[match under {
                     Some(prefixes) => {
                         Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys).under(prefixes)
                     }
                     None => Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys),
-                },
+                }],
                 &[],
                 0,
                 Some(&budget),
                 1,
                 None,
-                &mut |batch: Vec<file::Row>, _charge: Charge| {
+                &mut super::rows_sink(&mut |batch: Vec<file::Row>, _charge: Charge| {
                     rows.extend(batch.into_iter().map(|row| {
                         let present = file::storage(row.payload()).unwrap().is_some();
                         crate::import::Row {
@@ -1118,7 +1193,7 @@ mod tests {
                         }
                     }));
                     Ok(true)
-                },
+                }),
             );
             rows.sort_unstable();
             result.map(|()| (rows, stream_reads.get()[1]))
@@ -1258,13 +1333,13 @@ mod tests {
             store.core(),
             Some(&captured),
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
+            &[Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys)],
             &[],
             0,
             None,
             1,
             None,
-            &mut |rows: Vec<file::Row>, _charge: Charge| {
+            &mut super::rows_sink(&mut |rows: Vec<file::Row>, _charge: Charge| {
                 actual.extend(rows.into_iter().map(|row| {
                     crate::import::Row {
                         key: row.key().to_vec(),
@@ -1275,7 +1350,7 @@ mod tests {
                     }
                 }));
                 Ok(true)
-            },
+            }),
         )
         .unwrap();
         assert_eq!(actual, transitions(&writes[..1], |suffix| vec![suffix.to_vec()]));
@@ -1343,13 +1418,13 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
+            &[Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys)],
             &[],
             0,
             Some(&refused),
             1,
             None,
-            &mut |_: Vec<file::Row>, _: Charge| Ok(true),
+            &mut super::rows_sink(&mut |_: Vec<file::Row>, _: Charge| Ok(true)),
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
@@ -1393,13 +1468,13 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
+            &[Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys)],
             &[],
             0,
             Some(&refused),
             1,
             None,
-            &mut |_: Vec<file::Row>, _: Charge| Ok(true),
+            &mut super::rows_sink(&mut |_: Vec<file::Row>, _: Charge| Ok(true)),
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");

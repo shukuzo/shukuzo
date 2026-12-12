@@ -576,9 +576,10 @@ fn derived_changes_survive_reopen() {
             vec![(Kind::Storage(Storage::Changes(entry("First"))), 28)],
             vec![(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)],
         ];
-        // reason: closing writes an index the store lacks from every source its declaration
-        // names, here on a copy whose catalogue lost the index file and the sources `omitted`;
-        // a range it cannot derive stays without a file, and a query refuses it.
+        // reason: after an upgrade from version 6, a lookup writes an index file the store lacks
+        // from every source its declaration names, here on a copy whose catalogue lost the index
+        // file and the sources `omitted`; a range it cannot derive stays without a file, and the
+        // lookup refuses it.
         let prepared = |omitted: &[(Kind, u32)]| {
             let copies = shukuzo_test_utils::directory::scratch();
             let copied = copies.path().join("store");
@@ -598,6 +599,7 @@ fn derived_changes_survive_reopen() {
                     assert!(files.remove((source.clone(), *from)).unwrap().is_some(), "{source:?}");
                 }
             }
+            let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
@@ -1802,13 +1804,12 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
         .collect()
 }
 
-/// Index publication synchronizes the store's directory once before it records the files it
-/// derived, beside each file's own synchronization and directory synchronization, and the store
-/// counts each.
+/// Index publication synchronizes each file it derived and then, once, the store's directory that
+/// names them before it records them, and the store counts each.
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
-    // reason: closing writes the index with the range; a store that lost the index file
-    // derives it again on the first lookup over the range and publishes it alone.
+    // reason: closing writes the index with the range; a version 6 store that lost the index
+    // file derives it again on the first lookup over the range and publishes it alone.
     let (directory, source) = withheld();
     source.close_all().unwrap();
     let chain = Arc::clone(source.chain());
@@ -1829,6 +1830,7 @@ fn index_publication_counts_its_directory_synchronization() {
             assert!(files.remove(key).unwrap().is_some());
         }
     }
+    let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
     write.commit().unwrap();
     drop(db);
     let registry = substrate_prometheus_endpoint::Registry::new();
@@ -1851,7 +1853,7 @@ fn index_publication_counts_its_directory_synchronization() {
     let after = syncs(&registry);
     let delta = |file: &str| after[file] - before[file];
     assert!(delta("history") > 0, "{before:?} {after:?}");
-    assert_eq!(delta("directory"), delta("history") + 1, "{before:?} {after:?}");
+    assert_eq!(delta("directory"), 1, "{before:?} {after:?}");
     let mut expected = withheld_rows();
     expected.retain(|(_, source, _, _, _)| source != &Entry::Extrinsics);
     assert_eq!(change_rows(&receiver, Occurrence::Keys, 30, 32), expected);

@@ -724,7 +724,8 @@ pub(crate) fn prepared(
     if blocks.contains(&0) {
         let selected =
             state.iter().find(|run| run.states.contains(&0)).and_then(|run| run.selection.as_ref());
-        let metadata = metadata_of(selected, None, selection, &heap_pages)?;
+        let code = selected.map(crate::code::Selection::code);
+        let metadata = metadata_of(code, None, selection, &heap_pages)?;
         if typed.try_reserve(1).is_err() {
             return Err(StoreError::OutOfMemory);
         }
@@ -735,7 +736,7 @@ pub(crate) fn prepared(
         let end = range.end().saturating_add(1).min(*blocks.end());
         if start <= end {
             let metadata = metadata_of(
-                selected.as_ref(),
+                selected.as_ref().map(crate::code::Selection::code),
                 crate::code::execution(end),
                 selection,
                 &heap_pages,
@@ -755,29 +756,25 @@ fn needs_types(entries: &BTreeSet<Entry>) -> bool {
     entries.iter().any(|entry| matches!(entry, Entry::Extrinsics | Entry::Main(Key::Prefix(_))))
 }
 
-/// The metadata of the code `selected` names, none when there is no code or no entry needs the
-/// metadata and the code has no metadata API; derived under the `:heappages` at `executed`'s
+/// The metadata of `code`, none when there is no code or no entry needs the metadata and the code
+/// has no metadata API, so it declares nothing; derived under the `:heappages` at `executed`'s
 /// parent when `executed` names one.
-fn metadata_of(
-    selected: Option<&crate::code::Selection>,
+pub(crate) fn metadata_of(
+    code: Option<&crate::runtime::Code>,
     executed: Option<u32>,
     selection: Typing<'_>,
     heap_pages: &impl Fn(u32) -> Result<Option<u64>, StoreError>,
 ) -> Result<Option<crate::runtime::Metadata>, StoreError> {
-    let Some(selected) = selected else { return Ok(None) };
+    let Some(code) = code else { return Ok(None) };
     if !needs_types(selection.entries)
         && selection.indices.is_none()
-        && selected
-            .code()
-            .version()
-            .api_version(&sp_crypto_hashing::blake2_64(b"Metadata"))
-            .is_none()
+        && code.version().api_version(&sp_crypto_hashing::blake2_64(b"Metadata")).is_none()
     {
         return Ok(None);
     }
     match executed {
-        Some(parent) => selected.code().executed_metadata(|| heap_pages(parent)),
-        None => selected.code().metadata(),
+        Some(parent) => code.executed_metadata(|| heap_pages(parent)),
+        None => code.metadata(),
     }
     .map(Some)
 }
@@ -878,7 +875,7 @@ fn depend<'entry>(
     Ok(())
 }
 
-fn declared(
+pub(crate) fn declared(
     store: &Store,
     selection: Typing<'_>,
     blocks: RangeInclusive<u32>,

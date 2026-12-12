@@ -65,24 +65,31 @@ pub(crate) enum Batch {
 /// The sink of one wanted Index region's output; `false` stops the fold.
 pub(crate) type Emit<'sink> = dyn FnMut(usize, Batch) -> Result<bool, StoreError> + 'sink;
 
+/// Whether a derivation failing with `kind` refuses its file, which closing then leaves
+/// unwritten, rather than failing the closing.
+pub(crate) const fn refuses(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable => true,
+        ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer
+        | ErrorKind::Ended
+        | ErrorKind::Exhausted => false,
+    }
+}
+
 fn refuse(
     output: &mut Output,
     at: usize,
     error: StoreError,
     emit: &mut Emit<'_>,
 ) -> Result<bool, StoreError> {
-    match error.kind() {
-        ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable => {
-            output.refused = true;
-            output.rows.clear();
-            emit(at, Batch::Refused(error))
-        }
-        ErrorKind::Backend
-        | ErrorKind::Damaged
-        | ErrorKind::Newer
-        | ErrorKind::Ended
-        | ErrorKind::Exhausted => Err(error),
+    if !refuses(error.kind()) {
+        return Err(error);
     }
+    output.refused = true;
+    output.rows.clear();
+    emit(at, Batch::Refused(error))
 }
 
 struct Output {

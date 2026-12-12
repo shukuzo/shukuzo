@@ -1329,6 +1329,98 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
     assert!(pallets.iter().all(|pallet| pallet == Some("Ledger")));
 }
 
+#[derive(Encode, TypeInfo)]
+struct Signature {
+    point: [u8; 32],
+    scalar: [u8; 32],
+}
+
+#[derive(Encode, TypeInfo)]
+struct Recoverable {
+    point: [u8; 32],
+    scalar: [u8; 32],
+    recovery: u8,
+}
+
+/// A signer statement over two declarations whose signatures differ in their fields: unread, the
+/// signature takes no type, so no run's is cast to the last declaration's; read, it keeps the
+/// aligned shape.
+#[tokio::test]
+async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
+    let code = |wide: bool| {
+        let signature = if wide { meta_type::<Recoverable>() } else { meta_type::<Signature>() };
+        let maps = [("First", meta_type::<AccountId32>()), ("Second", meta_type::<AccountId32>())]
+            .into_iter()
+            .map(|(name, key)| (name, key, meta_type::<u32>()))
+            .chain(once(("Signatures", meta_type::<AccountId32>(), signature)))
+            .map(|(name, key, value)| v15::StorageEntryMetadata {
+                name,
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key,
+                    value,
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            })
+            .collect();
+        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps);
+        let name = if wide { "Recoverable" } else { "Signature" };
+        let id = declared
+            .types
+            .types
+            .iter()
+            .find(|ty| ty.ty.path.segments.last().is_some_and(|last| last == name))
+            .unwrap()
+            .id;
+        declared.extrinsic.signature_ty = id.into();
+        metadata_code(1 + u32::from(wide), 1, declared.into())
+    };
+    let body = |signature: Vec<u8>| {
+        let mut bytes = vec![0x84, 0];
+        bytes.extend([3; 32]);
+        bytes.extend(signature);
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let narrow = BTreeMap::from([(CODE.to_vec(), code(false))]);
+    let wide = BTreeMap::from([(CODE.to_vec(), code(true))]);
+    let (_directory, store, _, _) = closed(
+        vec![narrow, wide.clone(), wide],
+        [
+            Vec::new(),
+            vec![body(Signature { point: [1; 32], scalar: [2; 32] }.encode())],
+            vec![body(Recoverable { point: [1; 32], scalar: [2; 32], recovery: 7 }.encode())],
+        ],
+        None,
+        &[],
+        &[],
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let signer = "block BETWEEN 4094 AND 4095
+        AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'";
+    let calls = tests::rows(
+        &mut session,
+        &format!("SELECT call.pallet, count(*) FROM extrinsics WHERE {signer} GROUP BY 1"),
+    )
+    .await;
+    assert_eq!(calls.num_rows(), 1);
+    assert_eq!(calls.column(1).as_primitive::<arrow::datatypes::Int64Type>().values(), &[2]);
+    let signatures = tests::rows(
+        &mut session,
+        &format!("SELECT block, signature FROM extrinsics WHERE {signer} ORDER BY block"),
+    )
+    .await;
+    assert_eq!(signatures.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+    let signature = signatures.column(1).as_struct();
+    let names: Vec<_> = signature.fields().iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(names, ["point", "scalar", "recovery"]);
+    let recovery = signature.column_by_name("recovery").unwrap();
+    assert!(arrow::array::Array::is_null(recovery, 0));
+    assert!(arrow::array::Array::is_valid(recovery, 1));
+}
+
 #[tokio::test]
 async fn events_refuse_a_missing_or_ambiguous_declared_source() {
     for duplicate in [false, true] {

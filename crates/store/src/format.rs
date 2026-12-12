@@ -8,14 +8,22 @@
 /// version from [`STORE_UPGRADED`] in place and refuses every other.
 ///
 /// It covers the chain database's layout, the records it keeps and the store identity.
-pub const STORE: u32 = 6;
+pub const STORE: u32 = 7;
 
 /// The oldest chain database version open upgrades to [`STORE`]. Version 3 recorded one head,
 /// both committed and finalized, where later versions record the finalized head apart; versions
 /// 3 and 4 kept the Merkle values at the drained block in a table, which version 5 derives at
-/// open; version 6 holds the declaration history, which the upgrade derives from the recorded
-/// codes.
+/// open; version 6 holds the declaration history, which the upgrade from an earlier version
+/// derives from the recorded codes; versions 3 to 6 left the index files of ranges closed before
+/// their index's derivation existed to a lookup, which the closing worker derives after the
+/// upgrade, in ascending file ranges behind `metadata[27]`, the first block it has not reached:
+/// the upgrade writes 0, each range advances it in the transaction recording the range's files,
+/// and the range reaching the blocks closing has closed removes it, so a lookup derives a missing
+/// file at or above it as version 6 did and finds one below it damaged.
 pub(crate) const STORE_UPGRADED: u32 = 3;
+
+/// The first chain database version holding the declaration history.
+pub(crate) const DECLARED: u32 = 6;
 
 /// The state database version, written in its `metadata[0]` at creation; open refuses every
 /// other.
