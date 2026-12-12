@@ -300,8 +300,8 @@ impl Run {
         self.heap_pages.iter().map(|(number, pages)| (*number, *pages))
     }
 
-    pub(crate) fn identities(&self) -> impl Iterator<Item = (u32, H256)> {
-        self.code.iter().map(|(number, code)| (*number, H256::from(code.hash())))
+    pub(crate) fn identities(&self) -> impl Iterator<Item = (u32, Arc<crate::runtime::Code>)> {
+        self.code.iter().map(|(number, code)| (*number, Arc::clone(code)))
     }
 
     #[expect(

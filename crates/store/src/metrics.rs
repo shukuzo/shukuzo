@@ -846,20 +846,21 @@ mod tests {
             ],
         );
 
-        // reason: bootstrap derived the chain's one code and prepared nothing. Reading the code's
-        // metadata identity prepares it. The facts, table and schema maps keep one entry for
+        // reason: bootstrap derived the chain's one code and, recording it, prepared it and read
+        // its facts for what it declares. The facts, table and schema maps keep one entry for
         // each identity they are asked for, `None` where it has no metadata; a table asks for
         // its identity's facts, and a schema without metadata asks for none.
-        let entries = |codes, preparations, facts, tables, schemas| {
+        let entries = |codes, preparations, facts, tables, schemas, identities| {
             [
                 ("shukuzo_cache_entries{cache=codes}", codes),
                 ("shukuzo_cache_entries{cache=preparations}", preparations),
                 ("shukuzo_cache_entries{cache=facts}", facts),
                 ("shukuzo_cache_entries{cache=tables}", tables),
                 ("shukuzo_cache_entries{cache=schemas}", schemas),
+                ("shukuzo_cache_entries{cache=identities}", identities),
             ]
         };
-        reads(&registry, &entries(1, 0, 0, 0, 0));
+        reads(&registry, &entries(1, 1, 1, 0, 0, 0));
         let code = sp_crypto_hashing::blake2_256(
             &store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap(),
         );
@@ -874,9 +875,14 @@ mod tests {
                 .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || Ok(None))
                 .unwrap();
         }
-        reads(&registry, &entries(1, 1, 3, 2, 4));
+        reads(&registry, &entries(1, 1, 4, 2, 4, 0));
+        // reason: a schema the code declares is found by the code's identity, kept once.
+        for _ in 0..2 {
+            let _ = store.declared(&code, &shukuzo_core::merkle::Entry::Extrinsics).unwrap();
+        }
+        reads(&registry, &entries(1, 1, 4, 2, 5, 1));
         store.runtimes().forget_code(code);
-        reads(&registry, &entries(0, 1, 3, 2, 4));
+        reads(&registry, &entries(0, 1, 4, 2, 5, 1));
         drop(store);
         assert!(occupancy(&registry).is_empty());
     }

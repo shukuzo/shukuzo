@@ -68,19 +68,17 @@ pub(crate) fn changes(
     keys: &[(usize, ScalarValue)],
     aligned: &Arc<crate::storage::Aligned>,
 ) -> Result<ViewTable> {
+    let captured = statement.captured();
     let mut entries = BTreeSet::new();
-    let mut plans = Vec::with_capacity(runs.len());
-    // Each declaration keeps its own provider. Split only within that provider's share.
-    let runs_count = runs.len();
-    for crate::storage::Run { entry, span, spec: _, first: _, storage, removed } in runs {
-        if span.is_empty() {
-            continue;
-        }
+    let mut reads = Vec::new();
+    let mut one_key = true;
+    for crate::storage::Run { span, declared, removed } in runs {
+        let (entry, storage) = (&declared.entry, &declared.storage);
         let _ = entries.insert(entry.clone());
         let lookup = crate::storage::lookup(
             statement,
             name,
-            &storage,
+            storage,
             keys,
             crate::storage::KeyScope::Prefix,
         )?;
@@ -89,24 +87,23 @@ pub(crate) fn changes(
             crate::storage::Lookup::Scan => Vec::new(),
             crate::storage::Lookup::Missing => continue,
         };
-        let one_key =
+        one_key &=
             (0..storage.hashers().len()).all(|root| keys.iter().any(|(key, _)| *key == root));
-        let block_shares = if one_key { runs_count } else { 0 };
-        let from = *span.start();
-        let (_, plan) = read(
-            statement,
+        let relation = Relation::Changes { aligned: Arc::clone(aligned), prefix, removed };
+        // reason: the writes of a range leave no block absent.
+        let Inputs { files, open, absent: _, allocation } = capture_sources(
+            &captured,
             entry,
-            span,
-            from,
-            &Relation::Changes { aligned: Arc::clone(aligned), prefix, removed, block_shares },
-            Some(&storage),
+            span.clone(),
+            *span.start(),
+            relation.input_history(),
         )?;
-        plans.push(plan);
+        let typed = typed(statement, entry, &span, &relation, Some(declared.as_ref()))?;
+        reads.extend(inputs(&captured, entry, &span, typed.as_ref(), files, open, &allocation));
     }
-    let plan = match table::union(plans.into_iter().map(Ok))? {
-        Some(plan) => plan,
-        None => table::empty(table::views(&aligned.fields()))?,
-    };
+    // Each run's rows decode under its own declaration; one scan shares the blocks of them all.
+    let plan =
+        scan(statement, &table::views(&aligned.fields()), reads, None, usize::from(one_key))?;
     status::table(statement, plan, Some(entries), blocks)
 }
 
@@ -124,12 +121,7 @@ pub(crate) enum Relation {
     /// Body rows extended by the events of the same pinned block.
     Outcomes { aligned: Option<Arc<crate::storage::Aligned>>, plan: Arc<crate::outcome::Plan> },
     /// Committed whole-item writes, optionally for one encoded suffix.
-    Changes {
-        aligned: Arc<crate::storage::Aligned>,
-        prefix: Vec<u8>,
-        removed: Option<Arc<str>>,
-        block_shares: usize,
-    },
+    Changes { aligned: Arc<crate::storage::Aligned>, prefix: Vec<u8>, removed: Option<Arc<str>> },
 }
 
 impl Relation {
@@ -142,8 +134,9 @@ impl Relation {
             Self::BodyPositions => table::views(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
-            Self::Changes { aligned, prefix: _, removed: _, block_shares: _ }
-            | Self::AlignedBodies(aligned) => table::views(&aligned.fields()),
+            Self::Changes { aligned, prefix: _, removed: _ } | Self::AlignedBodies(aligned) => {
+                table::views(&aligned.fields())
+            }
             Self::Outcomes { aligned, plan } => {
                 let body = match aligned {
                     Some(aligned) => table::views(&aligned.fields()),
@@ -161,9 +154,7 @@ impl Relation {
     /// version otherwise.
     const fn input_history(&self) -> InputHistory {
         match self {
-            Self::Changes { aligned: _, prefix: _, removed: _, block_shares: _ } => {
-                InputHistory::Writes
-            }
+            Self::Changes { aligned: _, prefix: _, removed: _ } => InputHistory::Writes,
             Self::BodyPositions
             | Self::AlignedBodies(_)
             | Self::Outcomes { aligned: _, plan: _ } => InputHistory::All,
@@ -175,10 +166,11 @@ impl Relation {
     /// The block shares a scan of this relation partitions its blocks by; zero leaves them whole.
     const fn block_shares(&self) -> usize {
         match self {
-            Self::Changes { aligned: _, prefix: _, removed: _, block_shares } => *block_shares,
             Self::BodyPositions
             | Self::AlignedBodies(_)
             | Self::Outcomes { aligned: _, plan: _ } => 1,
+            // The changes of an entry share their blocks across every run in one scan.
+            Self::Changes { aligned: _, prefix: _, removed: _ } => 0,
             #[cfg(test)]
             Self::Typed(_) | Self::Raw => 0,
         }
@@ -190,12 +182,12 @@ pub(crate) fn point(
     statement: &Statement,
     entry: Entry,
     block: u32,
-    storage: Option<Arc<shukuzo_store::schema::Storage>>,
+    declared: Option<(shukuzo_store::runtime::Metadata, Arc<shukuzo_store::schema::Storage>)>,
     aligned: Option<Arc<crate::storage::Aligned>>,
     prefix: Option<Vec<u8>>,
 ) -> Result<LogicalPlan> {
-    let keyless = storage.as_ref().is_some_and(|storage| storage.hashers().is_empty());
-    let (schema, typed) = point_schema(statement, &entry, block, storage, aligned)?;
+    let keyless = declared.as_ref().is_some_and(|(_, storage)| storage.hashers().is_empty());
+    let (schema, typed) = point_schema(declared, aligned);
     // reason: a complete key, or a value without key parts, is one key the store reads at the
     // block, which needs no capture of the entry's history.
     let exact = prefix.is_some() || keyless;
@@ -257,44 +249,35 @@ pub(crate) fn point(
     .build()
 }
 
-/// The schema of a point read of `entry` at `block` and the typing of its values; `storage`
-/// types them when supplied, and the rows are raw otherwise.
+/// The schema of a point read and the typing of its values: `declared`, a metadata and the
+/// storage it declares, decodes them, and the rows are raw without it.
 fn point_schema(
-    statement: &Statement,
-    entry: &Entry,
-    block: u32,
-    storage: Option<Arc<shukuzo_store::schema::Storage>>,
+    declared: Option<(shukuzo_store::runtime::Metadata, Arc<shukuzo_store::schema::Storage>)>,
     aligned: Option<Arc<crate::storage::Aligned>>,
-) -> Result<(SchemaRef, Option<Typed>)> {
-    let Some(storage) = storage else {
-        return Ok((shukuzo_store::schema::raw("key", "value"), None));
-    };
-    let (state, _) = shukuzo_store::code::state(block);
-    let metadata = statement.metadata(state)?;
-    // The block's own metadata decodes its values; the supplied storage, compatible
-    // with it, types the result.
-    let Some(own) =
-        statement.tables.store.storage(&metadata, entry).map_err(external("history"))?
-    else {
-        return Err(DataFusionError::Plan(format!(
-            "runtime metadata at block {block} does not declare the storage"
-        )));
+) -> (SchemaRef, Option<Typed>) {
+    let Some((metadata, storage)) = declared else {
+        return (shukuzo_store::schema::raw("key", "value"), None);
     };
     let fields = match &aligned {
         Some(aligned) => aligned.fields(),
         None => storage.fields(),
     };
-    Ok((
+    (
         table::views(&fields),
         Some(Typed {
-            declared: Declared { metadata, storage: Some(own), extrinsics: None, projection: None },
+            declared: Declared {
+                metadata,
+                storage: Some(storage),
+                extrinsics: None,
+                projection: None,
+            },
             prefix: Vec::new(),
             aligned,
             removed: None,
             columns: None,
             runs: Arc::from([]),
         }),
-    ))
+    )
 }
 
 /// The key prefix of `entry`'s items: a main entry's key, and none for the others.
@@ -311,7 +294,7 @@ pub(crate) fn read(
     blocks: RangeInclusive<u32>,
     from: u32,
     relation: &Relation,
-    point: Option<&Arc<shukuzo_store::schema::Storage>>,
+    point: Option<&crate::storage::Declaration>,
 ) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
     let captured = statement.captured();
     let selected =
@@ -347,24 +330,7 @@ pub(crate) fn read(
         .build()?;
         return Ok((blocks, plan));
     }
-    let count =
-        files.iter().map(|(group, _)| group.len()).sum::<usize>() + usize::from(open.is_some());
-    let mut main = Vec::with_capacity(count);
-    for (group, begin) in files {
-        append(&captured, &blocks, typed.as_ref(), &allocation, group, begin, &mut main);
-    }
-    // reason: the store's files end before the open blocks, which one open read serves.
-    if let Some(first) = open {
-        main.push(Input {
-            typed: typed.clone(),
-            read: Read::File {
-                view: Arc::clone(&captured),
-                kind: file::Storage::Changes(entry.clone()),
-                blocks: first..=*blocks.end(),
-                _allocation: Some(Arc::clone(&allocation)),
-            },
-        });
-    }
+    let main = inputs(&captured, &entry, &blocks, typed.as_ref(), files, open, &allocation);
     let plan = if main.is_empty() {
         table::empty(schema)?
     } else {
@@ -373,17 +339,50 @@ pub(crate) fn read(
     Ok((blocks, plan))
 }
 
+/// The reads of `entry` over `blocks`: each group of `files` from its first block, then the open
+/// blocks from `open`.
+fn inputs(
+    captured: &Arc<History>,
+    entry: &Entry,
+    blocks: &RangeInclusive<u32>,
+    typed: Option<&Typed>,
+    files: Vec<(Vec<Source>, u32)>,
+    open: Option<u32>,
+    allocation: &Arc<Charge>,
+) -> Vec<Input> {
+    let count =
+        files.iter().map(|(group, _)| group.len()).sum::<usize>() + usize::from(open.is_some());
+    let mut inputs = Vec::with_capacity(count);
+    for (group, begin) in files {
+        append(captured, blocks, typed, allocation, group, begin, &mut inputs);
+    }
+    // reason: the store's files end before the open blocks, which one open read serves.
+    if let Some(first) = open {
+        inputs.push(Input {
+            typed: typed.cloned(),
+            read: Read::File {
+                view: Arc::clone(captured),
+                kind: file::Storage::Changes(entry.clone()),
+                blocks: first..=*blocks.end(),
+                _allocation: Some(Arc::clone(allocation)),
+            },
+        });
+    }
+    inputs
+}
+
 /// The typed decoding of a read of `entry` over `blocks`, when `relation` is typed.
 fn typed(
     statement: &Statement,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
     relation: &Relation,
-    point: Option<&Arc<shukuzo_store::schema::Storage>>,
+    point: Option<&crate::storage::Declaration>,
 ) -> Result<Option<Typed>> {
     let typed = match relation {
-        Relation::Changes { aligned: _, prefix: _, removed: _, block_shares: _ }
-        | Relation::AlignedBodies(_) => true,
+        Relation::Changes { aligned: _, prefix: _, removed: _ } | Relation::AlignedBodies(_) => {
+            true
+        }
         Relation::BodyPositions => false,
         Relation::Outcomes { aligned, plan: _ } => aligned.is_some(),
         #[cfg(test)]
@@ -394,11 +393,14 @@ fn typed(
     if !typed || matches!(entry, Entry::Index(_)) {
         return Ok(None);
     }
-    let (state, _) = shukuzo_store::code::state(*blocks.end());
-    let metadata = statement.metadata(state)?;
+    let metadata = match point {
+        Some(declaration) => declaration.metadata(&statement.tables.store)?,
+        None => statement.metadata(shukuzo_store::code::state(*blocks.end()).0)?,
+    };
+    let point = point.map(|declaration| &declaration.storage);
     let Declaration { storage, extrinsics } = declared(statement, entry, point, &metadata)?;
     // Each row decodes under the metadata of the code that typed its block, one decode per
-    // run of rows under one metadata; a point read is one block.
+    // run of rows under one metadata; a supplied declaration decodes every row of its blocks.
     let mut runs: Vec<Run> = Vec::new();
     let preparation = if point.is_none() { Some(statement.preparation()?) } else { None };
     let typed_runs = preparation
@@ -430,19 +432,15 @@ fn typed(
     if runs.len() == 1 {
         runs.clear();
     }
-    let (prefix, removed) =
-        if let Relation::Changes { aligned: _, prefix, removed, block_shares: _ } = relation {
-            (prefix.clone(), removed.clone())
-        } else {
-            (Vec::new(), None)
-        };
-    let aligned = match relation {
-        Relation::Changes { aligned, prefix: _, removed: _, block_shares: _ }
-        | Relation::AlignedBodies(aligned) => Some(Arc::clone(aligned)),
-        Relation::Outcomes { aligned, plan: _ } => aligned.clone(),
-        Relation::BodyPositions => None,
+    let (aligned, prefix, removed) = match relation {
+        Relation::Changes { aligned, prefix, removed } => {
+            (Some(Arc::clone(aligned)), prefix.clone(), removed.clone())
+        }
+        Relation::AlignedBodies(aligned) => (Some(Arc::clone(aligned)), Vec::new(), None),
+        Relation::Outcomes { aligned, plan: _ } => (aligned.clone(), Vec::new(), None),
+        Relation::BodyPositions => (None, Vec::new(), None),
         #[cfg(test)]
-        Relation::Raw | Relation::Typed(_) => None,
+        Relation::Raw | Relation::Typed(_) => (None, Vec::new(), None),
     };
     Ok(Some(Typed {
         declared: Declared { metadata, storage, extrinsics, projection: None },
@@ -1121,16 +1119,16 @@ impl HistoryTable {
     }
 
     fn scalar_storage(&self) -> bool {
-        self.inputs
-            .first()
-            .and_then(|input| input.typed.as_ref())
-            .and_then(|typed| typed.declared.storage.as_ref())
-            .is_some_and(|storage| {
-                storage.fields().fields().iter().all(|field| {
-                    field.data_type().primitive_width().is_some()
-                        || matches!(field.data_type(), DataType::Boolean | DataType::Null)
-                })
-            })
+        self.inputs.iter().all(|input| {
+            input.typed.as_ref().and_then(|typed| typed.declared.storage.as_ref()).is_some_and(
+                |storage| {
+                    storage.fields().fields().iter().all(|field| {
+                        field.data_type().primitive_width().is_some()
+                            || matches!(field.data_type(), DataType::Boolean | DataType::Null)
+                    })
+                },
+            )
+        })
     }
 
     /// Body windows keep each block's native ordinal, and disjoint inputs never restart

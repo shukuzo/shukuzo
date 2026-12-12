@@ -183,13 +183,16 @@ fn binary_commands() {
         shell(&["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()], &input);
     let text = String::from_utf8(output.stdout).unwrap();
     // reason: history begins after the bootstrap block 29, which keeps no code that executed
-    // it and so offers no typed relation.
+    // it, so no metadata types it.
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}");
     assert_eq!(footers(&text).len(), 2, "{text}");
     assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
     assert_eq!(errors.lines().count(), 1, "{errors}");
-    assert!(errors.contains("table 'datafusion.Public.Item' not found"), "{errors}");
+    assert!(
+        errors.contains("Public.Item at block 29: runtime metadata is unavailable"),
+        "{errors}"
+    );
     let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
     let [_, flight] = announced(&lines);
     let output = run(&[

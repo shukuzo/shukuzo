@@ -12,6 +12,7 @@ use datafusion::sql::sqlparser::ast::{
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Spanned as _, TableAlias,
     TableFactor, Value, Visit as _, VisitMut as _, Visitor, VisitorMut,
 };
+use shukuzo_store::code::declared::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -37,7 +38,6 @@ pub(crate) fn bind(
         scopes: Vec::new(),
         variants,
         inputs: Vec::new(),
-        runs: BTreeMap::new(),
     };
     while let parser::Statement::Explain(explain) = sql {
         sql = &mut explain.statement;
@@ -58,7 +58,6 @@ struct Binding<'query> {
     scopes: Vec<Vec<Relation>>,
     variants: Variants,
     inputs: Vec<super::Input>,
-    runs: BTreeMap<Ranges, Arc<[super::Run]>>,
 }
 
 impl Binding<'_> {
@@ -221,7 +220,8 @@ impl Binding<'_> {
         let Some(usage) = self.variants.take(written.name.span().start) else { return Ok(()) };
         let Expr::Function(function) = expr else { unreachable!("a variant is a scalar call") };
         let FunctionArguments::List(arguments) = &mut function.args else { return Ok(()) };
-        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(input)), _, _] = arguments.args.as_slice()
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(input)), pallet, name] =
+            arguments.args.as_slice()
         else {
             return Err(DataFusionError::Plan(String::from(
                 "variant requires three positional arguments",
@@ -236,12 +236,17 @@ impl Binding<'_> {
             }
         }
         self.ctes = ctes;
-        let runs = if let Some(runs) = self.runs.get(&blocks) {
-            Arc::clone(runs)
+        // reason: the function refuses names that are no literals when it types its result, and
+        // reads no declaration before.
+        let runs = if let Some(pallet) = arguments::literal_argument(pallet)
+            && let Some(name) = arguments::literal_argument(name)
+        {
+            [
+                Arc::from(self.statement.variant_runs(Kind::Call, pallet, name, &blocks)?),
+                Arc::from(self.statement.variant_runs(Kind::Event, pallet, name, &blocks)?),
+            ]
         } else {
-            let runs: Arc<[_]> = Arc::from(self.statement.variant_runs(&blocks)?);
-            let _ = self.runs.insert(blocks, Arc::clone(&runs));
-            runs
+            [Arc::from([]), Arc::from([])]
         };
         let position = self.inputs.len();
         self.inputs.push(super::Input { runs, path: usage.path });

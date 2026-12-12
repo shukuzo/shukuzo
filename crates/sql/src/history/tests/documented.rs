@@ -255,7 +255,11 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
 }
 
 /// Every node's name and output partition count in `sql`'s physical plan.
-async fn partitions(session: &mut Session, sql: &str, target: usize) -> Vec<(String, usize)> {
+pub(crate) async fn partitions(
+    session: &mut Session,
+    sql: &str,
+    target: usize,
+) -> Vec<(String, usize)> {
     session.state_mut().config_mut().options_mut().execution.target_partitions = target;
     let plan = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -553,7 +557,7 @@ async fn history_refusals_name_the_missing_block_or_declaration() {
         ),
         (
             "SELECT count(*) FROM table_changes('NotARealPallet.DoesNotExist', 8870600, 8870600)",
-            &["NotARealPallet.DoesNotExist", "8870600", "spec"],
+            &["no runtime of the chain declares the storage entry NotARealPallet.DoesNotExist"],
         ),
         ("SELECT count(*) FROM extrinsics WHERE block = 8870575", &["8870575", "held intervals"]),
         (

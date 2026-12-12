@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod alignment;
+mod declared;
 pub(crate) use alignment::Aligned;
+pub(crate) use declared::{Declaration, Declared, Rows, Run};
 
 #[derive(Clone)]
 pub(crate) enum Lookup {
@@ -116,69 +118,54 @@ fn nested_key(
         .map_err(external("storage key literal"))
 }
 
-/// One participating declaration and the exact key it reads when the statement fixes one.
-pub(crate) struct Run {
-    pub first: u32,
-    pub span: RangeInclusive<u32>,
-    pub spec: u32,
-    pub entry: Entry,
-    pub storage: Arc<Storage>,
-    pub removed: Option<Arc<str>>,
-}
-
+/// The columns of `name` over `blocks`, each typed by every declaration of the chain, or by the
+/// range's own where those disagree.
 pub(crate) fn align(
     statement: &Statement,
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
+    chain: &[Arc<Declaration>],
     runs: &[Run],
     columns: &arguments::Columns,
 ) -> Result<Arc<Aligned>> {
-    let has_rows = runs.iter().any(|run| !run.span.is_empty());
-    let mut ordered: Vec<_> = runs.iter().filter(|run| !has_rows || !run.span.is_empty()).collect();
-    ordered.sort_unstable_by_key(|run| run.first);
-    let declarations: Vec<_> = ordered.iter().map(|run| declaration(run)).collect();
-    let written = if ordered.iter().any(|run| run.removed.is_some()) {
-        let values: Vec<_> = ordered
-            .iter()
-            .filter(|run| run.removed.is_none())
-            .map(|run| declaration(run))
-            .collect();
-        if values.is_empty() { None } else { Some(values) }
-    } else {
-        None
-    };
-    let written = written.as_deref().unwrap_or(&declarations);
-    Ok(Arc::new(alignment::columns(
-        Some(statement),
-        name,
-        blocks,
-        &declarations,
-        written,
-        columns,
-    )?))
+    let mut ordered: Vec<_> = runs.iter().collect();
+    ordered.sort_unstable_by_key(|run| run.declared.first);
+    let keys: Vec<_> = ordered.iter().map(|run| declaration(&run.declared)).collect();
+    let values: Vec<_> = ordered
+        .iter()
+        .filter(|run| run.removed.is_none())
+        .map(|run| declaration(&run.declared))
+        .collect();
+    let values = if values.is_empty() { &keys } else { &values };
+    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
+    Ok(Arc::new(alignment::columns(Some(statement), name, blocks, &chain, &keys, values, columns)?))
 }
 
-fn declaration(run: &Run) -> (u32, u32, Arc<Storage>) {
-    (*run.span.start(), run.spec, Arc::clone(&run.storage))
+fn declaration(declared: &Declaration) -> (u32, u32, Arc<Storage>) {
+    (declared.first, declared.spec, Arc::clone(&declared.storage))
 }
 
 pub(crate) use alignment::{
     BodyDeclaration, Disagreement, bodies, changed, describe, describe_field, disagreement,
 };
 
+/// The columns of a read of `name` at `block`, where `own` types its rows.
 pub(crate) fn point_shape(
     statement: Option<&Statement>,
     name: &TableReference,
-    storage: &Arc<Storage>,
+    chain: &[Arc<Declaration>],
+    own: &Declaration,
     block: u32,
 ) -> Result<Arc<Aligned>> {
-    let declaration = [(block, 0, Arc::clone(storage))];
+    let own = [(block, own.spec, Arc::clone(&own.storage))];
+    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
     Ok(Arc::new(alignment::columns(
         statement,
         name,
         &(block..=block),
-        &declaration,
-        &declaration,
+        &chain,
+        &own,
+        &own,
         &arguments::Columns::default(),
     )?))
 }
@@ -186,12 +173,13 @@ pub(crate) fn point_shape(
 pub(crate) fn table(
     statement: &Statement,
     name: &TableReference,
-    entry: Entry,
     block: u32,
-    storage: &Arc<Storage>,
+    chain: &[Arc<Declaration>],
+    own: &Arc<Declaration>,
     lookup: Lookup,
 ) -> Result<ViewTable> {
-    let aligned = point_shape(Some(statement), name, storage, block)?;
+    let entry = own.entry.clone();
+    let aligned = point_shape(Some(statement), name, chain, own, block)?;
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
             .view
@@ -208,14 +196,8 @@ pub(crate) fn table(
             }
             Lookup::Scan | Lookup::Missing => None,
         };
-        history::point(
-            statement,
-            entry.clone(),
-            block,
-            Some(Arc::clone(storage)),
-            Some(aligned),
-            prefix,
-        )?
+        let declared = Some((own.metadata(&statement.tables.store)?, Arc::clone(&own.storage)));
+        history::point(statement, entry.clone(), block, declared, Some(aligned), prefix)?
     };
     status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)
 }

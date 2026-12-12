@@ -11,6 +11,7 @@ use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Whether a capture includes the state sources of block timestamps.
@@ -172,6 +173,36 @@ impl ReadView {
             &self.published,
             code::Headers::Captured,
         )
+    }
+
+    /// How often the declaration history's rows have changed: what is declared from them is
+    /// good for one value of it.
+    pub fn declarations_revision(&self) -> Result<u64, StoreError> {
+        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
+        code::declared::revision(&table)
+    }
+
+    /// What the chain's runtimes declare as `pallet`.`member`: a row at each source state from
+    /// which that changes, ascending, typing blocks as `code::typing` maps source states.
+    pub fn declarations(
+        &self,
+        kind: code::declared::Kind,
+        pallet: &str,
+        member: &str,
+    ) -> Result<Vec<(u32, code::declared::Held)>, StoreError> {
+        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
+        code::declared::read(&table, kind, pallet, member)
+    }
+
+    /// Every name of `kind` that a runtime selected at or below state `through` declares, each
+    /// pallet with its members.
+    pub fn declared_names(
+        &self,
+        kind: code::declared::Kind,
+        through: u32,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
+        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
+        code::declared::names(&table, kind, through)
     }
 
     /// Selects history and optional timestamp sources from this publication.

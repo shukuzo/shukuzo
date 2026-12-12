@@ -2054,8 +2054,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let revision = receiver.revision();
     let target = Arc::clone(&receiver);
     let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
-        Box::new(move |code_captured| {
-            assert!(code_captured, "the authored point prepares code before the history capture");
+        Box::new(move || {
             assert_eq!(target.revision(), revision);
             let _ = shukuzo_store::close::testing::copy_test(
                 &sender,

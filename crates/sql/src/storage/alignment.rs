@@ -63,23 +63,32 @@ impl Aligned {
     }
 }
 
-/// The shape of the last declaration with each participating column aligned.
+/// The shape of the chain's last declaration, each used column typed by every declaration of
+/// `chain` with the key parts of the range, or by the range's own, for its `keys` and for its
+/// `values`, where those disagree.
 pub(crate) fn columns(
     statement: Option<&Statement>,
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
-    declarations: &[(u32, u32, Arc<Storage>)],
-    written: &[(u32, u32, Arc<Storage>)],
+    chain: &[(u32, u32, Arc<Storage>)],
+    keys: &[(u32, u32, Arc<Storage>)],
+    values: &[(u32, u32, Arc<Storage>)],
     columns: &Columns,
 ) -> Result<Aligned> {
-    let Some((_, _, latest)) = declarations.last() else {
+    let parts = keys.last().or_else(|| chain.last()).map(|(_, _, storage)| storage.hashers().len());
+    let chain: Vec<_> = chain
+        .iter()
+        .filter(|(_, _, storage)| Some(storage.hashers().len()) == parts)
+        .cloned()
+        .collect();
+    let Some((_, _, latest)) = chain.last() else {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
     };
-    check_key_arity(name, blocks, declarations, latest, columns)?;
+    check_key_arity(name, blocks, keys, latest, columns)?;
     let mut charge = column_charge(statement)?;
-    let key_metadata = FieldMetadata::new(declarations);
-    let value_metadata =
-        if core::ptr::eq(declarations, written) { None } else { Some(FieldMetadata::new(written)) };
+    let whole = Participants::new(&chain, &chain);
+    let range = if keys.is_empty() { None } else { Some(Participants::new(keys, values)) };
+    let rows = range.as_ref().unwrap_or(&whole);
     let schema = latest.fields();
     let mut output = Vec::with_capacity(schema.fields().len());
     let mut domains = BTreeMap::new();
@@ -89,48 +98,36 @@ pub(crate) fn columns(
             output.push(Arc::clone(last));
             continue;
         }
-        let Some(root) = column_root(name, blocks, declarations, latest, path, position)? else {
+        let used = columns.paths(path);
+        let column = Column { name, blocks, latest, path, position, used: &used };
+        let unioned = whole.domain(&column, &mut charge)?;
+        let (aligned, participants) = match (unioned, &range) {
+            (Err(_), Some(own)) => (own.domain(&column, &mut charge)?, own),
+            (aligned, _) => (aligned, &whole),
+        };
+        let domain = match aligned {
+            Ok(domain) => domain,
+            Err(unaligned) => return Err(participants.refusal(&column, unaligned, &mut charge)?),
+        };
+        let Some(domain) = domain else {
             output.push(Arc::clone(last));
             continue;
         };
-        let (participating, metadata) = if path == "value" {
-            (written, value_metadata.as_ref().unwrap_or(&key_metadata))
-        } else {
-            (declarations, &key_metadata)
-        };
-        let types = participating
-            .iter()
-            .map(|(_, _, storage)| {
-                Declaration::new_charged(
-                    storage.types(),
-                    if path == "value" { storage.hashers().len() } else { root },
-                    &mut charge,
-                )
-            })
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .map_err(external("storage declaration"))?;
-        let used = columns.paths(path);
-        let domain = match Domain::new_projected_charged(&types, &used, &mut charge) {
-            Ok(domain) => domain,
-            Err(error) if error.is_incompatible() => {
-                return Err(storage_disagreement(
-                    name,
-                    path,
-                    &used,
-                    &types,
-                    blocks,
-                    participating,
-                    &mut charge,
-                )?);
-            }
-            Err(error) => return Err(external("storage alignment")(error)),
-        };
+        check_members(&column, domain.field())?;
         if let Some(statement) = statement {
             let (_, owner) = domain.field_with_owner();
             statement.retain_field(owner);
         }
         let mut field = last.as_ref().clone().with_data_type(domain.field().data_type().clone());
-        field.metadata_mut().retain(|key, value| metadata.shared(path, key, value));
+        field.metadata_mut().retain(|key, value| participants.shared(path, key, value));
+        // reason: the modifier and the default are those of the rows' own declarations, where
+        // every other annotation describes the type.
+        for annotation in ["modifier", "default"] {
+            let _ = match rows.annotation(path, annotation) {
+                Some(stated) => field.metadata_mut().insert(String::from(annotation), stated),
+                None => field.metadata_mut().remove(annotation),
+            };
+        }
         output.push(Arc::new(field));
         let _ = domains.insert(path.clone(), domain);
     }
@@ -140,6 +137,135 @@ pub(crate) fn columns(
         body: false,
         extensions: BTreeMap::new(),
     })
+}
+
+/// One column of a relation and the member paths the statement reads below it.
+struct Column<'statement> {
+    name: &'statement TableReference,
+    blocks: &'statement RangeInclusive<u32>,
+    latest: &'statement Storage,
+    path: &'statement str,
+    position: usize,
+    used: &'statement [Vec<String>],
+}
+
+/// Why declarations give a column no one domain.
+enum Unaligned {
+    /// The column has no root in them, with the refusal that says so.
+    Root(DataFusionError),
+    /// Their types of the column disagree.
+    Types(Vec<Declaration>),
+}
+
+/// The declarations a column is typed by: `keys` type its key parts and `values` its value.
+struct Participants<'declarations> {
+    keys: &'declarations [(u32, u32, Arc<Storage>)],
+    values: &'declarations [(u32, u32, Arc<Storage>)],
+    key_metadata: FieldMetadata,
+    value_metadata: Option<FieldMetadata>,
+}
+
+impl<'declarations> Participants<'declarations> {
+    fn new(
+        keys: &'declarations [(u32, u32, Arc<Storage>)],
+        values: &'declarations [(u32, u32, Arc<Storage>)],
+    ) -> Self {
+        let value_metadata =
+            if core::ptr::eq(keys, values) { None } else { Some(FieldMetadata::new(values)) };
+        Self { keys, values, key_metadata: FieldMetadata::new(keys), value_metadata }
+    }
+
+    /// The domain of `column` over these declarations, none for a column that stays native; the
+    /// inner error is why they give it none.
+    fn domain(
+        &self,
+        column: &Column<'_>,
+        charge: &mut Charge,
+    ) -> Result<core::result::Result<Option<Domain>, Unaligned>> {
+        let Column { name, blocks, latest, path, position, used } = *column;
+        let root = match column_root(name, blocks, self.keys, latest, path, position) {
+            Ok(Some(root)) => root,
+            Ok(None) => return Ok(Ok(None)),
+            Err(refusal) => return Ok(Err(Unaligned::Root(refusal))),
+        };
+        let types = self
+            .typing(path)
+            .iter()
+            .map(|(_, _, storage)| {
+                Declaration::new_charged(
+                    storage.types(),
+                    if path == "value" { storage.hashers().len() } else { root },
+                    charge,
+                )
+            })
+            .collect::<core::result::Result<Vec<_>, _>>()
+            .map_err(external("storage declaration"))?;
+        match Domain::new_projected_charged(&types, used, charge) {
+            Ok(domain) => Ok(Ok(Some(domain))),
+            Err(error) if error.is_incompatible() => Ok(Err(Unaligned::Types(types))),
+            Err(error) => Err(external("storage alignment")(error)),
+        }
+    }
+
+    /// The refusal of `column`, which these declarations leave `unaligned`.
+    fn refusal(
+        &self,
+        column: &Column<'_>,
+        unaligned: Unaligned,
+        charge: &mut Charge,
+    ) -> Result<DataFusionError> {
+        let Column { name, blocks, latest: _, path, position: _, used } = *column;
+        match unaligned {
+            Unaligned::Root(refusal) => Ok(refusal),
+            Unaligned::Types(types) => {
+                storage_disagreement(name, path, used, &types, blocks, self.typing(path), charge)
+            }
+        }
+    }
+
+    /// The declarations that type the column `path`.
+    fn typing(&self, path: &str) -> &'declarations [(u32, u32, Arc<Storage>)] {
+        if path == "value" { self.values } else { self.keys }
+    }
+
+    fn shared(&self, path: &str, key: &str, value: &str) -> bool {
+        self.metadata(path).shared(path, key, value)
+    }
+
+    /// What every declaration states under `key` of the column `path`, none where they differ.
+    fn annotation(&self, path: &str, key: &str) -> Option<String> {
+        let metadata = self.metadata(path);
+        let stated = metadata.schemas.first()?.field_with_name(path).ok()?.metadata().get(key)?;
+        if metadata.shared(path, key, stated) { Some(stated.clone()) } else { None }
+    }
+
+    fn metadata(&self, path: &str) -> &FieldMetadata {
+        match &self.value_metadata {
+            Some(metadata) if path == "value" => metadata,
+            Some(_) | None => &self.key_metadata,
+        }
+    }
+}
+
+/// Refuses a path the statement reads below `column` that names a member no declaration has.
+fn check_members(column: &Column<'_>, field: &arrow::datatypes::Field) -> Result<()> {
+    for path in column.used {
+        let mut declared = field.data_type();
+        let mut member = String::from(column.path);
+        for part in path {
+            let DataType::Struct(fields) = declared else { break };
+            member.push('.');
+            member.push_str(part);
+            let Some((_, found)) = fields.find(part) else {
+                return Err(DataFusionError::Plan(format!(
+                    "{} declares no member {member} in any runtime",
+                    column.name
+                )));
+            };
+            declared = found.data_type();
+        }
+    }
+    Ok(())
 }
 
 fn column_charge(statement: Option<&Statement>) -> Result<Charge> {

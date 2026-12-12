@@ -27,6 +27,7 @@ use shukuzo_store::runtime::{Facts, Metadata};
 use core::ops::RangeInclusive;
 use core::pin::Pin;
 use shukuzo_core::extrinsic::table::Table;
+use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Requested};
 use shukuzo_store::{BlockTimes, ReadView, Store, code, schema};
@@ -73,7 +74,7 @@ pub(crate) enum Points {
 impl Points {
     fn fields_only(self, call: &Call) -> bool {
         self == Self::Fields
-            && matches!(call, Call::Point { name: _, entry: _, block: _, selected: _, lookup: _ })
+            && matches!(call, Call::Point { name: _, block: _, chain: _, own: _, lookup: _ })
     }
 }
 
@@ -100,39 +101,6 @@ pub(crate) struct Statement {
 pub(crate) type FieldOwner = Arc<dyn Send + Sync>;
 pub(crate) type FieldOwners = Arc<parking_lot::Mutex<Vec<FieldOwner>>>;
 
-#[derive(Clone)]
-struct DeclaredStorage {
-    entry: Entry,
-    metadata: Metadata,
-    spec: u32,
-    first: u32,
-    uncertain: Option<u32>,
-}
-
-impl DeclaredStorage {
-    fn run(
-        &self,
-        store: &Store,
-        name: &TableReference,
-        span: RangeInclusive<u32>,
-        removed: Option<Arc<str>>,
-    ) -> Result<storage::Run> {
-        let Some((_, storage)) = exact_storage(store, &self.metadata, name)? else {
-            return Err(DataFusionError::Plan(format!(
-                "storage declaration {name} is unavailable"
-            )));
-        };
-        Ok(storage::Run {
-            first: self.first,
-            span,
-            spec: self.spec,
-            entry: self.entry.clone(),
-            storage,
-            removed,
-        })
-    }
-}
-
 enum Call {
     Fixed(Fixed),
     Events(RangeInclusive<u32>),
@@ -147,6 +115,8 @@ enum Call {
     },
     Changes {
         name: TableReference,
+        /// Every declaration of the name, which types the columns.
+        chain: Vec<Arc<storage::Declaration>>,
         runs: Vec<storage::Run>,
         blocks: RangeInclusive<u32>,
         keys: Vec<(usize, ScalarValue)>,
@@ -154,9 +124,10 @@ enum Call {
     },
     Point {
         name: TableReference,
-        entry: Entry,
         block: u32,
-        selected: Arc<schema::Storage>,
+        chain: Vec<Arc<storage::Declaration>>,
+        /// The declaration decoding the block's rows.
+        own: Arc<storage::Declaration>,
         lookup: storage::Lookup,
     },
     Diff(RangeInclusive<u32>),
@@ -276,13 +247,15 @@ impl SchemaProvider for FixedSchema {
 /// A pallet's declared relations: their fields, for declarations and planning alike.
 struct PalletSchema {
     source: Arc<CatalogSource>,
-    pallet: Arc<schema::Pallet>,
-    fields: parking_lot::Mutex<BTreeMap<Entry, Arc<dyn TableProvider>>>,
+    pallet: String,
+    /// The entries a runtime through the head declares.
+    members: BTreeSet<String>,
+    fields: parking_lot::Mutex<BTreeMap<String, Arc<dyn TableProvider>>>,
 }
 
 impl fmt::Debug for PalletSchema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PalletSchema").field("pallet", &self.pallet.name()).finish_non_exhaustive()
+        f.debug_struct("PalletSchema").field("pallet", &self.pallet).finish_non_exhaustive()
     }
 }
 
@@ -340,15 +313,6 @@ impl Tables {
         Ok(Self { store, head, code, code_error, extrinsic: (selected, fields) })
     }
 
-    /// The entry and storage declaration a qualified name identifies in the runtime.
-    fn named_storage(
-        &self,
-        metadata: &Metadata,
-        name: &TableReference,
-    ) -> Result<Option<(Entry, Arc<schema::Storage>)>> {
-        exact_storage(&self.store, metadata, name)
-    }
-
     /// The head's execution code, which typed relations require.
     pub(crate) fn code(&self) -> Result<&HeadCode> {
         if let Some(error) = &self.code_error {
@@ -400,18 +364,19 @@ impl Tables {
                 }
                 (Some(BTreeSet::from([Entry::Extrinsics])), visible)
             }
-            Call::Point { name: _, selected, lookup, entry: _, block: _ }
-                if selected.hashers().is_empty() || lookup.is_key() =>
+            Call::Point { name: _, own, lookup, block: _, chain: _ }
+                if own.storage.hashers().is_empty() || lookup.is_key() =>
             {
                 return Ok(None);
             }
-            Call::Point { name: _, entry, block, selected: _, lookup: _ } => {
-                let point =
-                    view.require_point(&self.head, entry, *block).map_err(external("storage"))?;
-                (Some(BTreeSet::from([entry.clone()])), point.capture_start()..=*block)
+            Call::Point { name: _, own, block, chain: _, lookup: _ } => {
+                let point = view
+                    .require_point(&self.head, &own.entry, *block)
+                    .map_err(external("storage"))?;
+                (Some(BTreeSet::from([own.entry.clone()])), point.capture_start()..=*block)
             }
-            Call::Changes { runs, blocks, name: _, keys: _, columns: _ } => {
-                let entries = runs.iter().map(|run| run.entry.clone()).collect();
+            Call::Changes { runs, blocks, name: _, chain: _, keys: _, columns: _ } => {
+                let entries = runs.iter().map(|run| run.declared.entry.clone()).collect();
                 (Some(entries), blocks.clone())
             }
             Call::Lookup { entry, blocks, occurrence: _, value: _ } => {
@@ -423,37 +388,6 @@ impl Tables {
         };
         Ok(Some(Requested { entries, blocks }))
     }
-}
-
-/// The storage declaration under the exact SQL name and a unique physical prefix.
-fn exact_storage(
-    store: &Store,
-    metadata: &Metadata,
-    name: &TableReference,
-) -> Result<Option<(Entry, Arc<schema::Storage>)>> {
-    let Some(owner) = name.schema() else { return Ok(None) };
-    let metadata_facts = facts(store, metadata)?;
-    let pallets = metadata_facts.pallets().map_err(external("tables"))?;
-    let Some(pallet) = pallets.iter().find(|declared| declared.name() == owner) else {
-        return Ok(None);
-    };
-    let Some((_, entry, _)) = pallet.entries().find(|(declared, _, _)| *declared == name.table())
-    else {
-        return Ok(None);
-    };
-    for candidate in pallets {
-        for (declared, prefix, _) in candidate.entries() {
-            let other = candidate.name() != owner || declared != name.table();
-            if prefix == entry && other {
-                let conflict = TableReference::partial(candidate.name(), declared);
-                return Err(DataFusionError::Plan(format!(
-                    "cannot read {name}: both {name} and {conflict} declare the same storage prefix"
-                )));
-            }
-        }
-    }
-    let storage = store.storage(metadata, entry).map_err(external("tables"))?;
-    Ok(storage.map(|storage| (entry.clone(), storage)))
 }
 
 /// The facts of `metadata`, which typed relations require to be portable.
@@ -474,9 +408,13 @@ fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Resul
     Ok(())
 }
 
-/// The head's declarations: fixed relations and each pallet's entries, with fields and no
-/// rows. Statements plan over them with their own prepared relations and table functions.
-pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<MemoryCatalogProvider> {
+/// The declarations through the head: fixed relations and each pallet's entries, with fields and
+/// no rows. Statements plan over them with their own prepared relations and table functions.
+pub(crate) fn declare(
+    default_schema: &str,
+    tables: &Arc<Tables>,
+    view: &ReadView,
+) -> Result<MemoryCatalogProvider> {
     let fixed = MemorySchemaProvider::new();
     for relation in Fixed::ALL {
         let _ = fixed.register_table(
@@ -502,27 +440,33 @@ pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<Memo
     };
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
-    let mut names = BTreeSet::from([
-        TableReference::bare(default_schema),
-        TableReference::bare("information_schema"),
-    ]);
+    let reserved =
+        [TableReference::bare(default_schema), TableReference::bare("information_schema")];
+    // reason: the declared names are a map, so only the head's own metadata shows a pallet or
+    // an entry it declares twice.
+    let mut head = BTreeSet::from(reserved.clone());
     let pallets = match code {
         Some(code) => code.facts.pallets().map_err(external("tables"))?,
         None => &[],
     };
     for pallet in pallets {
-        reserve(&mut names, &TableReference::bare(pallet.name()))?;
+        reserve(&mut head, &TableReference::bare(pallet.name()))?;
         for (entry, _, _) in pallet.entries() {
-            reserve(&mut names, &TableReference::partial(pallet.name(), entry))?;
+            reserve(&mut head, &TableReference::partial(pallet.name(), entry))?;
         }
-        let _ = schemas.register_schema(
-            pallet.name(),
-            Arc::new(PalletSchema {
-                source: Arc::clone(&source),
-                pallet: Arc::clone(pallet),
-                fields: parking_lot::Mutex::default(),
-            }),
-        )?;
+    }
+    let mut names = BTreeSet::from(reserved);
+    let (through, _) = code::state(tables.head.header().number);
+    let declared = view.declared_names(Kind::Storage, through).map_err(external("tables"))?;
+    for (pallet, members) in declared {
+        reserve(&mut names, &TableReference::bare(pallet.as_str()))?;
+        let schema = PalletSchema {
+            source: Arc::clone(&source),
+            pallet: pallet.clone(),
+            members,
+            fields: parking_lot::Mutex::default(),
+        };
+        let _ = schemas.register_schema(&pallet, Arc::new(schema))?;
     }
     Ok(schemas)
 }
@@ -584,8 +528,15 @@ fn request(
             let blocks = from..=to;
             let held = statement.view.write_ranges(&statement.tables.head);
             require_writes(&entry_name, &blocks, &held)?;
-            let runs = statement.change_runs(&entry_name, &blocks)?;
-            Call::Changes { name: entry_name, runs, blocks, keys: Vec::from(keys), columns }
+            let declared = storage::Declared::read(
+                &statement.view,
+                &statement.tables.store,
+                &entry_name,
+                last,
+            )?;
+            let runs = declared.runs(&entry_name, &blocks)?;
+            let (chain, _) = declared.chain(&entry_name)?;
+            Call::Changes { name: entry_name, chain, runs, blocks, keys: Vec::from(keys), columns }
         }
         ("storage_diff", [from, to]) => Call::Diff(block_number(from)?..=block_number(to)?),
         ("events" | "index", [path, value, range @ ..]) if range.len() <= 2 => {
@@ -709,32 +660,9 @@ fn source(state: &SessionState, value: &ScalarValue) -> Result<TableReference> {
     ))
 }
 
-impl PalletSchema {
-    fn entry(&self, name: &str) -> Option<&Entry> {
-        self.pallet.entries().find(|(declared, _, _)| *declared == name).map(|(_, entry, _)| entry)
-    }
-
-    fn storage(&self, name: &TableReference) -> Result<Option<(Entry, Arc<schema::Storage>)>> {
-        let metadata = self.source.metadata.as_ref().expect("a catalogue pallet has metadata");
-        exact_storage(&self.source.store, metadata, name)
-    }
-
-    fn call(&self, name: &str, tables: &Tables) -> Result<Option<Call>> {
-        let name = TableReference::partial(self.pallet.name(), name);
-        let Some((entry, selected)) = self.storage(&name)? else { return Ok(None) };
-        Ok(Some(Call::Point {
-            name,
-            entry,
-            block: tables.head.header().number,
-            selected,
-            lookup: storage::Lookup::Scan,
-        }))
-    }
-}
-
 impl SchemaProvider for PalletSchema {
     fn table_names(&self) -> Vec<String> {
-        self.pallet.entries().map(|(name, _, _)| String::from(name)).collect()
+        self.members.iter().cloned().collect()
     }
 
     fn table<'schema: 'async_trait, 'name: 'async_trait, 'async_trait>(
@@ -745,15 +673,19 @@ impl SchemaProvider for PalletSchema {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let Some(entry) = self.entry(name) else { return Ok(None) };
-            if let Some(table) = self.fields.lock().get(entry) {
+            if !self.members.contains(name) {
+                return Ok(None);
+            }
+            if let Some(table) = self.fields.lock().get(name) {
                 return Ok(Some(Arc::clone(table)));
             }
-            let name = TableReference::partial(self.pallet.name(), name);
-            let Some((_, storage)) = self.storage(&name)? else { return Ok(None) };
-            let fields = point_fields(None, &name, &storage, self.source.declared_at)?;
+            let entry = TableReference::partial(self.pallet.as_str(), name);
+            let (store, head) = (&self.source.store, self.source.declared_at);
+            let declared = storage::Declared::read(&store.read_view(), store, &entry, head)?;
+            let (chain, last) = declared.chain(&entry)?;
+            let fields = point_fields(None, &entry, &chain, &last, head)?;
             let table: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(fields));
-            let table = Arc::clone(self.fields.lock().entry(entry.clone()).or_insert(table));
+            let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
             Ok(Some(table))
         })
     }
@@ -771,7 +703,7 @@ impl SchemaProvider for PalletSchema {
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        self.entry(name).is_some()
+        self.members.contains(name)
     }
 }
 
@@ -800,183 +732,65 @@ impl Statement {
                 "{name} requested block {block} above session block {last}"
             )));
         }
-        let (entry, selected) = self.storage_at(name, block)?;
-        let lookup = storage::lookup(self, name, &selected, keys, storage::KeyScope::Exact)?;
-        Ok(Call::Point { name: name.clone(), entry, block, selected, lookup })
-    }
-
-    fn storage_at(
-        &self,
-        name: &TableReference,
-        block: u32,
-    ) -> Result<(Entry, Arc<schema::Storage>)> {
-        let (state, _) = code::state(block);
-        let metadata = self.metadata(state)?;
-        let Some(found) = self.tables.named_storage(&metadata, name)? else {
-            return Err(DataFusionError::Plan(format!(
-                "storage entry {name} not found at block {block}"
-            )));
+        let declared = storage::Declared::read(&self.view, &self.tables.store, name, last)?;
+        let own = match declared.at(name, block) {
+            Ok(own) => own,
+            // reason: the head's code says itself why it has no metadata.
+            Err(refusal) => {
+                return Err(match &self.tables.code_error {
+                    Some(error) if block == last => DataFusionError::from(error),
+                    Some(_) | None => refusal,
+                });
+            }
         };
-        Ok(found)
-    }
-
-    fn change_runs(
-        &self,
-        name: &TableReference,
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<Vec<storage::Run>> {
-        let preparation = self.preparation()?;
-        let first = *blocks.start();
-        let (mut prefixes, mut latest) = self.earlier_storage(name, first)?;
-        let spans = preparation.typed(blocks.clone()).map_err(external("table_changes"))?;
-        let mut runs = Vec::new();
-        let mut specs = BTreeSet::new();
-        for (span, state, _) in spans {
-            let Some((metadata, spec)) =
-                preparation.metadata_spec(state).map_err(external("table_changes"))?
-            else {
-                return Err(DataFusionError::Plan(format!(
-                    "cannot read {name} at block {}: runtime metadata for state {state} is unavailable",
-                    span.start()
-                )));
-            };
-            let written = self.note_storage(&metadata, name, spec, *span.start(), &mut prefixes)?;
-            if written.is_none() && runs.is_empty() && latest.is_none() {
-                let _ = specs.insert(spec);
-            }
-            if let Some(current) = &written {
-                runs.push(current.run(&self.tables.store, name, span.clone(), None)?);
-                latest = Some(current.clone());
-            }
-            for earlier in prefixes.values() {
-                if written.as_ref().is_some_and(|current| current.entry == earlier.entry) {
-                    continue;
-                }
-                if let Some(missing) = earlier.uncertain {
-                    return Err(DataFusionError::Plan(format!(
-                        "cannot read {name}: runtime metadata at block {missing} is unavailable, so the last owner of a retained storage prefix cannot be established"
-                    )));
-                }
-                let removed = Some(Arc::from(format!("{name}")));
-                runs.push(earlier.run(&self.tables.store, name, span.clone(), removed)?);
-            }
-        }
-        if runs.is_empty()
-            && let Some(latest) = latest
-        {
-            // reason: this declaration provides fields but contributes no rows to the range.
-            runs.push(latest.run(&self.tables.store, name, RangeInclusive::new(1, 0), None)?);
-        }
-        if runs.is_empty() {
-            return Err(DataFusionError::Plan(format!(
-                "table {name} not found over blocks {} to {}; spec versions {specs:?}",
-                blocks.start(),
-                blocks.end()
-            )));
-        }
-        Ok(runs)
-    }
-
-    fn earlier_storage(
-        &self,
-        name: &TableReference,
-        before: u32,
-    ) -> Result<(BTreeMap<Entry, DeclaredStorage>, Option<DeclaredStorage>)> {
-        let mut prefixes = BTreeMap::<Entry, DeclaredStorage>::new();
-        let mut latest = None;
-        let Some(last) = before.checked_sub(1) else { return Ok((prefixes, latest)) };
-        let preparation = self.preparation()?;
-        let runs = preparation.typed(0..=last).map_err(external("table_changes"))?;
-        let mut next = 0;
-        for (span, state, _) in runs {
-            if *span.start() > next {
-                uncertain_prefixes(&mut prefixes, next);
-            }
-            next = span.end().saturating_add(1);
-            let Some((metadata, spec)) =
-                preparation.metadata_spec(state).map_err(external("table_changes"))?
-            else {
-                uncertain_prefixes(&mut prefixes, *span.start());
-                continue;
-            };
-            if let Some(current) =
-                self.note_storage(&metadata, name, spec, *span.start(), &mut prefixes)?
-            {
-                latest = Some(current);
-            }
-        }
-        if next <= last {
-            uncertain_prefixes(&mut prefixes, next);
-        }
-        Ok((prefixes, latest))
-    }
-
-    /// Retains each known prefix whose last declaration names this entry.
-    fn note_storage(
-        &self,
-        metadata: &Metadata,
-        name: &TableReference,
-        spec: u32,
-        first: u32,
-        prefixes: &mut BTreeMap<Entry, DeclaredStorage>,
-    ) -> Result<Option<DeclaredStorage>> {
-        let runtime = facts(&self.tables.store, metadata)?;
-        let pallets = runtime.pallets().map_err(external("table_changes"))?;
-        let named = pallets
-            .iter()
-            .find(|pallet| Some(pallet.name()) == name.schema())
-            .and_then(|pallet| pallet.entries().find(|(declared, _, _)| *declared == name.table()))
-            .map(|(_, prefix, _)| prefix);
-        prefixes.retain(|prefix, _| {
-            Some(prefix) == named
-                || !pallets
-                    .iter()
-                    .any(|pallet| pallet.entries().any(|(_, declared, _)| declared == prefix))
-        });
-        let Some(entry) = named else { return Ok(None) };
-        let known = DeclaredStorage {
-            entry: entry.clone(),
-            metadata: metadata.clone(),
-            spec,
-            first,
-            uncertain: None,
+        let (chain, latest) = declared.chain(name)?;
+        // reason: a block whose runtime declares no such name has no rows of it; the name's last
+        // declaration gives the relation its keys.
+        let lookup = match &own {
+            Some(own) => storage::lookup(self, name, &own.storage, keys, storage::KeyScope::Exact)?,
+            None => storage::Lookup::Missing,
         };
-        let _ = prefixes.insert(entry.clone(), known.clone());
-        Ok(Some(known))
+        Ok(Call::Point { name: name.clone(), block, chain, own: own.unwrap_or(latest), lookup })
     }
 
     pub(crate) fn retain_field(&self, owner: FieldOwner) {
         self.fields.lock().push(owner);
     }
 
-    /// Runtime declarations of the authored ranges that can supply an opaque argument.
+    /// The declarations of the `kind` variant `pallet`.`name` that type the authored ranges,
+    /// each from the first of their blocks it types.
     pub(crate) fn variant_runs(
         &self,
+        kind: Kind,
+        pallet: &str,
+        name: &str,
         requested: &BTreeSet<(u32, u32)>,
     ) -> Result<Vec<crate::variant::Run>> {
         if requested.is_empty() {
             return Ok(Vec::new());
         }
-        let preparation = self.preparation()?;
+        let head = self.tables.head.header().number;
+        let rows = storage::Rows::read(&self.view, kind, pallet, name, head)?;
         let mut declared = BTreeMap::new();
         for &(first, last) in requested {
-            let runs = preparation.typed(first..=last).map_err(external("variant"))?;
-            for (span, state, _) in runs {
-                let Some((metadata, spec)) =
-                    preparation.metadata_spec(state).map_err(external("variant"))?
-                else {
+            for (index, span, held) in rows.typed(&(first..=last)) {
+                let Held::Typed { declared: Some((_, code)), retained: _ } = held else {
                     continue;
                 };
-                let Some(facts) =
-                    self.tables.store.facts(&metadata).map_err(external("variant"))?
-                else {
+                if declared.contains_key(&index) {
+                    continue;
+                }
+                let store = &self.tables.store;
+                let (metadata, spec) = store.declaring(code).map_err(external("variant"))?;
+                let Some(facts) = store.facts(&metadata).map_err(external("variant"))? else {
                     continue;
                 };
-                let _ = declared.entry(*span.start()).or_insert(crate::variant::Run {
+                let run = crate::variant::Run {
                     start: *span.start(),
                     spec,
                     schema: facts.types().clone(),
-                });
+                };
+                let _ = declared.insert(index, run);
             }
         }
         Ok(declared.into_values().collect())
@@ -989,6 +803,7 @@ impl Statement {
     fn changes(
         &self,
         name: &TableReference,
+        chain: &[Arc<storage::Declaration>],
         runs: Vec<storage::Run>,
         blocks: RangeInclusive<u32>,
         keys: &[(usize, ScalarValue)],
@@ -998,7 +813,7 @@ impl Statement {
         let intervals: Vec<_> =
             captured.writes().iter().filter(|range| !range.is_empty()).cloned().collect();
         require_writes(name, &blocks, &intervals)?;
-        let aligned = storage::align(self, name, &blocks, &runs, columns)?;
+        let aligned = storage::align(self, name, &blocks, chain, &runs, columns)?;
         history::changes(self, name, runs, blocks, keys, &aligned)
     }
 
@@ -1061,29 +876,35 @@ impl Statement {
         blocks: &RangeInclusive<u32>,
         columns: &arguments::Columns,
     ) -> Result<Arc<storage::Aligned>> {
-        let preparation = self.preparation()?;
-        let runs = preparation
-            .entry(&Entry::Extrinsics, blocks.clone())
-            .map_err(external("extrinsics"))?;
+        let head = self.tables.head.header().number;
+        let rows = storage::Rows::read(&self.view, Kind::Extension, "", "", head)?;
+        // reason: genesis has no body.
+        let bodies = (*blocks.start()).max(1)..=*blocks.end();
         let mut selected = Vec::new();
-        for (span, state, _) in runs {
-            let Some((metadata, spec)) =
-                preparation.metadata_spec(state).map_err(external("extrinsics"))?
+        for (_, span, held) in rows.typed(&bodies) {
+            let first = *span.start();
+            let code = match held {
+                Held::Typed { declared: Some((_, code)), retained: _ } => code,
+                Held::Typed { declared: None, retained: _ } => {
+                    return Err(DataFusionError::Plan(format!(
+                        "the runtime has no portable extrinsics declaration at block {first}"
+                    )));
+                }
+                Held::Untyped => {
+                    return Err(DataFusionError::Plan(format!(
+                        "extrinsic metadata is unavailable at block {first}"
+                    )));
+                }
+            };
+            let store = &self.tables.store;
+            let (metadata, spec) = store.declaring(code).map_err(external("extrinsics"))?;
+            let Some(table) = store.extrinsic_table(&metadata).map_err(external("extrinsics"))?
             else {
                 return Err(DataFusionError::Plan(format!(
-                    "extrinsic metadata is unavailable at block {}",
-                    span.start()
+                    "spec {spec} has no portable extrinsics declaration at block {first}"
                 )));
             };
-            let Some(table) =
-                self.tables.store.extrinsic_table(&metadata).map_err(external("extrinsics"))?
-            else {
-                return Err(DataFusionError::Plan(format!(
-                    "spec {spec} has no portable extrinsics declaration at block {}",
-                    span.start()
-                )));
-            };
-            selected.push(storage::BodyDeclaration { first: *span.start(), spec, table });
+            selected.push(storage::BodyDeclaration { first, spec, table });
         }
         let aligned = storage::bodies(self, blocks, &selected, columns)?;
         Ok(Arc::new(aligned))
@@ -1091,9 +912,9 @@ impl Statement {
 
     fn prepare_named(&self, call: Call, points: Points) -> Result<Arc<dyn TableProvider>> {
         if points == Points::Fields
-            && let Call::Point { name, block, selected, entry: _, lookup: _ } = &call
+            && let Call::Point { name, block, chain, own, lookup: _ } = &call
         {
-            let fields = point_fields(Some(self), name, selected, *block)?;
+            let fields = point_fields(Some(self), name, chain, own, *block)?;
             return Ok(Arc::new(EmptyTable::new(fields)));
         }
         self.prepare(call)
@@ -1107,11 +928,11 @@ impl Statement {
             Call::Extrinsics { blocks, columns, signer } => {
                 Arc::new(self.extrinsics(blocks, &columns, signer.as_ref())?)
             }
-            Call::Point { name, entry, block, selected, lookup } => {
-                Arc::new(storage::table(self, &name, entry, block, &selected, lookup)?)
+            Call::Point { name, block, chain, own, lookup } => {
+                Arc::new(storage::table(self, &name, block, &chain, &own, lookup)?)
             }
-            Call::Changes { name, runs, blocks, keys, columns } => {
-                Arc::new(self.changes(&name, runs, blocks, &keys, &columns)?)
+            Call::Changes { name, chain, runs, blocks, keys, columns } => {
+                Arc::new(self.changes(&name, &chain, runs, blocks, &keys, &columns)?)
             }
             Call::Diff(blocks) => Arc::new(state::diff(self, blocks)?.1),
             Call::Lookup { occurrence, entry, value, blocks } => Arc::new(match occurrence {
@@ -1216,8 +1037,7 @@ impl Statement {
                 | arguments::Source::Point { name: _, block: _ } => None,
             })
             .collect();
-        let mut relations =
-            named_relations(&statement.tables, state, references, &catalogs, &located_bodies)?;
+        let mut relations = named_relations(&statement, state, references, &located_bodies)?;
         if points == Points::Fields {
             relations.retain(|(_, call)| {
                 !matches!(call, Call::Extrinsics { blocks: _, columns: _, signer: _ })
@@ -1266,7 +1086,7 @@ impl Statement {
         if inputs.is_empty() {
             return Ok(());
         }
-        crate::probe::reach(crate::probe::Site::BeforeHistory { state, statement: self });
+        crate::probe::reach(crate::probe::Site::BeforeHistory { state });
         let budget = history::query(&self.pool)?;
         let capture = self
             .view
@@ -1432,22 +1252,21 @@ fn requested_relations(
     Ok(requested)
 }
 
-fn uncertain_prefixes(prefixes: &mut BTreeMap<Entry, DeclaredStorage>, first: u32) {
-    for prefix in prefixes.values_mut() {
-        let _ = prefix.uncertain.get_or_insert(first);
-    }
-}
-
 fn point_fields(
     statement: Option<&Statement>,
     name: &TableReference,
-    storage: &Arc<schema::Storage>,
+    chain: &[Arc<storage::Declaration>],
+    own: &storage::Declaration,
     block: u32,
 ) -> Result<SchemaRef> {
-    let native = storage.fields();
-    if native.fields().iter().any(|field| wire_enum(field.data_type(), crate::session::Depth::ROOT))
+    let native = own.storage.fields();
+    if chain.len() > 1
+        || native
+            .fields()
+            .iter()
+            .any(|field| wire_enum(field.data_type(), crate::session::Depth::ROOT))
     {
-        let aligned = storage::point_shape(statement, name, storage, block)?;
+        let aligned = storage::point_shape(statement, name, chain, own, block)?;
         // The view owns its field tree. The catalogue can release the alignment here.
         return Ok(table::views(&aligned.fields()));
     }
@@ -1531,57 +1350,50 @@ fn resolved_catalogs(
         .collect()
 }
 
-/// The calls that the relations `references` name, each with its resolved name; a name that no
-/// catalog or fixed relation declares is skipped.
+/// The calls that the relations `references` name, each with its resolved name: a fixed relation
+/// of the default schema, or the entry a pallet and member name, read at the head. Any other
+/// name is skipped.
 fn named_relations(
-    tables: &Tables,
+    statement: &Statement,
     state: &SessionState,
     references: Vec<TableReference>,
-    catalogs: &BTreeMap<Arc<str>, Arc<dyn CatalogProvider>>,
     located_bodies: &[&TableReference],
 ) -> Result<Vec<(ResolvedTableReference, Call)>> {
     let options = state.config_options();
+    let head = statement.tables.head.header().number;
     let mut relations = Vec::new();
     for name in references {
         let resolved =
             name.resolve(&options.catalog.default_catalog, &options.catalog.default_schema);
-        if relations.iter().any(|(existing, _)| existing == &resolved) {
+        if *resolved.catalog != *options.catalog.default_catalog
+            || relations.iter().any(|(existing, _)| existing == &resolved)
+        {
             continue;
         }
-        let Some(provider) =
-            catalogs.get(&resolved.catalog).and_then(|catalog| catalog.schema(&resolved.schema))
-        else {
-            if resolved.catalog.as_ref() == options.catalog.default_catalog
-                && resolved.schema.as_ref() != options.catalog.default_schema
-                && resolved.schema.as_ref() != "information_schema"
-                && let Some(error) = &tables.code_error
-            {
-                return Err(DataFusionError::from(error));
-            }
-            continue;
-        };
-        let call = match provider.downcast_ref::<PalletSchema>() {
-            Some(schema) => schema.call(&resolved.table, tables)?,
-            None if *resolved.schema == *options.catalog.default_schema => {
-                match resolved.table.as_ref() {
-                    "extrinsics"
-                        if !located_bodies.iter().any(|written| {
-                            (*written).clone().resolve(
-                                &options.catalog.default_catalog,
-                                &options.catalog.default_schema,
-                            ) == resolved
-                        }) =>
-                    {
-                        Some(Call::Extrinsics {
-                            blocks: 1..=tables.head.header().number,
-                            columns: arguments::Columns::default(),
-                            signer: None,
-                        })
-                    }
-                    table => Fixed::parse(table).map(Call::Fixed),
+        let call = if *resolved.schema == *options.catalog.default_schema {
+            match resolved.table.as_ref() {
+                "extrinsics"
+                    if !located_bodies.iter().any(|written| {
+                        (*written).clone().resolve(
+                            &options.catalog.default_catalog,
+                            &options.catalog.default_schema,
+                        ) == resolved
+                    }) =>
+                {
+                    Some(Call::Extrinsics {
+                        blocks: 1..=head,
+                        columns: arguments::Columns::default(),
+                        signer: None,
+                    })
                 }
+                table => Fixed::parse(table).map(Call::Fixed),
             }
-            None => None,
+        } else if resolved.schema.as_ref() == "information_schema" {
+            None
+        } else {
+            let entry =
+                TableReference::partial(Arc::clone(&resolved.schema), Arc::clone(&resolved.table));
+            Some(statement.point(&entry, None, &[])?)
         };
         if let Some(call) = call {
             relations.push((resolved, call));
@@ -1592,11 +1404,11 @@ fn named_relations(
 
 fn variant_range(call: &Call) -> Option<RangeInclusive<u32>> {
     match call {
-        Call::Point { block, name: _, entry: _, selected: _, lookup: _ } => Some(*block..=*block),
+        Call::Point { block, name: _, chain: _, own: _, lookup: _ } => Some(*block..=*block),
         Call::Extrinsics { blocks, columns, signer: _ } if reads_body_layout(columns) => {
             Some(blocks.clone())
         }
-        Call::Changes { blocks, name: _, runs: _, keys: _, columns: _ }
+        Call::Changes { blocks, name: _, chain: _, runs: _, keys: _, columns: _ }
         | Call::Events(blocks)
         | Call::Lookup {
             occurrence: shukuzo_store::import::Occurrence::Events,
@@ -1635,15 +1447,15 @@ impl fmt::Debug for Tables {
 pub(crate) mod tests {
     use super::*;
 
-    type Backfill = Box<dyn FnOnce(bool) + Send>;
+    type Backfill = Box<dyn FnOnce() + Send>;
 
     pub(crate) struct BeforeHistory(pub parking_lot::Mutex<Option<Backfill>>);
 
-    pub(crate) fn before_history(state: &SessionState, statement: &Statement) {
+    pub(crate) fn before_history(state: &SessionState) {
         if let Some(hook) = state.config().get_extension::<BeforeHistory>()
             && let Some(backfill) = hook.0.lock().take()
         {
-            backfill(statement.preparation.get().is_some());
+            backfill();
         }
     }
 

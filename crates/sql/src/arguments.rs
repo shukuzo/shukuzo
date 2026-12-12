@@ -14,12 +14,12 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::sql::planner::object_name_to_table_reference;
 use datafusion::sql::sqlparser::ast::{
     self, BinaryOperator, ExprWithAlias, FunctionArg, FunctionArgExpr, FunctionArgOperator,
-    ObjectName, Select, Spanned as _, TableAlias, TableFactor, TableVersion, UnaryOperator, Value,
-    ValueWithSpan, Visit as _,
+    ObjectName, Select, Spanned as _, TableAlias, TableFactor, TableVersion, Value, ValueWithSpan,
+    Visit as _,
 };
 use datafusion::sql::sqlparser::tokenizer::Location;
 
-use core::ops::RangeInclusive;
+use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -318,19 +318,19 @@ struct ColumnNames {
 impl ast::Visitor for ColumnNames {
     type Break = core::convert::Infallible;
 
-    fn pre_visit_expr(&mut self, expression: &ast::Expr) -> core::ops::ControlFlow<Self::Break> {
+    fn pre_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
         if self.nested != 0 {
             self.nested += 1;
         } else if let Some(path) = column_path(expression, Depth::ROOT) {
             let _ = self.paths.insert(path);
             self.nested = 1;
         }
-        core::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 
-    fn post_visit_expr(&mut self, _: &ast::Expr) -> core::ops::ControlFlow<Self::Break> {
+    fn post_visit_expr(&mut self, _: &ast::Expr) -> ControlFlow<Self::Break> {
         self.nested = self.nested.saturating_sub(1);
-        core::ops::ControlFlow::Continue(())
+        ControlFlow::Continue(())
     }
 }
 
@@ -500,8 +500,7 @@ impl<'call> Arguments<'call> {
                 "VERSION AS OF on {name} requires an unsigned integer literal or parameter"
             )));
         }
-        let expression = self.plan(expression)?;
-        let value = constant(&expression)?;
+        let value = constant(self.plan(expression)?)?;
         Ok(Version::Number(block_number(&value)?))
     }
 
@@ -523,7 +522,7 @@ impl<'call> Arguments<'call> {
             clippy::wildcard_enum_match_arm,
             reason = "these are the only scalar types admitted as timestamps"
         )]
-        let milliseconds = match self.constant(expression)? {
+        let milliseconds = match self.scalar(expression)? {
             ScalarValue::Utf8(Some(text))
             | ScalarValue::LargeUtf8(Some(text))
             | ScalarValue::Utf8View(Some(text)) => {
@@ -640,7 +639,7 @@ impl<'call> Arguments<'call> {
             return Ok(None);
         }
         let value = self.plan(expression)?;
-        Ok(block_number(&constant(&value)?).ok())
+        Ok(block_number(&constant(value)?).ok())
     }
 
     pub(crate) fn select(&mut self, select: &Select) -> Result<()> {
@@ -665,9 +664,10 @@ impl<'call> Arguments<'call> {
                 }
                 ast::Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
                     if let Some((column, value)) =
-                        literal_key(left, right).or_else(|| literal_key(right, left))
+                        key_operand(left, right).or_else(|| key_operand(right, left))
+                        && let Expr::Literal(value, _) = self.fold(value)?
                     {
-                        equality.push((column, self.constant(value)?));
+                        equality.push((column, value));
                     }
                 }
                 _ => {}
@@ -840,10 +840,14 @@ impl<'call> Arguments<'call> {
         Ok(())
     }
 
-    fn constant(&self, value: &ast::Expr) -> Result<ScalarValue> {
-        let expression = self.plan(value)?;
+    /// `value` folded as far as it folds before capture.
+    fn fold(&self, value: &ast::Expr) -> Result<Expr> {
         let mut simplify = None;
-        fold_constant(self.state, expression, &mut simplify)
+        fold_constant(self.state, self.plan(value)?, &mut simplify)
+    }
+
+    fn scalar(&self, value: &ast::Expr) -> Result<ScalarValue> {
+        constant(self.fold(value)?)
     }
 
     fn values(
@@ -1035,6 +1039,11 @@ fn scalar_args(function: &ast::Function) -> Option<Vec<&ast::Expr>> {
     arguments.args.iter().map(function_arg).collect()
 }
 
+/// The text of a positional argument that is a string literal.
+pub(crate) fn literal_argument(argument: &FunctionArg) -> Option<&str> {
+    function_arg(argument).and_then(literal_name)
+}
+
 fn function_arg(arg: &FunctionArg) -> Option<&ast::Expr> {
     let FunctionArg::Unnamed(FunctionArgExpr::Expr(expression)) = arg else { return None };
     Some(expression)
@@ -1163,7 +1172,27 @@ fn intersect_block(
     }
 }
 
-fn literal_key<'sql>(
+/// Stops at the first column or subquery an operand names.
+struct Bound;
+
+impl ast::Visitor for Bound {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<()> {
+        if matches!(expression, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// A key column and the operand it equals, where that operand names no column and no subquery.
+fn key_operand<'sql>(
     column: &'sql ast::Expr,
     value: &'sql ast::Expr,
 ) -> Option<(&'sql [ast::Ident], &'sql ast::Expr)> {
@@ -1177,18 +1206,9 @@ fn literal_key<'sql>(
     if field.value != "signed_account" && !field.value.starts_with("key_") {
         return None;
     }
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "other expressions stay ordinary predicates"
-    )]
-    let literal = match value {
-        ast::Expr::Value(_) | ast::Expr::TypedString(_) => true,
-        ast::Expr::UnaryOp { op: UnaryOperator::Plus | UnaryOperator::Minus, expr } => {
-            matches!(expr.as_ref(), ast::Expr::Value(_))
-        }
-        _ => false,
-    };
-    if literal { Some((parts, value)) } else { None }
+    let mut bound = Bound;
+    let free = value.visit(&mut bound).is_continue();
+    if free { Some((parts, value)) } else { None }
 }
 
 fn parameter_name(id: &str) -> Result<&str> {
@@ -1258,19 +1278,20 @@ pub(crate) fn table_function(
 /// Constant folding before capture cannot depend on the execution clock.
 fn simplified(state: &SessionState, expressions: Vec<Expr>) -> Result<Vec<ScalarValue>> {
     let mut simplify = None;
-    expressions
-        .into_iter()
-        .map(|expression| fold_constant(state, expression, &mut simplify))
-        .collect()
+    let mut values = Vec::with_capacity(expressions.len());
+    for expression in expressions {
+        values.push(constant(fold_constant(state, expression, &mut simplify)?)?);
+    }
+    Ok(values)
 }
 
 fn fold_constant(
     state: &SessionState,
     expression: Expr,
     simplify: &mut Option<ExprSimplifier>,
-) -> Result<ScalarValue> {
-    if let Expr::Literal(value, _) = expression {
-        return Ok(value);
+) -> Result<Expr> {
+    if matches!(expression, Expr::Literal(_, _)) {
+        return Ok(expression);
     }
     let schema = DFSchema::empty();
     let expression =
@@ -1284,12 +1305,12 @@ fn fold_constant(
     });
     let expression = simplify.simplify(simplify.coerce(expression, &schema)?)?;
     let _ = expression.apply(crate::session::arithmetic::check_constant)?;
-    constant(&expression)
+    Ok(expression)
 }
 
-fn constant(expression: &Expr) -> Result<ScalarValue> {
+fn constant(expression: Expr) -> Result<ScalarValue> {
     if let Expr::Literal(value, _) = expression {
-        Ok(value.clone())
+        Ok(value)
     } else {
         Err(DataFusionError::Plan(String::from("table-function arguments must be bound constants")))
     }

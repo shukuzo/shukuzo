@@ -2538,7 +2538,8 @@ fn flat_source(published: &Published, block: u32, absent: Option<u32>) -> bool {
         && absent.is_none_or(|at| at <= published.view.applied)
 }
 
-/// Exact logical point in the supplied immutable source view.
+/// Exact logical point in the supplied immutable source view. `admit` keeps what the row holds;
+/// what the read admits for its readers is released when it returns.
 #[expect(
     clippy::too_many_arguments,
     reason = "one exact point borrows its capture, block, provenance and admission"
@@ -2577,10 +2578,26 @@ pub(crate) fn exact_in(
         {
             return flat_answer(&published, &point, block, provenance, admit);
         }
-        select_files(
-            core, chain, published, &point, block, absent, proof, provenance, admit, &mut stats,
+        // reason: the readers this read opens end with it, so their workspace is admitted beside
+        // the caller's charge, which keeps the row alone.
+        let mut readers = admit.split(0);
+        let row = select_files(
+            core,
+            chain,
+            published,
+            &point,
+            block,
+            absent,
+            proof,
+            provenance,
+            &mut readers,
+            &mut stats,
             None,
-        )
+        )?;
+        if let Some(row) = &row {
+            admit.absorb(readers.split(row.bytes()));
+        }
+        Ok(row)
     })();
     (result, stats)
 }

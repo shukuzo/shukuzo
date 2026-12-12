@@ -1987,9 +1987,14 @@ fn runtime_facts_follow_the_kept_code_identities() {
         .insert(4001, Some(removed))
         .unwrap();
     {
+        // reason: removal reads the facts of the codes it keeps, so each row is the one a code
+        // that was never asked for its metadata has.
+        let version = runtime::version("pruned", 1, 1, &[("Core", 4)]);
+        let calls = Vec::<((String, Vec<u8>), Vec<u8>)>::new();
+        let row = ((version, None::<Vec<u8>>, calls), None::<Vec<u8>>).encode();
         let mut facts = write.open_table(crate::runtime::PREPARED).unwrap();
         for hash in [removed, kept, own] {
-            let _ = facts.insert(hash, b"facts".as_slice()).unwrap();
+            let _ = facts.insert(hash, row.as_slice()).unwrap();
         }
     }
     store.commit_flushed(write, store.core().facts()).unwrap();

@@ -947,7 +947,7 @@ fn prune_code_history(
         waiting.push((key.value().0, record.value().range));
     }
     drop(pending);
-    let _ = code::history::prune::<code::history::CodeHash>(
+    let forgotten = code::history::prune::<code::history::CodeHash>(
         &mut write.open_table(code::history::IDENTITIES)?,
         &next.catalogue,
         &waiting,
@@ -955,6 +955,9 @@ fn prune_code_history(
     )?;
     // reason: a former override's facts can become unused without deleting a recorded identity.
     crate::runtime::follow_code(write, store)?;
+    if forgotten {
+        code::declared::fold(write, store)?;
+    }
     let _ = code::history::prune::<code::history::HeapPages>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,
         &next.catalogue,

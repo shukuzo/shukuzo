@@ -405,12 +405,42 @@ impl Aura {
 
 type Responses = Vec<((String, Vec<u8>), Vec<u8>)>;
 
-#[derive(Decode)]
+/// The facts `runtimes/2` holds of a code being recorded, and the code where they lack its
+/// metadata.
+pub(crate) struct Admitted {
+    facts: Arc<Prepared>,
+    code: Option<Code>,
+}
+
+impl Admitted {
+    /// The version of the code.
+    pub(crate) fn version(&self) -> &RuntimeVersion {
+        self.facts.version()
+    }
+}
+
 struct RuntimeRow {
     version: RuntimeVersion,
     selected: Option<Vec<u8>>,
     calls: Responses,
     aura: Option<Vec<u8>>,
+}
+
+/// The `Core` API version whose runtime version has every field.
+const COMPLETE: u32 = 4;
+
+impl Decode for RuntimeRow {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        // reason: a row holds every field of its version, and a version decodes by itself only
+        // the fields its own `Core` API declares.
+        let version = RuntimeVersion::decode_with_version_hint(input, Some(COMPLETE))?;
+        let selected = Decode::decode(input)?;
+        let calls = Decode::decode(input)?;
+        let aura = Decode::decode(input)?;
+        Ok(Self { version, selected, calls, aura })
+    }
 }
 
 #[derive(Default)]
@@ -558,6 +588,33 @@ impl Store {
         Ok(stored(self, hash)?.and_then(|prepared| {
             prepared.metadata().map(|metadata| (prepared.version.clone(), metadata.identity()))
         }))
+    }
+
+    /// The metadata and spec version of the code `hash` names, which the declaration history
+    /// records with every declaration it holds; refused where `runtimes/2` holds none.
+    pub fn declaring(&self, hash: &[u8; DIGEST_BYTES]) -> Result<(Metadata, u32), StoreError> {
+        let Some(facts) = stored(self, hash)? else { return Err(StoreError::UnknownMetadata) };
+        let Some(metadata) = facts.metadata() else { return Err(StoreError::UnknownMetadata) };
+        Ok((metadata.clone(), facts.version.spec_version))
+    }
+
+    /// The schema the code `hash` names declares for `entry`, with the code's spec version;
+    /// `None` where it declares no such entry. The code's metadata is read only where its
+    /// identity or the schema is not derived yet.
+    pub fn declared(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+        entry: &Entry,
+    ) -> Result<Option<(u32, Arc<Storage>)>, StoreError> {
+        let runtimes = self.runtimes();
+        let Declarer { identity, spec } = shared(&runtimes.identities, *hash, || {
+            let (metadata, spec) = self.declaring(hash)?;
+            Ok(Declarer { identity: metadata.identity(), spec })
+        })?;
+        let storage = runtimes.storage(&identity, entry, || {
+            self.declaring(hash).map(|(metadata, _)| Some(metadata))
+        })?;
+        Ok(storage.map(|storage| (spec, storage)))
     }
 
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
@@ -783,6 +840,13 @@ impl Facts {
     }
 }
 
+/// A code's metadata identity and its spec version.
+#[derive(Clone, Copy)]
+struct Declarer {
+    identity: [u8; DIGEST_BYTES],
+    spec: u32,
+}
+
 /// Executable runtimes, derived once per content hash, sharing their `Code`. What
 /// metadata alone declares is keyed by the metadata identity, so an imported file's declared
 /// identity finds its schema without resolving history.
@@ -798,6 +862,9 @@ pub(crate) struct Cache {
         reason = "a metadata identity and an entry's canonical bytes key one declared schema"
     )]
     schemas: Mutex<Map<([u8; DIGEST_BYTES], Vec<u8>), Option<Arc<Storage>>>>,
+    /// Each code's metadata identity and spec version, by which a schema the code declares is
+    /// found without its metadata.
+    identities: Mutex<Map<[u8; DIGEST_BYTES], Declarer>>,
     executor: Executor,
     #[expect(
         clippy::disallowed_types,
@@ -807,7 +874,8 @@ pub(crate) struct Cache {
 }
 
 /// The runtime cache's maps, in the order `Cache::entries` counts them.
-pub(crate) const MAPS: [&str; 5] = ["codes", "preparations", "facts", "tables", "schemas"];
+pub(crate) const MAPS: [&str; 6] =
+    ["codes", "preparations", "facts", "tables", "schemas", "identities"];
 
 impl Cache {
     /// Each map's entries, in `MAPS` order: the count each evicts or trims by. Each count is its
@@ -818,7 +886,8 @@ impl Cache {
         let facts = self.facts.lock().len();
         let tables = self.tables.lock().len();
         let schemas = self.schemas.lock().len();
-        [codes, preparations, facts, tables, schemas]
+        let identities = self.identities.lock().len();
+        [codes, preparations, facts, tables, schemas, identities]
     }
 
     /// The runtimes the operator supplied, by `spec_version`.
@@ -849,6 +918,8 @@ impl Cache {
             facts: Mutex::new(Owners::default()),
             tables: Mutex::new(map(TABLES)),
             schemas: Mutex::new(map(SCHEMAS)),
+            // reason: a schema is found through its code's identity, so as many are kept.
+            identities: Mutex::new(map(SCHEMAS)),
             executor: chain.executor().clone(),
             store,
         }
@@ -987,6 +1058,59 @@ impl Cache {
             &self.executor,
             Weak::clone(&self.store),
         )?))
+    }
+
+    /// The facts `runtimes/2` holds of the code `hash` in `write`, and beside them the code
+    /// itself, read from `blob`, where they lack its metadata. `None` without a row and without
+    /// a blob.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "code that only derives its facts is attached to no store"
+    )]
+    pub(crate) fn admitted<B: AsRef<[u8]>>(
+        &self,
+        write: &redb::WriteTransaction,
+        hash: &[u8; DIGEST_BYTES],
+        blob: impl FnOnce() -> Result<Option<B>, StoreError>,
+    ) -> Result<Option<Admitted>, StoreError> {
+        let held = {
+            let table = write.open_table(PREPARED)?;
+            let row = table.get(*hash)?;
+            row.map(|row| Prepared::decode(row.value())).transpose()?.map(Arc::new)
+        };
+        if let Some(facts) = held.as_ref().filter(|facts| facts.metadata().is_some()) {
+            return Ok(Some(Admitted { facts: Arc::clone(facts), code: None }));
+        }
+        let Some(blob) = blob()? else {
+            return Ok(held.map(|facts| Admitted { facts, code: None }));
+        };
+        let code = Code::authenticated(blob.as_ref(), hash, held, &self.executor, Weak::new())?;
+        Ok(Some(Admitted { facts: code.record()?, code: Some(code) }))
+    }
+
+    /// The facts of `admitted` with the code's metadata wherever it answers for it: metadata
+    /// the row lacked is derived and written in `write`, so the transaction that records a code
+    /// records what its runtime declares.
+    pub(crate) fn declared(
+        &self,
+        write: &redb::WriteTransaction,
+        admitted: Admitted,
+    ) -> Result<Arc<Prepared>, StoreError> {
+        let Admitted { facts: held, code } = admitted;
+        let Some(code) = code else { return Ok(held) };
+        // reason: a runtime that does not answer for its metadata still executes its blocks, so
+        // its code is recorded and its typed reads are refused.
+        let Ok(facts) = code.prepared(|| Ok(OFFCHAIN)) else { return Ok(held) };
+        if let Some((metadata, selected)) = facts.typed.get() {
+            let encoded = facts.encode_responses(
+                &facts.responses(),
+                Some(selected.as_slice()),
+                facts.aura.get(),
+            );
+            write_recording(write, &code.hash, &encoded, Some(&metadata.original.1))?;
+            let _ = self.preparations.lock().insert(code.hash, Arc::clone(&facts));
+        }
+        Ok(facts)
     }
 
     /// Prepares the runtime `blob`, named `identity`, under `heap_pages`, as every call of it

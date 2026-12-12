@@ -31,6 +31,8 @@ use crate::pruning::Pruning;
 use crate::{ErrorKind, Store, StoreError, Unfinalized, genesis};
 use shukuzo_core::memory::Budget;
 
+pub(crate) mod declared;
+
 /// The chain of causes beneath `error`.
 fn causes(error: &StoreError) -> impl Iterator<Item = &(dyn core::error::Error + 'static)> {
     core::iter::successors(core::error::Error::source(error), |cause| cause.source())

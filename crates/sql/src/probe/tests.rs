@@ -7,7 +7,7 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
             crate::preparation::tests::CAPTURES
                 .set(crate::preparation::tests::CAPTURES.get() + amount);
         }
-        Site::BeforeHistory { state: _, statement: _ } => {}
+        Site::BeforeHistory { state: _ } => {}
     }
     reach(site);
 }
@@ -15,9 +15,7 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
 /// Runs the hook a test set for `site`.
 pub(crate) fn reach(site: Site<'_>) {
     match site {
-        Site::BeforeHistory { state, statement } => {
-            crate::tables::tests::before_history(state, statement);
-        }
+        Site::BeforeHistory { state } => crate::tables::tests::before_history(state),
         Site::Captured => {}
     }
 }

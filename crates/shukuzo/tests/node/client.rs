@@ -2179,15 +2179,15 @@ fn execution_clients_share_runtimes() {
     });
 }
 
-/// Closing derives a code's typed facts on the runtime instance that executed the blocks it types.
-/// The SDK executor keys an instance by code hash and heap strategy
+/// A code's typed facts are derived as the block that writes it is recorded, so closing derives
+/// none and prepares no runtime. The SDK executor keys an instance by code hash and heap strategy
 /// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), and a block executes under its
 /// parent state's `:heappages` (`executor.rs:511-523`). Block 1 installs a second code, which
 /// executes block 2 alone and installs a third, which executes the rest of the first file range.
 /// Closing that range prepares no runtime under the default heap, under a nondefault
 /// `:heappages`, and where block 2 also changes `:heappages`, so the second code's last block
-/// executed under a value its post-state no longer holds. Each closing stores the facts it
-/// derived, and a fresh executor prepares exactly one runtime for the same code.
+/// executed under a value its post-state no longer holds. A fresh executor prepares exactly one
+/// runtime for the same code.
 #[test]
 fn closing_compiles_no_executed_runtime() {
     shukuzo_test_utils::process::alone(|| {
@@ -2277,7 +2277,7 @@ fn closing_compiles_no_executed_runtime() {
                     let hash = |code: &[u8]| BlakeTwo256::hash(code).0;
                     assert!(store.prepared(&hash(&first)).unwrap().is_some());
                     for code in [&second, &third] {
-                        assert_eq!(store.prepared(&hash(code)).unwrap(), None);
+                        assert!(store.prepared(&hash(code)).unwrap().is_some());
                     }
                     let before = events.preparations();
                     store.close_all().unwrap();

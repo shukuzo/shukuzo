@@ -106,14 +106,15 @@ impl core::fmt::Debug for Head {
     }
 }
 
-/// Each metadata identity's declarations, held while a head or session holds them.
+/// Each metadata identity's declarations under one revision of the declaration history, held
+/// while a head or session holds them.
 #[expect(
     clippy::disallowed_types,
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
 type Runtimes = parking_lot::Mutex<
     HashMap<
-        Option<[u8; METADATA_HASH_LEN]>,
+        (Option<[u8; METADATA_HASH_LEN]>, u64),
         Weak<MemoryCatalogProvider>,
         BuildHasherDefault<DefaultHasher>,
     >,
@@ -367,8 +368,9 @@ fn position(declared: &Declaration) -> (u64, u32) {
     (declared.revision, declared.tables.head.header().number)
 }
 
-/// The tables at `head` and the declarations of its metadata identity: the ones a head or session
-/// holds, else declared once and shared from here.
+/// The tables at `head` and the declarations of its metadata identity under the view's
+/// declaration history: the ones a head or session holds, else declared once and shared from
+/// here.
 fn declare(
     view: &ReadView,
     runtimes: &Runtimes,
@@ -377,16 +379,19 @@ fn declare(
 ) -> Result<Arc<Declaration>, DataFusionError> {
     let revision = view.revision();
     let tables = Arc::new(Tables::new(view, head)?);
-    let metadata = tables.code.as_ref().map(|code| code.metadata.identity());
+    let declared = (
+        tables.code.as_ref().map(|code| code.metadata.identity()),
+        view.declarations_revision().map_err(crate::error::external("declarations"))?,
+    );
     #[expect(
         clippy::disallowed_types,
         reason = "the entry for a metadata identity expires with the last head or session holding it"
     )]
-    let held = runtimes.lock().get(&metadata).and_then(Weak::upgrade);
+    let held = runtimes.lock().get(&declared).and_then(Weak::upgrade);
     let catalog = match held {
         Some(catalog) => catalog,
         None => {
-            let catalog = Arc::new(tables::declare(naming, &tables)?);
+            let catalog = Arc::new(tables::declare(naming, &tables, view)?);
             let mut runtimes = runtimes.lock();
             let mut expired: Vec<_> = runtimes
                 .iter()
@@ -397,7 +402,7 @@ fn declare(
             for key in expired {
                 let _ = runtimes.remove(&key);
             }
-            let _ = runtimes.insert(metadata, Arc::downgrade(&catalog));
+            let _ = runtimes.insert(declared, Arc::downgrade(&catalog));
             catalog
         }
     };

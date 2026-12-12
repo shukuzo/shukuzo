@@ -1993,6 +1993,8 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     if version < crate::format::STORE {
         let _ = held.names.insert(String::from(MERKLE.name()));
         let _ = held.names.insert(String::from(crate::unfinalized::STAGED.name()));
+    } else {
+        open_required(held, code::declared::DECLARATIONS)?;
     }
     undeclared(
         read,
@@ -2026,6 +2028,7 @@ fn initialize(
     let write = db.begin_write()?;
     let created = &write;
     chain_tables!(created, create);
+    create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
     let _ = write.open_table(CATALOGUE_REVISION)?.insert((), 0)?;
     crate::unfinalized::write_leaves(&write, &mut crate::unfinalized::Leaves::new())?;
@@ -4604,6 +4607,9 @@ impl Store {
                     held.header.number,
                     hash,
                 )?;
+                code::declared::admit(write, self, held.header.number, || {
+                    Ok(code::history::written_code(&held.changes))
+                })?;
             }
             if let Some(heap_pages) = code::history::heap_pages_changed(&held.changes) {
                 code::history::record::<HeapPages>(
@@ -5093,6 +5099,9 @@ impl Store {
                 header.number,
                 identity,
             )?;
+            code::declared::admit(write, self, header.number, || {
+                imported(&flat.main, sp_storage::well_known_keys::CODE, |blob| Ok(Vec::from(blob)))
+            })?;
             code::history::record::<HeapPages>(
                 &mut write.open_table(HeapPages::TABLE)?,
                 header.number,
@@ -5609,12 +5618,13 @@ impl Store {
         metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
     }
 
-    /// Upgrades the chain database from version `from` with [`upgraded`]. Where an earlier
+    /// Upgrades the chain database from version `from` with [`upgraded`], deriving in its
+    /// transaction the declaration history of the codes the store records. Where an earlier
     /// binary's staged table names any block, every held block is reverted first, with the SDK's
     /// revert: that binary's node start emptied the table, so a non-empty one means its import
     /// wrote last and no node has run since, and no SDK consensus state covers a staged block;
     /// sync fetches them again. A stop in between leaves the earlier version, and the next open
-    /// repeats both.
+    /// repeats all of it.
     fn upgrade(&self, from: u32) -> Result<(), StoreError> {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
         let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
@@ -5625,7 +5635,9 @@ impl Store {
         if staged {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
-        self.commit_flushed(upgraded(&self.core.db)?, self.core.facts())
+        let write = upgraded(&self.core.db)?;
+        code::declared::fold(&write, self)?;
+        self.commit_flushed(write, self.core.facts())
     }
 
     /// The caller's hasher state for this open, also used by attached tables.

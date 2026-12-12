@@ -67,6 +67,10 @@ pub(crate) fn array(
     if input.data_type() == datatype {
         return Ok(Arc::clone(input));
     }
+    // reason: a declaration with none of the selected members decodes a null column.
+    if input.data_type() == &DataType::Null {
+        return projection.nulls(datatype, input.len(), depth);
+    }
     match &node.kind {
         Kind::Leaf(_) | Kind::Unit => {
             projection.node(datatype, input.len())?;

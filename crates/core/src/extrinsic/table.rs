@@ -105,23 +105,16 @@ impl Table {
     /// The table of the extrinsic components that `runtime`'s metadata declares.
     pub fn from_schema(runtime: &Schema) -> Result<Self, ExtrinsicError> {
         let (general, components, versions) = declarations(runtime)?;
-        // reason: `components` is an array of three roots, one for each of the three names.
-        let mut roots: Vec<_> = ["address", "signature", "call"]
-            .into_iter()
-            .zip(components)
-            .map(|(name, id)| (String::from(name), id))
-            .collect();
+        let roots = roots(components, &versions);
         let mut extensions = BTreeMap::new();
         let mut members = BTreeMap::new();
+        let mut start = COMPONENT_ROOTS;
         for (version, declared) in versions {
-            let start = roots.len();
-            let mut names = Vec::new();
-            for (name, id) in declared {
-                roots.push((format!("{version}::{name}"), id));
-                names.push(name.clone());
-            }
-            let _ = extensions.insert(version, start..roots.len());
+            let end = start.saturating_add(declared.len());
+            let _ = extensions.insert(version, start..end);
+            let names: Vec<_> = declared.into_iter().map(|(name, _)| name.clone()).collect();
             let _ = members.insert(version, names);
+            start = end;
         }
         let borrowed: Vec<_> = roots.iter().map(|(name, id)| (name.as_str(), *id)).collect();
         let types = runtime.select(&borrowed)?;
@@ -661,6 +654,29 @@ impl Table {
 /// call, which runs to the body's end.
 fn decode_order(roots: usize) -> impl Iterator<Item = usize> {
     [0, 1].into_iter().chain(COMPONENT_ROOTS..roots).chain([2])
+}
+
+/// Whether the envelope `runtime` declares is general, and the name and type of each of its
+/// roots as [`Table::from_schema`] lays them out, without preparing any of them.
+pub fn envelope(runtime: &Schema) -> Result<(bool, Vec<(String, u32)>), ExtrinsicError> {
+    let (general, components, versions) = declarations(runtime)?;
+    Ok((general, roots(components, &versions)))
+}
+
+/// The roots of an envelope: its three components, then each version's extensions.
+fn roots(components: [u32; COMPONENT_ROOTS], versions: &Declared<'_>) -> Vec<(String, u32)> {
+    // reason: `components` is an array of three roots, one for each of the three names.
+    let mut roots: Vec<_> = ["address", "signature", "call"]
+        .into_iter()
+        .zip(components)
+        .map(|(name, id)| (String::from(name), id))
+        .collect();
+    for (version, declared) in versions {
+        for (name, id) in declared {
+            roots.push((format!("{version}::{name}"), *id));
+        }
+    }
+    roots
 }
 
 fn declarations(

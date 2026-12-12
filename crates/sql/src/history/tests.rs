@@ -1846,7 +1846,8 @@ async fn typed_point(
             .code_at(&session.tables().head, sp_core::traits::CallContext::Offchain)
             .unwrap();
         let metadata = source.code().metadata().unwrap();
-        session.tables().store.storage(&metadata, &entry).unwrap().unwrap()
+        let storage = session.tables().store.storage(&metadata, &entry).unwrap().unwrap();
+        (metadata, storage)
     };
     let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
     let view = ViewTable::new(plan, None);

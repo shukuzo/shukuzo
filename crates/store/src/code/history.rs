@@ -162,7 +162,8 @@ pub(crate) fn identities(
 }
 
 /// Names each `F::KEY` snapshot among `written` at its block by the identity history holds
-/// there, in the transaction that records the file.
+/// there, in the transaction that records the file. The identity repeats the one in force, so
+/// no runtime changes at the block and the declaration history holds no row for it.
 pub(crate) fn written<'kind, F: Family>(
     transaction: &redb::WriteTransaction,
     written: impl Iterator<Item = (&'kind Kind, u32)>,
@@ -824,6 +825,12 @@ pub(crate) fn changed(
         (Some(_), Some(StorageBytes { hashed: false, bytes })) => Ok(Some(Some(hash(bytes)))),
         (Some(_), None) | (None, Some(_)) => Err(StoreError::RecordMismatch),
     }
+}
+
+/// The `:code` value a block's `changes` write, `None` where they write none or delete it.
+pub(crate) fn written_code(changes: &crate::changes::Changes) -> Option<&[u8]> {
+    let at = crate::generation::written(changes, None, CODE)?;
+    changes.storage_row(at).1
 }
 
 /// A `:heappages` write's identity in a block's sorted `changes`, where the block writes it.

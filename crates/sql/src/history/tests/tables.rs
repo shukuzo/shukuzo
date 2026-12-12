@@ -13,6 +13,7 @@ use parity_scale_codec::Encode;
 use scale_info::{MetaType, TypeInfo, meta_type};
 use serde_json::json;
 use shukuzo_store::file::{self, Kind};
+use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
 use shukuzo_test_support::runtime::metadata_code;
 use sp_storage::well_known_keys::CODE;
@@ -138,7 +139,8 @@ async fn generated_storage_names_preserve_metadata() {
             .unwrap_err();
         let message = shukuzo_core::error::report(&error);
         assert!(
-            message.contains("not found") || message.contains("unsupported table version"),
+            message.contains("no runtime of the chain declares the storage entry")
+                || message.contains("unsupported table version"),
             "{sql}: {error}"
         );
     }
@@ -285,12 +287,65 @@ async fn keep_the_captured_metadata() {
     // reason: block 2 is the first executed by the code written at block 1.
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     let after = tests::session(&store, 64 << 20).await;
-    for (session, present, absent) in [(&before, "Before", "After"), (&after, "After", "Before")] {
+    // reason: a session lists every pallet a runtime through its head declares.
+    for (session, present, absent) in
+        [(&before, &["Before"][..], &["After"][..]), (&after, &["Before", "After"][..], &[][..])]
+    {
         let tables = session.state().catalog_list().catalog("datafusion").unwrap();
-        assert!(tables.schema(present).is_some());
-        assert!(tables.schema(absent).is_none());
-        assert!(tables.schema(present).unwrap().table_names().contains(&"Value".into()));
+        for pallet in present {
+            assert!(tables.schema(pallet).unwrap().table_names().contains(&"Value".into()));
+        }
+        for pallet in absent {
+            assert!(tables.schema(pallet).is_none());
+        }
     }
+}
+
+/// A head lists the entries of every runtime the store's codes declare. Pruning that forgets
+/// the one code declaring an entry takes it out of the next session's listing, though the
+/// head's own metadata is the same before and after.
+#[tokio::test]
+async fn pruning_a_code_drops_its_entries_from_the_listing() {
+    let codes = [
+        code(vec![pallet("Removed", meta_type::<u32>())]),
+        code(vec![pallet("Kept", meta_type::<u32>())]),
+        code(vec![pallet("Kept", meta_type::<u64>())]),
+    ];
+    // reason: six writes through 63 exceed four times the one live `:code` key, so closing
+    // snapshots `:code` there and pruning drops the writes of the first file.
+    let writes = [(0, 0), (8, 1), (16, 0), (24, 1), (40, 2), (48, 1), (136, 2)];
+    let states: Vec<_> = (0..=200_u32)
+        .map(|number| {
+            let code = writes[writes.partition_point(|(block, _)| *block <= number) - 1].1;
+            BTreeMap::from([
+                (CODE.to_vec(), codes[code].clone()),
+                (b"raw".to_vec(), number.encode()),
+            ])
+        })
+        .collect();
+    let kept = core::num::NonZeroU32::new(20);
+    let (_directory, store, headers, mut authority, _document) = runtimes::setup_keeping(
+        &states,
+        json!({}),
+        json!({}),
+        0,
+        Pruning { states: kept, blocks: kept },
+    );
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    while tests::close(&store).is_some() {}
+    let head = Head::new(Arc::clone(&store));
+    let listing = "SELECT table_schema FROM information_schema.columns WHERE table_schema IN ('Kept', 'Removed') AND column_name = 'value' ORDER BY table_schema";
+    let mut listed = Vec::new();
+    for pruned in [false, true] {
+        if pruned {
+            assert!(store.prune().unwrap().is_some());
+        }
+        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let rows = tests::rows(&mut session, listing).await;
+        let schemas = rows.column(0).as_string::<i32>();
+        listed.push(schemas.iter().flatten().map(str::to_owned).collect::<Vec<_>>());
+    }
+    assert_eq!(listed, [vec!["Kept", "Removed"], vec!["Kept"]]);
 }
 
 #[tokio::test]
@@ -323,6 +378,11 @@ async fn versioned_reads_use_the_queried_declaration() {
     let batch =
         tests::rows(&mut session, "SELECT value FROM Visible.Value VERSION AS OF 4095").await;
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[12]);
+    // reason: the name's other declarations type the columns from their kept schemas; the read
+    // looks up only the runtime whose metadata decodes its row.
+    let before = shukuzo_store::sync::testing::counts(&store).runtime_lookups;
+    let _ = tests::rows(&mut session, "SELECT value FROM Visible.Value VERSION AS OF 4095").await;
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).runtime_lookups - before, 1);
     let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -758,6 +818,46 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
     }
 }
 
+/// A key equality narrows the read when its operand folds to a constant before capture; an
+/// operand that names a column or a subquery stays an ordinary predicate.
+#[tokio::test]
+async fn a_key_equality_narrows_by_a_bound_operand_only() {
+    let (_directory, store) = super::point_read::stored(8);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let read = |filter: &str| {
+        format!(
+            r#"SELECT key_0 FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
+        )
+    };
+    let narrowed = super::point_read::operators(&mut session, &read("key_0 = 5")).await;
+    for (filter, keys, bound) in [
+        ("key_0 = 2 + 3", &[5_u32][..], true),
+        ("2 + 3 = key_0", &[5], true),
+        ("key_0 = value", &[0, 2, 3, 4, 5, 6, 7], false),
+        ("key_0 = (SELECT 5)", &[5], false),
+    ] {
+        let sql = read(filter);
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), keys, "{sql}");
+        let operators = super::point_read::operators(&mut session, &sql).await;
+        assert_eq!(operators == narrowed, bound, "{sql}: {operators:?}");
+    }
+    let error = session
+        .prepare(
+            "SELECT * FROM table_changes('Measure.Map', 4094, random())",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert!(
+        shukuzo_core::error::report(&error)
+            .contains("table-function arguments must be bound constants"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
@@ -792,6 +892,284 @@ async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
         let blocks = rows.column(0).as_primitive::<UInt32Type>().values().iter().copied();
         let values = rows.column(1).as_primitive::<UInt32Type>().values().iter().copied();
         assert_eq!(blocks.zip(values).collect::<Vec<_>>(), expected, "{order}");
+    }
+}
+
+/// One scan reads an entry's changes over every runtime in the range: the workers split its
+/// blocks as one range, and a worker holds one run's reader at a time.
+#[tokio::test]
+async fn changes_over_three_runtime_runs_are_one_scan() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+    // reason: 162 blocks after 4093 end on the file range that 4255 closes.
+    const RUN: usize = 54;
+    const STATES: usize = 3 * RUN + 1;
+    const ROW: usize = 4 << 20;
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    // reason: an entry declared with another default is another declaration, so each code
+    // begins a run of its own.
+    let codes = [1_u8, 2, 3].map(|byte| {
+        let mut visible = pallet("Visible", meta_type::<Vec<u8>>());
+        visible.storage.as_mut().unwrap().entries[0].default = vec![byte].encode();
+        code(vec![visible])
+    });
+    // reason: block n is typed by the code of state n-1, so each run of blocks begins one state
+    // after its code does, and the first block of each run writes a large row.
+    let states = (0..STATES)
+        .map(|state| {
+            let value = vec![state as u8; if state % RUN == 1 { ROW } else { 1 }];
+            BTreeMap::from([
+                (CODE.to_vec(), codes[(state / RUN).min(2)].clone()),
+                (key.clone(), value.encode()),
+            ])
+        })
+        .collect();
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: false };
+    let bodies: [Vec<sp_runtime::OpaqueExtrinsic>; STATES] = core::array::from_fn(|_| Vec::new());
+    let (_directory, store, _, _) = tests::bootstrapped(codes[0].clone(), states, bodies, &setup);
+    while tests::close(&store).is_some() {}
+    let changes = |blocks: usize, order: &str| {
+        format!(
+            "SELECT block, value FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
+            4093 + blocks
+        )
+    };
+    let sizes = |rows: &arrow::array::RecordBatch| -> Vec<(u32, usize)> {
+        let blocks = rows.column(0).as_primitive::<UInt32Type>().values().iter().copied();
+        blocks
+            .zip(rows.column(1).as_binary_view().iter().map(|value| value.unwrap().len()))
+            .collect()
+    };
+    let expected: Vec<_> = (1..STATES)
+        .map(|state| (4093 + state as u32, if state % RUN == 1 { ROW } else { 1 }))
+        .collect();
+
+    // reason: the three workers that read a large row each hold it as input and as output at
+    // once; the reads below, of one worker, are the ones a pool bounds.
+    let mut session = tests::session(&store, 128 << 20).await;
+    let nodes = super::documented::partitions(&mut session, &changes(3 * RUN, ""), 8).await;
+    let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
+    assert_eq!(scans, [&(String::from("History"), 8)], "{nodes:?}");
+    assert!(!nodes.iter().any(|(name, _)| name.contains("Union")), "{nodes:?}");
+    assert_eq!(sizes(&tests::rows(&mut session, &changes(3 * RUN, "")).await), expected);
+    let descending = sizes(&tests::rows(&mut session, &changes(3 * RUN, " DESC")).await);
+    assert_eq!(descending, expected.iter().rev().copied().collect::<Vec<_>>());
+
+    // reason: a batch its reader keeps stays charged, so these reads keep no value. A reader
+    // opened before its run is read holds the run's first, large row, so a pool one row above
+    // the peak of one run has no room for three readers at once.
+    let head = Head::new(store);
+    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let read = async |blocks: usize, order: &str, pool: Arc<dyn MemoryPool>| {
+        let mut session = head.served(&declared, pool, Vec::new()).unwrap();
+        session.state_mut().config_mut().options_mut().execution.target_partitions = 1;
+        let sql = format!(
+            "SELECT block, value IS NULL FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
+            4093 + blocks
+        );
+        tests::rows(&mut session, &sql).await.num_rows()
+    };
+    let one = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
+    let measured: Arc<dyn MemoryPool> = Arc::<PeakRecordingPool>::clone(&one);
+    assert_eq!(read(RUN, "", measured).await, RUN);
+    for order in ["", " DESC"] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(one.peak_reserved() + ROW));
+        assert_eq!(read(3 * RUN, order, pool).await, 3 * RUN, "{order}");
+    }
+}
+
+/// An entry has one type on the whole chain: a member a later runtime drops stays in it and reads
+/// null where the block's runtime declares none, so a read before, across and after the change
+/// and a point read on either side have one schema. A member no runtime declares is refused when
+/// the statement is planned.
+#[tokio::test]
+async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
+    #[derive(Encode, TypeInfo)]
+    struct Before {
+        free: u32,
+        frozen: u32,
+    }
+    #[derive(Encode, TypeInfo)]
+    struct After {
+        free: u32,
+    }
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<Before>())]);
+    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    // reason: block n is typed by the code of state n-1, so blocks 4093 and 4094 hold both
+    // members and blocks 4095 and 4096 hold one. Block 4093 keeps the imported value, so the
+    // first change is block 4094's.
+    let states = vec![
+        BTreeMap::from([
+            (CODE.to_vec(), before.clone()),
+            (key.clone(), Before { free: 10, frozen: 1 }.encode()),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), after.clone()),
+            (key.clone(), Before { free: 11, frozen: 2 }.encode()),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), after.clone()),
+            (key.clone(), After { free: 12 }.encode()),
+        ]),
+        BTreeMap::from([(CODE.to_vec(), after), (key, After { free: 13 }.encode())]),
+    ];
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: true };
+    let (_directory, store, _, _) =
+        tests::bootstrapped::<4>(before, states, Default::default(), &setup);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let mut fields = Vec::new();
+    for (relation, expected) in [
+        ("table_changes('Visible.Value', 4093, 4094)", vec![(11, Some(2))]),
+        ("table_changes('Visible.Value', 4094, 4095)", vec![(11, Some(2)), (12, None)]),
+        ("table_changes('Visible.Value', 4095, 4096)", vec![(12, None), (13, None)]),
+        ("Visible.Value VERSION AS OF 4094", vec![(11, Some(2))]),
+        ("Visible.Value VERSION AS OF 4095", vec![(12, None)]),
+        ("Visible.Value", vec![(13, None)]),
+    ] {
+        let sql =
+            format!("SELECT value, value.free, value.frozen FROM {relation} ORDER BY value.free");
+        let rows = tests::rows(&mut session, &sql).await;
+        let free = rows.column(1).as_primitive::<UInt32Type>().values().iter().copied();
+        let read: Vec<_> = free.zip(rows.column(2).as_primitive::<UInt32Type>().iter()).collect();
+        assert_eq!(read, expected, "{relation}");
+        fields.push(rows.schema().field(0).clone());
+    }
+    assert!(fields.iter().all(|field| field == &fields[0]), "{fields:#?}");
+
+    let error = session
+        .prepare(
+            "SELECT value.missing FROM table_changes('Visible.Value', 4095, 4096)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("a member no runtime declares is refused at planning");
+    let datafusion::common::DataFusionError::Plan(message) = error.find_root() else {
+        panic!("{error}")
+    };
+    assert_eq!(message, "Visible.Value declares no member value.missing in any runtime");
+}
+
+/// Reads `value.frozen` over blocks 4094 to 4096 of a store that holds `values` from block 4093,
+/// whose block 4094 runs under `first` and whose later blocks run under `second`: selected
+/// alone and beside the whole value it reads `expected`, and its count is that of the rows of
+/// the runtime that declares it.
+async fn reads_frozen(
+    first: Vec<u8>,
+    second: &[u8],
+    values: [Vec<u8>; 4],
+    expected: [Option<u32>; 3],
+) {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let states = values
+        .into_iter()
+        .enumerate()
+        .map(|(state, value)| {
+            let code = if state == 0 { first.clone() } else { Vec::from(second) };
+            BTreeMap::from([(CODE.to_vec(), code), (key.clone(), value)])
+        })
+        .collect();
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: true };
+    let (_directory, store, _, _) =
+        tests::bootstrapped::<4>(first, states, Default::default(), &setup);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let changes = "table_changes('Visible.Value', 4094, 4096)";
+    for selection in ["value.frozen", "value.frozen, value"] {
+        let sql = format!("SELECT {selection} FROM {changes} ORDER BY block");
+        let rows = tests::rows(&mut session, &sql).await;
+        let read: Vec<_> = rows.column(0).as_primitive::<UInt32Type>().iter().collect();
+        assert_eq!(read, expected, "{selection}");
+    }
+    let sql = format!("SELECT count(*), count(value.frozen) FROM {changes}");
+    let rows = tests::rows(&mut session, &sql).await;
+    let counted = [0, 1]
+        .map(|column| rows.column(column).as_primitive::<arrow::datatypes::Int64Type>().value(0));
+    let declared = i64::try_from(expected.iter().flatten().count()).unwrap();
+    assert_eq!(counted, [3, declared]);
+}
+
+/// A member only one of an entry's runtimes declares reads null in the blocks of the other when
+/// it is the only member selected, as it does beside the whole value, whether the earlier or
+/// the later runtime declares it.
+#[tokio::test]
+async fn a_member_of_one_runtime_reads_null_under_the_other() {
+    #[derive(Encode, TypeInfo)]
+    struct Narrow {
+        free: u32,
+    }
+    #[derive(Encode, TypeInfo)]
+    struct Wide {
+        free: u32,
+        frozen: u32,
+    }
+    let narrow = code(vec![pallet("Visible", meta_type::<Narrow>())]);
+    let wide = code(vec![pallet("Visible", meta_type::<Wide>())]);
+    // reason: block n is typed by the code of state n-1, so the first runtime types block 4094
+    // and the second blocks 4095 and 4096.
+    let dropped = [
+        Wide { free: 10, frozen: 1 }.encode(),
+        Wide { free: 11, frozen: 2 }.encode(),
+        Narrow { free: 12 }.encode(),
+        Narrow { free: 13 }.encode(),
+    ];
+    reads_frozen(wide.clone(), &narrow, dropped, [Some(2), None, None]).await;
+    let added = [
+        Narrow { free: 10 }.encode(),
+        Narrow { free: 11 }.encode(),
+        Wide { free: 12, frozen: 3 }.encode(),
+        Wide { free: 13, frozen: 4 }.encode(),
+    ];
+    reads_frozen(narrow, &wide, added, [None, Some(3), Some(4)]).await;
+}
+
+/// A value two runtimes type incompatibly reads on either side of the change under that side's
+/// type, and a range across the change is refused with both declarations and the block between
+/// them.
+#[tokio::test]
+async fn an_incompatible_value_reads_on_either_side_of_its_change() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let declare = |spec, ty| {
+        let layout = vec![pallet("Visible", ty)];
+        metadata_code(spec, 1, shukuzo_test_support::runtime::pallets_metadata(layout))
+    };
+    let integer = declare(1, meta_type::<u32>());
+    let boolean = declare(2, meta_type::<bool>());
+    // reason: block n is typed by the code of state n-1, so the integer types blocks 4093 and
+    // 4094 and the boolean blocks 4095 and 4096. Block 4093 keeps the imported value.
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), integer.clone()), (key.clone(), 10_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), boolean.clone()), (key.clone(), 11_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), boolean.clone()), (key.clone(), true.encode())]),
+        BTreeMap::from([(CODE.to_vec(), boolean), (key, false.encode())]),
+    ];
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: true };
+    let (_directory, store, _, _) =
+        tests::bootstrapped::<4>(integer, states, Default::default(), &setup);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for (relation, datatype, count) in [
+        ("table_changes('Visible.Value', 4093, 4094)", arrow::datatypes::DataType::UInt32, 1),
+        ("table_changes('Visible.Value', 4095, 4096)", arrow::datatypes::DataType::Boolean, 2),
+        ("Visible.Value VERSION AS OF 4094", arrow::datatypes::DataType::UInt32, 1),
+        ("Visible.Value", arrow::datatypes::DataType::Boolean, 1),
+    ] {
+        let rows = tests::rows(&mut session, &format!("SELECT value FROM {relation}")).await;
+        assert_eq!((rows.column(0).data_type(), rows.num_rows()), (&datatype, count), "{relation}");
+    }
+    let error = session
+        .prepare(
+            "SELECT value FROM table_changes('Visible.Value', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("a range across the change is refused");
+    let report = shukuzo_core::error::report(&error);
+    for expected in
+        ["Visible.Value.value over blocks 4094 to 4095", "at block 4095", "(spec 1)", "(spec 2)"]
+    {
+        assert!(report.contains(expected), "{report}");
     }
 }
 
@@ -1630,7 +2008,6 @@ async fn head_tables_follow_state_import() {
     use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
     use shukuzo_core::block::Header;
     use shukuzo_store::Store;
-    use shukuzo_store::pruning::Pruning;
     use sp_runtime::traits::{BlakeTwo256, Hash as _};
     use sp_storage::StateVersion;
     use sp_trie::{LayoutV1, TrieConfiguration as _};
@@ -1765,7 +2142,11 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let before = code(vec![pallet("Visible", meta_type::<u32>())]);
     let mut changed = pallet("Visible", meta_type::<u32>());
-    changed.storage.as_mut().unwrap().entries[0].docs.push("different registry");
+    // reason: another default is another declaration, which its own runtime's registry types;
+    // an entry states a default only under the modifier that reads it.
+    let entry = &mut changed.storage.as_mut().unwrap().entries[0];
+    entry.modifier = v14::StorageEntryModifier::Default;
+    entry.default = 1_u32.encode();
     let after = code(vec![changed]);
     let states = vec![
         BTreeMap::from([(CODE.to_vec(), before), (prefix.clone(), 7_u32.encode())]),
@@ -1775,7 +2156,7 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let point = tests::rows(&mut session, "SELECT value FROM Visible.Value").await;
-    assert!(point.schema().field(0).metadata().contains_key("scale_type"));
+    assert!(!point.schema().field(0).metadata().contains_key("scale_type"));
     let range = tests::rows(
         &mut session,
         "SELECT value FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",

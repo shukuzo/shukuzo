@@ -173,7 +173,8 @@ fn prepared_runtime_survives_reopen_and_store_drop() {
 }
 
 /// The version and metadata identity of code named by its hash come from one call: `runtimes/2`
-/// answers for prepared code without reading bytes, and unprepared code reads its storage value.
+/// answers without reading bytes for the code a store records, whose metadata the recording
+/// derived.
 #[test]
 fn version_and_identity_are_read_by_hash_or_derived() {
     const TARGET: &str = "version_and_identity_are_read_by_hash_or_derived";
@@ -182,10 +183,10 @@ fn version_and_identity_are_read_by_hash_or_derived() {
     let hash = sp_crypto_hashing::blake2_256(&blob);
     let states = [BTreeMap::from([(CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = history(&states, 0, json!({}));
+    assert_eq!(logged_calls(TARGET), 1, "recording the code derives what it declares");
     let version = store.runtime_version(&hash).unwrap();
-    assert_eq!(logged_calls(TARGET), 0, "a version executes no Metadata API");
     let identity = store.metadata_identity(&hash).unwrap();
-    assert_eq!(logged_calls(TARGET), 1);
+    assert_eq!(logged_calls(TARGET), 1, "recorded code executes no Metadata API again");
     drop(store);
     let reopened = crate::code::written::open(directory.path(), &document);
     assert_eq!(reopened.runtime_version(&hash).unwrap(), version);
@@ -201,9 +202,10 @@ fn unprepared_runtime_survives_store_drop() {
     let states = [BTreeMap::from([(CODE.to_vec(), blob.clone())])];
     let (_directory, store, _, _, _) = history(&states, 0, json!({}));
     let code = store.runtime(&blob).unwrap();
+    assert_eq!(logged_calls(TARGET), 1, "recording the code derives what it declares");
     drop(store);
     let _ = code.metadata().unwrap();
-    assert_eq!(logged_calls(TARGET), 1, "an owned unprepared Code keeps its native executor");
+    assert_eq!(logged_calls(TARGET), 2, "an owned unprepared Code keeps its native executor");
 }
 
 #[test]

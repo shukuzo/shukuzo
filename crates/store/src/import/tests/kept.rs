@@ -695,7 +695,8 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
         store.core().cache.clear();
         let (value, reads) =
             captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
-        assert!(value.unwrap().is_some());
+        let row = value.unwrap().unwrap();
+        assert_eq!(admit.bytes(), row.bytes(), "the readers' workspace ends with the read");
         assert!(reads.iter().any(
             |crate::import::cursor::FileReads {
                  file: _,

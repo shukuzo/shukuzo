@@ -78,8 +78,14 @@ async fn versions_bind_to_their_authored_sources() {
     }
     for (sql, diagnostic) in [
         ("SELECT * FROM Left VERSION AS OF 4094", "only storage entries take versions"),
-        (r#"SELECT * FROM "Measure"."Missing" VERSION AS OF 4094"#, "not found"),
-        (r#"SELECT * FROM "Missing"."Left" VERSION AS OF 4094"#, "not found"),
+        (
+            r#"SELECT * FROM "Measure"."Missing" VERSION AS OF 4094"#,
+            "no runtime of the chain declares the storage entry Measure.Missing",
+        ),
+        (
+            r#"SELECT * FROM "Missing"."Left" VERSION AS OF 4094"#,
+            "no runtime of the chain declares the storage entry Missing.Left",
+        ),
         (r#"SELECT * FROM other."Measure"."Left" VERSION AS OF 4094"#, "unsupported table version"),
         (r#"SELECT * FROM "Measure"."Left_at"(4094)"#, "must use a bare name"),
     ] {

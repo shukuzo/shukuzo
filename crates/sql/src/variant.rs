@@ -34,11 +34,12 @@ const _: () = assert!(size_of::<Run>() == 136);
 
 /// Declarations and projected payload members of one bound argument.
 pub(crate) struct Input {
-    runs: Arc<[Run]>,
+    /// The declarations of the named variant as a call's, then as an event's.
+    runs: [Arc<[Run]>; 2],
     path: Option<Vec<String>>,
 }
 
-const _: () = assert!(size_of::<Input>() == 40);
+const _: () = assert!(size_of::<Input>() == 56);
 
 #[derive(PartialEq, Eq, Hash)]
 struct OutputKey {
@@ -183,11 +184,12 @@ impl Variant {
         }
         let mut declarations = Vec::new();
         let source = scope.inputs.get(input);
-        for run in source.into_iter().flat_map(|source| source.runs.iter()) {
+        let declared = source.and_then(|source| source.runs.get(usize::from(named.event)));
+        for run in declared.into_iter().flat_map(|runs| runs.iter()) {
             let selected =
                 self.selection(&run.schema.identity(), || Ok(run.schema.clone()), named)?;
-            if let Some(declared) = selected {
-                declarations.push((run, declared));
+            if let Some(selection) = selected {
+                declarations.push((run, selection));
             }
         }
         let path = source.and_then(|source| source.path.as_deref());

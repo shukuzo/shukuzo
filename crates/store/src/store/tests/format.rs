@@ -34,10 +34,11 @@ fn recorded(path: &Path) -> (Option<u32>, Head, Head, bool) {
 }
 
 /// Rewrites the closed chain database at `path` as `version` records the same store: version 3
-/// with one head, and both with the Merkle table.
+/// with one head, and each with the Merkle table and without the declaration history.
 fn downgrade(path: &Path, version: u32) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
+    let _ = write.delete_table(crate::code::declared::DECLARATIONS).unwrap();
     if version == crate::format::STORE_UPGRADED {
         let _ = write.open_table(RESUME).unwrap().remove(FINALIZED).unwrap();
     }

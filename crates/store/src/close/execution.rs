@@ -14,8 +14,8 @@ use crate::store::METADATA;
 
 /// The code identities and the `:heappages` values an execution's recording adds to the history.
 struct Identities {
-    /// The code hash in force from each block.
-    code: Vec<(u32, sp_core::H256)>,
+    /// The code in force from each block.
+    code: Vec<(u32, Arc<crate::runtime::Code>)>,
     /// The `:heappages` value in force from each block.
     heap_pages: Vec<(u32, Option<u64>)>,
 }
@@ -341,7 +341,7 @@ pub(crate) fn validate(
     // reason: a received or genesis seed has no head import to record its authenticated code
     // identity.
     if let Some(identities) = identities {
-        record_identities(&transaction, identities)?;
+        record_identities(store, &transaction, identities)?;
     }
     close::record(
         store,
@@ -565,16 +565,22 @@ fn captured(
     Ok(close::gap::Snapshots::capture(store, &current.published, &candidate, complete))
 }
 
-/// Records the code identities and the `:heappages` values of an execution in `transaction`.
+/// Records the code identities and the `:heappages` values of an execution in `transaction`,
+/// with what each code declares.
 fn record_identities(
+    store: &crate::Store,
     transaction: &redb::WriteTransaction,
     identities: Identities,
 ) -> Result<(), StoreError> {
     use crate::code::history::{CodeHash, Family as _, HeapPages, record};
-    let Identities { code, heap_pages } = identities;
-    let mut table = transaction.open_table(crate::code::history::IDENTITIES)?;
-    for (number, hash) in code {
-        record::<CodeHash>(&mut table, number, Some(hash))?;
+    let Identities { code: codes, heap_pages } = identities;
+    for (number, code) in codes {
+        record::<CodeHash>(
+            &mut transaction.open_table(crate::code::history::IDENTITIES)?,
+            number,
+            Some(sp_core::H256::from(code.hash())),
+        )?;
+        crate::code::declared::admit(transaction, store, number, || Ok(Some(code.blob())))?;
     }
     // reason: a run carries the `:heappages` in force at its parent, which the range below
     // already names; this range's sources name its starting snapshot or its blocks' writes.
@@ -1853,6 +1859,80 @@ pub(crate) mod tests {
                     kind,
                     Kind::Storage(Storage::Changes(_))
                 ))
+        );
+    }
+
+    /// Records `blob` as the code in force from `number`, as the recording of an executed range
+    /// does.
+    fn record_code(store: &Arc<crate::Store>, number: u32, blob: &[u8]) {
+        let hash = BlakeTwo256::hash(blob).0;
+        let code = store.runtimes().code_with(&hash, || Ok(blob), || Ok(None)).unwrap();
+        let transaction = store.core().db.begin_write().unwrap();
+        let identities = Identities { code: vec![(number, code)], heap_pages: Vec::new() };
+        record_identities(store, &transaction, identities).unwrap();
+        transaction.commit().unwrap();
+    }
+
+    /// The recording of an executed range writes, with each code it records, a row for each
+    /// name that code declares otherwise than the one before: none for a name declared alike,
+    /// one for a changed name, and the prefix of a removed one retained. A code recorded below
+    /// another decides the later code's rows again, adding the one it now differs in and removing
+    /// the one it no longer does.
+    #[test]
+    fn recorded_ranges_write_their_declarations() {
+        use crate::code::tests::declared::{envelope, row, rows, runtime, selected};
+        let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
+        let first = runtime(
+            1,
+            "Old",
+            &[("Changed", narrow), ("Kept", narrow), ("Later", narrow), ("Removed", narrow)],
+        );
+        let below = runtime(
+            2,
+            "Old",
+            &[("Changed", wide), ("Kept", narrow), ("Later", wide), ("Removed", narrow)],
+        );
+        let above = runtime(3, "Old", &[("Changed", narrow), ("Kept", narrow), ("Later", wide)]);
+        let (first, below, above) = (first.as_slice(), below.as_slice(), above.as_slice());
+        let chain = crate::store::tests::Signed::bootstrapped(vec![(
+            None,
+            vec![(well_known_keys::CODE.to_vec(), Some(first.to_vec()))],
+        )]);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let imported = chain.headers[0].number;
+        record_code(&store, imported + 8, above);
+        assert_eq!(
+            rows(&store),
+            [
+                selected(imported, Some(first)),
+                selected(imported + 8, Some(above)),
+                row("Changed", imported, Some(("Old", first)), &[]),
+                row("Kept", imported, Some(("Old", first)), &[]),
+                row("Later", imported, Some(("Old", first)), &[]),
+                row("Later", imported + 8, Some(("Old", above)), &[]),
+                row("Removed", imported, Some(("Old", first)), &[]),
+                row("Removed", imported + 8, None, &["Old"]),
+                envelope(imported, first),
+            ]
+        );
+        record_code(&store, imported + 4, below);
+        assert_eq!(
+            rows(&store),
+            [
+                selected(imported, Some(first)),
+                selected(imported + 4, Some(below)),
+                selected(imported + 8, Some(above)),
+                row("Changed", imported, Some(("Old", first)), &[]),
+                row("Changed", imported + 4, Some(("Old", below)), &[]),
+                row("Changed", imported + 8, Some(("Old", above)), &[]),
+                row("Kept", imported, Some(("Old", first)), &[]),
+                row("Later", imported, Some(("Old", first)), &[]),
+                row("Later", imported + 4, Some(("Old", below)), &[]),
+                row("Removed", imported, Some(("Old", first)), &[]),
+                row("Removed", imported + 8, None, &["Old"]),
+                envelope(imported, first),
+            ]
         );
     }
 

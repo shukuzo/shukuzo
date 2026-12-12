@@ -599,20 +599,42 @@ impl Schema {
         pallet: &str,
         name: &str,
     ) -> Option<([u8; 2], u32)> {
-        let registry = self.registry();
+        let (outer, wrapped) = self.pallet_enums(which).find(|(outer, _)| outer.name == pallet)?;
+        let inner =
+            variants(self.registry(), wrapped)?.iter().find(|variant| variant.name == name)?;
+        Some(([outer.index, inner.index], wrapped))
+    }
+
+    /// Every variant the pallets declare in the enum `which`, each by its pallet's name.
+    pub fn outer_variants(
+        &self,
+        which: OuterEnum,
+    ) -> Vec<(&str, &scale_info::Variant<PortableForm>)> {
+        let mut found = Vec::new();
+        for (outer, wrapped) in self.pallet_enums(which) {
+            for inner in variants(self.registry(), wrapped).into_iter().flatten() {
+                found.push((outer.name.as_str(), inner));
+            }
+        }
+        found
+    }
+
+    /// The pallets of the enum `which`, each with the enum of its own variants.
+    fn pallet_enums(
+        &self,
+        which: OuterEnum,
+    ) -> impl Iterator<Item = (&scale_info::Variant<PortableForm>, u32)> {
         let [call, event] = self.outer;
         let root = match which {
             OuterEnum::Call => call,
             OuterEnum::Event => event,
         };
-        let outer = variants(registry, root?)?.iter().find(|variant| variant.name == pallet)?;
-        let [field] = &outer.fields[..] else { return None };
-        let wrapped = field.ty.id;
-        if self.outer.contains(&Some(wrapped)) {
-            return None;
-        }
-        let inner = variants(registry, wrapped)?.iter().find(|variant| variant.name == name)?;
-        Some(([outer.index, inner.index], wrapped))
+        root.and_then(|root| variants(self.registry(), root)).into_iter().flatten().filter_map(
+            |outer| match &outer.fields[..] {
+                [field] if !self.outer.contains(&Some(field.ty.id)) => Some((outer, field.ty.id)),
+                _ => None,
+            },
+        )
     }
 
     /// Whether `id` belongs to a recursive group, whose values are opaque wherever they occur.
@@ -650,6 +672,37 @@ impl Schema {
     /// unit never a bool and a variant only at its own index.
     pub fn compatible_type(&self, id: u32, other: &Self, other_id: u32) -> bool {
         self.alike(other, vec![(id, other_id)])
+    }
+
+    /// Whether the type `id` and `other`'s `other_id` are one declaration: the same paths, names,
+    /// indices and shapes through every type either reaches, opaque values included, so one
+    /// decoder and one Arrow type serve the values of both. `same` holds the pairs earlier
+    /// calls proved and gains this call's.
+    pub fn identical(
+        &self,
+        id: u32,
+        other: &Self,
+        other_id: u32,
+        same: &mut BTreeSet<(u32, u32)>,
+    ) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![(id, other_id)];
+        while let Some(pair) = pending.pop() {
+            if same.contains(&pair) || !seen.insert(pair) {
+                continue;
+            }
+            let (Some(own), Some(peer)) =
+                (self.registry().resolve(pair.0), other.registry().resolve(pair.1))
+            else {
+                return false;
+            };
+            if own.path != peer.path || !defined_alike(&own.type_def, &peer.type_def, &mut pending)
+            {
+                return false;
+            }
+        }
+        same.append(&mut seen);
+        true
     }
 
     /// The members of the variant `name` of the enum at root `column`, none where that root is no
@@ -753,6 +806,67 @@ fn members(left: &[(String, u32)], right: &[(String, u32)], pending: &mut Vec<(u
     }
     pending.extend(pairs.map(|(own, peer)| (own.1, peer.1)));
     true
+}
+
+/// Whether two portable definitions have one shape, with the pairs of types their members name.
+fn defined_alike(
+    own: &TypeDef<PortableForm>,
+    peer: &TypeDef<PortableForm>,
+    pending: &mut Vec<(u32, u32)>,
+) -> bool {
+    match (own, peer) {
+        (TypeDef::Primitive(left), TypeDef::Primitive(right)) => left == right,
+        (TypeDef::Composite(left), TypeDef::Composite(right)) => {
+            fields_alike(&left.fields, &right.fields, pending)
+        }
+        (TypeDef::Variant(left), TypeDef::Variant(right)) => {
+            // reason: the length test before the `zip` returns unless both enums have the same
+            // number of variants.
+            left.variants.len() == right.variants.len()
+                && left.variants.iter().zip(&right.variants).all(|(left, right)| {
+                    left.name == right.name
+                        && left.index == right.index
+                        && fields_alike(&left.fields, &right.fields, pending)
+                })
+        }
+        (TypeDef::Sequence(left), TypeDef::Sequence(right)) => {
+            pending.push((left.type_param.id, right.type_param.id));
+            true
+        }
+        (TypeDef::Array(left), TypeDef::Array(right)) => {
+            pending.push((left.type_param.id, right.type_param.id));
+            left.len == right.len
+        }
+        (TypeDef::Tuple(left), TypeDef::Tuple(right)) => {
+            // reason: the length test returns unless both tuples have the same number of members.
+            pending.extend(
+                left.fields.iter().zip(&right.fields).map(|(one, other)| (one.id, other.id)),
+            );
+            left.fields.len() == right.fields.len()
+        }
+        (TypeDef::Compact(left), TypeDef::Compact(right)) => {
+            pending.push((left.type_param.id, right.type_param.id));
+            true
+        }
+        (TypeDef::BitSequence(left), TypeDef::BitSequence(right)) => {
+            pending.push((left.bit_store_type.id, right.bit_store_type.id));
+            pending.push((left.bit_order_type.id, right.bit_order_type.id));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Pairs the members of two field lists that name and order them alike.
+fn fields_alike(
+    left: &[scale_info::Field<PortableForm>],
+    right: &[scale_info::Field<PortableForm>],
+    pending: &mut Vec<(u32, u32)>,
+) -> bool {
+    // reason: the length test returns unless both lists have the same number of fields.
+    pending.extend(left.iter().zip(right).map(|(own, peer)| (own.ty.id, peer.ty.id)));
+    // reason: of one length, so each field meets its peer.
+    left.len() == right.len() && left.iter().zip(right).all(|(own, peer)| own.name == peer.name)
 }
 
 const fn absent(id: u32) -> SchemaError {

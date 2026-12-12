@@ -7,12 +7,10 @@ use datafusion::execution::SessionState;
 /// inspects.
 #[derive(Clone, Copy)]
 pub(crate) enum Site<'at> {
-    /// A statement between its code capture and its history capture.
+    /// A statement about to capture its history.
     BeforeHistory {
         /// The session that plans the statement.
         state: &'at SessionState,
-        /// The statement, which holds its code capture.
-        statement: &'at crate::tables::Statement,
     },
     /// A capture of the store's code history for a statement.
     Captured,
@@ -21,10 +19,9 @@ pub(crate) enum Site<'at> {
 impl core::fmt::Debug for Site<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::BeforeHistory { state, statement } => f
+            Self::BeforeHistory { state } => f
                 .debug_struct("BeforeHistory")
                 .field("state", &core::ptr::from_ref(*state))
-                .field("statement", &core::ptr::from_ref(*statement))
                 .finish(),
             Self::Captured => f.write_str("Captured"),
         }

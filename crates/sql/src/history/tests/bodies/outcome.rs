@@ -14,7 +14,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::runtime::metadata_code;
-use sp_core::crypto::AccountId32;
+use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
@@ -825,6 +825,20 @@ async fn signer_outcomes_use_indexed_body_positions_and_the_unindexed_run() {
     assert_eq!(rows.column(2).as_boolean().iter().collect::<Vec<_>>(), [Some(true), Some(true)]);
     let fees = rows.column(3).as_primitive::<Decimal256Type>();
     assert_eq!(fees.iter().collect::<Vec<_>>(), [7, 9].map(|fee| Some(i256::from_i128(fee))));
+
+    let signed = |signer: &str| {
+        format!(
+            "SELECT block, index, success, fee FROM extrinsics WHERE block BETWEEN 4094 AND 4095 \
+             AND signed_account {signer} ORDER BY block, index"
+        )
+    };
+    let bytes = signed(&format!("= X'{}'", "03".repeat(32)));
+    let address = signed(&format!("= from_ss58('{}')", AccountId32::new([3; 32]).to_ss58check()));
+    let unbound = signed(&format!("IN (X'{}', X'{}')", "03".repeat(32), "04".repeat(32)));
+    assert_eq!(tests::rows(&mut session, &address).await, rows);
+    let narrowed = tests::point_read::operators(&mut session, &bytes).await;
+    assert_eq!(tests::point_read::operators(&mut session, &address).await, narrowed);
+    assert_ne!(tests::point_read::operators(&mut session, &unbound).await, narrowed);
 }
 
 #[tokio::test]
@@ -859,8 +873,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
     let revision = receiver.revision();
     let receiver = Arc::clone(&receiver);
     let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
-        Box::new(move |code_captured| {
-            assert!(code_captured);
+        Box::new(move || {
             let _ = shukuzo_store::close::testing::copy_test(
                 &sender,
                 &receiver,

@@ -19,6 +19,8 @@ use shukuzo_core::memory::{Budget, Charge};
 /// The bytes of a runtime code hash.
 const HASH_BYTES: usize = 32;
 
+/// What the chain's runtimes declare under each name, held by the state it changes at.
+pub mod declared;
 pub(crate) mod history;
 
 #[cfg(test)]

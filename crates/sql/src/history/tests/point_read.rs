@@ -12,6 +12,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_test_support::runtime::{metadata_code, storage_metadata};
+use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::hashing::blake2_128;
 use sp_storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, BTreeSet};
@@ -310,6 +311,16 @@ async fn full_map_decodes_only_each_keys_latest_version() {
 async fn metric(session: &mut crate::session::Session, sql: &str, name: &str) -> Vec<f64> {
     let explained = tests::rows(session, &format!("EXPLAIN ANALYZE {sql}")).await;
     counters(&explained, name)
+}
+
+/// The operators in the plans of `sql`, outermost first.
+pub(crate) async fn operators(session: &mut crate::session::Session, sql: &str) -> Vec<String> {
+    let explained = tests::rows(session, &format!("EXPLAIN {sql}")).await;
+    let plans = explained.column(1).as_string::<i32>();
+    (0..plans.len())
+        .flat_map(|row| plans.value(row).lines())
+        .map(|line| line.trim_start().split(':').next().unwrap_or_default().to_owned())
+        .collect()
 }
 
 pub(crate) fn counters(explained: &RecordBatch, name: &str) -> Vec<f64> {
@@ -687,6 +698,77 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     );
 }
 
+/// A key equality narrows the read whichever way the statement spells the account: its bytes,
+/// its address, or `from_ss58` of its address.
+#[tokio::test]
+async fn an_account_key_narrows_under_every_spelling() {
+    const ACCOUNTS: u32 = 4096;
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<AccountId32>(),
+            value: meta_type::<u32>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
+    let account = |id: u32| {
+        let mut account = [0; 32];
+        account[..4].copy_from_slice(&id.to_le_bytes());
+        account
+    };
+    let key = |id| [&prefix[..], &blake2_128(&account(id)), &account(id)].concat();
+    let initial: BTreeMap<_, _> =
+        core::iter::once((CODE.to_vec(), metadata_code(1, 1, declaration)))
+            .chain((0..ACCOUNTS).map(|id| (key(id), id.encode())))
+            .collect();
+    let mut changed = initial.clone();
+    let _ = changed.insert(key(42), 999_999_u32.encode());
+    let states = [initial.clone(), initial, changed];
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    while tests::close(&store).is_some() {}
+    let mut session = tests::session(&store, 64 << 20).await;
+    let address = AccountId32::new(account(42)).to_ss58check();
+    let spellings = [
+        format!("X'{}'", hex::encode(account(42))),
+        format!("'{address}'"),
+        format!("from_ss58('{address}')"),
+    ];
+    // reason: a point read reports the rows the store returned. A history read reports its
+    // pages, each decoded once and then taken from the store's cache, so the two counters
+    // together are the pages a statement reads.
+    for (source, values, measures) in [
+        (r#""Measure"."Map" VERSION AS OF 1"#, &[42_u32][..], &["rows_read"][..]),
+        (
+            "table_changes('Measure.Map', 0, 2)",
+            &[42, 999_999],
+            &["payloads_read", "payloads_cached"],
+        ),
+    ] {
+        let mut reads = Vec::new();
+        for filter in core::iter::once(String::from("value IN (42, 999999)"))
+            .chain(spellings.iter().map(|spelling| format!("key_0 = {spelling}")))
+        {
+            let sql = format!("SELECT value FROM {source} WHERE {filter} ORDER BY value");
+            let rows = tests::rows(&mut session, &sql).await;
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), values, "{sql}");
+            let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
+            let read: f64 = measures.iter().flat_map(|name| counters(&explained, name)).sum();
+            reads.push((files(&mut session, &sql).await, read));
+        }
+        let [scan, bytes, text, function] = reads.try_into().unwrap();
+        assert!(bytes.1 < scan.1, "{source}: the key reads {} of {}", bytes.1, scan.1);
+        assert_eq!(text, bytes, "{source}: the address");
+        assert_eq!(function, bytes, "{source}: from_ss58");
+    }
+}
+
 #[tokio::test]
 async fn version_key_is_the_source_read() {
     let (_directory, store) = stored(64);
@@ -762,8 +844,6 @@ async fn wide_storage_keys_and_values_use_numeric_byte_order() {
 
 #[tokio::test]
 async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text() {
-    use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-
     #[derive(TypeInfo)]
     #[expect(dead_code, reason = "only the declared record shape is read")]
     struct Owner {
