@@ -279,25 +279,11 @@ async fn proof_export_selects_kept_files() {
     )
     .await
     .unwrap_err();
-    let reported = shukuzo_core::error::report(&refusal);
-    assert!(
-        reported.starts_with(
-            "write only a proof that verify verifies within a 1 B verification budget: "
-        ),
-        "{reported}"
+    assert_eq!(
+        shukuzo_core::error::report(&refusal),
+        "the proof needs more than the 1 B a verifier allows, so prove fewer blocks or keys"
     );
-    assert!(
-        matches!(
-            &refusal,
-            ProofError::Unverified { budget: 1, source }
-                if matches!(
-                    **source,
-                    ProofError::Store(ref error)
-                        if matches!(**error, shukuzo_store::StoreError::InsufficientMemory)
-                )
-        ),
-        "{reported}"
-    );
+    assert!(matches!(refusal, ProofError::Unverified { budget: 1 }), "{refusal:?}");
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     let prove = parse("2", &[&key]);
     refused(
@@ -507,12 +493,9 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     assert_eq!(store_error(&error).kind(), ErrorKind::Unavailable);
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     let error = parse(&interval).run(Arc::clone(&store), 1).await.unwrap_err();
-    let error = shukuzo_core::error::report(&error);
-    assert!(
-        error.starts_with(
-            "write only a proof that verify verifies within a 1 B verification budget:"
-        ),
-        "{error}"
+    assert_eq!(
+        shukuzo_core::error::report(&error),
+        "the proof needs more than the 1 B a verifier allows, so prove fewer blocks or keys"
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
 }

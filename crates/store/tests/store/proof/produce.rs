@@ -317,9 +317,10 @@ fn closed() -> Closed {
             panic!("interval")
         };
         assert_matches!(files.as_slice(), [_, ..]);
-        assert_eq!(merkle.blocks(), Some(4087..=block));
+        // reason: the interval commits to the block it names, whatever span its files hold.
+        assert_eq!(merkle.blocks(), Some(4089..=4089));
         let Either::Right(proven) = decode(&proof, store.chain()) else { panic!("interval") };
-        assert_eq!(proven.blocks().len(), (block - 4087 + 1) as usize);
+        assert_eq!(proven.blocks().len(), 1);
         for (_, finalized) in proven.blocks() {
             let (merkle, _charge) = proven.merkle(finalized.header().number).unwrap();
             assert_eq!(
@@ -412,8 +413,15 @@ fn proofs_offline_verified() {
         last.verify(&no_fork, &budget),
         Err(error) if error.kind() == ErrorKind::Source
     ));
+    // reason: 4095 is final on a justification the set of the hard fork at 4089 signed, which the
+    // interval at 4089 alone does not need.
+    let justified = kept
+        .iter()
+        .rev()
+        .find(|proof| matches!(proof.kind, Kind::Point { block: 4095, .. }))
+        .unwrap();
     assert!(matches!(
-        last.verify(&wrong_authority, &budget),
+        justified.verify(&wrong_authority, &budget),
         Err(error) if error.kind() == ErrorKind::Source
     ));
     let mut tampered = last.clone();
@@ -422,9 +430,8 @@ fn proofs_offline_verified() {
     };
     let empty = shukuzo_core::merkle::MerkleValues::new(vec![]).unwrap();
     let actual = empty.root();
-    let block = merkle.first + 1;
-    let first = shukuzo_core::merkle::MerkleValues::decode(&merkle.values).unwrap();
-    merkle.changes[0] = first.changes(&empty).unwrap().encode();
+    let block = merkle.first;
+    merkle.values = empty.encode();
     let expected =
         tampered.finality.iter().find(|(header, _)| header.number == block).unwrap().0.state_root;
     let Err(error) = tampered.verify(&local, &budget) else {

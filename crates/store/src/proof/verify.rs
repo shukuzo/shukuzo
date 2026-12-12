@@ -69,7 +69,7 @@ fn interval(
     headers: &BTreeMap<u32, Finalized>,
     mut charge: shukuzo_core::memory::Charge,
 ) -> Result<Proven, StoreError> {
-    // reason: Proof::validate requires the merkle range to cover the proven blocks, so the
+    // reason: Proof::validate requires the merkle range to be the proven blocks, so the
     // finalized headers it names prove it.
     let count = merkle.changes.len() + 1;
     charge.grow(3 * count * size_of::<(MerkleValues, Finalized)>())?;

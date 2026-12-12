@@ -67,11 +67,8 @@ impl Proof {
                 }
             }
             kind::Kind::Interval { blocks, entries, merkle, files } => {
-                if blocks.is_empty()
-                    || merkle.blocks().is_none_or(|range| {
-                        !range.contains(blocks.start()) || !range.contains(blocks.end())
-                    })
-                {
+                // reason: an interval commits to exactly the blocks it proves.
+                if merkle.blocks().as_ref() != Some(blocks) {
                     return Err(StoreError::ProofRangeMismatch);
                 }
                 if entries.is_empty() {

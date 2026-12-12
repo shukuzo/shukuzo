@@ -251,6 +251,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
     let mut imports = client.import_notification_stream().fuse();
     let mut tick = tokio::time::interval(TICK);
     let mut informant = Informant::new(Moment::now().instant);
+    informant.checkpoint = store.chain().warp_start().1.map(|fork| fork.block.1);
     loop {
         tokio::select! {
             notification = imports.next() => {
@@ -357,8 +358,11 @@ struct Informant {
     waiting: Option<(u32, Instant)>,
     /// The warp target whose state waits for a serving peer.
     warp_waiting: Option<(u32, sp_core::H256)>,
-    /// Whether the warp waits for a peer that proves finality from the declared checkpoint.
+    /// Whether the warp waits for a peer that proves finality from where it starts.
     warp_unproven: bool,
+    /// The checkpoint the chain input declares, where a warp starts; otherwise it starts at
+    /// genesis.
+    checkpoint: Option<u32>,
 }
 
 impl Informant {
@@ -382,6 +386,7 @@ impl Informant {
             waiting: None,
             warp_waiting: None,
             warp_unproven: false,
+            checkpoint: None,
         }
     }
 
@@ -634,12 +639,12 @@ impl Informant {
         }
     }
 
-    /// One line at each wait for a peer: for one that proves finality from the declared
-    /// checkpoint, and naming the warp target whose state waits for a serving peer.
+    /// One line at each wait for a peer: for one that proves finality from where the warp
+    /// starts, and naming the warp target whose state waits for a serving peer.
     fn waited_for_warp(&mut self, warp: Option<&Warping>) {
         let unproven = matches!(warp, Some(Warping::Unproven));
         if unproven && !self.warp_unproven {
-            event::Warp::Unproven.emit();
+            event::Warp::Unproven { checkpoint: self.checkpoint }.emit();
         }
         self.warp_unproven = unproven;
         let waiting = match warp {

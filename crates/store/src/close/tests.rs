@@ -2443,11 +2443,10 @@ fn code_history_follows_the_intervals_before_and_after_pruning() {
 
 /// A store keeping every entry, bootstrapped with `:code` it never changes, keeps the code
 /// snapshot below its window while a later prune removes the Merkle values after it. Code history
-/// answers there from the identity rows; an interval proof of `:code` at a window block names the
-/// commitments from that snapshot on, so the availability check of its step refuses it rather
-/// than the proof failing later with another error kind.
+/// answers there from the identity rows, and an interval proof of `:code` at a window block
+/// commits to that block alone, so each is proven below the committed head.
 #[test]
-fn unchanged_code_across_pruned_witnesses_is_refused_at_the_prerequisite() {
+fn unchanged_code_across_pruned_witnesses_is_proven_in_the_window() {
     let chain = Signed::new();
     let per_file = chain.blocks_per_file;
     let directory = shukuzo_test_utils::directory::scratch();
@@ -2457,30 +2456,23 @@ fn unchanged_code_across_pruned_witnesses_is_refused_at_the_prerequisite() {
     let published = store.core().published.load_full();
     let snapshot = Kind::Storage(file::Storage::Snapshot(code.clone()));
     let window = crate::prune::window(&store, &published.published).unwrap();
+    assert_eq!(window, 81..=96, "the window kept after the prune");
     assert!(
         published.published.catalogue.range(&snapshot, ..*window.start()).next().is_some(),
         "the code snapshot stays below the window"
     );
     drop(published);
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
-    let mut proven = Vec::new();
-    for number in window.clone() {
-        if let Some(proof) = crate::availability::tests::proven_or_refused(
-            crate::proof::produce::interval(
-                &store,
-                number..=number,
-                &BTreeSet::from([code.clone()]),
-                None,
-            ),
-            || format!("the interval proof of :code at block {number}"),
-        ) {
-            let _ = proof.verify(store.chain(), &budget).unwrap();
-            proven.push(number);
-        }
+    let entries = BTreeSet::from([code]);
+    for number in 81..=95 {
+        let proof =
+            crate::proof::produce::interval(&store, number..=number, &entries, None).unwrap();
+        let _ = proof.verify(store.chain(), &budget).unwrap();
     }
+    let head = crate::proof::produce::interval(&store, 96..=96, &entries, None);
     assert!(
-        proven.is_empty(),
-        "the Merkle values from the code snapshot are pruned, yet {proven:?} are proven"
+        matches!(head, Err(StoreError::MissingHistory { .. })),
+        "the committed head stays refused as missing history: {head:?}"
     );
     crate::availability::tests::assert_intervals(&store);
 }

@@ -3206,6 +3206,8 @@ pub(crate) mod tests {
         pub(crate) blocks_per_file: u32,
         pub(crate) key: sp_consensus_grandpa::AuthorityPair,
         pub(crate) headers: Vec<Header>,
+        /// The `grandpaWarpSyncCheckpoint` the chain spec declares, if any.
+        pub(crate) checkpoint: Option<serde_json::Value>,
         state: InMemoryBackend<BlakeTwo256>,
     }
 
@@ -3246,6 +3248,7 @@ pub(crate) mod tests {
                 blocks_per_file: crate::store::SEGMENT_BLOCKS,
                 key: sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]),
                 headers: vec![header],
+                checkpoint: None,
                 state,
             }
         }
@@ -3258,17 +3261,29 @@ pub(crate) mod tests {
             }
         }
 
-        /// The chain whose authority set starts at the first block.
+        /// The chain whose authority set starts at the first block, declaring the checkpoint.
         pub(crate) fn chain(&self) -> crate::chain::Request {
-            crate::chain::tests::chain_with_blocks_per_file(
-                &[AuthoritySetHardFork {
-                    set_id: 0,
-                    block: (self.headers[0].hash(), self.headers[0].number),
-                    authorities: vec![(self.key.public(), 1)],
-                    last_finalized: None,
-                }],
-                self.blocks_per_file,
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&shukuzo_test_support::spec::small(&[
+                    AuthoritySetHardFork {
+                        set_id: 0,
+                        block: (self.headers[0].hash(), self.headers[0].number),
+                        authorities: vec![(self.key.public(), 1)],
+                        last_finalized: None,
+                    },
+                ]))
+                .unwrap();
+            if let Some(checkpoint) = &self.checkpoint {
+                document["grandpaWarpSyncCheckpoint"] = checkpoint.clone();
+            }
+            crate::chain::Request::new(
+                &serde_json::to_vec(&document).unwrap(),
+                &executor(),
+                NonZeroU32::new(self.blocks_per_file),
+                None,
             )
+            .unwrap()
+            .0
         }
 
         /// Opens a store keeping the last `blocks` blocks and bootstraps it at the first block.

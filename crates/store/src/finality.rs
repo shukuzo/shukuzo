@@ -848,6 +848,15 @@ impl AuthoritySet {
             // fold already holds.
             Head::Finalized(head) if header.number <= head.header().number => return Ok(()),
             Head::Finalized(_) => {
+                // reason: `append` and `settle` read every header to the checkpoint, so the set
+                // they count there is the chain's, and a declaration that differs from it is the
+                // chain input's fault; a path skips headers and adopts the declared set instead.
+                if let Some(fork) = self.adopting(header.number)
+                    && self.checkpoint == Some(fork.block)
+                    && (self.set_id != fork.set_id || self.voters.set != fork.voters.set)
+                {
+                    return Err(StoreError::AuthoritySetMismatch { block: header.number });
+                }
                 let _ = self.record(header)?;
                 if let Some((at, _)) = self.forced
                     && at <= header.number
@@ -1031,8 +1040,8 @@ impl AuthoritySet {
     /// The client's finalized `header`, folded by `append` with the justification GRANDPA
     /// persisted, if any, kept as received: SDK GRANDPA verified it before the client finalized,
     /// as `sc-client-db` trusts it. `current` is GRANDPA's persisted set before this operation's
-    /// auxiliary writes. GRANDPA finalized it under that set, which an ordinary
-    /// configured hard fork at `header` must declare: GRANDPA's own hard-fork list states the
+    /// auxiliary writes. GRANDPA finalized it under that set, which a configured hard fork at
+    /// `header`, the checkpoint included, must declare: GRANDPA's own hard-fork list states the
     /// change signalled at a block and enacted once the set before it finalizes that block
     /// (`lib.rs:585-605`), which cannot state the set that finalized a block.
     pub(crate) fn follow(
@@ -1062,18 +1071,17 @@ impl AuthoritySet {
     }
 
     /// Whether a path ending at block `number` finalizes without a justification: at the
-    /// configured hard fork the fold adopts there.
+    /// configured hard fork the fold adopts there, unless it is the checkpoint, which only its
+    /// own justification finalizes.
     pub fn adopts(&self, number: u32) -> bool {
         matches!(self.head, Head::HardFork { hash: _, number: at } if at == number)
-            || self.adopting(number).is_some()
+            || self.adopting(number).is_some_and(|fork| self.checkpoint != Some(fork.block))
     }
 
     /// The configured hard fork the fold adopts at block `number`: the next one, where it is
-    /// that block's and not the checkpoint, whose set the fold already holds.
+    /// that block's.
     fn adopting(&self, number: u32) -> Option<&Fork> {
-        self.forks
-            .get(self.next)
-            .filter(|fork| fork.block.1 == number && self.checkpoint != Some(fork.block))
+        self.forks.get(self.next).filter(|fork| fork.block.1 == number)
     }
 
     /// The set by which `advance` verifies a justification of block `number`, a path's only
@@ -1311,24 +1319,23 @@ impl AuthoritySet {
             let Fork { set_id, block, voters } =
                 self.forks.get(self.next).expect("the front fork matched this header").clone();
             let hash = header.hash();
-            if self.checkpoint == Some(block) {
-                if block.0 != hash || self.set_id != set_id || self.voters.set != voters.set {
-                    return Err(StoreError::AuthoritySetMismatch { block: header.number });
-                }
-                self.next += 1;
-            } else {
-                self.next += 1;
-                if block.0 != hash {
-                    return Err(StoreError::BlockHashMismatch {
-                        block: header.number,
-                        found: hash,
-                    });
-                }
-                if self.set_id != set_id || self.voters.set != voters.set {
-                    self.set_id = set_id;
-                    self.voters = voters;
-                    self.pending = None;
-                }
+            let checkpoint = self.checkpoint == Some(block);
+            if block.0 != hash {
+                return Err(if checkpoint {
+                    StoreError::AuthoritySetMismatch { block: header.number }
+                } else {
+                    StoreError::BlockHashMismatch { block: header.number, found: hash }
+                });
+            }
+            self.next += 1;
+            if self.set_id != set_id || self.voters.set != voters.set {
+                self.set_id = set_id;
+                self.voters = voters;
+                self.pending = None;
+            }
+            // reason: the checkpoint is a header like any other on its path: its own
+            // justification finalizes it and a forced change it signals is refused.
+            if !checkpoint {
                 self.forced = None;
                 let _ = self.schedule(header, Tracking::Scheduled)?;
                 return Ok(Some(hash));

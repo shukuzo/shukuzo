@@ -159,7 +159,8 @@ fn warp_waiting_names_its_target_once() {
 }
 
 /// A warp with no listed peer left to ask for a proof says once that it waits for a peer that
-/// proves finality from the checkpoint, and again only for another wait.
+/// proves finality from where it starts, the declared checkpoint or genesis, and again only for
+/// another wait.
 #[test]
 fn warp_unproven_is_named_once_per_wait() {
     #[expect(
@@ -167,20 +168,27 @@ fn warp_unproven_is_named_once_per_wait() {
         reason = "the test owns the clock its informant's rates read"
     )]
     let started = Instant::now();
-    let mut informant = Informant::new(started);
     let proving = Warping::Proving(WarpSyncPhase::DownloadingWarpProofs);
-    let mut named = 0;
-    for warp in
-        [&Warping::Unproven, &Warping::Unproven, &Warping::Unproven, &proving, &Warping::Unproven]
-    {
-        let written = capture(|| {
-            informant.waited_for_warp(Some(warp));
-        });
-        if written.contains("waiting for a peer that proves finality from the checkpoint") {
-            named += 1;
+    for (checkpoint, start) in [(Some(8), "the checkpoint"), (None, "genesis")] {
+        let mut informant = Informant::new(started);
+        informant.checkpoint = checkpoint;
+        let mut named = 0;
+        for warp in [
+            &Warping::Unproven,
+            &Warping::Unproven,
+            &Warping::Unproven,
+            &proving,
+            &Warping::Unproven,
+        ] {
+            let written = capture(|| {
+                informant.waited_for_warp(Some(warp));
+            });
+            if written.contains(&format!("waiting for a peer that proves finality from {start}")) {
+                named += 1;
+            }
         }
+        assert_eq!(named, 2, "{start}");
     }
-    assert_eq!(named, 2);
 }
 
 /// While no connected peer serves the block backfill needs next, the informant writes one line

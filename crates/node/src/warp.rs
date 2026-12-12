@@ -543,10 +543,11 @@ pub struct Proving {
 pub(crate) type ProofAnswer =
     Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
 
-/// The warp proof a peer answered, as `provider` verifies it from set `set_id` of
-/// `authorities`; `None` where the proof does not verify, which the provider has logged.
+/// The warp proof `peer` answered, as `provider` verifies it from set `set_id` of
+/// `authorities`; `None` where the proof does not verify, which names the peer and the cause.
 fn verify_proof(
     provider: &dyn WarpSyncProvider<Block>,
+    peer: &PeerId,
     bytes: Vec<u8>,
     set_id: SetId,
     authorities: AuthorityList,
@@ -557,9 +558,19 @@ fn verify_proof(
             Ok(local) if local.kind() != shukuzo_store::ErrorKind::Source => {
                 Err(WarpError::Store(local))
             }
-            Ok(_) | Err(_) => Ok(None),
+            Ok(local) => Ok(refused(peer, &*local)),
+            Err(error) => Ok(refused(peer, &*error)),
         },
     }
+}
+
+/// Names `peer` leaving the warp for `reason`: its answer proves nothing.
+fn refused(
+    peer: &PeerId,
+    reason: &(dyn error::Error + 'static),
+) -> Option<VerificationResult<Block>> {
+    crate::cli::logging::event::Warp::Refused { peer: &format!("{peer}"), reason }.emit();
+    None
 }
 
 /// Proves a warp target, then drives SDK warp sync with it, `target`, until it has downloaded the
@@ -624,11 +635,11 @@ async fn proofs(
                 pending = None;
                 let verified = match answer {
                     Ok(Ok((bytes, _))) => {
-                        verify_proof(&*provider, bytes, set_id, authorities.clone())?
+                        verify_proof(&*provider, &peer, bytes, set_id, authorities.clone())?
                     }
                     // reason: the network backend answers a request to a peer without the
                     // protocol as refused (`litep2p/shim/request_response/mod.rs:431-471`).
-                    Ok(Err(RequestFailure::Refused)) => None,
+                    Ok(Err(failure @ RequestFailure::Refused)) => refused(&peer, &failure),
                     Ok(Err(failure)) => {
                         listed.retain(|(listed, _)| *listed != peer);
                         punish(network, &peer, &failure);

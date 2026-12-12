@@ -30,6 +30,7 @@ pub fn point(
     let hold = crate::store::Hold::Read(store.core().lease(block));
     let published = store.core().published.load_full();
     hold.check(&published.published, block)?;
+    let admit = &mut allowance()?;
     let finality = path(
         store,
         &published.read,
@@ -39,6 +40,7 @@ pub fn point(
         },
         block..=block,
         published.published.finalized().map(|head| head.number()),
+        admit,
     )?;
     // reason: a block whose state is not validated yet, or no longer kept, refuses each
     // requested entry as unavailable before the state is opened.
@@ -80,8 +82,12 @@ pub fn point(
     Ok(envelope(store, query, finality, kind::Kind::Point { block, child, rows, proof }))
 }
 
-/// Export closed file identities and the complete commitment range needed to import them.
-/// Open IPC rows must first be closed before an interval can name immutable files.
+/// Export the finality and merkle values of exactly `blocks`, with the identities of the closed
+/// files that hold the entries' changes over them.
+///
+/// The files decide whether the interval is available and nothing else: a block they hold
+/// outside `blocks` is not committed to. Open IPC rows must first be closed before an interval
+/// can name immutable files.
 pub fn interval(
     store: &Store,
     blocks: RangeInclusive<u32>,
@@ -94,14 +100,13 @@ pub fn interval(
     let entries: BTreeSet<Entry> =
         entries.iter().map(|entry| store.chain().extension().index_entry(entry.clone())).collect();
     let serving = *blocks.start();
+    let admit = &mut allowance()?;
     let published = capture(store, &blocks, &entries)?;
     let metadata = published.metadata()?;
     let first = crate::import::index::first_point(metadata)?;
     let catalogue = published.file_catalogue(crate::store::FileAccess::Public);
     let mut gathered = Gathered {
         files: BTreeMap::new(),
-        from: *blocks.start(),
-        to: *blocks.end(),
         pending: entries.iter().map(|entry| (entry.clone(), blocks.clone())).collect(),
     };
     while let Some((entry, span)) = gathered.pending.pop_front() {
@@ -115,10 +120,10 @@ pub fn interval(
         };
         availability::prerequisite(store, &published, &catalogue, &span, file_entry)?;
         let selected = chosen(&catalogue, &published.published, file_entry, &span);
-        follow(store, &published, &entry, selected, first, &mut gathered)?;
+        follow(store, &published, &entry, selected, first, admit.budget(), &mut gathered)?;
     }
-    let Gathered { files, from, to, pending: _ } = gathered;
-    availability::merkle(&published.published, &catalogue, from..=to)?;
+    let Gathered { files, pending: _ } = gathered;
+    availability::merkle(&published.published, &catalogue, blocks.clone())?;
     let read = &published.read;
     let finalized_path = path(
         store,
@@ -127,8 +132,9 @@ pub fn interval(
             blocks: &read.open_table(crate::block::BLOCKS)?,
             published: &published.published,
         },
-        from..=to,
+        blocks.clone(),
         published.published.finalized().map(|head| head.number()),
+        admit,
     );
     if let Err(StoreError::MissingHeader { block }) = finalized_path {
         return Err(StoreError::MissingHistory { block });
@@ -143,7 +149,8 @@ pub fn interval(
             serving,
         )?,
         &store.chain().genesis_hash(),
-        from..=to,
+        blocks.clone(),
+        admit,
     )?;
     Ok(envelope(
         store,
@@ -223,25 +230,21 @@ fn chosen(
 struct Gathered {
     /// The files the proof names, by hash.
     files: BTreeMap<H256, file::File>,
-    /// The first block whose commitments the proof holds.
-    from: u32,
-    /// The last block whose commitments the proof holds.
-    to: u32,
     /// The entries still to follow, each with the blocks it is needed over.
     pending: VecDeque<(Entry, RangeInclusive<u32>)>,
 }
 
-/// Adds the files of `entry` to the gathered files, widens the gathered blocks over their
-/// commitments and queues the entries they depend on.
+/// Adds the files of `entry` to the gathered files and queues the entries they depend on.
 fn follow(
     store: &Store,
     current: &std::sync::Arc<crate::store::Committed>,
     entry: &Entry,
     selected: Vec<(file::Storage, Record)>,
     first: u32,
+    budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
     gathered: &mut Gathered,
 ) -> Result<(), StoreError> {
-    let Gathered { files, from, to, pending } = gathered;
+    let Gathered { files, pending } = gathered;
     let body = matches!(entry, Entry::Extrinsics);
     for (file_kind, Record { file, range, crc: _, writes: _ }) in selected {
         if files.insert(file.hash(), file).is_some() {
@@ -250,8 +253,6 @@ fn follow(
         let range = range.blocks();
         let changes = matches!(file_kind, file::Storage::Changes(_));
         let point = file_point(entry, first, &file_kind, &range);
-        *from = (*from).min(point);
-        *to = (*to).max(*range.end());
         if changes && !body && !matches!(entry, Entry::Index(_)) {
             pending.push_back((entry.clone(), point..=point));
         }
@@ -262,12 +263,10 @@ fn follow(
             ));
         }
         if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
-            let states = code::parents(&range);
-            *from = (*from).min(*states.start());
-            pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), states));
+            pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&range)));
         }
         if matches!(entry, Entry::Index(_)) {
-            index_sources(store, current, entry, point, &range, pending)?;
+            index_sources(store, current, entry, point, &range, budget, pending)?;
         }
     }
     Ok(())
@@ -291,11 +290,12 @@ fn index_sources(
     entry: &Entry,
     point: u32,
     range: &RangeInclusive<u32>,
+    budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
-    let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), None)?;
+    let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), budget)?;
     for (blocks, metadata, _) in typed {
-        let (candidates, _candidates_charge) = store.indices(&metadata, None, None)?;
+        let (candidates, _candidates_charge) = store.indices(&metadata, None, budget)?;
         for (source, positions) in candidates.get(entry).into_iter().flatten() {
             if !matches!(source, Entry::Extrinsics) && !positions.is_empty() {
                 pending.push_back((source.clone(), blocks.clone()));
@@ -304,6 +304,13 @@ fn index_sources(
         pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&blocks)));
     }
     Ok(())
+}
+
+/// A charge on a fresh budget of what a verifier holds: what a proof reads and keeps while it is
+/// built is charged to it, so a proof no verifier holds is refused at that size.
+fn allowance() -> Result<shukuzo_core::memory::Charge, StoreError> {
+    Ok(std::sync::Arc::new(shukuzo_core::memory::Budget::new(crate::proof::VERIFY_BYTES)?)
+        .charge(0)?)
 }
 
 fn envelope(
@@ -328,14 +335,16 @@ fn envelope(
 
 /// A proof's finality path over `blocks`: the configured hard forks up to the latest at or
 /// below the first block, the justified headers a fold jumps on from there ([`jumps`]), then
-/// every header to the first justified or configured block at or above the last. Where the
-/// chain's own fold does not finalize the jumps, the path is every header from the hard fork.
+/// every header to the first justified or configured block at or above the last. Its rows stay
+/// charged to `admit` and its reads to `admit`'s budget, so a path longer than a verifier holds
+/// is refused before the proof is built.
 fn path(
     store: &Store,
     read: &redb::ReadTransaction,
     tables: finality::HeaderTables<'_>,
     blocks: RangeInclusive<u32>,
     finalized: Option<u32>,
+    admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<finality::Row>, StoreError> {
     let target = *blocks.end();
     let Some(head) = finalized.filter(|head| target <= *head) else {
@@ -357,16 +366,10 @@ fn path(
         tables.blocks,
         Some(head),
         Some(u64::from(tables.published.appended)),
-        None,
+        admit.budget(),
     );
-    let jumped = jumps(read, walk, span, *blocks.start())?;
-    if !jumped.is_empty() {
-        let rows = headers(store, walk, span, jumped)?;
-        if finalizes(store, &rows) {
-            return Ok(rows);
-        }
-    }
-    headers(store, walk, span, Vec::new())
+    let jumped = jumps(read, walk, span, *blocks.start(), admit)?;
+    headers(store, walk, span, jumped, admit)
 }
 
 /// The blocks a finality path spans.
@@ -382,15 +385,17 @@ struct Span {
 
 /// The justified headers between the hard fork at `span.from` and `start`, the first block a
 /// proof names, that a verifier's fold takes one by one across the gap below each: the last
-/// block of every authority set ending there, whose header signals and enacts the next set and
-/// whose justification its own set signed, then the latest justified block below `start`. A
-/// fold reads a signal only on a path that holds its header, so the jumps stop at the first set
-/// a header before its last block signals, and none crosses a recorded signal.
+/// block of every authority set ending there, whose header enacts the next set and whose
+/// justification its own set signed, then the latest justified block below `start`. A fold
+/// reads a signal only on a path that holds its header, so a set whose change an earlier header
+/// signals is crossed by every header from the latest justified one below that signal, and no
+/// jump crosses a recorded signal.
 fn jumps(
     read: &redb::ReadTransaction,
     walk: &mut finality::HeaderWalk<'_>,
     span: Span,
     start: u32,
+    admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<finality::Row>, StoreError> {
     let signals = read.open_table(finality::SIGNALS)?;
     let mut ends = BTreeSet::new();
@@ -403,27 +408,44 @@ fn jumps(
     let mut rows = Vec::new();
     let mut at = span.from;
     for end in ends {
-        if signalled(&signals, at + 1..=end)? != [end] {
-            return Ok(rows);
+        let Some(&first) = signalled(&signals, at + 1..=end)?.first() else { return Ok(rows) };
+        if first < end {
+            let mut last = at;
+            if let Some(row) = latest_justified(walk, &signals, admit, at, first)? {
+                last = row.header.number;
+                rows.push(row);
+            }
+            for number in last + 1..end {
+                let row = walk.row(number, admit, None)?;
+                rows.push(row.ok_or(StoreError::MissingHeader { block: number })?);
+            }
         }
-        let row = walk.row(end, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let row = walk.row(end, admit, None)?;
         let Some(row) = row.filter(|row| row.proof.is_some()) else { return Ok(rows) };
         rows.push(row);
         at = end;
     }
-    for number in (at + 1..start).rev() {
-        let Some(row) = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?
-        else {
-            break;
-        };
+    rows.extend(latest_justified(walk, &signals, admit, at, start)?);
+    Ok(rows)
+}
+
+/// The latest justified header after block `after` and below block `below`, where no recorded
+/// signal lies after `after` up to it.
+fn latest_justified(
+    walk: &mut finality::HeaderWalk<'_>,
+    signals: &redb::ReadOnlyTable<(u32, [u8; size_of::<H256>()]), &'static [u8]>,
+    admit: &mut shukuzo_core::memory::Charge,
+    after: u32,
+    below: u32,
+) -> Result<Option<finality::Row>, StoreError> {
+    for number in (after + 1..below).rev() {
+        let Some(row) = walk.row(number, admit, None)? else { return Ok(None) };
         if row.proof.is_some() {
-            if signalled(&signals, at + 1..=number)?.is_empty() {
-                rows.push(row);
-            }
-            break;
+            let unsignalled = signalled(signals, after + 1..=number)?.is_empty();
+            return Ok(if unsignalled { Some(row) } else { None });
         }
     }
-    Ok(rows)
+    Ok(None)
 }
 
 /// The blocks of `blocks` whose headers the store recorded a GRANDPA signal of, ascending.
@@ -440,21 +462,6 @@ fn signalled(
     Ok(numbers)
 }
 
-/// Whether the chain's authority fold finalizes every header of `rows`, as a verifier's does.
-fn finalizes(store: &Store, rows: &[finality::Row]) -> bool {
-    let mut authorities = store.chain().authority_set().with_hasher(*store.hasher());
-    let mut path = Vec::new();
-    for finality::Row { header, proof, encoded: _ } in rows {
-        path.push(header.clone());
-        match authorities.advance(&path, proof.as_deref()) {
-            Ok(Some(_)) => path.clear(),
-            Ok(None) => {}
-            Err(_) => return false,
-        }
-    }
-    path.is_empty()
-}
-
 /// The path's rows: the configured hard forks through `span.from`, then `jumped`, then every
 /// header after the last of them to the first justified or configured block at or above the
 /// target.
@@ -463,6 +470,7 @@ fn headers(
     walk: &mut finality::HeaderWalk<'_>,
     span: Span,
     jumped: Vec<finality::Row>,
+    admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Vec<finality::Row>, StoreError> {
     let Span { from, target, head } = span;
     let first = store.chain().first_hard_fork().1;
@@ -487,7 +495,7 @@ fn headers(
     let adopted =
         forks.iter().map(|fork| fork.block.1).filter(|number| *number > 0 && *number <= from);
     for number in adopted {
-        let row = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let row = walk.row(number, admit, None)?;
         let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
         let complete = justified(forks, target, &row);
         rows.push(row);
@@ -497,7 +505,7 @@ fn headers(
     }
     rows.extend(jumped);
     for number in after + 1..=head {
-        let row = walk.row(number, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let row = walk.row(number, admit, None)?;
         let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
         let complete = justified(forks, target, &row);
         rows.push(row);
@@ -520,11 +528,12 @@ fn justified(
 /// The merkle values of the finalized `blocks`, read through `publication`, which the caller's
 /// lease at or below their first block keeps serving them: the first block's in full, and each
 /// later block's changes from the block before. Each block's values are released once the next
-/// block's changes are taken from them.
+/// block's changes are taken from them; what the proof keeps stays charged to `admit`.
 pub(crate) fn commitments(
     publication: &crate::state::kept::Publication,
     chain: &H256,
     blocks: RangeInclusive<u32>,
+    admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<kind::Merkle, StoreError> {
     if publication
         .at(*blocks.end())?
@@ -535,14 +544,20 @@ pub(crate) fn commitments(
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     }
     let first = *blocks.start();
-    let (mut previous, _first) = crate::state::kept::merkle(publication, first, None, chain)?;
+    let (mut previous, mut held) =
+        crate::state::kept::merkle(publication, first, admit.budget(), chain)?;
     let values = previous.encode();
+    admit.grow(values.len())?;
     let mut changes = Vec::new();
     for number in first + 1..=*blocks.end() {
-        let (next, _retained) = crate::state::kept::merkle(publication, number, None, chain)?;
-        changes.push(previous.changes(&next)?.encode());
-        previous = next;
+        let (next, retained) =
+            crate::state::kept::merkle(publication, number, admit.budget(), chain)?;
+        let change = previous.changes(&next)?.encode();
+        admit.grow(change.len())?;
+        changes.push(change);
+        (previous, held) = (next, retained);
     }
+    drop(held);
     Ok(kind::Merkle { first, values, changes })
 }
 

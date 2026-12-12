@@ -1940,7 +1940,22 @@ fn checkpoint_refusal(full_sync: bool) {
         };
         if altered != 0 {
             let error = result.unwrap_err();
-            assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 5 }), "{error:?}");
+            if full_sync {
+                assert!(
+                    matches!(error, StoreError::AuthoritySetMismatch { block: 5 }),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        error,
+                        StoreError::CallClient(ref source)
+                            if matches!(**source, sp_blockchain::Error::BadJustification(_))
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(error.kind(), ErrorKind::Source);
             assert_eq!(authority.head(), before.head());
             assert_eq!(authority.set_id(), before.set_id());
             assert_eq!(authority.next, before.next);
@@ -2197,7 +2212,7 @@ fn proofless_checkpoint_does_not_adopt() {
     let _ = fold.advance(&headers[..1], None).unwrap().unwrap();
     assert!(fold.advance(&headers[2..], None).unwrap().is_none());
     assert_eq!(fold.head().unwrap().header().number, 1);
-    assert_eq!(fold.verifying(3), 0);
+    assert_eq!(fold.verifying(3), 1);
 }
 
 #[test]

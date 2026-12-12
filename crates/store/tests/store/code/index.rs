@@ -1653,8 +1653,8 @@ fn index_sources_in_interval_proof() {
         let either::Either::Right(proven) = proof.verify(store.chain(), &budget).unwrap() else {
             unreachable!()
         };
-        assert_eq!(proven.blocks().first().unwrap().1.header().number, 29);
-        assert_eq!(proven.blocks().last().unwrap().1.header().number, 31);
+        // reason: the files it names reach back to the code at 29; the proof commits to 31 alone.
+        assert!(proven.blocks().iter().map(|(_, at)| at.header().number).eq([31]));
         let proof::kind::Kind::Interval { files, entries, blocks: _, merkle: _ } = proof.kind
         else {
             unreachable!()

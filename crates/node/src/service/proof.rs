@@ -463,18 +463,10 @@ impl WarpSyncProvider<Block> for WarpProvider {
         if proof.0.len() > limit {
             return Err(BoxError::from("warp response exceeds its configured wire limit"));
         }
-        let refused = self
+        let verified = self
             .grandpa
             .verify(proof, set_id, authorities)
-            .and_then(|verified| self.warped(proof, set_id, verified));
-        let verified = match refused {
-            Ok(verified) => verified,
-            Err(error) => {
-                let cause: &dyn core::error::Error = &*error;
-                tracing::debug!(target: "shukuzo::sync", error = cause, "warp proof refused");
-                return Err(error);
-            }
-        };
+            .and_then(|verified| self.warped(proof, set_id, verified))?;
         if let VerificationResult::Complete(_, _, header) = &verified {
             #[expect(
                 clippy::disallowed_methods,

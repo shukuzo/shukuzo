@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
-use parity_scale_codec::{Compact, Decode as _, Encode};
+use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
 use parking_lot::Mutex;
 use prost_sdk::Message as _;
 use sc_client_api::backend::{
@@ -2772,6 +2772,128 @@ async fn a_local_warp_proof_failure_is_returned_without_costing_its_peer() {
     })
     .await
     .unwrap();
+}
+
+/// A client whose chain input declares no checkpoint verifies a warp proof from genesis, set 0,
+/// with the SDK's verifier over the chain's hard forks. A server whose chain declares one answers
+/// with its checkpoint first, which the declared set signed: the client leaves that peer with one
+/// line naming it and the verifier's own text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_proving_from_an_undeclared_checkpoint_is_refused_by_name() {
+    use sp_core::Pair as _;
+
+    let (_logging, written) = crate::cli::logging::tests::collecting();
+    let (peer, refusal) = tokio::time::timeout(core::time::Duration::from_secs(10), async {
+        let (directory, store, _) = starting();
+        assert!(store.chain().warp_start().1.is_none());
+        let genesis = store.chain().genesis().clone();
+        let timeout = core::time::Duration::from_secs(1);
+        let (configuration, incoming) = warp_config(genesis.hash(), timeout);
+        let protocol = configuration.protocol_name().clone();
+        let serving = request_peer(&genesis.hash(), &[], configuration);
+        let requester = requester(
+            genesis.hash(),
+            &[&serving],
+            warp_config(genesis.hash(), timeout).0,
+            directory,
+            Arc::clone(&store),
+        );
+        connect(&requester.receiver, &serving, &protocol, &incoming).await;
+        *requester.peers.lock() = vec![listing(&serving, 1)];
+        let [declared, next] =
+            [11, 12].map(|seed| sp_consensus_grandpa::AuthorityPair::from_seed(&[seed; 32]));
+        let mut checkpoint = shukuzo_test_support::history::child(&genesis, genesis.state_root);
+        checkpoint.digest.push(sp_runtime::DigestItem::Consensus(
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
+                sp_consensus_grandpa::ScheduledChange {
+                    next_authorities: vec![(next.public(), 1)],
+                    delay: 0,
+                },
+            )
+            .encode(),
+        ));
+        let proof = (
+            vec![shukuzo_store::finality::WarpSyncFragment {
+                justification: shukuzo_test_support::justification::justification(
+                    &checkpoint,
+                    core::slice::from_ref(&declared),
+                    1,
+                    1,
+                ),
+                header: checkpoint,
+            }],
+            true,
+        )
+            .encode();
+        let forks = store.chain().extension().hard_forks();
+        // reason: the SDK exposes its persisted set's codec, but its constructors are private.
+        let set = (
+            forks[0].authorities.clone(),
+            0_u64,
+            Vec::<u8>::new(),
+            None::<u32>,
+            Vec::<u8>::new(),
+            Vec::<(u64, u32)>::new(),
+        )
+            .encode();
+        let provider = Arc::new(sc_consensus_grandpa::warp_proof::NetworkProvider::new(
+            Arc::clone(&store),
+            sc_consensus_grandpa::AuthoritySet::<sp_core::H256, u32>::decode_all(
+                &mut set.as_slice(),
+            )
+            .unwrap()
+            .into(),
+            sc_consensus_grandpa::warp_proof::HardForks::new_hard_forked_authorities(
+                forks
+                    .iter()
+                    .map(|fork| sc_consensus_grandpa::AuthoritySetHardFork {
+                        set_id: fork.set_id,
+                        block: fork.block,
+                        authorities: fork.authorities.clone(),
+                        last_finalized: fork.last_finalized,
+                    })
+                    .collect(),
+            ),
+        ));
+        let authorities = provider.current_authorities();
+        let Err(refusal) = provider.verify(&EncodedProof(proof.clone()), 0, authorities.clone())
+        else {
+            panic!("the genesis set does not verify the checkpoint's justification");
+        };
+        let (status, mut shown) = tokio::sync::watch::channel(None);
+        let proving = proofs(
+            Proving {
+                provider,
+                begin: genesis.hash(),
+                set_id: 0,
+                authorities,
+                protocol,
+                required: 1,
+            },
+            &requester.network,
+            &status,
+        );
+        tokio::pin!(proving);
+        let request = tokio::select! {
+            result = &mut proving => panic!("the warp ended before its request: {result:?}"),
+            request = incoming.recv() => request.unwrap(),
+        };
+        assert_eq!(begin(&request), genesis.hash());
+        answer(request, Ok(proof));
+        tokio::select! {
+            result = &mut proving => panic!("a refused proof does not end the warp: {result:?}"),
+            waited = shown.wait_for(|warp| warp == &Some(Warping::Unproven)) => {
+                let _ = waited.unwrap();
+            }
+        }
+        (serving.network().local_peer_id(), refusal.to_string())
+    })
+    .await
+    .unwrap();
+    let text = written();
+    let line = format!("Warp phase=\"finality proof refused\" peer=\"{peer}\" reason={refusal}");
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

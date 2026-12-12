@@ -48,13 +48,8 @@ pub enum ProofError {
     Serialize(serde_json::Error),
     /// The store refused to produce or verify the proof.
     Store(Box<StoreError>),
-    /// A produced proof does not verify as `verify` reads it within the budget.
-    Unverified {
-        /// The verification budget, in bytes.
-        budget: usize,
-        /// Why it does not verify.
-        source: Box<Self>,
-    },
+    /// The proof needs more memory than `budget`, the bytes a verifier allows it.
+    Unverified { budget: usize },
     /// The output refused the report.
     Write(io::Error),
 }
@@ -70,9 +65,9 @@ impl fmt::Display for ProofError {
             Self::Read { path, source: _ } => write!(f, "cannot read proof {}", path.display()),
             Self::Serialize(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
-            Self::Unverified { budget, source: _ } => write!(
+            Self::Unverified { budget } => write!(
                 f,
-                "write only a proof that verify verifies within a {} verification budget",
+                "the proof needs more than the {} a verifier allows, so prove fewer blocks or keys",
                 cli::logging::size(u64::try_from(*budget).expect("a budget fits in u64"))
             ),
             Self::Write(source) => fmt::Display::fmt(source, f),
@@ -84,12 +79,11 @@ impl error::Error for ProofError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Join(source) => error::Error::source(source),
-            Self::MissingHead | Self::ProofTooLarge => None,
+            Self::MissingHead | Self::ProofTooLarge | Self::Unverified { budget: _ } => None,
             Self::Open { path: _, source } | Self::Read { path: _, source } => Some(source),
             Self::Output(source) => error::Error::source(source),
             Self::Serialize(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
-            Self::Unverified { budget: _, source } => Some(&**source),
             Self::Write(source) => error::Error::source(source),
         }
     }
@@ -256,7 +250,8 @@ impl Prove {
                 let store = Arc::clone(&store);
                 crate::blocking::run(move || -> Result<_, ProofError> {
                     let block = number(&store, &at)?;
-                    Ok(produce::point(&store, block, trie, &keys, None)?)
+                    produce::point(&store, block, trie, &keys, None)
+                        .map_err(|error| refused(VERIFY_BYTES, ProofError::from(error)))
                 })
                 .await??
             }
@@ -264,8 +259,11 @@ impl Prove {
                 let (from, to) = (*from, *to);
                 let entries = entries.iter().cloned().collect();
                 let store = Arc::clone(&store);
-                crate::blocking::run(move || produce::interval(&store, from..=to, &entries, None))
-                    .await??
+                crate::blocking::run(move || {
+                    produce::interval(&store, from..=to, &entries, None)
+                        .map_err(|error| refused(VERIFY_BYTES, ProofError::from(error)))
+                })
+                .await??
             }
         };
         let bytes = proof.encode();
@@ -276,7 +274,7 @@ impl Prove {
             decoded(&bytes)
                 .and_then(|parsed| verified(&parsed, store.chain(), budget))
                 .map(drop)
-                .map_err(|source| ProofError::Unverified { budget, source: Box::new(source) })?;
+                .map_err(|error| refused(budget, error))?;
             Ok::<_, ProofError>(bytes)
         })
         .await??;
@@ -328,6 +326,17 @@ impl Verify {
         output.write_all(b"\n").map_err(ProofError::Write)?;
         output.flush().map_err(ProofError::Write)?;
         Ok(())
+    }
+}
+
+/// `error` as the command reports it: a memory refusal, the producer's or the check's before
+/// the proof is written, is a proof that needs more than the `budget` a verifier allows.
+fn refused(budget: usize, error: ProofError) -> ProofError {
+    if matches!(&error, ProofError::Store(store) if matches!(**store, StoreError::InsufficientMemory))
+    {
+        ProofError::Unverified { budget }
+    } else {
+        error
     }
 }
 

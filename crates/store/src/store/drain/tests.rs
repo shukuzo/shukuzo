@@ -3,6 +3,7 @@ mod merkle;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, TableHandle as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -385,9 +386,21 @@ impl History {
         writes: Vec<(Option<ChildInfo>, sp_state_machine::StorageCollection)>,
         blocks: Option<u32>,
     ) -> Self {
+        Self::declaring(blocks_per_file, writes, blocks, None)
+    }
+
+    /// A history whose store keeps the last `blocks` blocks, or every block, and whose chain spec
+    /// declares `checkpoint` as its `grandpaWarpSyncCheckpoint`.
+    pub(crate) fn declaring(
+        blocks_per_file: u32,
+        writes: Vec<(Option<ChildInfo>, sp_state_machine::StorageCollection)>,
+        blocks: Option<u32>,
+        checkpoint: Option<serde_json::Value>,
+    ) -> Self {
         let mut chain = crate::store::tests::Signed::bootstrapped(writes.clone());
         chain.blocks_per_file = blocks_per_file;
         chain.headers[0].number = blocks_per_file - 1;
+        chain.checkpoint = checkpoint;
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         let top = chain
             .storage()
@@ -416,6 +429,55 @@ impl History {
         main: sp_state_machine::StorageCollection,
         children: Vec<(ChildInfo, sp_state_machine::StorageCollection)>,
     ) -> shukuzo_core::block::Header {
+        let header = self.next(&main, &children, Vec::new());
+        let finalized = self
+            .authorities
+            .advance(core::slice::from_ref(&header), Some(&self.chain.justify(&header)))
+            .unwrap()
+            .unwrap();
+        self.commit_finalized(main, children, &finalized);
+        header
+    }
+
+    /// Commits the next blocks, each writing its `main` rows and carrying its GRANDPA logs,
+    /// finalized together by the last one's justification, which `key` signs in set `set_id`.
+    pub(crate) fn finalize(
+        &mut self,
+        blocks: Vec<(
+            sp_state_machine::StorageCollection,
+            Vec<sp_consensus_grandpa::ConsensusLog<u32>>,
+        )>,
+        key: &sp_consensus_grandpa::AuthorityPair,
+        set_id: u64,
+    ) {
+        let headers: Vec<_> =
+            blocks.iter().map(|(main, logs)| self.next(main, &[], logs.clone())).collect();
+        let last = headers.last().unwrap();
+        let proof = shukuzo_test_support::justification::justification(
+            last,
+            core::slice::from_ref(key),
+            1,
+            set_id,
+        )
+        .encode();
+        let mut finalized =
+            vec![self.authorities.advance(&headers, Some(&proof)).unwrap().unwrap()];
+        for header in headers[..headers.len() - 1].iter().rev() {
+            finalized.push(finalized.last().unwrap().parent(header.clone()).unwrap());
+        }
+        for ((main, _), finalized) in blocks.into_iter().zip(finalized.iter().rev()) {
+            self.commit_finalized(main, Vec::new(), finalized);
+        }
+    }
+
+    /// The next header, writing `main` and `children` over the last state and carrying `logs`,
+    /// with the state it leads to.
+    fn next(
+        &mut self,
+        main: &sp_state_machine::StorageCollection,
+        children: &[(ChildInfo, sp_state_machine::StorageCollection)],
+        logs: Vec<sp_consensus_grandpa::ConsensusLog<u32>>,
+    ) -> shukuzo_core::block::Header {
         let parent = self.states.last().unwrap().0.clone();
         self.sdk.insert(
             core::iter::once((None, main.clone()))
@@ -427,37 +489,49 @@ impl History {
             parent_hash: parent.hash(),
             state_root: *self.sdk.root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
+            digest: sp_runtime::Digest {
+                logs: logs
+                    .iter()
+                    .map(|log| {
+                        sp_runtime::DigestItem::Consensus(
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            log.encode(),
+                        )
+                    })
+                    .collect(),
+            },
         };
-        let finalized = self
-            .authorities
-            .advance(core::slice::from_ref(&header), Some(&self.chain.justify(&header)))
-            .unwrap()
-            .unwrap();
-        {
-            let _import = self.store.import_lock().write();
-            let _ = self
-                .store
-                .commit(
-                    crate::Candidate {
-                        changes: crate::Unfinalized::new(
-                            header.clone(),
-                            main,
-                            children
-                                .into_iter()
-                                .map(|(child, rows)| (child.storage_key().to_vec(), rows))
-                                .collect(),
-                            StateVersion::V1,
-                        ),
-                        body: shukuzo_test_support::history::empty_body(),
-                        version: StateVersion::V0,
-                    },
-                    &finalized,
-                )
-                .unwrap();
-        }
         self.states.push((header.clone(), self.sdk.clone()));
         header
+    }
+
+    /// Commits `finalized`'s block, which writes `main` and `children`.
+    fn commit_finalized(
+        &self,
+        main: sp_state_machine::StorageCollection,
+        children: Vec<(ChildInfo, sp_state_machine::StorageCollection)>,
+        finalized: &crate::finality::Finalized,
+    ) {
+        let _import = self.store.import_lock().write();
+        let _ = self
+            .store
+            .commit(
+                crate::Candidate {
+                    changes: crate::Unfinalized::new(
+                        finalized.header().clone(),
+                        main,
+                        children
+                            .into_iter()
+                            .map(|(child, rows)| (child.storage_key().to_vec(), rows))
+                            .collect(),
+                        StateVersion::V1,
+                    ),
+                    body: shukuzo_test_support::history::empty_body(),
+                    version: StateVersion::V0,
+                },
+                finalized,
+            )
+            .unwrap();
     }
 
     /// This history with its store closed and opened again over its directory.

@@ -235,9 +235,16 @@ pub enum Warp<'text> {
         bytes: u64,
         ms: u64,
     },
-    /// Every listed peer has left the warp without a proof that verifies from the declared
-    /// checkpoint.
-    Unproven,
+    /// A peer left the warp: its proof does not verify, or it refused to answer, for `reason`.
+    Refused {
+        peer: &'text str,
+        reason: &'text (dyn core::error::Error + 'static),
+    },
+    /// Every listed peer has left the warp without a proof that verifies from where it starts:
+    /// the declared `checkpoint`, or genesis where the chain input declares none.
+    Unproven {
+        checkpoint: Option<u32>,
+    },
     /// No connected peer serves the state of the warp target `block`.
     Waiting {
         block: u32,
@@ -267,10 +274,24 @@ impl Warp<'_> {
                     "Warp"
                 )
             }
-            Self::Unproven => {
+            Self::Refused { peer, reason } => {
                 tracing::info!(
                     target: "shukuzo::sync",
-                    phase = "waiting for a peer that proves finality from the checkpoint",
+                    phase = "finality proof refused",
+                    peer = *peer,
+                    reason = *reason,
+                    "Warp"
+                )
+            }
+            Self::Unproven { checkpoint } => {
+                tracing::info!(
+                    target: "shukuzo::sync",
+                    phase = if checkpoint.is_some() {
+                        "waiting for a peer that proves finality from the checkpoint"
+                    } else {
+                        "waiting for a peer that proves finality from genesis"
+                    },
+                    checkpoint = *checkpoint,
                     "Warp"
                 )
             }
