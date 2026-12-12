@@ -6,7 +6,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::Run;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Metadata;
-use shukuzo_store::{BlockTimes, ReadView, StoreError, code};
+use shukuzo_store::{BlockTimeOrder, BlockTimes, ReadView, StoreError, code};
 use sp_core::traits::CallContext;
 use std::sync::Arc;
 
@@ -31,6 +31,11 @@ impl Preparation {
     /// The statement's capture, shared by its readers.
     pub(crate) const fn source(&self) -> &Arc<code::Capture> {
         &self.source
+    }
+
+    /// The store's record of the order of its block times.
+    pub(crate) fn block_time_order(&self) -> Result<BlockTimeOrder, StoreError> {
+        self.view.store().block_time_order()
     }
 
     pub(crate) fn within(

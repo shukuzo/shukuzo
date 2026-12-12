@@ -1,6 +1,6 @@
 //! The persisted order check for finalized block timestamps.
 
-use super::{METADATA, Store, StoreError, metadata_row, write_metadata};
+use super::{Durability, METADATA, Store, StoreError, metadata_row, write_metadata};
 use core::ops::RangeInclusive;
 use redb::{ReadableDatabase as _, Table};
 
@@ -71,8 +71,11 @@ impl BlockTimeOrder {
     }
 
     /// Extends the checked prefix or records its first reversal. The caller verified the
-    /// finalized timestamps against a single captured view.
+    /// finalized timestamps against a single captured view. The commit is not flushed: the order
+    /// derives again from the kept timestamps, so a crash that loses it loses nothing recovery
+    /// needs, and the next flushed commit carries it.
     pub(crate) fn record(store: &Store, checked: Self) -> Result<Self, StoreError> {
+        let _writing_guard = store.core.writing.lock();
         let write = store.core.db.begin_write()?;
         {
             let mut table = write.open_table(METADATA)?;
@@ -97,7 +100,7 @@ impl BlockTimeOrder {
                 write_metadata(&mut table, key, value)?;
             }
         }
-        write.commit()?;
+        store.core.publish(write, store.core.facts(), Durability::Unflushed)?;
         Ok(checked)
     }
 }

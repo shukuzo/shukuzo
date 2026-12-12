@@ -1,5 +1,6 @@
 use crate::history::tests::runtimes::{append, collect, setup};
 use crate::history::tests::{code, context, fields, prepared, session, statement, store};
+use crate::session::control::StatementControl;
 use crate::{block, history};
 use arrow::array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, UInt32Array};
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
@@ -302,7 +303,12 @@ async fn offsets_over_blocks_match_sorted_slices() {
         append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
     }
     let session = session(&store, 64 << 20).await;
-    let table = block::table(&prepared(&store, &session.tables().head), 0..=5).unwrap();
+    let table = block::table(
+        &prepared(&store, &session.tables().head),
+        0..=5,
+        &StatementControl::new(None),
+    )
+    .unwrap();
     let context = context(&session);
     let _ = context.register_table("t", Arc::new(table)).unwrap();
     ordered_offsets(&context, "t", ["number", "header"]).await;

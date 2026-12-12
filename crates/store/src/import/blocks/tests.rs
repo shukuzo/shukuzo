@@ -278,14 +278,20 @@ fn captured_timestamps_keep_their_flat_merkle_rows() {
     put(key.as_bytes(), Some(StorageBytes::inline(&node)));
     let captured = store.blocks(&head, 0..=1, None).unwrap();
     let expected = vec![(0..=0, None), (1..=1, Some(StorageBytes::inline(encoded.clone())))];
-    assert_eq!(captured.timestamps(captured.blocks(), &mut charge).unwrap(), expected);
+    assert_eq!(
+        captured.timestamp_values(key.as_fixed_bytes(), captured.blocks(), &mut charge).unwrap(),
+        expected
+    );
     put(key.as_bytes(), None);
-    assert_eq!(captured.timestamps(captured.blocks(), &mut charge).unwrap(), expected);
+    assert_eq!(
+        captured.timestamp_values(key.as_fixed_bytes(), captured.blocks(), &mut charge).unwrap(),
+        expected
+    );
     assert!(
         store
             .blocks(&head, 0..=1, None)
             .unwrap()
-            .timestamps(0..=1, &mut charge)
+            .timestamp_values(key.as_fixed_bytes(), 0..=1, &mut charge)
             .unwrap()
             .iter()
             .all(|(_, value)| value.is_none())
@@ -414,7 +420,7 @@ fn kept_timestamps_fit_without_materializing_unrelated_merkle_rows() {
     let captured = store.blocks(&head, 2..=3, Some(&budget)).unwrap();
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(
-        captured.timestamps(2..=3, &mut charge).unwrap(),
+        captured.timestamp_values(key.as_fixed_bytes(), 2..=3, &mut charge).unwrap(),
         vec![
             (2..=2, Some(StorageBytes::inline(10_u64.encode()))),
             (3..=3, Some(StorageBytes::inline(20_u64.encode()))),

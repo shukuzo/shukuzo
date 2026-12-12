@@ -2,11 +2,11 @@ use crate::error::{SqlError, external};
 use crate::preparation::overlap;
 use crate::relation::{self, Exact, Span};
 use crate::session::Depth;
+use crate::session::control::StatementControl;
 use crate::table;
 use arrow::array::{
-    ArrayBuilder as _, ArrayRef, BinaryArray, BinaryBuilder, FixedSizeBinaryBuilder, ListBuilder,
-    RecordBatch, RecordBatchOptions, StringBuilder, TimestampMillisecondArray, UInt32Array,
-    UInt32Builder,
+    ArrayRef, BinaryArray, BinaryBuilder, FixedSizeBinaryBuilder, ListBuilder, RecordBatch,
+    RecordBatchOptions, StringBuilder, TimestampMillisecondArray, UInt32Array,
 };
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -14,7 +14,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -34,6 +34,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, Sched
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
@@ -43,7 +44,8 @@ use scale_info::TypeDefPrimitive;
 use core::num::NonZeroUsize;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use either::Either;
-use shukuzo_store::{code, import};
+use parking_lot::Mutex;
+use shukuzo_store::{BlockTimeOrder, code, import};
 use sp_core::traits::CallContext;
 use sp_core::{H256, U256};
 use std::collections::{BTreeMap, VecDeque};
@@ -78,6 +80,13 @@ const _: () = assert!(
     size_of::<BlocksColumn>() == size_of::<u8>(),
     "a column is one byte, so the projected column lists stay small",
 );
+
+/// A column that follows from a block's number, so a scan of such columns reads no header.
+#[derive(Clone, Copy)]
+enum Numbered {
+    Number,
+    Timestamp,
+}
 
 /// The width of a hash column, in bytes.
 const HASH_WIDTH: i32 = 32;
@@ -171,11 +180,17 @@ pub(crate) fn fields() -> SchemaRef {
 pub(crate) fn table(
     preparation: &Arc<crate::preparation::Preparation>,
     blocks: RangeInclusive<u32>,
+    control: &Arc<StatementControl>,
 ) -> Result<ViewTable> {
     shukuzo_store::availability::requested(&blocks, preparation.head())
         .map_err(external("blocks"))?;
+    let source = preparation.blocks().map_err(external("blocks"))?;
+    source.require_headers(&blocks).map_err(external("blocks"))?;
+    let order = preparation.block_time_order().map_err(external("blocks"))?;
     let source = BlocksTable {
-        source: preparation.blocks().map_err(external("blocks"))?,
+        order: Arc::new(Mutex::new(order)),
+        control: Arc::clone(control),
+        source,
         range: blocks,
         state: Arc::clone(preparation.source()),
         execution: Some(Arc::clone(preparation.source())),
@@ -190,8 +205,12 @@ pub(crate) fn table(
 
 #[derive(Debug, Clone)]
 pub(crate) struct BlocksTable {
+    /// The statement's reading of the store's block-time order, extended in memory through the
+    /// blocks a time bound needs.
+    order: Arc<Mutex<BlockTimeOrder>>,
+    control: Arc<StatementControl>,
     source: Arc<import::Blocks>,
-    /// The captured blocks the pushed number filters select.
+    /// The captured blocks the pushed number and timestamp filters select, each with a header.
     range: RangeInclusive<u32>,
     state: Arc<code::Capture>,
     execution: Option<Arc<code::Capture>>,
@@ -217,9 +236,28 @@ impl TableProvider for BlocksTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut pushdown = Vec::with_capacity(filters.len());
         for filter in filters {
-            pushdown.push(match relation::span(filter, "number", literal, Depth::ROOT) {
-                Some((_, Exact::Yes)) => TableProviderFilterPushDown::Exact,
-                Some((_, Exact::Hull)) => TableProviderFilterPushDown::Inexact,
+            let exact = match relation::span(filter, "number", literal, Depth::ROOT) {
+                Some((_, exact)) => Some(exact),
+                // A time bound is the number bound `scan` makes of it once the order is checked.
+                None => match relation::span(filter, "timestamp", millis, Depth::ROOT) {
+                    Some((_, exact))
+                        if time::covered(
+                            &self.order,
+                            &self.source,
+                            &self.state,
+                            *self.range.end(),
+                            &self.control,
+                        )? =>
+                    {
+                        Some(exact)
+                    }
+                    Some(_) => Some(Exact::Hull),
+                    None => None,
+                },
+            };
+            pushdown.push(match exact {
+                Some(Exact::Yes) => TableProviderFilterPushDown::Exact,
+                Some(Exact::Hull) => TableProviderFilterPushDown::Inexact,
                 None => TableProviderFilterPushDown::Unsupported,
             });
         }
@@ -252,6 +290,7 @@ impl TableProvider for BlocksTable {
                 range = selected;
             }
         }
+        range = self.timed(filters, range)?;
         if range.is_empty() {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
@@ -273,6 +312,8 @@ impl TableProvider for BlocksTable {
         );
         Ok(Arc::new(Scan {
             source: Self {
+                order: Arc::clone(&self.order),
+                control: Arc::clone(&self.control),
                 source: Arc::clone(&self.source),
                 range,
                 state: Arc::clone(&self.state),
@@ -300,6 +341,17 @@ struct Scan {
 impl DisplayAs for Scan {
     fn fmt_as(&self, _display: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Blocks")
+    }
+}
+
+impl Scan {
+    /// The rows to emit at most: the lower of the pushed limit and the fetch.
+    fn limit(&self) -> Option<usize> {
+        match (self.source.limit, self.fetch) {
+            (Some(producer), Some(fetch)) => Some(producer.min(fetch)),
+            (Some(producer), None) => Some(producer),
+            (None, fetch) => fetch,
+        }
     }
 }
 
@@ -331,6 +383,20 @@ impl ExecutionPlan for Scan {
     }
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+    fn statistics_from_inputs(
+        &self,
+        _inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        // A minimum or maximum given here would make DataFusion answer the aggregate with a
+        // literal that cannot be null, where the statement's declared schema says it can.
+        let rows = self.source.selected(self.limit()).as_ref().map(count).unwrap_or(0);
+        Ok(Arc::new(Statistics {
+            num_rows: Precision::Exact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: self.source.columns.iter().copied().map(nulls).collect(),
+        }))
     }
     fn fetch(&self) -> Option<usize> {
         self.fetch
@@ -377,12 +443,9 @@ impl ExecutionPlan for Scan {
         if partition != 0 {
             return Err(DataFusionError::Internal(String::from("Blocks has one partition")));
         }
-        let limit = match (self.source.limit, self.fetch) {
-            (Some(producer), Some(fetch)) => Some(producer.min(fetch)),
-            (Some(producer), None) => Some(producer),
-            (None, fetch) => fetch,
-        };
         let source = BlocksTable {
+            order: Arc::clone(&self.source.order),
+            control: Arc::clone(&self.source.control),
             source: Arc::clone(&self.source.source),
             range: self.source.range.clone(),
             state: Arc::clone(&self.source.state),
@@ -390,13 +453,36 @@ impl ExecutionPlan for Scan {
             columns: self.source.columns.clone(),
             schema: Arc::clone(&self.source.schema),
             reverse: self.source.reverse,
-            limit,
+            limit: self.limit(),
         };
         Ok(make_cooperative(source.execute(context, Some(&self.metrics))))
     }
 }
 
 impl BlocksTable {
+    /// `range` cut to the blocks whose time each timestamp bound of `filters` admits.
+    fn timed(
+        &self,
+        filters: &[Expr],
+        mut range: RangeInclusive<u32>,
+    ) -> Result<RangeInclusive<u32>> {
+        for filter in filters {
+            if let Some((times, _)) = relation::span(filter, "timestamp", millis, Depth::ROOT)
+                && !range.is_empty()
+            {
+                range = time::narrowed(
+                    &self.order,
+                    &self.source,
+                    &self.state,
+                    range,
+                    &times,
+                    &self.control,
+                )?;
+            }
+        }
+        Ok(range)
+    }
+
     fn execute(
         &self,
         context: Arc<TaskContext>,
@@ -411,10 +497,11 @@ impl BlocksTable {
         let pool = Arc::clone(context.memory_pool());
         let memory = Arc::new(MemoryConsumer::new("blocks producer").register(&pool));
         table::stream("block", Arc::clone(&self.schema), context, move |_output, active| {
-            if source.columns == [BlocksColumn::Number] {
-                return Ok(Either::Left(source.numbers(batch_size, memory, counters)?));
-            }
             let reading = Arc::new(memory.new_empty());
+            if let Some(columns) = source.numbered() {
+                let reading = table::budget(reading).map_err(external("block"))?;
+                return Ok(Either::Left(source.numbers(columns, batch_size, memory, reading)));
+            }
             source
                 .batches(batch_size, memory, reading, counters, Some(active))
                 .map(Either::Right)
@@ -475,48 +562,129 @@ impl BlocksTable {
         if self.reverse { Direction::Descending } else { Direction::Ascending }
     }
 
+    /// The numbers the scan emits: the range cut to `limit` in reading order; none at limit 0.
+    fn selected(&self, limit: Option<usize>) -> Option<RangeInclusive<u32>> {
+        let (start, end) = (*self.range.start(), *self.range.end());
+        if start > end || limit == Some(0) {
+            return None;
+        }
+        // reason: the range holds a block and the limit is at least 1.
+        let span = limit
+            .and_then(|limit| u32::try_from(limit - 1).ok())
+            .map(|span| span.min(end - start))
+            .unwrap_or(end - start);
+        Some(if self.reverse { end - span..=end } else { start..=start + span })
+    }
+
+    /// The projection where every column follows from the number, or none where one needs a
+    /// header.
+    fn numbered(&self) -> Option<Vec<Numbered>> {
+        self.columns
+            .iter()
+            .map(|column| match column {
+                BlocksColumn::Number => Some(Numbered::Number),
+                BlocksColumn::Timestamp => Some(Numbered::Timestamp),
+                BlocksColumn::Hash
+                | BlocksColumn::ParentHash
+                | BlocksColumn::StateRoot
+                | BlocksColumn::ExtrinsicsRoot
+                | BlocksColumn::Header
+                | BlocksColumn::Body
+                | BlocksColumn::StoredCodeHash
+                | BlocksColumn::StateCodeHash
+                | BlocksColumn::ExecutionCodeHash
+                | BlocksColumn::StateCodeSource
+                | BlocksColumn::ExecutionCodeSource
+                | BlocksColumn::Justification => None,
+            })
+            .collect()
+    }
+
+    /// The selected numbers in batches. Every one has a held header, so none is read.
     fn numbers(
         self,
+        columns: Vec<Numbered>,
         batch_size: usize,
         memory: Arc<MemoryReservation>,
-        counters: Option<[Count; COUNTERS]>,
-    ) -> Result<impl Iterator<Item = Result<RecordBatch>>> {
-        let workspace = table::budget(Arc::new(memory.new_empty())).map_err(external("blocks"))?;
-        let mut headers = self.headers(workspace, counters);
-        let mut remaining = self.limit.unwrap_or(usize::MAX);
-        Ok(core::iter::from_fn(move || {
-            if remaining == 0 {
-                return None;
-            }
-            (|| -> Result<Option<RecordBatch>> {
-                let _ = memory.free();
-                let size = batch_size.min(remaining);
-                let Some(bytes) = size
-                    .checked_mul(size_of::<u32>())
-                    .and_then(|bytes| bytes.checked_add(size_of::<UInt32Array>()))
-                else {
-                    return Err(DataFusionError::ResourcesExhausted(String::from(
-                        "block number buffer size overflow",
-                    )));
-                };
-                memory.try_grow(bytes)?;
-                let mut numbers = UInt32Builder::with_capacity(size);
-                for row in headers.by_ref().take(size) {
-                    let row = row.map_err(external("block"))?;
-                    numbers.append_value(row.row.header.number);
-                    drop(row);
+        reading: Arc<Budget>,
+    ) -> impl Iterator<Item = Result<RecordBatch>> + Send + 'static {
+        // reason: DataFusion's batch size is not zero.
+        let step = u32::try_from(batch_size - 1).unwrap_or(u32::MAX);
+        let mut remaining = self.selected(self.limit);
+        core::iter::from_fn(move || {
+            let (start, end) = remaining.take()?.into_inner();
+            // reason: `span` is at most the distance between the ends.
+            let span = step.min(end - start);
+            let batch = if self.reverse {
+                let first = end - span;
+                if start < first {
+                    remaining = Some(start..=first - 1);
                 }
-                if numbers.is_empty() {
-                    return Ok(None);
+                first..=end
+            } else {
+                let last = start + span;
+                if last < end {
+                    remaining = Some(last + 1..=end);
                 }
-                remaining -= numbers.len();
-                Ok(Some(RecordBatch::try_new(
-                    Arc::clone(&self.schema),
-                    vec![Arc::new(numbers.finish())],
-                )?))
-            })()
-            .transpose()
-        }))
+                start..=last
+            };
+            Some(self.number_batch(&columns, &batch, &memory, &reading))
+        })
+    }
+
+    fn number_batch(
+        &self,
+        columns: &[Numbered],
+        numbers: &RangeInclusive<u32>,
+        memory: &MemoryReservation,
+        reading: &Arc<Budget>,
+    ) -> Result<RecordBatch> {
+        let rows = count(numbers);
+        let _ = memory.free();
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+        for column in columns {
+            // reason: the numbers fill one exact buffer, and collecting the times rounds theirs.
+            let (values, array) = match column {
+                Numbered::Number => (BlocksColumn::Number, size_of::<UInt32Array>()),
+                Numbered::Timestamp => {
+                    (BlocksColumn::Timestamp, ROUNDING + size_of::<TimestampMillisecondArray>())
+                }
+            };
+            let Some(bytes) =
+                payload(values, rows, &[0; BUFFERS]).and_then(|bytes| bytes.checked_add(array))
+            else {
+                return Err(DataFusionError::ResourcesExhausted(String::from(
+                    "block batch bytes overflow",
+                )));
+            };
+            memory.try_grow(bytes)?;
+            arrays.push(match column {
+                Numbered::Number => Arc::new(if self.reverse {
+                    UInt32Array::from_iter_values(numbers.clone().rev())
+                } else {
+                    UInt32Array::from_iter_values(numbers.clone())
+                }),
+                Numbered::Timestamp => {
+                    let mut charge = reading
+                        .charge(0)
+                        .map_err(shukuzo_store::StoreError::from)
+                        .map_err(external("block"))?;
+                    let runs = timestamps(&self.source, &self.state, numbers.clone(), &mut charge)
+                        .map_err(external("block"))?;
+                    let times: TimestampMillisecondArray = if self.reverse {
+                        numbers.clone().rev().map(|block| time_at(&runs, block)).collect()
+                    } else {
+                        numbers.clone().map(|block| time_at(&runs, block)).collect()
+                    };
+                    Arc::new(times.with_timezone("UTC"))
+                }
+            });
+        }
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
     }
 
     fn batches(
@@ -657,8 +825,32 @@ fn clamp(span: &Span<u32>, blocks: RangeInclusive<u32>) -> RangeInclusive<u32> {
     first..=last
 }
 
+/// The count of numbers in a range that holds one.
+fn count(numbers: &RangeInclusive<u32>) -> usize {
+    // reason: the range is not empty.
+    usize::try_from(numbers.end() - numbers.start()).expect("a block count fits the address space")
+        + 1
+}
+
+/// What is known of `column` without reading it: a block always has its number.
+fn nulls(column: BlocksColumn) -> ColumnStatistics {
+    let statistics = ColumnStatistics::new_unknown();
+    if column == BlocksColumn::Number {
+        statistics.with_null_count(Precision::Exact(0))
+    } else {
+        statistics
+    }
+}
+
 fn literal(expr: &Expr) -> Option<u32> {
     let Expr::Literal(ScalarValue::UInt32(Some(value)), _) = expr else { return None };
+    Some(*value)
+}
+
+fn millis(expr: &Expr) -> Option<i64> {
+    let Expr::Literal(ScalarValue::TimestampMillisecond(Some(value), _), _) = expr else {
+        return None;
+    };
     Some(*value)
 }
 
@@ -1102,31 +1294,43 @@ fn beyond(runs: &[code::Run], range: &RangeInclusive<u32>, direction: Direction)
     }
 }
 
-/// The bytes the arrays of a batch of `rows` rows hold, or none when they overflow.
+/// The bytes by which a column's buffers can exceed what they hold: their rounding.
+const ROUNDING: usize = 256;
+
+/// The bytes `rows` rows of `column` hold in its buffers, or none when they overflow.
+fn payload(column: BlocksColumn, rows: usize, bytes: &[usize; BUFFERS]) -> Option<usize> {
+    match column {
+        BlocksColumn::Number => rows.checked_mul(4),
+        BlocksColumn::Header => bytes[0].checked_add((rows + 1) * 4),
+        BlocksColumn::Justification => bytes[1].checked_add((rows + 1) * 4),
+        BlocksColumn::Body => bytes[3].checked_add((bytes[2] + rows + 2) * 4),
+        // The validity bits follow the values.
+        BlocksColumn::Timestamp => {
+            rows.checked_mul(8).and_then(|sum| sum.checked_add(rows.div_ceil(8)))
+        }
+        BlocksColumn::StateCodeSource | BlocksColumn::ExecutionCodeSource => {
+            rows.checked_mul(14).and_then(|sum| sum.checked_add(4))
+        }
+        BlocksColumn::Hash
+        | BlocksColumn::ParentHash
+        | BlocksColumn::StateRoot
+        | BlocksColumn::ExtrinsicsRoot
+        | BlocksColumn::StoredCodeHash
+        | BlocksColumn::StateCodeHash
+        | BlocksColumn::ExecutionCodeHash => rows.checked_mul(32),
+    }
+}
+
+/// The bytes the arrays of a batch of `rows` rows hold with the builders that fill them, or
+/// none when they overflow.
 fn output_size(columns: &[BlocksColumn], rows: usize, bytes: &[usize; BUFFERS]) -> Option<usize> {
     let mut size = size_of::<RecordBatch>() + columns.len() * size_of::<ArrayRef>();
     for column in columns {
-        let payload = match column {
-            BlocksColumn::Number => rows.checked_mul(4),
-            BlocksColumn::Header => bytes[0].checked_add((rows + 1) * 4),
-            BlocksColumn::Justification => bytes[1].checked_add((rows + 1) * 4),
-            BlocksColumn::Body => bytes[3].checked_add((bytes[2] + rows + 2) * 4),
-            BlocksColumn::Timestamp => rows.checked_mul(8),
-            BlocksColumn::StateCodeSource | BlocksColumn::ExecutionCodeSource => {
-                rows.checked_mul(14).and_then(|sum| sum.checked_add(4))
-            }
-            BlocksColumn::Hash
-            | BlocksColumn::ParentHash
-            | BlocksColumn::StateRoot
-            | BlocksColumn::ExtrinsicsRoot
-            | BlocksColumn::StoredCodeHash
-            | BlocksColumn::StateCodeHash
-            | BlocksColumn::ExecutionCodeHash => rows.checked_mul(32),
-        }?;
+        let held = payload(*column, rows, bytes)?;
         // The list and its binary child reserve their offsets up front. The body payload
         // is copied once into the preallocated child buffer while the input is still owned.
-        let workspace = if *column == BlocksColumn::Body { payload - bytes[3] } else { payload };
-        size = size.checked_add(payload.checked_add(workspace)?.checked_add(256)?)?;
+        let workspace = if *column == BlocksColumn::Body { held - bytes[3] } else { held };
+        size = size.checked_add(held.checked_add(workspace)?.checked_add(ROUNDING)?)?;
     }
     Some(size)
 }

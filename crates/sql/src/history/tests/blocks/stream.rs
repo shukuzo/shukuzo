@@ -1,6 +1,7 @@
 use crate::history::tests;
 use crate::history::tests::runtimes::{append, setup};
 use crate::history::tests::{blocks, code};
+use crate::session::control::StatementControl;
 use crate::session::{Head, Session};
 use crate::{block, table};
 use arrow::array::{Array as _, AsArray as _, UInt32Array};
@@ -99,30 +100,11 @@ async fn block_limit_completes_with_bounded_batches() {
     }
     let session = tests::session(&store, 64 << 20).await;
     let prepared = tests::prepared(&store, &session.tables().head);
-    let blocks = prepared.blocks().unwrap();
-    let header_bytes = (1..=LAST)
-        .map(|number| {
-            let mut charge = shukuzo_core::memory::Charge::default();
-            let row = blocks
-                .headers(
-                    number..=number,
-                    shukuzo_store::import::Direction::Forward,
-                    &mut charge,
-                    None,
-                )
-                .next()
-                .unwrap()
-                .unwrap();
-            drop(row);
-            charge.bytes()
-        })
-        .max()
-        .unwrap();
     let config = session.state().config().clone().with_batch_size(BATCH as usize);
     let batch_bytes = UInt32Array::from(vec![0_u32; config.batch_size()]).get_array_memory_size();
-    // reason: construction holds a batch and one header's workspace; emission holds the
+    // reason: the numbers read no header, so construction holds one batch; emission holds the
     // producer batch plus the product's in-flight reservation until the consumer releases it.
-    let bound = batch_bytes + header_bytes.max(table::tests::IN_FLIGHT_BATCHES * batch_bytes);
+    let bound = batch_bytes + table::tests::IN_FLIGHT_BATCHES * batch_bytes;
     let pool = Arc::new(Pool::new(bound));
     let context = SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(tests::context(&session).state())
@@ -133,7 +115,10 @@ async fn block_limit_completes_with_bounded_batches() {
             .build(),
     );
     let _ = context
-        .register_table("blocks", Arc::new(block::table(&prepared, 1..=LAST).unwrap()))
+        .register_table(
+            "blocks",
+            Arc::new(block::table(&prepared, 1..=LAST, &StatementControl::new(None)).unwrap()),
+        )
         .unwrap();
     let rows =
         context.sql("SELECT number FROM blocks LIMIT 1").await.unwrap().collect().await.unwrap();
@@ -288,8 +273,16 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
     }
     let captured =
         session.tables().store.blocks(&session.tables().head, 4093..=4095, None).unwrap();
-    assert_eq!(
-        captured.timestamps(4095..=4096, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        captured.timestamps(4095..=4095, &mut shukuzo_core::memory::Charge::default()).unwrap()
+    // reason: a timestamp request names kept states, so one past them is refused.
+    let error = captured
+        .timestamps_for_key(
+            &store.chain().extension().timestamp().unwrap().0,
+            4095..=4096,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, shukuzo_store::StoreError::MissingHistory { block: 4096 }),
+        "{error:?}"
     );
 }

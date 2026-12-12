@@ -1415,6 +1415,11 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
                 let _ = store.end(End::Failed(Arc::new(error)));
                 break;
             }
+            // reason: this worker is the one writer of the block-time order.
+            if let Err(error) = shukuzo_sql::record_finalized_order(&store) {
+                let _ = store.end(End::Failed(Arc::new(error)));
+                break;
+            }
             if committed.await.is_err() {
                 break;
             }

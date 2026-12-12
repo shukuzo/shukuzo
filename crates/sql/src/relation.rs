@@ -1,5 +1,5 @@
 use crate::session::Depth;
-use crate::{block, runtime, storage};
+use crate::{runtime, storage};
 use arrow::datatypes::SchemaRef;
 use core::cmp::{max_by, min_by};
 use core::ops::Bound;
@@ -133,23 +133,20 @@ fn high_key<T>(bound: &Bound<T>) -> (bool, Option<(&T, bool)>) {
     }
 }
 
-/// The fixed relations of the default schema whose fields no metadata types, each read per
-/// statement; `chains` and `extrinsics` are declared beside them.
+/// The fixed relations of the default schema whose fields no metadata types, each read whole
+/// per statement; `blocks`, `events`, `chains` and `extrinsics` are declared beside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fixed {
-    Blocks,
     State,
     Runtimes,
     RuntimeHistory,
 }
 
 impl Fixed {
-    pub(crate) const ALL: [Self; 4] =
-        [Self::Blocks, Self::State, Self::Runtimes, Self::RuntimeHistory];
+    pub(crate) const ALL: [Self; 3] = [Self::State, Self::Runtimes, Self::RuntimeHistory];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Blocks => "blocks",
             Self::State => "state",
             Self::Runtimes => "runtimes",
             Self::RuntimeHistory => "runtime_history",
@@ -162,7 +159,6 @@ impl Fixed {
 
     pub(crate) fn fields(self) -> SchemaRef {
         match self {
-            Self::Blocks => block::fields(),
             Self::State => storage::fields(),
             Self::Runtimes => runtime::fields(),
             Self::RuntimeHistory => runtime::history_fields(),

@@ -632,20 +632,6 @@ impl Blocks {
         Ok(None)
     }
 
-    /// The timestamp storage value in force over each interval of `states`, from merkle values.
-    #[expect(
-        clippy::type_complexity,
-        reason = "timestamp intervals keep optional inline or hashed bytes"
-    )]
-    pub fn timestamps(
-        &self,
-        states: RangeInclusive<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
-        let Some((key, _)) = self.chain.extension().timestamp() else { return Ok(Vec::new()) };
-        self.timestamp_values(key, states, admit)
-    }
-
     /// Refuses any gap in the captured post-states that supply timestamps.
     pub fn require_timestamp_states(&self, states: &RangeInclusive<u32>) -> Result<(), StoreError> {
         let Some(sources) = &self.timestamps else {

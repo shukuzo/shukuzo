@@ -372,7 +372,6 @@ impl Tables {
             | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ } => {
                 return Ok(None);
             }
-            Call::Fixed(Fixed::Blocks) => (Some(BTreeSet::from([Entry::Extrinsics])), 0..=last),
             Call::Blocks { blocks, columns } => {
                 if blocks.is_empty() {
                     return Ok(None);
@@ -485,8 +484,9 @@ pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<Memo
             Arc::new(EmptyTable::new(relation.fields())),
         )?;
     }
-    let _ = fixed
-        .register_table(String::from("events"), Arc::new(EmptyTable::new(events::fields())))?;
+    for (name, fields) in [("blocks", block::fields()), ("events", events::fields())] {
+        let _ = fixed.register_table(String::from(name), Arc::new(EmptyTable::new(fields)))?;
+    }
     let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
     let code = if tables.code.is_some() { Some(tables.code()?) } else { None };
     let source = Arc::new(CatalogSource {
@@ -1148,13 +1148,12 @@ impl Statement {
             }
         }
         let prepared = self.preparation()?;
-        let source = prepared.blocks().map_err(external("blocks"))?;
-        source.require_headers(&blocks).map_err(external("blocks"))?;
+        let table = block::table(&prepared, blocks.clone(), self.control.authority())?;
         if columns.uses("timestamp") {
+            let source = prepared.blocks().map_err(external("blocks"))?;
             block::require_timestamps(&source, prepared.source(), blocks.clone())
                 .map_err(external("blocks timestamp"))?;
         }
-        let table = block::table(&prepared, blocks.clone())?;
         Ok(Arc::new(status::raw_table(
             self,
             table.logical_plan().clone(),
@@ -1168,9 +1167,6 @@ impl Statement {
         let blocks = 0..=head.header().number;
         let (table, entries): (Arc<dyn TableProvider>, _) = match fixed {
             Fixed::State => return Ok(Arc::new(state::table(self, blocks)?.1)),
-            Fixed::Blocks => {
-                (Arc::new(block::table(&self.preparation()?, blocks.clone())?), BTreeSet::new())
-            }
             Fixed::Runtimes => (
                 Arc::new(runtime::table(&self.tables.store, self.preparation()?.source())?),
                 code_entries(),
@@ -1211,17 +1207,17 @@ impl Statement {
             view,
         };
         let catalogs = resolved_catalogs(state, &references);
-        let located_fixed: Vec<_> = calls
+        let located_bodies: Vec<_> = calls
             .iter()
             .filter_map(|call| match &call.source {
-                arguments::Source::Bodies { name, end: _ }
-                | arguments::Source::Blocks { name, end: _ } => Some(name),
-                arguments::Source::Function { name: _, values: _ }
+                arguments::Source::Bodies { name, end: _ } => Some(name),
+                arguments::Source::Blocks { name: _, end: _ }
+                | arguments::Source::Function { name: _, values: _ }
                 | arguments::Source::Point { name: _, block: _ } => None,
             })
             .collect();
         let mut relations =
-            named_relations(&statement.tables, state, references, &catalogs, &located_fixed)?;
+            named_relations(&statement.tables, state, references, &catalogs, &located_bodies)?;
         if points == Points::Fields {
             relations.retain(|(_, call)| {
                 !matches!(call, Call::Extrinsics { blocks: _, columns: _, signer: _ })
@@ -1361,8 +1357,7 @@ fn collect_lookups(call: &Call, blocks: &RangeInclusive<u32>, lookups: &mut Vec<
 }
 
 fn uses_block_times(call: &Call) -> bool {
-    matches!(call, Call::Fixed(Fixed::Blocks))
-        || matches!(call, Call::Blocks { blocks: _, columns } if columns.uses("timestamp"))
+    matches!(call, Call::Blocks { blocks: _, columns } if columns.uses("timestamp"))
 }
 
 fn requested_relations(
@@ -1490,7 +1485,7 @@ fn point_version(
             let prepared = statement.preparation()?;
             let blocks = prepared.blocks().map_err(external("TIMESTAMP AS OF"))?;
             block::time::resolve(
-                &statement.tables.store,
+                prepared.block_time_order().map_err(external("TIMESTAMP AS OF"))?,
                 &blocks,
                 prepared.source(),
                 value,
@@ -1543,7 +1538,7 @@ fn named_relations(
     state: &SessionState,
     references: Vec<TableReference>,
     catalogs: &BTreeMap<Arc<str>, Arc<dyn CatalogProvider>>,
-    located_fixed: &[&TableReference],
+    located_bodies: &[&TableReference],
 ) -> Result<Vec<(ResolvedTableReference, Call)>> {
     let options = state.config_options();
     let mut relations = Vec::new();
@@ -1569,22 +1564,20 @@ fn named_relations(
             Some(schema) => schema.call(&resolved.table, tables)?,
             None if *resolved.schema == *options.catalog.default_schema => {
                 match resolved.table.as_ref() {
-                    "events" | "extrinsics" | "blocks"
-                        if located_fixed.iter().any(|written| {
+                    "extrinsics"
+                        if !located_bodies.iter().any(|written| {
                             (*written).clone().resolve(
                                 &options.catalog.default_catalog,
                                 &options.catalog.default_schema,
                             ) == resolved
                         }) =>
                     {
-                        None
+                        Some(Call::Extrinsics {
+                            blocks: 1..=tables.head.header().number,
+                            columns: arguments::Columns::default(),
+                            signer: None,
+                        })
                     }
-                    "events" => None,
-                    "extrinsics" => Some(Call::Extrinsics {
-                        blocks: 1..=tables.head.header().number,
-                        columns: arguments::Columns::default(),
-                        signer: None,
-                    }),
                     table => Fixed::parse(table).map(Call::Fixed),
                 }
             }

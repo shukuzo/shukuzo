@@ -1274,8 +1274,8 @@ fn failed_revert_commit_ends_store_progress_with_its_error() {
     ended_with(&store, &error);
 }
 
-/// A query's record of the block time order ends the store's progress with its failed commit,
-/// which the query alone would report and the next write meet as an earlier failure.
+/// A record of the block time order ends the store's progress with its failed commit, which
+/// the next write would meet as an earlier failure.
 #[test]
 fn failed_time_order_commit_ends_store_progress_with_its_error() {
     let directory = shukuzo_test_utils::directory::scratch();

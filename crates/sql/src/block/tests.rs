@@ -10,6 +10,7 @@ use scale_info::TypeDefPrimitive;
 use shukuzo_store::ErrorKind;
 
 use crate::error::SqlError;
+use crate::session::control::StatementControl;
 use sp_core::U256;
 
 use crate::block::{BlocksColumn, BlocksTable, Payload, timestamp};
@@ -146,6 +147,8 @@ fn block_batches_stop_before_cancelled_headers() {
         let schema =
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
         let source = BlocksTable {
+            order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
+            control: StatementControl::new(None),
             source: preparation.blocks().unwrap(),
             range: 4093..=4093,
             state: Arc::clone(preparation.source()),
@@ -177,6 +180,8 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
     let preparation =
         crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
     let source = BlocksTable {
+        order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
+        control: StatementControl::new(None),
         source: preparation.blocks().unwrap(),
         range: 4093..=4093,
         state: Arc::clone(preparation.source()),
@@ -207,9 +212,54 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
         (in_hull, TableProviderFilterPushDown::Inexact),
         (col("number").gt(lit(0.5_f64)), TableProviderFilterPushDown::Unsupported),
         (col("timestamp"), TableProviderFilterPushDown::Unsupported),
+        (
+            col("timestamp").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(5), None))),
+            TableProviderFilterPushDown::Inexact,
+        ),
+        (col("timestamp").gt_eq(lit(5_i64)), TableProviderFilterPushDown::Unsupported),
     ] {
         assert_eq!(source.supports_filters_pushdown(&[&filter]).unwrap(), [expected], "{filter}");
     }
+}
+
+#[test]
+fn selected_numbers_follow_the_reading_order_and_the_limit() {
+    let (_directory, store, proven, _) = crate::history::tests::store(1, None);
+    let head = &proven.blocks().last().unwrap().1;
+    let preparation =
+        crate::preparation::Preparation::new(&store, head, 0..=head.header().number, None).unwrap();
+    let scan = |range, reverse| BlocksTable {
+        order: Arc::new(parking_lot::Mutex::new(preparation.block_time_order().unwrap())),
+        control: StatementControl::new(None),
+        source: preparation.blocks().unwrap(),
+        range,
+        state: Arc::clone(preparation.source()),
+        execution: None,
+        columns: vec![BlocksColumn::Number],
+        schema: Arc::new(Schema::new(vec![BlocksColumn::Number.field()])),
+        reverse,
+        limit: None,
+    };
+    for (reverse, limit, expected) in [
+        (false, Some(0), None),
+        (false, Some(1), Some(10..=10)),
+        (false, Some(5), Some(10..=14)),
+        (false, Some(6), Some(10..=14)),
+        (false, None, Some(10..=14)),
+        (true, Some(0), None),
+        (true, Some(1), Some(14..=14)),
+        (true, Some(2), Some(13..=14)),
+        (true, Some(5), Some(10..=14)),
+        (true, Some(usize::MAX), Some(10..=14)),
+        (true, None, Some(10..=14)),
+    ] {
+        assert_eq!(scan(10..=14, reverse).selected(limit), expected, "{reverse} {limit:?}");
+    }
+    for reverse in [false, true] {
+        assert_eq!(scan(core::ops::RangeInclusive::new(1, 0), reverse).selected(None), None);
+        assert_eq!(scan(0..=u32::MAX, reverse).selected(None), Some(0..=u32::MAX));
+    }
+    assert_eq!(scan(0..=u32::MAX, true).selected(Some(1)), Some(u32::MAX..=u32::MAX));
 }
 
 #[test]

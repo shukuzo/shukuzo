@@ -1,5 +1,6 @@
 use crate::history::tests;
 use crate::history::tests::{code, count};
+use crate::session::control::StatementControl;
 use crate::session::{Head, Session};
 use crate::{block, runtime};
 use arrow::array::{
@@ -623,7 +624,12 @@ async fn sql_relations_use_configured_batch_size() {
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
             (
                 Arc::new(
-                    block::table(&tests::prepared(&store, &session.tables().head), 0..=7).unwrap(),
+                    block::table(
+                        &tests::prepared(&store, &session.tables().head),
+                        0..=7,
+                        &StatementControl::new(None),
+                    )
+                    .unwrap(),
                 ),
                 1,
             ),

@@ -4,12 +4,13 @@ use crate::history::tests::bodies::{Call, Ledger, metadata};
 use crate::history::tests::point_read::counters;
 use crate::history::tests::runtimes::{append, collect, failing, setup, setup_keeping};
 use crate::history::tests::{closed, code, count};
+use crate::session::control::StatementControl;
 use crate::session::{Head, Session};
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryBuilder, FixedSizeBinaryArray,
     ListBuilder, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array,
 };
-use arrow::datatypes::{DataType, Field, TimestampMillisecondType, UInt32Type};
+use arrow::datatypes::{DataType, Field, Int64Type, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::physical_plan::ExecutionPlanProperties as _;
@@ -75,13 +76,23 @@ async fn preserve_captured_values() {
     let (_directory, store, headers, mut authority, _document) =
         setup(&states, json!({}), json!({}), 0);
     let initial = tests::session(&store, 64 << 20).await;
-    let genesis = block::table(&tests::prepared(&store, &initial.tables().head), 0..=0).unwrap();
+    let genesis = block::table(
+        &tests::prepared(&store, &initial.tables().head),
+        0..=0,
+        &StatementControl::new(None),
+    )
+    .unwrap();
     assert_eq!(tests::close(&store), Some(0..=0));
     for point in 1..3 {
         append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
     }
     let session = tests::session(&store, 64 << 20).await;
-    let blocks = block::table(&tests::prepared(&store, &session.tables().head), 0..=2).unwrap();
+    let blocks = block::table(
+        &tests::prepared(&store, &session.tables().head),
+        0..=2,
+        &StatementControl::new(None),
+    )
+    .unwrap();
     let schema = blocks.schema();
     let context = tests::context(&session);
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
@@ -177,12 +188,20 @@ async fn preserve_captured_values() {
     );
     assert_eq!(count(&context, "SELECT count(*) FROM genesis").await, 1);
     refused(
-        block::table(&tests::prepared(&store, &session.tables().head), 0..=3),
+        block::table(
+            &tests::prepared(&store, &session.tables().head),
+            0..=3,
+            &StatementControl::new(None),
+        ),
         ErrorKind::Unavailable,
         |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 3 }),
     );
     refused(
-        block::table(&tests::prepared(&store, &session.tables().head), RangeInclusive::new(2, 1)),
+        block::table(
+            &tests::prepared(&store, &session.tables().head),
+            RangeInclusive::new(2, 1),
+            &StatementControl::new(None),
+        ),
         ErrorKind::Request,
         |error| matches!(error, shukuzo_store::StoreError::InvalidRange),
     );
@@ -217,7 +236,12 @@ async fn block_columns_are_lazy() {
     ] {
         let _ = tests::rows(&mut session, sql).await;
     }
-    let blocks = block::table(&tests::prepared(&store, &session.tables().head), 0..=1).unwrap();
+    let blocks = block::table(
+        &tests::prepared(&store, &session.tables().head),
+        0..=1,
+        &StatementControl::new(None),
+    )
+    .unwrap();
     let context = tests::context(&session);
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     for sql in [
@@ -415,7 +439,7 @@ async fn preserve_closed_bodies() {
                 4093,
                 "SELECT body FROM blocks",
             ),
-            (Kind::Chain(file::Chain::Block), 4092, "SELECT number FROM blocks"),
+            (Kind::Chain(file::Chain::Block), 4092, "SELECT hash FROM blocks"),
         ] {
             let file = store.pin(&kind, number).unwrap().file();
             let path = directory.path().join(file.name());
@@ -432,8 +456,8 @@ async fn preserve_closed_bodies() {
             )
             .unwrap();
             store.uncheck_test(&file);
+            assert_eq!(count(&context, "SELECT count(*) FROM blocks").await, 3);
             if matches!(kind, Kind::Storage(file::Storage::Changes(_))) {
-                assert_eq!(count(&context, "SELECT count(*) FROM blocks").await, 3);
                 assert_eq!(
                     collect(&context, "SELECT hash, header FROM blocks").await.num_rows(),
                     3
@@ -460,10 +484,15 @@ async fn preserve_closed_bodies() {
             collect(&context, "SELECT number, body FROM blocks ORDER BY number").await,
             rows
         );
-        register(&context, &session, "gap", 1..=4091);
-        let error =
-            context.sql("SELECT count(*) FROM gap").await.unwrap().collect().await.unwrap_err();
-        assert!(shukuzo_core::error::report(&error).contains("no header is kept at block 1"));
+        refused(
+            block::table(
+                &tests::prepared(&store, &session.tables().head),
+                1..=4091,
+                &StatementControl::new(None),
+            ),
+            ErrorKind::Unavailable,
+            |error| matches!(error, shukuzo_store::StoreError::MissingHeader { block: 1 }),
+        );
     }
 }
 
@@ -597,6 +626,10 @@ async fn block_timestamps_follow_merkle_values() {
         .await,
         3
     );
+    // reason: the bound finds the reversal at block 2 in memory, so the whole range is read, and
+    // leaves the record to the closing worker.
+    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
+    assert_eq!(record_times(&store), BlockTimeOrder::FirstBad(2));
     for (target, expected) in [
         (-1, None),
         (4_999, None),
@@ -624,12 +657,20 @@ async fn block_timestamps_follow_merkle_values() {
         &[20]
     );
     refused(
-        block::table(&tests::prepared(&store, &session.tables().head), RangeInclusive::new(2, 1)),
+        block::table(
+            &tests::prepared(&store, &session.tables().head),
+            RangeInclusive::new(2, 1),
+            &StatementControl::new(None),
+        ),
         ErrorKind::Request,
         |error| matches!(error, shukuzo_store::StoreError::InvalidRange),
     );
     refused(
-        block::table(&tests::prepared(&store, &session.tables().head), 0..=5),
+        block::table(
+            &tests::prepared(&store, &session.tables().head),
+            0..=5,
+            &StatementControl::new(None),
+        ),
         ErrorKind::Unavailable,
         |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 5 }),
     );
@@ -667,8 +708,13 @@ async fn block_timestamps_preserve_closed_sources() {
         register(&context, &session, "closed", 4093..=4095);
         let captured =
             session.tables().store.blocks(&session.tables().head, 4093..=4095, None).unwrap();
+        let key = store.chain().extension().timestamp().unwrap().0;
         let timestamps = captured
-            .timestamps(captured.blocks(), &mut shukuzo_core::memory::Charge::default())
+            .timestamps_for_key(
+                &key,
+                captured.blocks(),
+                &mut shukuzo_core::memory::Charge::default(),
+            )
             .unwrap();
         let file = store.pin(&Kind::Chain(file::Chain::Merkle), 4093).unwrap().file();
         let path = directory.path().join(file.name());
@@ -681,7 +727,11 @@ async fn block_timestamps_preserve_closed_sources() {
             .unwrap();
         store.uncheck_test(&file);
         let error = captured
-            .timestamps(captured.blocks(), &mut shukuzo_core::memory::Charge::default())
+            .timestamps_for_key(
+                &key,
+                captured.blocks(),
+                &mut shukuzo_core::memory::Charge::default(),
+            )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Damaged);
         assert!(
@@ -692,7 +742,11 @@ async fn block_timestamps_preserve_closed_sources() {
             .unwrap();
         assert_eq!(
             captured
-                .timestamps(captured.blocks(), &mut shukuzo_core::memory::Charge::default())
+                .timestamps_for_key(
+                    &key,
+                    captured.blocks(),
+                    &mut shukuzo_core::memory::Charge::default()
+                )
                 .unwrap(),
             timestamps
         );
@@ -706,7 +760,8 @@ async fn block_timestamps_preserve_closed_sources() {
                     for _ in 0..4 {
                         assert_eq!(
                             captured
-                                .timestamps(
+                                .timestamps_for_key(
+                                    &key,
                                     captured.blocks(),
                                     &mut shukuzo_core::memory::Charge::default()
                                 )
@@ -796,8 +851,13 @@ async fn block_timestamps_preserve_closed_sources() {
     }
     let head = authority.head().unwrap();
     let joined = store.blocks(head, 4093..=4097, None).unwrap();
-    let times =
-        joined.timestamps(joined.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap();
+    let times = joined
+        .timestamps_for_key(
+            &store.chain().extension().timestamp().unwrap().0,
+            joined.blocks(),
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
     for number in 4093..=4097 {
         assert_eq!(
             times.iter().find(|(range, _)| range.contains(&number)).unwrap().1,
@@ -843,7 +903,7 @@ async fn number_filter_reads_only_its_source() {
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
         register(&context, &session, "blocks", first..=1025);
-        let sql = "EXPLAIN ANALYZE SELECT count(*) FROM blocks WHERE number = 1022";
+        let sql = "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE number = 1022";
         let cold = collect(&context, sql).await;
         assert_eq!(
             counters(&cold, "header_payloads_read"),
@@ -861,8 +921,7 @@ async fn number_filter_reads_only_its_source() {
         assert_eq!(counters(&warm, "header_bytes_scanned"), vec![0.0]);
         assert_eq!(counters(&warm, "header_logical_decodes"), vec![1.0]);
         let open =
-            collect(&context, "EXPLAIN ANALYZE SELECT count(*) FROM blocks WHERE number = 1025")
-                .await;
+            collect(&context, "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE number = 1025").await;
         assert_eq!(counters(&open, "header_payloads_read"), vec![0.0]);
         assert_eq!(counters(&open, "header_logical_decodes"), vec![0.0]);
         for number in [1025, 1022] {
@@ -873,7 +932,7 @@ async fn number_filter_reads_only_its_source() {
             );
         }
         let error = context
-            .sql(&format!("SELECT count(*) FROM blocks WHERE number = {first}"))
+            .sql(&format!("SELECT hash FROM blocks WHERE number = {first}"))
             .await
             .unwrap()
             .collect()
@@ -883,7 +942,202 @@ async fn number_filter_reads_only_its_source() {
             matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Damaged)),
             "{error}"
         );
+        // reason: every number of the range has a held header, so the numbers alone read none,
+        // the damaged page included.
+        let numbers = format!("SELECT number FROM blocks WHERE number BETWEEN {first} AND 1025");
+        let explained = collect(&context, &format!("EXPLAIN ANALYZE {numbers}")).await;
+        for counter in ["header_logical_decodes", "header_payloads_read", "header_bytes_scanned"] {
+            assert_eq!(counters(&explained, counter), vec![0.0], "{counter} for first={first}");
+        }
+        assert_eq!(
+            collect(&context, &numbers).await.column(0).as_primitive::<UInt32Type>().values(),
+            &(first..=1025).collect::<Vec<_>>()
+        );
+        let totals = "SELECT count(*), min(number), max(number) FROM blocks";
+        let answer = collect(&context, totals).await;
+        assert_eq!(answer.column(0).as_primitive::<Int64Type>().value(0), i64::from(1026 - first));
+        assert_eq!(answer.column(1).as_primitive::<UInt32Type>().value(0), first);
+        assert_eq!(answer.column(2).as_primitive::<UInt32Type>().value(0), 1025);
+        let explained = collect(&context, &format!("EXPLAIN ANALYZE {totals}")).await;
+        assert_eq!(counters(&explained, "header_logical_decodes"), vec![0.0]);
+        // reason: the count follows from the range, so no scan runs.
+        let explained = collect(&context, "EXPLAIN ANALYZE SELECT count(*) FROM blocks").await;
+        assert!(counters(&explained, "header_logical_decodes").is_empty(), "{explained:?}");
     }
+}
+
+/// The numbers `bound` selects from `table`, with the header decodes of each scan reading them.
+async fn bounded(context: &SessionContext, table: &str, bound: &str) -> (Vec<u32>, Vec<f64>) {
+    let sql = format!("SELECT number, hash FROM {table} WHERE {bound} ORDER BY number");
+    let rows = collect(context, &sql).await;
+    let explained = collect(context, &format!("EXPLAIN ANALYZE {sql}")).await;
+    (
+        rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
+        counters(&explained, "header_logical_decodes"),
+    )
+}
+
+#[tokio::test]
+async fn a_timestamp_bound_reads_only_what_it_selects() {
+    let (code, extension, key) = timestamp_code(meta_type::<u64>());
+    // reason: the state at index `second` holds that second, so the times strictly increase.
+    let states = |count: u64| -> Vec<_> {
+        (0..count)
+            .map(|second| {
+                BTreeMap::from([
+                    (CODE.to_vec(), code.clone()),
+                    (key.clone(), (1_000 * second).encode()),
+                ])
+            })
+            .collect()
+    };
+    {
+        // reason: block `n` is at second `n`, and block 0 has no time.
+        let states = states(84);
+        let (directory, store, headers, mut authority, document) =
+            setup(&states, json!({}), extension.clone(), 0);
+        for point in 1..80 {
+            append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+            while tests::close(&store).is_some() {}
+        }
+        // reason: two block files hold the headers through 63, so each one read is a decode.
+        for file in [0..=31, 32..=63] {
+            assert!(shukuzo_store::testing::close_gap_blocks(&store, file).unwrap());
+        }
+        let session = tests::session(&store, 64 << 20).await;
+        let context = tests::context(&session);
+        register(&context, &session, "blocks", 0..=79);
+        register(&context, &session, "filed", 0..=63);
+        assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
+        assert_eq!(
+            bounded(&context, "blocks", "timestamp >= '1970-01-01T00:01:10Z'").await.0,
+            (70..=79).collect::<Vec<_>>()
+        );
+        for (bound, expected) in [
+            ("timestamp >= '1970-01-01T00:00:40Z'", 40..=63),
+            ("timestamp > TIMESTAMP '1970-01-01 00:00:40'", 41..=63),
+            ("timestamp < '1970-01-01T00:00:10Z'", 1..=9),
+            ("timestamp <= TIMESTAMP '1970-01-01 00:00:10'", 1..=10),
+            ("timestamp BETWEEN '1970-01-01T00:00:20Z' AND '1970-01-01T00:00:45.500Z'", 20..=45),
+            (
+                "timestamp > '1970-01-01T00:00:20.999Z' AND timestamp < '1970-01-01T00:00:25Z'",
+                21..=24,
+            ),
+            ("timestamp = '1970-01-01T00:00:33Z'", 33..=33),
+        ] {
+            let (numbers, decodes) = bounded(&context, "filed", bound).await;
+            assert_eq!(numbers, expected.collect::<Vec<_>>(), "{bound}");
+            let read = f64::from(u32::try_from(numbers.len()).unwrap());
+            assert_eq!(decodes, vec![read], "{bound}");
+        }
+        // reason: no block is at or after the bound, so no scan runs.
+        assert_eq!(
+            bounded(&context, "filed", "timestamp > '1970-01-01T00:01:03Z'").await,
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            bounded(
+                &context,
+                "filed",
+                "timestamp < '1970-01-01T00:00:03Z' OR timestamp >= '1970-01-01T00:01:02Z'"
+            )
+            .await
+            .0,
+            [1, 2, 62, 63]
+        );
+        // reason: a number and a time follow from the state, so their scan reads no header.
+        for (sql, expected) in [
+            (
+                "SELECT number, timestamp FROM filed WHERE number <= 2 ORDER BY number",
+                [(0_u32, None), (1, Some(1_000_i64)), (2, Some(2_000))].as_slice(),
+            ),
+            (
+                "SELECT number, timestamp FROM filed ORDER BY number DESC LIMIT 2",
+                [(63_u32, Some(63_000_i64)), (62, Some(62_000))].as_slice(),
+            ),
+            (
+                "SELECT timestamp, number FROM filed WHERE timestamp > '1970-01-01T00:00:19Z' \
+                 AND timestamp < '1970-01-01T00:00:22Z' ORDER BY number",
+                [(20_u32, Some(20_000_i64)), (21, Some(21_000))].as_slice(),
+            ),
+        ] {
+            let rows = collect(&context, sql).await;
+            let numbers = rows.column_by_name("number").unwrap().as_primitive::<UInt32Type>();
+            let times = rows
+                .column_by_name("timestamp")
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>();
+            assert_eq!(
+                numbers.values().iter().copied().zip(times.iter()).collect::<Vec<_>>(),
+                expected,
+                "{sql}"
+            );
+            let explained = collect(&context, &format!("EXPLAIN ANALYZE {sql}")).await;
+            for counter in
+                ["header_bytes_scanned", "header_payloads_read", "header_logical_decodes"]
+            {
+                assert_eq!(counters(&explained, counter), vec![0.0], "{sql} {counter}");
+            }
+        }
+        // reason: a proven time bound is a number bound, so the head at a time needs no time read
+        // beyond the search and no filter over the rows.
+        let sql = "SELECT max(number) FROM filed WHERE timestamp <= '1970-01-01T00:00:30.500Z'";
+        assert_eq!(
+            collect(&context, sql).await.column(0).as_primitive::<UInt32Type>().value(0),
+            30
+        );
+        let explained = collect(&context, &format!("EXPLAIN ANALYZE {sql}")).await;
+        assert!(!explained.column(1).as_string::<i32>().value(0).contains("FilterExec"));
+        assert_eq!(counters(&explained, "header_logical_decodes"), vec![0.0]);
+        drop((context, session));
+        // reason: every statement above checked the times in memory. The record is the closing
+        // worker's, whose step after a commit extends it through the finalized head.
+        assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
+        assert_eq!(record_times(&store), BlockTimeOrder::Verified(79));
+        // reason: blocks finalized after that step lie above the record, so a statement checks
+        // them in memory: its bound stays a number bound and the record does not move.
+        for point in 80..states.len() {
+            append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        }
+        let later = tests::session(&store, 64 << 20).await;
+        let later_context = tests::context(&later);
+        register(&later_context, &later, "blocks", 0..=83);
+        let sql = "SELECT max(number) FROM blocks WHERE timestamp <= '1970-01-01T00:01:21.500Z'";
+        for _ in 0..2 {
+            assert_eq!(
+                collect(&later_context, sql).await.column(0).as_primitive::<UInt32Type>().value(0),
+                81
+            );
+            let explained = collect(&later_context, &format!("EXPLAIN ANALYZE {sql}")).await;
+            assert!(!explained.column(1).as_string::<i32>().value(0).contains("FilterExec"));
+            assert_eq!(counters(&explained, "header_logical_decodes"), vec![0.0]);
+            assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(79));
+        }
+        // reason: a store opened with its record behind its head catches up at the worker's
+        // first step.
+        drop((later_context, later, store));
+        let reopened = tests::reopen(directory.path(), &document);
+        assert_eq!(reopened.block_time_order().unwrap(), BlockTimeOrder::Verified(79));
+        assert_eq!(record_times(&reopened), BlockTimeOrder::Verified(83));
+    }
+    // reason: state kept from block 4093 proves no order from block 1, so the number bound
+    // alone narrows the read and no check is recorded.
+    let states = states(7);
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&states, json!({}), extension, 4093);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let session = tests::session(&store, 64 << 20).await;
+    let context = tests::context(&session);
+    register(&context, &session, "blocks", 4093..=4099);
+    assert_eq!(
+        bounded(&context, "blocks", "number >= 4094 AND timestamp >= '1970-01-01T00:00:03Z'")
+            .await
+            .0,
+        [4096, 4097, 4098, 4099]
+    );
+    assert_eq!(record_times(&store), BlockTimeOrder::Verified(0));
 }
 
 /// `blocks` and `runtime_history` read the statement's one code capture, which its status reads
@@ -1539,8 +1793,15 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
 
 fn register(context: &SessionContext, session: &Session, name: &str, blocks: RangeInclusive<u32>) {
     let prepared = tests::prepared(&session.tables().store, &session.tables().head);
-    let _ =
-        context.register_table(name, Arc::new(block::table(&prepared, blocks).unwrap())).unwrap();
+    let control = StatementControl::new(None);
+    let table = block::table(&prepared, blocks, &control).unwrap();
+    let _ = context.register_table(name, Arc::new(table)).unwrap();
+}
+
+/// The step the node's closing worker takes after a commit, and the record it leaves.
+fn record_times(store: &Arc<Store>) -> BlockTimeOrder {
+    crate::record_finalized_order(store).unwrap();
+    store.block_time_order().unwrap()
 }
 
 #[tokio::test]
@@ -1563,6 +1824,31 @@ async fn temporal_timestamp_comes_from_the_executing_declaration() {
         DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, Some(Arc::from("UTC")));
     assert_eq!(rows.column(1).data_type(), &expected);
     assert_eq!(rows.column(1).as_primitive::<TimestampMillisecondType>().value(1), 20);
+}
+
+/// The order ends before a block whose runtime declares no time: the record stops there, and a
+/// time selects no block.
+#[tokio::test]
+async fn temporal_order_ends_before_a_block_without_a_time() {
+    let (first, _, key) = timestamp_code(meta_type::<u64>());
+    let untimed = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let second = metadata_code(1, 1, untimed.into());
+    let mut states = [10_u64, 20, 30].map(|time| {
+        BTreeMap::from([(Vec::from(CODE), second.clone()), (key.clone(), time.encode())])
+    });
+    assert!(states[0].insert(Vec::from(CODE), first).is_some());
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&states, json!({}), json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    assert_eq!(record_times(&store), BlockTimeOrder::Verified(1));
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT block FROM Ledger.Events TIMESTAMP AS OF '1970-01-01T00:00:00.020Z'";
+    let error = Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await.err().unwrap();
+    let report = shukuzo_core::error::report(&error);
+    assert!(report.contains("block times require a timestamp at block 2"), "{report}");
+    assert_eq!(record_times(&store), BlockTimeOrder::Verified(1));
 }
 
 #[tokio::test]
@@ -1599,13 +1885,15 @@ async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
         assert!(shukuzo_core::error::report(&error).contains(expected), "{query}: {error}");
     }
     drop(session);
-    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(2));
+    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
+    assert_eq!(record_times(&store), BlockTimeOrder::Verified(2));
     for point in 3..states.len() {
         append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
     }
     let newest = head.session(None, 64 << 20).await.unwrap().unwrap();
     let error = Box::pin(newest.execute(sql, ParamValues::List(Vec::new()))).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains("blocks 2 and 3"), "{error}");
+    assert_eq!(record_times(&store), BlockTimeOrder::FirstBad(3));
     drop((head, store));
     let reopened = tests::reopen(directory.path(), &document);
     assert_eq!(reopened.block_time_order().unwrap(), BlockTimeOrder::FirstBad(3));
@@ -1655,19 +1943,19 @@ async fn timestamp_override_order(initial: TimeOrder) {
         TimeOrder::Increasing => (BlockTimeOrder::Verified(4), BlockTimeOrder::FirstBad(3)),
         TimeOrder::Reversed => (BlockTimeOrder::FirstBad(3), BlockTimeOrder::Verified(4)),
     };
-    assert_eq!(baseline.block_time_order().unwrap(), old);
+    assert_eq!(record_times(&baseline), old);
     drop(baseline);
 
     let clean =
         tests::reopen_overriding(fresh.path(), &fresh_document, 32, vec![alternative.clone()]);
     assert_eq!(clean.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
     check_timestamp_version(&clean, changed).await;
-    assert_eq!(clean.block_time_order().unwrap(), new);
+    assert_eq!(record_times(&clean), new);
 
     let reopened =
         tests::reopen_overriding(directory.path(), &document, 32, vec![alternative.clone()]);
     check_timestamp_version(&reopened, changed).await;
-    assert_eq!(reopened.block_time_order().unwrap(), new);
+    assert_eq!(record_times(&reopened), new);
     drop(reopened);
     let identical = tests::reopen_overriding(directory.path(), &document, 32, vec![alternative]);
     assert_eq!(identical.block_time_order().unwrap(), new);
@@ -1733,7 +2021,7 @@ async fn temporal_discards_existing_height_only_order() {
     }
     let store = tests::reopen(directory.path(), &document);
     check_timestamp_version(&store, TimeOrder::Reversed).await;
-    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::FirstBad(3));
+    assert_eq!(record_times(&store), BlockTimeOrder::FirstBad(3));
 }
 
 async fn timestamp_parameters(session: &Session) {
