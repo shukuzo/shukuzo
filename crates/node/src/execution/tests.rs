@@ -21,7 +21,12 @@ fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
     )
     .unwrap()
     .0;
-    let store = shukuzo_store::testing::open(directory.path(), input, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        input,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     Arc::clone(store.chain())
 }
 

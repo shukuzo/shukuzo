@@ -965,7 +965,7 @@ pub(crate) mod tests {
     use shukuzo_core::merkle::{Entry, StorageBytes};
 
     use super::*;
-    use crate::{Pools, store::tests::open};
+    use crate::store::tests::open;
 
     impl CheckedFile {
         pub(crate) const fn directory(&self) -> Option<&(crate::file::packed::Footer, Arc<[u8]>)> {
@@ -1550,15 +1550,7 @@ pub(crate) mod tests {
                 crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
                 Vec::new(),
                 crate::Resources {
-                    pools: Pools {
-                        state: Arc::new(
-                            rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                        ),
-                        closing: Arc::new(
-                            rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                        ),
-                        effects: crate::sync::testing::observed,
-                    },
+                    effects: crate::sync::testing::observed,
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     hasher: crate::SeedableRandomState::fixed(),
                 },
@@ -1684,7 +1676,7 @@ pub(crate) mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),

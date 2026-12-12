@@ -340,7 +340,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1409,7 +1409,7 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

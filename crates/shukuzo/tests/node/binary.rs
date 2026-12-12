@@ -1216,7 +1216,7 @@ fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
             states: core::num::NonZeroU32::new(101),
             blocks: core::num::NonZeroU32::new(101),
         }),
-        crate::support::pools(),
+        shukuzo_store::sync::testing::observed,
     )
 }
 

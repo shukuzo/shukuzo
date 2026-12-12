@@ -34,7 +34,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
         &crate::service::store_directory(&config.data_path),
         chain,
         None,
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);

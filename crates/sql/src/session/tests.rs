@@ -207,22 +207,6 @@ impl Head {
         self.idle_state = Arc::default();
         &mut self.template
     }
-
-    pub(crate) fn with_target_partitions(mut self, partitions: usize) -> Self {
-        let count = partitions.max(1);
-        self.template_mut()
-            .config()
-            .get_or_insert_default()
-            .options_mut()
-            .execution
-            .target_partitions = count;
-        self.native_reads = Arc::new(Semaphore::new(count));
-        self
-    }
-
-    pub(crate) const fn native_reads(&self) -> &Arc<Semaphore> {
-        &self.native_reads
-    }
 }
 
 impl Session {
@@ -232,6 +216,10 @@ impl Session {
 
     pub(crate) const fn state(&self) -> &SessionState {
         &self.state
+    }
+
+    pub(crate) fn native_reads(&self) -> Arc<Semaphore> {
+        self.state.config().get_extension::<Semaphore>().unwrap()
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {

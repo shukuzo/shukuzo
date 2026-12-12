@@ -668,8 +668,11 @@ fn flight_server(
     let head = Head::new(Arc::clone(store))
         .with_executor(Arc::new(partial.parts.client.executor().clone()))
         .with_planning_worker(service::planning_worker()?);
-    Ok(Server::new(Arc::new(head), QUERY_BYTES, FLIGHT_BYTES / QUERY_BYTES, metrics)
-        .with_serving(Arc::clone(&partial.parts.serving), service::TARGET))
+    Ok(Server::new(Arc::new(head), QUERY_BYTES, FLIGHT_BYTES / QUERY_BYTES, metrics).with_serving(
+        Arc::clone(&partial.parts.serving),
+        service::SERVING,
+        service::TARGET,
+    ))
 }
 
 /// What the start's blocking work hands back once the store is open and the client assembled.
@@ -718,9 +721,8 @@ async fn serve(
         // checked before directories are made.
         admission.check_pruning(pruning)?;
         let inputs = service::inputs(&config)?;
-        let pools = service::pools()?;
         let cache = config.data_path.join("executor");
-        service::data_directories(config.base_path.path(), &cache, pools.effects)?;
+        service::data_directories(config.base_path.path(), &cache, shukuzo_store::sync::issue)?;
         let (chain, genesis) =
             service::chain(&config, &document, Some(&cache), None, admission.chain())?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
@@ -730,7 +732,7 @@ async fn serve(
             inputs,
             chain,
             pruning,
-            service::resources(pools, hasher),
+            service::resources(shukuzo_store::sync::issue, hasher),
             &store_randomness,
         )?;
         let prepared = (|| -> Result<_, CommandError> {
@@ -927,9 +929,9 @@ async fn open_existing(
     let path = service::store_directory(&config.data_path);
     let admission = Store::admit_directory(&path, service::CACHE_BYTES)?;
     let (chain, _) = service::chain(config, document, None, None, admission.chain())?;
-    let pools = service::pools()?;
     Ok(blocking::run(move || {
-        admission.open_existing(chain, Vec::new(), service::resources(pools, hasher))
+        let resources = service::resources(shukuzo_store::sync::issue, hasher);
+        admission.open_existing(chain, Vec::new(), resources)
     })
     .await??)
 }
@@ -1211,8 +1213,8 @@ mod tests {
     fn service_of(arguments: &[&std::ffi::OsStr]) -> (cli::Run, sc_service::Configuration) {
         let cli::Command::Run(run) = parsed(arguments) else { panic!("the service command") };
         let document = run.chain.document().unwrap();
-        // reason: the JSON-RPC server admits calls by the process's parallelism, which the answer
-        // limit of the configuration must match, as `main` passes it.
+        // reason: `configuration` sizes the executor's instances for the history slots of the
+        // process's parallelism, as `main` passes it.
         let config = cli::configuration(
             &run,
             cli::chain_spec(&document).unwrap(),
@@ -1360,7 +1362,7 @@ mod tests {
             cli::pruning::parse(run.pruning, cli::pruning::Existence::New),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: service::pools().unwrap(),
+                effects: shukuzo_store::sync::issue,
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
@@ -1499,7 +1501,6 @@ mod tests {
                 let (chain, _) = service::chain(&config, &document, None, None, None).unwrap();
                 let data = config.data_path.clone();
                 let path = service::store_directory(&data);
-                let pools = service::pools().unwrap();
                 let budgets = shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES };
                 let new = cli::pruning::parse(run.pruning, cli::pruning::Existence::New);
                 fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
@@ -1510,7 +1511,7 @@ mod tests {
                     new,
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
-                        pools,
+                        effects: shukuzo_store::sync::issue,
                         budgets,
                     },
                     None,
@@ -1543,7 +1544,7 @@ mod tests {
                     kept,
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
-                        pools: service::pools().unwrap(),
+                        effects: shukuzo_store::sync::issue,
                         budgets,
                     },
                     None,

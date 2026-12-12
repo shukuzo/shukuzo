@@ -7,7 +7,6 @@ use std::sync::Arc;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use scale_info::meta_type;
 use serde_json::json;
 
@@ -197,11 +196,7 @@ fn bootstrap_is_first_snapshot() {
             Some(pruning.clone()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,

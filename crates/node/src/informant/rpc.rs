@@ -438,7 +438,7 @@ mod tests {
             directory.path(),
             chain,
             Some(shukuzo_store::pruning::Pruning { states: None, blocks: None }),
-            crate::tests::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let observe = || {
             let at = Moment::now();

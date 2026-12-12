@@ -86,12 +86,7 @@ fn start(path: &Path, first: (H256, u32), args: &[&str], registry: Option<Regist
 }
 
 fn configured(config: sc_service::Configuration, command: node::Command, document: &[u8]) -> Node {
-    configured_with_serving(
-        config,
-        command,
-        document,
-        std::thread::available_parallelism().unwrap().get(),
-    )
+    configured_with_serving(config, command, document, service::SERVING)
 }
 
 fn configured_with_serving(
@@ -100,7 +95,7 @@ fn configured_with_serving(
     document: &[u8],
     permits: usize,
 ) -> Node {
-    let (store, genesis) = node::store(&config, &command, document, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, document).unwrap();
     configured_store(config, store, genesis, permits)
 }
 
@@ -135,7 +130,7 @@ async fn metrics_use_published_status_without_a_periodic_sampler() {
             port: "127.0.0.1:0".parse().unwrap(),
             registry: registry.clone(),
         });
-        let (store, genesis) = node::store(&config, &command, &document, 1).unwrap();
+        let (store, genesis) = node::store(&config, &command, &document).unwrap();
         let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         let consensus = partial.parts.consensus.clone();
         if !enabled {
@@ -694,7 +689,7 @@ fn start_slow_execute_node(
     let registry = Registry::new();
     config.prometheus_config =
         Some(PrometheusConfig { port: "127.0.0.1:0".parse().unwrap(), registry: registry.clone() });
-    let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, &document).unwrap();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let consensus = partial.parts.consensus.clone();
     let (client, pool) =
@@ -2905,7 +2900,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
 fn install_warp_target(path: &Path, flags: &[&str], head: &Header) -> Arc<Store> {
     let document = document(genesis());
     let (config, command) = node::configuration(&document, path, flags, 32);
-    let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, &document).unwrap();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let fragment = shukuzo_store::finality::WarpSyncFragment {
         header: head.clone(),
@@ -3088,7 +3083,7 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     }
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let head = headers.last().unwrap();
-    let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, &document).unwrap();
     assert_eq!(config.network.boot_nodes, []);
     {
         let _import = store.import_lock().write();
@@ -3132,7 +3127,7 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
         before["bodies"].0, 1,
         "range publication leaves only the warp target's empty body row"
     );
-    let (store, _) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, _) = node::store(&config, &command, &document).unwrap();
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 0..=BLOCKS_PER_FILE - 1).unwrap());
     let files = store.files(None, 0, BLOCKS_PER_FILE).unwrap();
     assert!(
@@ -3326,7 +3321,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                                 32,
                             );
                             config.wasm_runtime_overrides = Some(path.clone());
-                            let refused = node::store(&config, &command, &document, 1).is_err();
+                            let refused = node::store(&config, &command, &document).is_err();
                             let executor = node.store.chain().executor().clone();
                             let sdk = sc_service::client::LocalCallExecutor::<shukuzo_core::block::Block, _, _>::new(
                                 Arc::clone(&node.store),

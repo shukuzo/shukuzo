@@ -83,7 +83,10 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         &config,
         chain,
         pruning,
-        service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
+        service::resources(
+            shukuzo_store::sync::testing::observed,
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
@@ -110,7 +113,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         source_directory.path(),
         Arc::clone(store.chain()),
         Some(shukuzo_store::pruning::Pruning::default()),
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let first = source.authority_set().advance(&headers[..1], None).unwrap().unwrap();
     let code_row = shukuzo_store::Row {

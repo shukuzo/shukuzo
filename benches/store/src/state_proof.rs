@@ -16,11 +16,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) fn run() {
-    // The store's reads run on the calling thread; closing has its own thread.
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().unwrap(),
-    );
-    let closing = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let directory = shukuzo_test_utils::directory::scratch();
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
@@ -32,11 +27,7 @@ pub(crate) fn run() {
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: pool,
-                closing,
-                effects: shukuzo_store::sync::issue,
-            },
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
         },
         None,

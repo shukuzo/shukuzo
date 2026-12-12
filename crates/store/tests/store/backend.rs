@@ -1580,15 +1580,7 @@ fn state_import_keeps_child_roots() {
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    closing: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -1633,8 +1625,7 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
             crate::support::chain::chain(&history.hard_forks()),
             Vec::new(),
             shukuzo_store::Resources {
-                pools: crate::pools(),
-                // reason: eight descriptors in all beside the four threads of `crate::pools`.
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20 },
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
             },

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use finality_grandpa::voter_set::VoterSet;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
@@ -608,12 +607,10 @@ impl Store {
             ordinary.push(Proved { hash, header, proof: Vec::from(proof) });
         }
         let Some((head, _)) = self.head() else { return Err(StoreError::MissingHead) };
-        let verified = self.pool.install(|| {
-            ordinary
-                .into_par_iter()
-                .filter_map(|proof| judged(&sets, head, proof, *self.hasher()))
-                .collect::<Vec<_>>()
-        });
+        let verified: Vec<_> = ordinary
+            .into_iter()
+            .filter_map(|proof| judged(&sets, head, proof, *self.hasher()))
+            .collect();
         if let Some((_, proved)) = verified.iter().find(|(valid, _)| !valid) {
             return Ok(Settlement::InvalidJustification(proved.header.number));
         }
@@ -1397,15 +1394,7 @@ mod tests {
                     None,
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
-                        pools: crate::Pools {
-                            state: Arc::new(
-                                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                            ),
-                            closing: Arc::new(
-                                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                            ),
-                            effects: crate::sync::testing::observed,
-                        },
+                        effects: crate::sync::testing::observed,
                         budgets: crate::Budgets { cache_bytes: 1 << 20 },
                     },
                     None,

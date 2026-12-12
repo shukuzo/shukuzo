@@ -19,7 +19,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rayon::ThreadPoolBuilder;
 use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, Value as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
@@ -58,7 +57,7 @@ fn open(path: &Path) -> Result<Arc<Store>, StoreError> {
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -147,7 +146,7 @@ fn store_refuses_unknown_version() {
         chain(&[shukuzo_test_support::spec::small_genesis()]),
         Vec::new(),
         shukuzo_store::Resources {
-            pools: pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             hasher: shukuzo_store::SeedableRandomState::fixed()
         }
@@ -249,7 +248,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                 }),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    pools: pools(),
+                    effects: shukuzo_store::sync::testing::observed,
                     budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,
@@ -281,7 +280,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                 chain(&[shukuzo_test_support::spec::small_genesis()]),
                 Vec::new(),
                 shukuzo_store::Resources {
-                    pools: pools(),
+                    effects: shukuzo_store::sync::testing::observed,
                     budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                 },
@@ -391,11 +390,7 @@ fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -696,17 +691,6 @@ fn interpretation_changes_refused_before_recovery() {
     assert!(
         matches!(open_input(empty.path(), &future), Err(StoreError::ChainMismatch { genesis }) if genesis == stored_genesis)
     );
-}
-
-/// A state and a closing pool of their own for one store, so no other test's work runs on
-/// their threads.
-pub(crate) fn pools() -> shukuzo_store::Pools {
-    let pool = || Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap());
-    shukuzo_store::Pools {
-        state: pool(),
-        closing: pool(),
-        effects: shukuzo_store::sync::testing::observed,
-    }
 }
 
 fn store_image(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {

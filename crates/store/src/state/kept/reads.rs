@@ -127,7 +127,7 @@ pub(crate) mod tests {
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 256 << 20 },
             },
             None,

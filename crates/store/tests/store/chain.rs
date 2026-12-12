@@ -1,12 +1,10 @@
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use rayon::ThreadPoolBuilder;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeDefPrimitive};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_utils::vectors::protected;
-use std::sync::Arc;
 
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::{Request, Spec};
@@ -146,11 +144,7 @@ fn imports_are_chain_bound() {
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -182,11 +176,7 @@ fn imports_are_chain_bound() {
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,

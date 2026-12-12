@@ -63,7 +63,6 @@ async fn reader_preserves_pool_and_logical_lease() {
         }],
         schema: Arc::clone(&schema),
         selection: None,
-        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();

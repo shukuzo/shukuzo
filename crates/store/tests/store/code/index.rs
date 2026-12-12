@@ -1895,7 +1895,7 @@ fn index_publication_counts_its_directory_synchronization() {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         Some(&registry),

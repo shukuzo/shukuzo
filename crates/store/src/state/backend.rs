@@ -1304,23 +1304,11 @@ pub(crate) mod tests {
         // Eight rewrites and eight insertions.
         let written: Vec<_> = (0..8).chain(1 << 21..(1 << 21) + 8).map(&key).collect();
         let delta: Vec<_> = written.iter().map(|key| (key.as_slice(), Some(&[9][..]))).collect();
-        // reason: the row counter is per thread, so it is read on the calling thread and on
-        // every thread of the store's pool.
-        let visited = || {
-            crate::probe::tests::counted(crate::probe::Site::RangeRowVisited)
-                + crate::store::tests::pool(&store)
-                    .broadcast(|_| {
-                        crate::probe::tests::counted(crate::probe::Site::RangeRowVisited)
-                    })
-                    .into_iter()
-                    .sum::<usize>()
-        };
+        let visited = || crate::probe::tests::counted(crate::probe::Site::RangeRowVisited);
         let update = |state: &BlockTrie| {
             let flat = state.flat();
             let _ = state.merkle().unwrap();
             crate::probe::tests::clear(crate::probe::Site::RangeRowVisited);
-            let _ = crate::store::tests::pool(&store)
-                .broadcast(|_| crate::probe::tests::clear(crate::probe::Site::RangeRowVisited));
             let computed = state
                 .compute_root(
                     None,
@@ -2905,7 +2893,8 @@ pub(crate) mod tests {
         let prove = || prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
         assert_eq!(prove(), expected);
         let cached_state = historical();
-        let result = crate::store::tests::pool(&store).in_place_scope(|scope| {
+        let reader = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let result = reader.in_place_scope(|scope| {
             let files = store.files_lock().write();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             let keys = &keys;
@@ -3387,15 +3376,7 @@ pub(crate) mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    closing: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -4560,7 +4541,7 @@ pub(crate) mod tests {
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -4861,10 +4842,7 @@ pub(crate) mod tests {
                     })
                     .unwrap()
             };
-            let reads = crate::file::raw::tests::reads::reset(
-                [crate::store::tests::pool(&store), store.closing_pool()],
-                files.len(),
-            );
+            let reads = crate::file::raw::tests::reads::reset(files.len());
             crate::probe::tests::clear(crate::probe::Site::SnapshotLookup);
             let (actual, bytes) = crate::tests::allocated_bytes(|| read(second));
             let allocations = crate::tests::calls();

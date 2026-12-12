@@ -203,9 +203,8 @@ async fn result_status_pinned() {
         let batches = drain(reader).await;
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
-    let mut session =
+    let session =
         Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
-    session.state_mut().config_mut().options_mut().execution.target_partitions = 1;
     let reader = session
         .execute(
             "SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)",

@@ -306,19 +306,16 @@ fn a_stop_releases_waiting_commits_without_a_closing_failure() {
     runtime.block_on(occupied).unwrap();
 }
 
-/// The binary owns rayon's global pool, which wasmtime's parallel compilation reaches from any
-/// thread outside a pool (`rayon-core-1.13.0/src/registry.rs:162,324-334`): once `global_pool`
-/// has built it, a second owner is refused, and a thread outside every pool sees its width, the
-/// machine's available parallelism.
+/// The binary owns rayon's global pool, on which ark-ec's pairing loop in the BLS12-381 host
+/// calls runs from any thread outside a pool (`rayon-core-1.13.0/src/registry.rs:162,324-334`):
+/// once `global_pool` has built it, a second owner is refused, and a thread outside every pool
+/// sees its width, one thread.
 #[test]
 fn global_pool_has_an_owner() {
     shukuzo_test_utils::process::alone(|| {
         crate::service::global_pool().unwrap();
         assert!(rayon::ThreadPoolBuilder::new().build_global().is_err());
-        assert_eq!(
-            rayon::current_num_threads(),
-            std::thread::available_parallelism().unwrap().get()
-        );
+        assert_eq!(rayon::current_num_threads(), 1);
     });
 }
 
@@ -361,40 +358,8 @@ async fn sql_planning_uses_the_received_pool() {
     }
     let threads = threads.lock();
     assert!(!threads.is_empty(), "no planning ran on the received pool");
-    let parallelism = crate::service::P().unwrap().get();
     for (name, width) in threads.iter() {
-        assert_eq!(*width, parallelism, "{name}");
-    }
-}
-
-/// A store's closing runs on the closing pool of the pools a node gives it, whose threads, like
-/// the state pool's, are named by their role and index, so `top -H`, a sampler or a panic message
-/// attributes closing's work to closing and the closing width bounds it.
-#[test]
-fn closing_runs_on_the_closing_pool() {
-    let mut pools = crate::service::pools().unwrap();
-    pools.effects = shukuzo_store::sync::testing::observed;
-    let names = |pool: &rayon::ThreadPool| {
-        pool.broadcast(|context| {
-            (context.index(), std::thread::current().name().map(str::to_owned))
-        })
-    };
-    let (state, closing) = (names(&pools.state), names(&pools.closing));
-    let (directory, store, _) = crate::tests::closing_store_over(pools);
-    let (named, name) = mpsc::sync_channel(1);
-    let _closing = crate::tests::at_next_sync(directory.path(), move || {
-        named.send(std::thread::current().name().map(str::to_owned)).unwrap();
-    });
-    assert!(store.close().unwrap().is_some());
-    let name = wait::receive("the closing worker publishes its thread name", &name).unwrap();
-    assert!(
-        name.as_deref().is_some_and(|name| name.starts_with("closing-")),
-        "closing ran on {name:?}"
-    );
-    for (role, threads) in [("state", state), ("closing", closing)] {
-        for (index, name) in threads {
-            assert_eq!(name, Some(format!("{role}-{index}")));
-        }
+        assert_eq!(*width, crate::service::SERVING, "{name}");
     }
 }
 
@@ -428,7 +393,12 @@ pub(crate) fn open(
         None,
     )
     .unwrap();
-    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory,
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     (store, storage)
 }
 
@@ -733,21 +703,15 @@ fn started(
     config: &sc_service::Configuration,
     document: &[u8],
 ) -> Result<Arc<shukuzo_store::Store>, String> {
-    started_over(config, document, crate::tests::pools())
-}
-
-/// The store a start under `config` opens or creates over `pools`, or the text of its refusal.
-fn started_over(
-    config: &sc_service::Configuration,
-    document: &[u8],
-    pools: shukuzo_store::Pools,
-) -> Result<Arc<shukuzo_store::Store>, String> {
     let (chain, _) = crate::service::chain(config, document, None, None, None).unwrap();
     crate::service::open(
         config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        crate::service::resources(pools, shukuzo_store::SeedableRandomState::fixed()),
+        crate::service::resources(
+            shukuzo_store::sync::testing::observed,
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &shukuzo_store::testing::RANDOMNESS,
     )
     .map(|(store, _)| store)
@@ -801,8 +765,7 @@ async fn unreadable_runtime_overrides_refuse_a_start_before_any_directory_is_mad
     assert!(!base.exists(), "{refused}");
 }
 
-/// A start whose runtime override does not compile, or whose two pools are one, is refused before
-/// any store is created.
+/// A start whose runtime override does not compile is refused before any store is created.
 #[tokio::test]
 async fn refused_store_inputs_create_no_store() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -816,12 +779,6 @@ async fn refused_store_inputs_create_no_store() {
     let store = crate::service::store_directory(&config.data_path);
     let Err(refused) = started(&config, &document) else { panic!("a start over a broken runtime") };
     assert_eq!(refused, "runtime call failed");
-    assert!(!store.exists(), "{refused}");
-    let (config, document) = configured(&root, &base);
-    let mut pools = crate::tests::pools();
-    pools.closing = Arc::clone(&pools.state);
-    let Err(refused) = started_over(&config, &document, pools) else { panic!("one pool twice") };
-    assert_eq!(refused, "state and closing pools are one pool");
     assert!(!store.exists(), "{refused}");
 }
 
@@ -941,7 +898,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
             chain,
             shukuzo_store::pruning::Request::default(),
             crate::service::resources(
-                crate::tests::pools(),
+                shukuzo_store::sync::testing::observed,
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
             &shukuzo_store::testing::RANDOMNESS,
@@ -974,7 +931,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
             chain,
             shukuzo_store::pruning::Request::default(),
             crate::service::resources(
-                crate::tests::pools(),
+                shukuzo_store::sync::testing::observed,
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
             &shukuzo_store::testing::RANDOMNESS,

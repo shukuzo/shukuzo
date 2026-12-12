@@ -165,10 +165,7 @@ fn prepared(
 fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
         captured(33, 256);
-    let reads = crate::file::raw::tests::reads::reset(
-        [crate::store::tests::pool(&store), store.closing_pool()],
-        16,
-    );
+    let reads = crate::file::raw::tests::reads::reset(16);
     let descriptors = store.core().open_files.get();
     let length_checks = crate::probe::tests::counted(crate::probe::Site::LengthChecked);
     let closed = store
@@ -201,10 +198,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let active = || true;
     // The eight closed file ranges through block 287; block 288 is open and held in memory.
     for (count, files) in [(1, 1), (16, 1), (256, 8)] {
-        let reads = crate::file::raw::tests::reads::reset(
-            [crate::store::tests::pool(&store), store.closing_pool()],
-            16,
-        );
+        let reads = crate::file::raw::tests::reads::reset(16);
         let index = store
             .prepare_lookup(
                 Arc::clone(&history),
@@ -234,10 +228,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         let key = (account(33), &source, account(33)).encode();
         let bytes = key.len() + 5;
         for (prefix, expected) in [(account(33).encode(), 1), (account(u32::MAX).encode(), 0)] {
-            let reads = crate::file::raw::tests::reads::reset(
-                [crate::store::tests::pool(&store), store.closing_pool()],
-                16,
-            );
+            let reads = crate::file::raw::tests::reads::reset(16);
             let iterator = {
                 let temporary = prefix.clone();
                 index.rows(&temporary, 1, &mut admit, &active).unwrap()

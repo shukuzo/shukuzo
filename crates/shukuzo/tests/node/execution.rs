@@ -174,7 +174,7 @@ pub(crate) async fn joined_ranges() {
         &service::store_directory(&config.data_path),
         chain,
         None,
-        crate::support::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);

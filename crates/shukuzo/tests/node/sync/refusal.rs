@@ -194,7 +194,7 @@ async fn altered_head_state_is_refused_at_open() {
     for _ in 0..2 {
         let (config, command) =
             crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        let Err(refused) = crate::node::store(&config, &command, &document, 1) else {
+        let Err(refused) = crate::node::store(&config, &command, &document) else {
             panic!("the open yielded a store over a damaged head state")
         };
         assert_eq!(
@@ -357,7 +357,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
         }
         let (config, command) =
             crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        let Err(refused) = crate::node::store(&config, &command, &document, 1) else {
+        let Err(refused) = crate::node::store(&config, &command, &document) else {
             panic!("the open yielded a store whose head runs code this binary lacks")
         };
         let report = shukuzo_core::error::report(&*refused);

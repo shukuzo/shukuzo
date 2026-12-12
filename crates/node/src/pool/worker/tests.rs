@@ -1130,6 +1130,18 @@ async fn a_local_submission_gets_the_answer_of_the_sdk_pool() {
     node.shutdown().await;
 }
 
+/// The node runtime's single worker waits for a local submission's answer while the pool's task,
+/// handed to another thread, gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_local_submission_answers_on_one_runtime_worker() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let own = node.pool();
+    assert_eq!(own.submit_local(base, development::extrinsic(37)).unwrap(), hash(37));
+    drop(own);
+    node.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_authority_can_take_a_nonpropagating_local_transaction() {
     let node = Node::with_role(&[], Role::Authority);

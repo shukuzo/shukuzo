@@ -203,19 +203,14 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
         2,
         "the statement's blocks lie in two closed events files"
     );
-    // reason: one partition plans a single-partition join, which pushes its build rows' keys as
-    // one struct list, several a partitioned one, whose filter routes each row to its
-    // partition's build rows. Without the join's filter the scan decodes the range, and with
-    // only the build rows' bounds, which a join pushes for more than 150 distinct rows and
-    // here for any, the blocks between them. The answer is the same each way: the parent
-    // applies every filter the scan was given. An account signing nothing leaves the join no
-    // build rows, and it never reads its probe side.
-    for (partitions, pushdown, distinct) in
-        [(1, true, 150), (4, true, 150), (1, true, 0), (1, false, 150), (4, false, 150)]
-    {
+    // reason: the single-partition join pushes its build rows' keys as one struct list. Without
+    // the join's filter the scan decodes the range, and with only the build rows' bounds, which
+    // a join pushes for more than 150 distinct rows and here for any, the blocks between them.
+    // The answer is the same each way: the parent applies every filter the scan was given. An
+    // account signing nothing leaves the join no build rows, and it never reads its probe side.
+    for (pushdown, distinct) in [(true, 150), (true, 0), (false, 150)] {
         let mut session = tests::session(&store, 64 << 20).await;
         let options = session.state_mut().config_mut().options_mut();
-        options.execution.target_partitions = partitions;
         options
             .set("datafusion.optimizer.enable_dynamic_filter_pushdown", &pushdown.to_string())
             .unwrap();
@@ -223,9 +218,7 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
         for (account, blocks) in SIGNERS {
             let expected: Vec<_> = blocks.iter().map(|&block| (block, 1, 1)).collect();
             let (rows, decoded) = answer(&session, &statement(account)).await;
-            let case = format!(
-                "account {account}, {partitions} partitions, pushdown {pushdown}, {distinct} distinct"
-            );
+            let case = format!("account {account}, pushdown {pushdown}, {distinct} distinct");
             assert_eq!(rows, expected, "{case}");
             let admitted = match (blocks.first().zip(blocks.last()), pushdown, distinct) {
                 (None, _, _) => None,

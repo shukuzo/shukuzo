@@ -12,7 +12,6 @@
 //! use shukuzo_store::chain::Request;
 //! use shukuzo_test_support::spec;
 //! use std::num::NonZeroU32;
-//! use std::sync::Arc;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let executor = shukuzo_test_support::runtime::executor();
@@ -32,9 +31,6 @@
 //! let runtime = tokio::runtime::Runtime::new()?;
 //! let _runtime = runtime.enter();
 //! let directory = shukuzo_test_utils::directory::scratch();
-//! let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-//! let pools =
-//!     shukuzo_store::Pools { state: pool(), closing: pool(), effects: shukuzo_store::sync::issue };
 //! const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x76; 32] };
 //! let budgets = shukuzo_store::Budgets { cache_bytes: 8 << 20 };
 //! let store = Store::open(
@@ -42,7 +38,11 @@
 //!     chain,
 //!     Vec::new(),
 //!     None,
-//!     shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools, budgets },
+//!     shukuzo_store::Resources {
+//!         hasher: shukuzo_store::SeedableRandomState::fixed(),
+//!         effects: shukuzo_store::sync::issue,
+//!         budgets,
+//!     },
 //!     None,
 //!     &RANDOMNESS,
 //! )?;

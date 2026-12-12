@@ -1,7 +1,6 @@
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use rayon::ThreadPoolBuilder;
 use scale_info::{TypeDef, TypeDefPrimitive};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::pruning::Pruning;
@@ -11,7 +10,6 @@ use shukuzo_store::{ErrorKind, Store, StoreError};
 use shukuzo_test_support::runtime::executor;
 use shukuzo_test_utils::vectors::protected;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 fn binding() -> ([u8; 32], TypeDefPrimitive) {
     (encode_storage_key_prefix("Timestamp", "Now"), TypeDefPrimitive::U64)
@@ -394,11 +392,7 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,

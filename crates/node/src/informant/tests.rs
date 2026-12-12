@@ -348,7 +348,10 @@ async fn terminated_network_backend_ends_the_node() {
         &config,
         chain,
         pruning,
-        service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
+        service::resources(
+            shukuzo_store::sync::testing::observed,
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
@@ -639,7 +642,7 @@ fn block_backfill_progress_ignores_head_growth() {
             directory.path(),
             chain,
             Some(shukuzo_store::pruning::Pruning { states: window, blocks: window }),
-            crate::tests::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let mut authorities = store.authority_set();
         let target = authorities.advance(&headers[3..4], None).unwrap().unwrap();
@@ -785,7 +788,7 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         &directory.path().join("store"),
         chain,
         None,
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     (directory, store, partial)

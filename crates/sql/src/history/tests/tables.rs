@@ -895,8 +895,8 @@ async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
     }
 }
 
-/// One scan reads an entry's changes over every runtime in the range: the workers split its
-/// blocks as one range, and a worker holds one run's reader at a time.
+/// One scan reads an entry's changes over every runtime in the range and holds one run's reader
+/// at a time.
 #[tokio::test]
 async fn changes_over_three_runtime_runs_are_one_scan() {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
@@ -943,12 +943,11 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
         .map(|state| (4093 + state as u32, if state % RUN == 1 { ROW } else { 1 }))
         .collect();
 
-    // reason: the three workers that read a large row each hold it as input and as output at
-    // once; the reads below, of one worker, are the ones a pool bounds.
+    // reason: this read checks the plan and the rows; the reads below are the ones a pool bounds.
     let mut session = tests::session(&store, 128 << 20).await;
-    let nodes = super::documented::partitions(&mut session, &changes(3 * RUN, ""), 8).await;
+    let nodes = super::documented::partitions(&session, &changes(3 * RUN, "")).await;
     let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
-    assert_eq!(scans, [&(String::from("History"), 8)], "{nodes:?}");
+    assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
     assert!(!nodes.iter().any(|(name, _)| name.contains("Union")), "{nodes:?}");
     assert_eq!(sizes(&tests::rows(&mut session, &changes(3 * RUN, "")).await), expected);
     let descending = sizes(&tests::rows(&mut session, &changes(3 * RUN, " DESC")).await);
@@ -961,7 +960,6 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
     let read = async |blocks: usize, order: &str, pool: Arc<dyn MemoryPool>| {
         let mut session = head.served(&declared, pool, Vec::new()).unwrap();
-        session.state_mut().config_mut().options_mut().execution.target_partitions = 1;
         let sql = format!(
             "SELECT block, value IS NULL FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
             4093 + blocks
@@ -2054,11 +2052,7 @@ async fn head_tables_follow_state_import() {
         .unwrap()
         .0,
         Some(Pruning::default()),
-        shukuzo_store::Pools {
-            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            effects: shukuzo_store::sync::testing::observed,
-        },
+        shukuzo_store::sync::testing::observed,
     );
     let mut operation = store.begin_operation().unwrap();
     let _ = operation

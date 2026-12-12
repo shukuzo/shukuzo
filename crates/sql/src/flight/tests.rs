@@ -193,10 +193,12 @@ async fn flight_cancelled_declaration_keeps_capacity_until_its_worker_ends() {
         let selected = store.code_at(&point, sp_core::traits::CallContext::Offchain).unwrap();
         let metadata = selected.code().metadata().unwrap();
         let facts = store.facts(&metadata).unwrap().unwrap();
-        let server = Arc::new(
-            Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
-                .with_serving(Arc::new(Semaphore::new(2)), TARGET),
-        );
+        let server =
+            Arc::new(Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
+                Arc::new(Semaphore::new(2)),
+                2,
+                TARGET,
+            ));
         let connection = Arc::new(Connection::new(16 << 20));
         let (locked, ready) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::sync_channel(1);
@@ -339,10 +341,14 @@ async fn flight_encoder_and_producer_share_one_serving_permit() {
     let connection = Connection::new(16 << 20);
     let session = server.session(&connection, None, Vec::new()).await.unwrap();
     let context = session.state().task_ctx();
-    let work =
-        execution(Arc::clone(&server.queries), Some(Arc::clone(&connection.executing)), None)
-            .await
-            .unwrap();
+    let work = execution(
+        Arc::clone(&server.queries),
+        server.serving,
+        Some(Arc::clone(&connection.executing)),
+        None,
+    )
+    .await
+    .unwrap();
     let values: ArrayRef = Arc::new(StringArray::from(vec!["one", "two"]));
     let expected = RecordBatch::try_from_iter([("value", values)]).unwrap();
     let batch = expected.clone();
@@ -382,8 +388,11 @@ async fn flight_encoder_and_producer_share_one_serving_permit() {
 #[tokio::test]
 async fn flight_one_serving_permit_preserves_two_source_rows() {
     let (_scratch, store) = crate::history::tests::genesis_store_at(1, 4);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
-        .with_serving(Arc::new(Semaphore::new(1)), TARGET);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
+        Arc::new(Semaphore::new(1)),
+        1,
+        TARGET,
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let info = server
         .get_flight_info(describe(
@@ -486,8 +495,11 @@ async fn flight_ticket_expiration_uses_its_advertised_absolute_deadline() {
 #[tokio::test]
 async fn flight_discovery_schema_waits_for_a_query_permit() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
-        .with_serving(Arc::new(Semaphore::new(1)), Duration::from_secs(1));
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
+        Arc::new(Semaphore::new(1)),
+        1,
+        Duration::from_secs(1),
+    );
     let permit = Arc::clone(&server.queries).acquire_owned().await.unwrap();
     let request = clocked(
         FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec()),
@@ -508,7 +520,19 @@ async fn flight_discovery_schema_waits_for_a_query_permit() {
 
 #[tokio::test]
 async fn flight_immediate_admission_refuses_in_one_poll_and_returns_permits() {
-    for exhausted in ["connection", "pool"] {
+    for (exhausted, refusal) in [
+        (
+            "connection",
+            "this connection is running another statement, the most a connection runs at once, \
+             and it did not end within 0 ms; send this statement again when it has ended, or over \
+             another connection",
+        ),
+        (
+            "pool",
+            "SQL statements and JSON-RPC calls are running 1 at once, the most this node runs, and \
+             none ended within 0 ms; send this statement again when one has ended",
+        ),
+    ] {
         let pool = Arc::new(Semaphore::new(1));
         let connection = Arc::new(Semaphore::new(1));
         let held = match exhausted {
@@ -518,12 +542,12 @@ async fn flight_immediate_admission_refuses_in_one_poll_and_returns_permits() {
         .acquire_owned()
         .await
         .unwrap();
-        let refused = execution(Arc::clone(&pool), Some(Arc::clone(&connection)), None)
+        let refused = execution(Arc::clone(&pool), 1, Some(Arc::clone(&connection)), None)
             .now_or_never()
             .expect("immediate admission decides in one poll");
         assert_eq!(
             refused.unwrap_err().message(),
-            "Flight server is busy",
+            refusal,
             "an exhausted {exhausted} refuses at once"
         );
         assert_eq!(
@@ -550,6 +574,7 @@ async fn flight_admission_follows_permits_not_the_task_budget() {
                 }
                 let admission = std::pin::pin!(execution(
                     Arc::clone(&pool),
+                    1,
                     Some(Arc::clone(&connection)),
                     Some(Duration::from_secs(1)),
                 ));
@@ -1186,8 +1211,11 @@ async fn ticket_expiry_races_do_get() {
 #[tokio::test(start_paused = true)]
 async fn flight_admitted_stream_completes_under_overload() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None)
-        .with_serving(Arc::new(Semaphore::new(2)), TARGET);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None).with_serving(
+        Arc::new(Semaphore::new(2)),
+        2,
+        TARGET,
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let info =
         server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
@@ -1207,8 +1235,11 @@ async fn flight_admitted_stream_completes_under_overload() {
 #[tokio::test]
 async fn flight_new_do_get_is_refused_before_work() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
-        .with_serving(Arc::new(Semaphore::new(1)), Duration::from_millis(40));
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
+        Arc::new(Semaphore::new(1)),
+        1,
+        Duration::from_millis(40),
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let info =
         server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();
@@ -1238,8 +1269,11 @@ async fn operators_wait_for_admission(sql: &str) {
         ),
     ));
     let permits = Arc::new(Semaphore::new(1));
-    let server =
-        Server::new(Arc::new(head), 64 << 20, 1, None).with_serving(Arc::clone(&permits), TARGET);
+    let server = Server::new(Arc::new(head), 64 << 20, 1, None).with_serving(
+        Arc::clone(&permits),
+        1,
+        TARGET,
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
     assert_eq!(calls.load(core::sync::atomic::Ordering::SeqCst), 0);
@@ -1359,8 +1393,11 @@ async fn ticket_lives_from_its_result_and_says_when_it_expired() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let serving = Arc::new(Semaphore::new(1));
     // reason: each unused ticket keeps its result's pool.
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None)
-        .with_serving(Arc::clone(&serving), TARGET);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None).with_serving(
+        Arc::clone(&serving),
+        1,
+        TARGET,
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let arrived = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let ready = arrived + Duration::from_secs(31);
@@ -1888,8 +1925,11 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
 async fn flight_ticket_expiry_is_classified_after_admission() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let serving = Arc::new(Semaphore::new(1));
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
-        .with_serving(Arc::clone(&serving), TARGET);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None).with_serving(
+        Arc::clone(&serving),
+        1,
+        TARGET,
+    );
     let connection = Arc::new(Connection::new(16 << 20));
     let info =
         server.get_flight_info(describe(&connection, "SELECT 1")).await.unwrap().into_inner();

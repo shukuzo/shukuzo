@@ -5,7 +5,6 @@ use either::Either;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use scale_info::meta_type;
 use serde_json::json;
 use shukuzo_core::block::Header;
@@ -157,11 +156,7 @@ fn closed() -> Closed {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
@@ -531,11 +526,7 @@ fn full_row_history_answers_without_commitment_table() {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
@@ -584,11 +575,7 @@ fn proofs_below_the_kept_history_refuse() {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,

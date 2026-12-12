@@ -146,8 +146,12 @@ fn setup_keeping_blocks_per_file(
         assert_eq!(chain.genesis(), &headers[0]);
     }
     let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        shukuzo_store::testing::open(directory.path(), chain, Some(pruning), tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        Some(pruning),
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authority = store.authority_set();
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
     shukuzo_store::testing::bootstrap(

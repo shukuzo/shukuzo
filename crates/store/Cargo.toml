@@ -42,7 +42,6 @@ shukuzo-executor.workspace = true
 redb = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
 either = { workspace = true }
-rayon = { workspace = true }
 sp-core = { workspace = true, features = ["serde"] }
 sp-panic-handler = { workspace = true }
 sp-runtime = { workspace = true }
@@ -85,6 +84,7 @@ flate2 = { workspace = true, features = ["rust_backend"] }
 serde_json = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 smallvec.workspace = true
+rayon = { workspace = true }
 
 [lints]
 workspace = true

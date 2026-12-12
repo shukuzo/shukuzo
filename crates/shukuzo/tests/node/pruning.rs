@@ -15,7 +15,7 @@ async fn a_new_store_keeps_the_sdk_window() {
     for _ in 0..2 {
         let (config, command) =
             crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        let (store, _) = crate::node::store(&config, &command, &document, 1).unwrap();
+        let (store, _) = crate::node::store(&config, &command, &document).unwrap();
         assert_eq!(store.pruning().states, Some(pruning::sdk_window()));
         assert_eq!(store.pruning().blocks, None);
         let closed = store.closed();
@@ -78,7 +78,7 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
     let mut args = vec!["--sync=full", states.as_str()];
     args.extend(bodies_flag.as_deref());
     let (config, command) = crate::node::configuration(&document, directory.path(), &args, 32);
-    let (store, built) = crate::node::store(&config, &command, &document, 1).unwrap();
+    let (store, built) = crate::node::store(&config, &command, &document).unwrap();
     let shukuzo_node::service::Service {
         task_manager: _tasks,
         parts:

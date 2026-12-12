@@ -491,7 +491,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         entries,
         id_provider,
         serving,
-        crate::service::P()?.get(),
+        crate::service::SERVING,
         crate::sockets::FIRST_REQUEST,
         hasher,
     )

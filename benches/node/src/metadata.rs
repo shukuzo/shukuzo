@@ -11,7 +11,6 @@ use sp_core::Bytes;
 use sp_core::traits::CallContext;
 
 pub(crate) fn run() {
-    let pools = network::pools();
     for entries in [1, 16, 256] {
         let metadatas: [_; network::CODES] =
             core::array::from_fn(|index| metadata(entries, index as u32 + 1));
@@ -21,7 +20,7 @@ pub(crate) fn run() {
         let codes: [_; network::CODES] = core::array::from_fn(|index| {
             runtime::metadata_code(index as u32 + 1, 1, metadatas.next().unwrap())
         });
-        calls::run_codes(&codes, &pools, |calls| {
+        calls::run_codes(&codes, |calls| {
             let (sdk, _) = calls::state(&calls.built.client, calls::executor());
             for (place, number) in network::runtime_places() {
                 let hash = calls.built.headers[number as usize].hash();

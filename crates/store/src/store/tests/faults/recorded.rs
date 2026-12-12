@@ -23,7 +23,7 @@ use crate::file::{self, Kind};
 use crate::store::backend::tests::{Signed, finalize, import};
 use crate::store::tests::faults::{
     Disk, GAP_SEEDS, Image, PowerLoss, Reference, SEEDS, SplitMix64, closed, gap, intact, open,
-    pools, record, restore, rows, settle, step,
+    record, restore, rows, settle, step,
 };
 use crate::store::tests::finalization::snapshot;
 use crate::store::tests::recovery::Recovery;
@@ -72,7 +72,7 @@ fn reference(recovery: &Recovery) -> Reference {
 
     let reference = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(reference.path());
-    let store = open(recovery, &reference.path().join("store"), 1).unwrap();
+    let store = open(recovery, &reference.path().join("store")).unwrap();
     recovery.bootstrap(&store).unwrap();
     settle(&store).unwrap();
     let mut expected = BTreeMap::from([(first, snapshot(&store))]);
@@ -89,7 +89,7 @@ fn reference(recovery: &Recovery) -> Reference {
     drop(power);
     let receiving = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(receiving.path());
-    let receiver = open(recovery, &receiving.path().join("store"), 1).unwrap();
+    let receiver = open(recovery, &receiving.path().join("store")).unwrap();
     let mut accepted = vec![snapshot(&receiver)];
     for index in 0..written.len() {
         record(&receiver, &written, index).unwrap();
@@ -166,7 +166,7 @@ fn store_images_survive_power_loss() {
     power.record(capture);
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        store = Some(open(&recovery, &source.path().join("store"), 1).unwrap());
+        store = Some(open(&recovery, &source.path().join("store")).unwrap());
         let store = store.as_ref().unwrap();
         recovery.bootstrap(store).unwrap();
         settle(store).unwrap();
@@ -249,7 +249,7 @@ fn store_images_survive_power_loss() {
     power.record(capture);
     let mut receiver = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        receiver = Some(open(&recovery, &source.path().join("store"), 1).unwrap());
+        receiver = Some(open(&recovery, &source.path().join("store")).unwrap());
         let receiver = receiver.as_ref().unwrap();
         for index in 0..reference.written.len() {
             reached.store(index + 1, Ordering::SeqCst);
@@ -279,7 +279,7 @@ fn store_images_survive_power_loss() {
 fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u64) {
     let restored = shukuzo_test_utils::directory::scratch();
     restore(restored.path(), image);
-    let store = open(recovery, restored.path(), 1).unwrap();
+    let store = open(recovery, restored.path()).unwrap();
     let head = store.finalized(None).unwrap().unwrap();
     let number = head.header().number;
     assert!((published..=recovery.headers[2].number).contains(&number), "cut {cut}");
@@ -325,7 +325,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
 fn import_and_close_recover_at_every_sync() {
     let recovery = Arc::new(Recovery::new());
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(&recovery, directory.path(), 1).unwrap();
+    let store = open(&recovery, directory.path()).unwrap();
     recovery.bootstrap(&store).unwrap();
     recovery.step(&store, 0).unwrap();
     let parent = recovery.headers[1].number;
@@ -383,7 +383,7 @@ fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> 
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(1),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1614,7 +1614,7 @@ fn closing_publication_is_atomic() {
     let close = |store: &Store| {
         let _closing = store.closing.lock();
         assert_eq!(
-            crate::close::close(store, &store.closing_pool).unwrap(),
+            crate::close::close(store).unwrap(),
             Some(file::Range::Changes(headers[2].number..=headers[2].number))
         );
     };
@@ -1646,10 +1646,7 @@ fn closing_drops_the_key_index_atomically() {
         let mut closing = store.closing.lock();
         *closing = store.core.published.load().published.committed;
         let last = headers.last().unwrap().number;
-        assert_eq!(
-            crate::close::close(store, &store.closing_pool).unwrap(),
-            Some(file::Range::Changes(first..=last))
-        );
+        assert_eq!(crate::close::close(store).unwrap(), Some(file::Range::Changes(first..=last)));
     };
     let (before, after) = closing_cuts(&chain, &headers, &prepare, &close, 11);
     assert!(
@@ -2005,7 +2002,7 @@ fn state_import_writes_the_state_database_first() {
     let recovery = Recovery::new();
     let source = shukuzo_test_utils::directory::scratch();
     let path = source.path().join("store");
-    let store = open(&recovery, &path, 1).unwrap();
+    let store = open(&recovery, &path).unwrap();
     let mut power = PowerLoss::new(&path);
     let images = Arc::new(Mutex::new(Vec::new()));
     let capture: Observer = {
@@ -2047,7 +2044,7 @@ fn state_import_writes_the_state_database_first() {
             .unwrap()
             .len()
             .unwrap();
-        let recovered = open(&recovery, restored.path(), 1).unwrap();
+        let recovered = open(&recovery, restored.path()).unwrap();
         let stage = match (recovered.head(), rows) {
             (None, 0) => "none",
             (None, _) => "rows without state",

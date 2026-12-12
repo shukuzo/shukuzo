@@ -116,7 +116,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         path,
         chain.clone(),
         Some(Pruning::default()),
-        crate::support::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let mut authorities = store.authority_set();
     let mut heads = headers
@@ -177,7 +177,7 @@ fn restored(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
         path,
         image.chain.clone(),
         Some(Pruning::default()),
-        crate::support::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     assert_eq!(store.head(), Some((100, image.heads[0].header().hash())));
     (store, image.heads.clone())
@@ -242,6 +242,7 @@ async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Servi
             vec![listener],
             Server::new(Arc::new(Head::new(store)), bytes, MAX_TICKETS, None).with_serving(
                 Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
+                MAX_TICKETS,
                 shukuzo_node::service::TARGET,
             ),
             Duration::from_secs(10),
@@ -1122,6 +1123,7 @@ async fn flight_kept_queries_leave_capacity_for_other_connections() {
             vec![listener],
             Server::new(Arc::new(Head::new(store)), 64 << 20, MAX_TICKETS, None).with_serving(
                 Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
+                MAX_TICKETS,
                 shukuzo_node::service::TARGET,
             ),
             FIRST_REQUEST,
@@ -1238,6 +1240,7 @@ async fn flight_peers_cannot_exhaust_the_process() {
             vec![ipv4, ipv6],
             Server::new(Arc::new(Head::new(store)), 64 << 20, MAX_TICKETS, None).with_serving(
                 Arc::new(tokio::sync::Semaphore::new(MAX_TICKETS)),
+                MAX_TICKETS,
                 shukuzo_node::service::TARGET,
             ),
             Duration::from_secs(10),

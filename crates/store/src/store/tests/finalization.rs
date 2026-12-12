@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode};
-use rayon::ThreadPoolBuilder;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_consensus_grandpa::AuthoritySetHardFork;
@@ -38,11 +37,7 @@ fn open(
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

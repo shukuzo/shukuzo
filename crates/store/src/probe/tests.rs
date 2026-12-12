@@ -456,14 +456,6 @@ pub(crate) fn enter(table: &Table) {
     CURRENT.with(|current| *current.lock() = table.clone());
 }
 
-/// Makes the threads of `pools` count into the calling thread's table.
-pub(crate) fn share(pools: &[&rayon::ThreadPool]) {
-    let table = here();
-    for pool in pools {
-        let _ = pool.broadcast(|_| enter(&table));
-    }
-}
-
 /// Adds `amount` to the count of `site` in the calling thread's table.
 pub(crate) fn count(site: Site<'_>, amount: usize) {
     here().count(site, amount);

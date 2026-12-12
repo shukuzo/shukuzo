@@ -452,7 +452,7 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 16 << 20 },
         },
         Some(&registry),

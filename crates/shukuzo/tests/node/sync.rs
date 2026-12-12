@@ -97,7 +97,7 @@ pub(crate) fn run<const N: usize>(
 /// opened as the binary opens them under its configuration from `args`.
 pub(crate) fn open(path: &Path, document: &[u8], args: &[&str]) -> (Configuration, Service) {
     let (config, command) = node::configuration(document, path, args, 32);
-    let (store, genesis) = node::store(&config, &command, document, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, document).unwrap();
     let service = service::new_partial(&config, store, genesis).unwrap();
     (config, service)
 }
@@ -737,7 +737,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                     let (mut config, command) =
                         node::configuration(&input, directory.path(), &["--sync=full"], 32);
                     config.wasm_runtime_overrides = Some(directory.path().to_owned());
-                    let (store, initial_state) = node::store(&config, &command, &input, 1).unwrap();
+                    let (store, initial_state) = node::store(&config, &command, &input).unwrap();
                     let mut service = service::new_partial(&config, store, initial_state).unwrap();
                     let store = service.parts.backend.clone();
                     let result = core::panic::AssertUnwindSafe(async {
@@ -1440,7 +1440,7 @@ fn a_new_store_opens_over_any_first_hard_fork() {
             let directory = root.path().join(index.to_string());
             let input = document(&[fork]);
             let (config, command) = node::configuration(&input, &directory, args, 32);
-            let (store, genesis) = node::store(&config, &command, &input, 1)
+            let (store, genesis) = node::store(&config, &command, &input)
                 .unwrap_or_else(|error| panic!("{args:?} over the hard fork at {fork:?}: {error}"));
             let service = service::new_partial(&config, store, genesis).unwrap();
             let (tasks, network, rpc, _) = Running::start(config, service);
@@ -1459,7 +1459,7 @@ async fn finney_store_opens_at_its_genesis() {
     let shipped = shukuzo_test_utils::vectors::protected("chain/finney/source.json");
     let directory = shukuzo_test_utils::directory::scratch();
     let (config, command) = node::configuration(&shipped, directory.path(), &["--sync=full"], 32);
-    let (store, genesis) = node::store(&config, &command, &shipped, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, &shipped).unwrap();
     let expected: serde_json::Value = serde_json::from_slice(
         &shukuzo_test_utils::vectors::protected("chain/finney/expected.json"),
     )
@@ -1485,7 +1485,7 @@ fn voter_finalization_commits() {
         let (mut config, command) =
             node::configuration(&input, authority.path(), &["--sync=full"], 32);
         config.role = Role::Authority;
-        let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
+        let (store, storage) = node::store(&config, &command, &input).unwrap();
         let Service {
             task_manager: tasks,
             parts:
@@ -1655,7 +1655,7 @@ fn directory_reopens_once_the_store_is_released() {
         drop(store);
         assert!(!closed.wait(Duration::ZERO));
         let (config, command) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
-        let refused = node::store(&config, &command, &input, 1).map(drop).unwrap_err();
+        let refused = node::store(&config, &command, &input).map(drop).unwrap_err();
         assert!(
             matches!(
                 refused.downcast_ref::<shukuzo_store::StoreError>(),
@@ -1858,7 +1858,7 @@ fn reserved_node_serves_blocks() {
             &["--sync=warp", &format!("--reserved-nodes={}", address(&network))],
             32,
         );
-        let (node_store, genesis) = node::store(&node_config, &command, &input, 1).unwrap();
+        let (node_store, genesis) = node::store(&node_config, &command, &input).unwrap();
         let node_service =
             service::new_partial(&node_config, Arc::clone(&node_store), genesis).unwrap();
         let node_client = Arc::clone(&node_service.parts.client);
@@ -2473,7 +2473,7 @@ fn metered(input: &[u8], directory: &Path) -> (Configuration, Service, Storage, 
         port: SocketAddr::from(([127, 0, 0, 1], 0)),
         registry: metrics.clone(),
     });
-    let (store, storage) = node::store(&config, &command, input, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, input).unwrap();
     let service = service::new_partial(&config, store, storage.clone()).unwrap();
     (config, service, storage, metrics)
 }
@@ -2797,23 +2797,17 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         node::configuration(&input, target_directory.path(), &["--sync=full", &boot], 32);
     let (chain, storage) =
         service::chain(&config, &input, None, Some(command.blocks_per_file), None).unwrap();
-    let closing = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-    let state = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     std::fs::create_dir_all(
         Path::new(&service::store_directory(&config.data_path)).parent().unwrap(),
     )
     .unwrap();
-    let pools = shukuzo_store::Pools {
-        state,
-        closing: Arc::clone(&closing),
-        effects: shukuzo_store::sync::testing::observed,
-    };
     let store = shukuzo_store::testing::open(
         &service::store_directory(&config.data_path),
         chain,
         Some(shukuzo_store::pruning::Pruning::default()),
-        pools,
+        shukuzo_store::sync::testing::observed,
     );
+    let root = std::fs::canonicalize(service::store_directory(&config.data_path)).unwrap();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let client = Arc::clone(&partial.parts.client);
     let mut imports = partial.parts.import_queue.service();
@@ -2878,12 +2872,19 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         .await;
         let (release, held) = std::sync::mpsc::sync_channel(1);
         let (entered, entering) = std::sync::mpsc::sync_channel(1);
-        closing.spawn(move || {
-            entered.send(()).unwrap();
-            let _released: Result<(), std::sync::mpsc::RecvError> =
-                wait::receive("the blocked import queue is released", &held);
+        // reason: the next closing pass waits at the first file it writes until the release, on
+        // the closing task's thread.
+        let hold = parking_lot::Mutex::new(Some((entered, held)));
+        let pending = root.join("pending");
+        let observer: shukuzo_store::sync::testing::Observer = Arc::new(move |_, path, _| {
+            let taken = if path.starts_with(&pending) { hold.lock().take() } else { None };
+            if let Some((entered, held)) = taken {
+                entered.send(()).unwrap();
+                let _released: Result<(), std::sync::mpsc::RecvError> =
+                    wait::receive("the held closing is released", &held);
+            }
         });
-        wait::receive("the import queue reaches its held block", &entering).unwrap();
+        let _holding = shukuzo_store::sync::testing::observe(&root, observer);
         let proof = Justifications::from((GRANDPA_ENGINE_ID, justify(&parent, &SEED, 0)));
         source.imports.import_justifications(
             target_peer,
@@ -2898,7 +2899,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             proof,
         );
         // Executed blocks enter one SDK finality operation spanning two file ranges.
-        // Closing is delayed only after execution, so its pool cannot block header preparation.
+        // Closing is delayed only after execution, so it cannot block header preparation.
         until(
             "the node finalizes a batch spanning two file ranges",
             &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
@@ -2906,6 +2907,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             |info| info.finalized_hash == parent.hash(),
         )
         .await;
+        wait::receive("closing reaches its held file", &entering).unwrap();
         assert!(store.unclosed().unwrap().is_some());
         let next = aura(&parent, u64::from(parent.number + 1), Vec::new());
         let mut following = Vec::new();
@@ -3004,7 +3006,7 @@ impl Following {
             port: SocketAddr::from(([127, 0, 0, 1], 0)),
             registry: metrics.clone(),
         });
-        let (store, storage) = node::store(&config, &command, input, 1).unwrap();
+        let (store, storage) = node::store(&config, &command, input).unwrap();
         let closed = store.closed();
         let service = service::new_partial(&config, store, storage).unwrap();
         let client = Arc::clone(&service.parts.client);
@@ -4375,7 +4377,7 @@ async fn every_operation_is_measured() {
         port: SocketAddr::from(([127, 0, 0, 1], 0)),
         registry: registry.clone(),
     });
-    let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, &input).unwrap();
     let code = storage.top.get(CODE).cloned();
     let mut service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
@@ -4550,7 +4552,10 @@ async fn service_open_preserves_the_typed_store_cause() {
         &config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        service::resources(crate::support::pools(), shukuzo_store::SeedableRandomState::fixed()),
+        service::resources(
+            shukuzo_store::sync::testing::observed,
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &shukuzo_store::testing::RANDOMNESS,
     ) {
         Ok(_) => panic!("a regular file cannot hold the store"),
@@ -4625,7 +4630,7 @@ async fn overload_preserves_import_and_flight() {
         1,
         None,
     )
-    .with_serving(Arc::clone(&pool), service::TARGET);
+    .with_serving(Arc::clone(&pool), service::SERVING, service::TARGET);
     let mut node = Node {
         client: partial.parts.client,
         queue: partial.parts.import_queue,
@@ -4665,7 +4670,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     let directory = shukuzo_test_utils::directory::scratch();
     let input = document(&[(genesis().hash(), 0)]);
     let (config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
-    let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
+    let (store, storage) = node::store(&config, &command, &input).unwrap();
     let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     let ours = Arc::clone(&service.parts.client);
     let sdk_backend = Arc::new(sc_client_db::Backend::<Block>::new_test(256, 0));

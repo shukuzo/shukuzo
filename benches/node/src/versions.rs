@@ -12,11 +12,10 @@ use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 
 pub(crate) fn run() {
-    let pools = network::pools();
     let codes: [_; network::CODES] = core::array::from_fn(|index| {
         runtime::metadata_code(index as u32 + 1, 1, runtime::empty_metadata())
     });
-    calls::run_codes(&codes, &pools, |calls| {
+    calls::run_codes(&codes, |calls| {
         let executor = calls::executor();
         let chain = calls::chain(&calls.built.client, executor.clone());
         let (sdk, _) = calls::state(&calls.built.client, executor);

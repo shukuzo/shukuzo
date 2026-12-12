@@ -48,7 +48,7 @@ fn start(directory: &std::path::Path) -> Node {
 }
 
 pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
-    start_code_with_serving(directory, code, std::thread::available_parallelism().unwrap().get())
+    start_code_with_serving(directory, code, shukuzo_node::service::SERVING)
 }
 
 pub(crate) fn start_code_with_serving(

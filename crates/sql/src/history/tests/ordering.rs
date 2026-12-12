@@ -49,7 +49,6 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4094), input(4095..=4095)],
         schema: Arc::clone(&schema),
         selection: None,
-        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let plan = ordered.scan(session.state(), None, &[], None).await.unwrap();
@@ -66,7 +65,6 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         inputs: vec![input(4093..=4095), input(4094..=4095)],
         schema,
         selection: None,
-        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let plan = overlap.scan(session.state(), None, &[], None).await.unwrap();

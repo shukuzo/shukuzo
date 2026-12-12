@@ -550,11 +550,7 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

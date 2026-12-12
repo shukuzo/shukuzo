@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use frame_decode::storage::encode_storage_key_prefix;
-use rayon::ThreadPoolBuilder;
 use serde_json::Value;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_utils::vectors::protected;
@@ -94,11 +93,7 @@ fn open(directory: &std::path::Path) -> Arc<Store> {
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20_i32 },
         },
         None,

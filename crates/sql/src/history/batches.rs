@@ -5,7 +5,6 @@ use crate::history::{HistoryTable, Read, Scan, admitting, decode, latest, native
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use core::num::NonZeroUsize;
-use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use shukuzo_core::memory::Charge;
@@ -17,7 +16,6 @@ struct Projection {
     source: Arc<HistoryTable>,
     context: Arc<TaskContext>,
     scan: Option<Scan>,
-    blocks: Option<RangeInclusive<u32>>,
     counters: Option<Counters>,
     output: Charge,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -118,12 +116,6 @@ impl Projection {
             let Some(input) = self.source.inputs.get(index) else {
                 unreachable!("the index is below the input count")
             };
-            if let Some(span) = &self.blocks
-                && let Some(blocks) = input.blocks()
-                && (span.end() < blocks.start() || blocks.end() < span.start())
-            {
-                continue;
-            }
             let admitting = match &self.scan {
                 Some(scan) => admitting(&scan.pruning)?,
                 None => Vec::new(),
@@ -135,7 +127,6 @@ impl Projection {
                 index,
                 input,
                 admitting,
-                self.blocks.clone(),
                 native::Reading {
                     context: &self.context,
                     scan: self.scan.as_ref(),
@@ -274,7 +265,6 @@ pub(crate) fn batches(
     source: Arc<HistoryTable>,
     context: Arc<TaskContext>,
     scan: Option<Scan>,
-    blocks: Option<RangeInclusive<u32>>,
     counters: Option<Counters>,
     output: Charge,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -303,7 +293,6 @@ pub(crate) fn batches(
         source,
         context,
         scan,
-        blocks,
         counters,
         output,
         active,

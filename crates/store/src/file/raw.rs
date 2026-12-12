@@ -1010,10 +1010,8 @@ pub(crate) mod tests {
             }
         }
 
-        /// Counts the reads of `pools`' threads and the calling thread into new counts with room
-        /// for `files`.
-        pub(crate) fn reset(pools: [&rayon::ThreadPool; 2], files: usize) -> Sink {
-            crate::probe::tests::share(&pools);
+        /// Counts the calling thread's reads into new counts with room for `files`.
+        pub(crate) fn reset(files: usize) -> Sink {
             Sink::new(files)
         }
     }

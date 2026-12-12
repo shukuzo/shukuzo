@@ -1047,7 +1047,6 @@ mod tests {
     use crate::unfinalized::Materialized;
     use crate::{Store, StoreError, Unfinalized};
     use hash_db::{HashDB, Prefix};
-    use rayon::ThreadPoolBuilder;
     use sc_client_api::backend::TrieCacheContext;
     use shukuzo_core::block::Header;
     use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
@@ -1671,11 +1670,7 @@ mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -1784,9 +1779,8 @@ mod tests {
         assert_eq!(state.merkle().unwrap().root(), EMPTY_TRIE_ROOT);
     }
 
-    /// Entry and child roots are computed on the calling thread, whatever the store pool's width:
-    /// every node a child update reads arrives on the caller's thread, and one and four store
-    /// threads materialize the same state.
+    /// Entry and child roots are computed on the calling thread: every node a child update reads
+    /// arrives on the caller's thread.
     #[test]
     fn child_roots_are_computed_on_the_calling_thread() {
         let children: Vec<_> =
@@ -1868,114 +1862,95 @@ mod tests {
                 extrinsics_root: H256::zero(),
                 digest: Default::default(),
             };
-            let materialized = [1, 4].map(|threads| {
-                let directory = shukuzo_test_utils::directory::scratch();
-                let store = Store::open(
-                    directory.path(),
-                    chain(&[spec::fork(0, (first.hash(), first.number))]),
-                    Vec::new(),
-                    Some(crate::pruning::Pruning::default()),
-                    crate::Resources {
-                        hasher: crate::SeedableRandomState::fixed(),
-                        pools: crate::Pools {
-                            state: Arc::new(
-                                ThreadPoolBuilder::new().num_threads(threads).build().unwrap(),
-                            ),
-                            closing: Arc::new(
-                                ThreadPoolBuilder::new().num_threads(threads).build().unwrap(),
-                            ),
-                            effects: crate::sync::testing::observed,
-                        },
-                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
-                    },
-                    None,
-                    &crate::testing::RANDOMNESS,
-                )
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = Store::open(
+                directory.path(),
+                chain(&[spec::fork(0, (first.hash(), first.number))]),
+                Vec::new(),
+                Some(crate::pruning::Pruning::default()),
+                crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
+                    effects: crate::sync::testing::observed,
+                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
+                },
+                None,
+                &crate::testing::RANDOMNESS,
+            )
+            .unwrap();
+            let finalized = store
+                .chain()
+                .authority_set()
+                .advance(core::slice::from_ref(&first), None)
+                .unwrap()
                 .unwrap();
-                let finalized = store
-                    .chain()
-                    .authority_set()
-                    .advance(core::slice::from_ref(&first), None)
-                    .unwrap()
-                    .unwrap();
-                let _ = {
-                    let _import = store.import_lock().write();
-                    store.bootstrap(bootstrap.iter().cloned().map(Ok), &finalized, None)
+            let _ = {
+                let _import = store.import_lock().write();
+                store.bootstrap(bootstrap.iter().cloned().map(Ok), &finalized, None)
+            }
+            .unwrap();
+            let state = store.state().unwrap();
+            let mut block = Unfinalized::new(
+                Header {
+                    number: 2,
+                    parent_hash: first.hash(),
+                    state_root: *after.root(),
+                    extrinsics_root: H256::zero(),
+                    digest: Default::default(),
+                },
+                main_delta.clone(),
+                (0..4u8)
+                    .map(|index| {
+                        (children[usize::from(index)].storage_key().to_vec(), child_delta(index))
+                    })
+                    .collect(),
+                version,
+            );
+            let updated = block.materialize(&state).unwrap();
+            let delta = updated.delta(version, state.flat()).unwrap();
+            let merkle = crate::state::successor(state.merkle().unwrap(), delta).unwrap();
+            assert_eq!(merkle.root(), *after.root(), "{version:?}");
+            let caller = std::thread::current().id();
+            let elsewhere = core::sync::atomic::AtomicUsize::new(0);
+            let reads = core::sync::atomic::AtomicUsize::new(0);
+            let read = |hash: &H256, prefix: Prefix<'_>| {
+                let _ = reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if std::thread::current().id() != caller {
+                    let _ = elsewhere.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
-                .unwrap();
-                let state = store.state().unwrap();
-                let mut block = Unfinalized::new(
-                    Header {
-                        number: 2,
-                        parent_hash: first.hash(),
-                        state_root: *after.root(),
-                        extrinsics_root: H256::zero(),
-                        digest: Default::default(),
-                    },
-                    main_delta.clone(),
-                    (0..4u8)
-                        .map(|index| {
-                            (
-                                children[usize::from(index)].storage_key().to_vec(),
-                                child_delta(index),
-                            )
-                        })
-                        .collect(),
-                    version,
-                );
-                let updated = block.materialize(&state).unwrap();
-                let delta = updated.delta(version, state.flat()).unwrap();
-                let nodes = updated.transaction;
-                let merkle = crate::state::successor(state.merkle().unwrap(), delta).unwrap();
-                assert_eq!(merkle.root(), *after.root(), "{threads} threads");
-                let caller = std::thread::current().id();
-                let elsewhere = core::sync::atomic::AtomicUsize::new(0);
-                let reads = core::sync::atomic::AtomicUsize::new(0);
-                let read = |hash: &H256, prefix: Prefix<'_>| {
-                    let _ = reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if std::thread::current().id() != caller {
-                        let _ = elsewhere.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    }
-                    state.flat().node(None, hash, &prefix)
-                };
-                let deltas: Vec<_> = (0..4u8).map(child_delta).collect();
-                let updates = children
-                    .iter()
-                    .zip(&deltas)
-                    .map(|(info, delta)| (info.storage_key().to_vec(), delta.clone()))
-                    .collect();
-                let updated = crate::nodes::update::TrieUpdate::compute(
-                    state.root(),
-                    None,
-                    Vec::new(),
-                    updates,
-                    version,
-                    &read,
-                )
-                .unwrap();
-                for info in &children {
-                    assert_eq!(
-                        updated
-                            .main
-                            .iter()
-                            .find(
-                                |(key, _)| key.as_slice() == info.prefixed_storage_key().as_slice()
-                            )
-                            .unwrap()
-                            .1,
-                        after.storage(&info.prefixed_storage_key()).unwrap(),
-                    );
-                }
-                assert!(reads.into_inner() > 0, "{threads} threads");
+                state.flat().node(None, hash, &prefix)
+            };
+            let deltas: Vec<_> = (0..4u8).map(child_delta).collect();
+            let updates = children
+                .iter()
+                .zip(&deltas)
+                .map(|(info, delta)| (info.storage_key().to_vec(), delta.clone()))
+                .collect();
+            let updated = crate::nodes::update::TrieUpdate::compute(
+                state.root(),
+                None,
+                Vec::new(),
+                updates,
+                version,
+                &read,
+            )
+            .unwrap();
+            for info in &children {
                 assert_eq!(
-                    elsewhere.into_inner(),
-                    0,
-                    "{threads} threads: child reads off the calling thread"
+                    updated
+                        .main
+                        .iter()
+                        .find(|(key, _)| key.as_slice() == info.prefixed_storage_key().as_slice())
+                        .unwrap()
+                        .1,
+                    after.storage(&info.prefixed_storage_key()).unwrap(),
                 );
-                (merkle, nodes, block.changes)
-            });
-            let [one, four] = materialized;
-            assert!(one == four, "{version:?}");
+            }
+            assert!(reads.into_inner() > 0, "{version:?}");
+            assert_eq!(
+                elsewhere.into_inner(),
+                0,
+                "{version:?}: child reads off the calling thread"
+            );
         }
     }
 

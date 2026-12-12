@@ -53,7 +53,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
             states: NonZeroU32::new(if saved { 4 } else { 2 }),
             blocks: NonZeroU32::new(if saved { 4 } else { 2 }),
         }),
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let first = history::child(store.chain().genesis(), store.chain().genesis().state_root);
     let mut ancestors = vec![store.chain().genesis().clone(), first.clone()];
@@ -522,7 +522,12 @@ fn configured_store(
     );
     let (chain, storage) =
         crate::service::chain(&config, document, None, NonZeroU32::new(32), None).unwrap();
-    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory,
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     (store, storage, config)
 }
 
@@ -631,7 +636,12 @@ fn joining_scratch_survives_twenty_kills() {
             None,
         )
         .unwrap();
-        let store = shukuzo_store::testing::open(&path, chain, None, crate::tests::pools());
+        let store = shukuzo_store::testing::open(
+            &path,
+            chain,
+            None,
+            shukuzo_store::sync::testing::observed,
+        );
         let stored = shukuzo_store::execution::Backend::stored(
             &store,
             crate::service::EXECUTION_CACHE_BYTES,
@@ -832,7 +842,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
             states: NonZeroU32::new(window),
             blocks: NonZeroU32::new(window),
         }),
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let root = store.chain().genesis().state_root;
     let mut ancestors = vec![store.chain().genesis().clone()];
@@ -1026,7 +1036,12 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
         None,
     )
     .unwrap();
-    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     let mut headers = vec![store.chain().genesis().clone()];
     for _ in 0..3 {
         let parent = headers.last().unwrap();

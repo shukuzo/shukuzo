@@ -7,7 +7,6 @@ use crate::pruning::Pruning;
 use crate::store::RESUME;
 use crate::{ErrorKind, Store, StoreError};
 use parity_scale_codec::Encode;
-use rayon::ThreadPoolBuilder;
 use scale_info::TypeDefPrimitive;
 use serde_json::json;
 use shukuzo_core::block::Header;
@@ -61,11 +60,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

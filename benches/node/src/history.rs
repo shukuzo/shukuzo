@@ -36,11 +36,6 @@ const BLOCKS_PER_FILE: u32 = 64;
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
-    let pools = shukuzo_store::Pools {
-        state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        effects: shukuzo_store::sync::issue,
-    };
     let aura = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let grandpa = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let top = BTreeMap::from([(CODE.to_vec(), code())]);
@@ -93,7 +88,7 @@ pub(crate) fn run() {
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: pools.clone(),
+                effects: shukuzo_store::sync::issue,
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
@@ -164,7 +159,7 @@ pub(crate) fn run() {
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: pools.clone(),
+                effects: shukuzo_store::sync::issue,
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
@@ -219,7 +214,7 @@ pub(crate) fn run() {
                 Some(Pruning::default()),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    pools: pools.clone(),
+                    effects: shukuzo_store::sync::issue,
                     budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
                 },
                 None,

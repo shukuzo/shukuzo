@@ -589,10 +589,7 @@ pub(crate) mod tests {
             (b"segment end/absent".as_slice(), None, 0),
         ] {
             store.core().cache.clear();
-            let sink = crate::file::raw::tests::reads::reset(
-                [crate::store::tests::pool(&store), store.closing_pool()],
-                open.len(),
-            );
+            let sink = crate::file::raw::tests::reads::reset(open.len());
             let ControlFlow::Continue(found) =
                 candidate(&store, None, &(first..=first + sources * interval - 1), prefix, &|| {
                     false

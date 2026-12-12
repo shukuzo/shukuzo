@@ -809,7 +809,7 @@ mod tests {
             .file
             .hash();
         store.headers.lock().clear();
-        let reads = crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+        let reads = crate::file::raw::tests::reads::reset(4);
         assert_eq!(store.hash(header.number).unwrap(), Some(header.hash()));
         let opened = reads.of(file).opens;
         assert!(opened > 0, "the hash read opens the block file");
@@ -885,8 +885,7 @@ mod tests {
         )));
         for header_first in [true, false] {
             store.headers.lock().clear();
-            let reads =
-                crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+            let reads = crate::file::raw::tests::reads::reset(4);
             let mut opened = None;
             for header_read in [header_first, !header_first] {
                 if header_read {
@@ -941,7 +940,7 @@ mod tests {
         let (_chain, _directory, store, headers) = decoded_chain(true);
         let header = &headers[10];
         store.headers.lock().clear();
-        let reads = crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+        let reads = crate::file::raw::tests::reads::reset(4);
         assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
         let opened = block_file_opens(&store, &reads, header.number);
         assert!(opened > 0, "the header read opens the block file");
@@ -1138,7 +1137,8 @@ mod tests {
         let publishing = store.overlay.write();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let reader = Arc::clone(&store);
-        store.pool.spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.spawn(move || {
             sender.send(reader.info()).unwrap();
         });
         let answer = receiver.recv_timeout(Duration::from_secs(5));

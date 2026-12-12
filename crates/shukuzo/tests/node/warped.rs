@@ -109,7 +109,7 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
             directory.path(),
             chain,
             Some(shukuzo_store::pruning::Pruning::default()),
-            crate::support::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let key =
             sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);

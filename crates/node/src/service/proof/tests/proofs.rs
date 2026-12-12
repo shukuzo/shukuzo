@@ -787,7 +787,12 @@ fn opened(
         None,
     )
     .unwrap();
-    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory,
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     (store, storage)
 }
 

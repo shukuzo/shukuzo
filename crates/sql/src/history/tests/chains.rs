@@ -4,7 +4,6 @@ use crate::session::{Head, Session};
 use crate::table;
 use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::UInt16Type;
-use rayon::ThreadPoolBuilder;
 use serde_json::{Value, json};
 use shukuzo_core::merkle::StorageBytes;
 
@@ -41,11 +40,7 @@ async fn preserve_accepted_input() {
             directory.path(),
             chain,
             Some(Pruning::default()),
-            shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            shukuzo_store::sync::testing::observed,
         );
         let head = proven.blocks()[0].1.clone();
         let rows = storage.top.iter().map(|(key, value)| shukuzo_store::Row {

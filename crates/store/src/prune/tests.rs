@@ -7,7 +7,6 @@ use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use shukuzo_core::merkle::{Entry, RawRow, StorageBytes};
 use shukuzo_test_support::{runtime, spec};
@@ -69,11 +68,7 @@ fn open(path: &Path, blocks: Option<NonZeroU32>) -> Arc<Store> {
         Some(Pruning { states: blocks, blocks }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1813,11 +1808,7 @@ fn the_window_changes_between_opens() {
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1871,11 +1862,7 @@ fn a_store_without_a_recorded_first_kept_block_is_refused() {
             Some(Pruning { states: recent(count), blocks: recent(count) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -1946,11 +1933,7 @@ fn archive_and_window_refuse_each_other() {
             Some(Pruning { states: requested, blocks: requested }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -2082,11 +2065,7 @@ fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

@@ -4,7 +4,6 @@ use crate::import::index::identity::{Interpretation, Occurrence};
 use crate::store::{FILES, blockchain};
 use crate::{BlockTrie, Store, StoreError, file, pruning};
 use core::ops::{Bound, ControlFlow, RangeInclusive};
-use core::sync::atomic::{self, AtomicUsize};
 use redb::{ReadTransaction, ReadableTable};
 
 use shukuzo_core::merkle::{Entry, Key};
@@ -58,7 +57,7 @@ impl<'store> Writing<'store> {
     pub(crate) fn new(store: &'store Store) -> Result<Self, StoreError> {
         Ok(Self {
             directory: &store.core().directory,
-            // Directory spills and staged array pages are unnamed files, so parallel outputs share scratch.
+            // Directory spills and staged array pages are unnamed files, so outputs share scratch.
             pending: store.pending()?,
             writes: &store.core().writes,
             checked: &store.core().checked,
@@ -370,12 +369,9 @@ fn complete_range(
 
 /// Closes the next committed snapshot or complete drained file range, returning its blocks, or
 /// nothing when none awaits closing. Drained ranges have every change in their native files.
-pub(crate) fn close(
-    store: &Store,
-    pool: &rayon::ThreadPool,
-) -> Result<Option<file::Range>, StoreError> {
+pub(crate) fn close(store: &Store) -> Result<Option<file::Range>, StoreError> {
     loop {
-        if let ControlFlow::Break(closed) = attempt(store, pool)? {
+        if let ControlFlow::Break(closed) = attempt(store)? {
             return Ok(closed);
         }
     }
@@ -394,17 +390,14 @@ struct Outputs {
     revisions: Revisions,
 }
 
-fn attempt(
-    store: &Store,
-    pool: &rayon::ThreadPool,
-) -> Result<ControlFlow<Option<file::Range>>, StoreError> {
+fn attempt(store: &Store) -> Result<ControlFlow<Option<file::Range>>, StoreError> {
     let counting = store.core().files.read();
     let published = store.core().published.load_full();
     let Some((origin, head, closing)) = awaiting(store, &published)? else {
         return Ok(ControlFlow::Break(None));
     };
     let _timer_guard = store.timer(|metrics| &metrics.closing);
-    let outputs = write_files(store, pool, published, counting, origin, &closing, head)?;
+    let outputs = write_files(store, published, counting, origin, &closing, head)?;
     if record_files(store, origin, &closing, outputs)? {
         Ok(ControlFlow::Break(Some(closing)))
     } else {
@@ -416,7 +409,6 @@ fn attempt(
 /// `published` was read under.
 fn write_files(
     store: &Store,
-    pool: &rayon::ThreadPool,
     published: Arc<crate::store::Committed>,
     counting: parking_lot::RwLockReadGuard<'_, ()>,
     origin: HistoryStart,
@@ -442,7 +434,6 @@ fn write_files(
     let Opened { state, view } = opened;
     let written = written_files(
         store,
-        pool,
         origin,
         closing,
         &view,
@@ -729,7 +720,6 @@ struct Typed {
 
 fn written_files(
     store: &Store,
-    pool: &rayon::ThreadPool,
     origin: HistoryStart,
     closing: &file::Range,
     view: &crate::store::view::View,
@@ -782,8 +772,8 @@ fn written_files(
     };
     let mut written = extrinsics_changes(&context, origin)?;
     let builders = run_builders(&writing, &wanted, &lease)?;
-    let index_range = head_files(&context, pool, origin, groups, index, &builders, &mut written)?;
-    context.derived_files(pool, &entries, &wanted, builders, index_range, &mut written)?;
+    let index_range = head_files(&context, origin, groups, index, &builders, &mut written)?;
+    context.derived_files(&entries, &wanted, builders, index_range, &mut written)?;
     sort_written(&mut written);
     Ok(written)
 }
@@ -819,7 +809,6 @@ fn preparation<'wanted>(
 /// Writes the files unique to head closing before the shared snapshot and index phase.
 fn head_files(
     context: &Closing<'_, BlockTrie>,
-    pool: &rayon::ThreadPool,
     origin: HistoryStart,
     groups: Groups<'_>,
     index: Option<index::closing::Prepared<'_>>,
@@ -850,7 +839,7 @@ fn head_files(
         (Vec::new(), None)
     };
     let (tasks, held_bodies) = planned(context.published, merkle, headers, bodies, groups)?;
-    let results = context.write_tasks(pool, tasks, builders, held_bodies, &range);
+    let results = context.write_tasks(tasks, builders, held_bodies, &range);
     finish_tasks(results, index, builders, written)?;
     Ok(if matches!(closing, file::Range::Snapshot(_)) { closing.clone() } else { range })
 }
@@ -1368,41 +1357,35 @@ impl<
             },
         )
     }
-}
 
-impl<
-    B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>
-        + sp_state_machine::backend::AsTrieBackend<sp_runtime::traits::BlakeTwo256>
-        + Sync,
-> Closing<'_, B>
-{
-    /// Runs a closing's `tasks` on `pool`: its Merkle and block files, and each physical file of
-    /// its entries over `range`.
+    /// Runs a closing's `tasks` in their order: its Merkle and block files, and each physical file
+    /// of its entries over `range`.
     fn write_tasks(
         &self,
-        pool: &rayon::ThreadPool,
         tasks: Vec<Task<'_>>,
         builders: &[parking_lot::Mutex<index::RunBuilder>],
         held_bodies: Filed,
         range: &file::Range,
     ) -> Vec<Result<Vec<Written>, StoreError>> {
-        workers(pool, tasks, |task| match task {
-            Task::Merkle(merkle) => self
-                .file(Kind::Chain(file::Chain::Merkle), merkle)
-                .map(|file| file.into_iter().collect()),
-            Task::Headers(headers) => self
-                .file(Kind::Chain(file::Chain::Block), headers)
-                .map(|file| file.into_iter().collect()),
-            Task::Entries { physical, entries } => {
-                self.entries_file(builders, (physical, entries), held_bodies, range)
-            }
-        })
+        tasks
+            .into_iter()
+            .map(|task| match task {
+                Task::Merkle(merkle) => self
+                    .file(Kind::Chain(file::Chain::Merkle), merkle)
+                    .map(|file| file.into_iter().collect()),
+                Task::Headers(headers) => self
+                    .file(Kind::Chain(file::Chain::Block), headers)
+                    .map(|file| file.into_iter().collect()),
+                Task::Entries { physical, entries } => {
+                    self.entries_file(builders, (physical, entries), held_bodies, range)
+                }
+            })
+            .collect()
     }
 
     /// Writes the snapshots and indices once the changes files' run indexes are known.
     fn derived_files(
         &self,
-        pool: &rayon::ThreadPool,
         entries: &BTreeSet<Entry>,
         wanted: &[index::Wanted<'_>],
         builders: Vec<parking_lot::Mutex<index::RunBuilder>>,
@@ -1412,11 +1395,8 @@ impl<
         let current = current_runs(written);
         // reason: one builder was made for each wanted file, in the same order.
         let built = wanted.iter().zip(builders).peekable();
-        let (snapshots, indexed) = pool.install(|| {
-            rayon::join(|| self.snapshot_file(entries, &current), || self.index_file(range, built))
-        });
-        written.extend(snapshots?);
-        written.extend(indexed?);
+        written.extend(self.snapshot_file(entries, &current)?);
+        written.extend(self.index_file(range, built)?);
         Ok(())
     }
 }
@@ -1435,52 +1415,6 @@ enum Task<'entries> {
     Merkle(file::Range),
     Headers(file::Range),
     Entries { physical: file::packed::Kind, entries: Members<'entries> },
-}
-
-/// Runs `tasks` on one loop per `pool` thread, each loop taking the next ordinal, so at most the
-/// pool's width of tasks is live at once; each result keeps its task's ordinal.
-fn workers<T: Send, R: Send>(
-    pool: &rayon::ThreadPool,
-    tasks: Vec<T>,
-    run: impl Fn(T) -> R + Sync,
-) -> Vec<R> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "every worker takes its next ordinal from the one counter"
-    )]
-    let next = AtomicUsize::new(0);
-    let slots: Vec<_> =
-        tasks.into_iter().map(|task| parking_lot::Mutex::new((Some(task), None))).collect();
-    let (next, slots_ref, run) = (&next, &slots, &run);
-    pool.in_place_scope(|scope| {
-        for _ in 0..pool.current_num_threads().min(slots_ref.len()) {
-            scope.spawn(move |_| drain(slots_ref, next, run));
-        }
-    });
-    slots
-        .into_iter()
-        // reason: in_place_scope joins every loop, and the loops drain every ordinal.
-        .map(|slot| slot.into_inner().1.expect("every ordinal ran exactly once"))
-        .collect()
-}
-
-/// Runs the slots' tasks in the order the shared ordinal hands them out.
-#[expect(
-    clippy::disallowed_types,
-    reason = "every worker takes its next ordinal from the one counter"
-)]
-fn drain<T, R>(
-    slots: &[parking_lot::Mutex<(Option<T>, Option<R>)>],
-    next: &AtomicUsize,
-    run: &impl Fn(T) -> R,
-) {
-    // reason: the ordinal only hands out slots; each slot's own mutex orders its contents.
-    while let Some(slot) = slots.get(next.fetch_add(1, atomic::Ordering::Relaxed)) {
-        // reason: the shared ordinal hands each slot to exactly one loop.
-        let task = slot.lock().0.take().expect("each ordinal runs once");
-        let result = run(task);
-        slot.lock().1 = Some(result);
-    }
 }
 
 fn output_order(kind: &Kind) -> u8 {

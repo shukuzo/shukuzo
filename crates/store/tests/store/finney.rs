@@ -114,11 +114,7 @@ fn finney_vectors_fold() {
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
@@ -258,7 +254,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::pools(),
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
             },
             None,

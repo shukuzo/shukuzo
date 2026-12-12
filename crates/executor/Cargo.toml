@@ -14,7 +14,7 @@ bench = false
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 rustc-demangle.workspace = true
-wasmtime = { workspace = true, features = ["cache", "cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
+wasmtime = { workspace = true, features = ["cache", "cranelift", "pooling-allocator", "profiling", "runtime"] }
 shukuzo-wasm-memory.workspace = true
 sc-allocator.workspace = true
 sc-executor.workspace = true

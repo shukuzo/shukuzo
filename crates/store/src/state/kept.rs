@@ -3538,15 +3538,7 @@ pub(crate) mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    closing: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -3986,10 +3978,7 @@ pub(crate) mod tests {
         let block = crate::store::SEGMENT_BLOCKS + 8;
         assert!(store.core().published.load().published.drained() > block);
         let state = state(store, block);
-        let reads = file::raw::tests::reads::reset(
-            [crate::store::tests::pool(store), store.closing_pool()],
-            64,
-        );
+        let reads = file::raw::tests::reads::reset(64);
         crate::probe::tests::clear(Site::SnapshotLookup);
         for key in &keys {
             assert_eq!(state.storage(key).unwrap(), Some(vec![key[32]; 8]));
@@ -4037,10 +4026,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(expected.is_none());
         let fresh = state(store, block);
-        let reads = file::raw::tests::reads::reset(
-            [crate::store::tests::pool(store), store.closing_pool()],
-            64,
-        );
+        let reads = file::raw::tests::reads::reset(64);
         assert_eq!(fresh.storage(&key).unwrap(), expected);
         assert_eq!(
             reads.of(kept.record().file.hash()).opens,
@@ -4115,10 +4101,7 @@ pub(crate) mod tests {
         let store = &history.store;
         assert_eq!(store.core().published.load().published.drained(), start + 5);
         store.core().cache.clear();
-        let reads = file::raw::tests::reads::reset(
-            [crate::store::tests::pool(store), store.closing_pool()],
-            64,
-        );
+        let reads = file::raw::tests::reads::reset(64);
         let publication = Publication::current(store.core());
         let (actual, _) = merkle(&publication, start + 2, None, &chain).unwrap();
         assert_eq!(actual, expected.unwrap());

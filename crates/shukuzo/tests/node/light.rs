@@ -2230,7 +2230,7 @@ fn incomplete_imported_history_returns_no_light_proofs() {
         let (genesis, input) = child_genesis(&child, children, main);
         let flags = ["--sync=full"];
         let (config, command) = node::configuration(&input, serving.path(), &flags, 32);
-        let (store, genesis_storage) = node::store(&config, &command, &input, 1).unwrap();
+        let (store, genesis_storage) = node::store(&config, &command, &input).unwrap();
         let mut ancestor = genesis.clone();
         for slot in 1..=31 {
             ancestor = sync::aura(&ancestor, slot, Vec::new());

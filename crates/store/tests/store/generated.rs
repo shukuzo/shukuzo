@@ -27,27 +27,6 @@ const WRITES: u32 = 64;
 pub(crate) const CACHE_BYTES: u64 = 256 << 20;
 pub(crate) const DATABASE_CACHE_BYTES: usize = (256 << 20) * 15 / 32 / 2;
 
-/// The store's state pool, one thread of its own, and its closing pool, the calling thread, so
-/// closing runs where it is called; one pair for every store of the subject's thread, which a
-/// rayon pool can take as a worker only once.
-pub(crate) fn pools() -> shukuzo_store::Pools {
-    POOLS.with(Clone::clone)
-}
-
-std::thread_local! {
-    static POOLS: shukuzo_store::Pools = {
-        let state = rayon::ThreadPoolBuilder::new().num_threads(1);
-        let closing = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .use_current_thread();
-        shukuzo_store::Pools {
-            state: Arc::new(state.build().expect("a one thread pool builds")),
-            closing: Arc::new(closing.build().expect("a current thread pool builds")),
-            effects: shukuzo_store::sync::issue,
-        }
-    };
-}
-
 /// Key `index` of the generated state.
 pub(crate) fn key(index: u32) -> Vec<u8> {
     [[7; 32].as_slice(), &index.to_be_bytes()].concat()
@@ -97,7 +76,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
         },
         None,

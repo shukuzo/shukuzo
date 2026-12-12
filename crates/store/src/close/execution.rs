@@ -127,8 +127,7 @@ fn selection(run: &Run) -> Result<Selected, StoreError> {
 /// were written.
 fn write_files<
     B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>
-        + sp_state_machine::backend::AsTrieBackend<sp_runtime::traits::BlakeTwo256>
-        + Sync,
+        + sp_state_machine::backend::AsTrieBackend<sp_runtime::traits::BlakeTwo256>,
 >(
     run: &Run,
     state: B,
@@ -187,13 +186,12 @@ fn write_files<
         indices: &indices,
         live: snapshot::Live::Counted(&run.live),
     };
-    let pool = store.closing_pool();
-    let outputs = context.write_tasks(pool, tasks, &builders, held_bodies, range);
+    let outputs = context.write_tasks(tasks, &builders, held_bodies, range);
     let mut written = Vec::new();
     let unpartitioned = index.map(index::closing::Preparation::prepared);
     close::finish_tasks(outputs, unpartitioned, &builders, &mut written)?;
     if !starting {
-        context.derived_files(pool, &entries, &wanted, builders, range.clone(), &mut written)?;
+        context.derived_files(&entries, &wanted, builders, range.clone(), &mut written)?;
     }
     // The recording reads only the installed publication.
     drop((state, wanted, published));
@@ -1625,6 +1623,9 @@ pub(crate) mod tests {
         )]);
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), if slide { Some(1) } else { None });
+        // reason: the open's bootstrap closes on this thread; the execution's catalogue reads
+        // count from here.
+        crate::probe::tests::clear(crate::probe::Site::CatalogueRead);
         if slide {
             sc_client_api::backend::Backend::pin_block(&*store, chain.headers[0].hash()).unwrap();
         }
@@ -1979,7 +1980,7 @@ pub(crate) mod tests {
             directory.path(),
             request,
             Some(crate::pruning::Pruning { states: None, blocks: None }),
-            crate::store::tests::pools(),
+            crate::sync::testing::observed,
         );
         chain.bootstrap(&store);
         let mut pool = sp_trie::MemoryDB::<BlakeTwo256>::default();

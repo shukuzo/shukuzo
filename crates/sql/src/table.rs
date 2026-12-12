@@ -4,7 +4,6 @@ use arrow::array::{
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, SchemaRef};
-use core::ops::{Range, RangeInclusive};
 use core::pin::Pin;
 use datafusion::catalog::MemTable;
 use datafusion::catalog::view::ViewTable;
@@ -24,45 +23,6 @@ use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use std::sync::Arc;
 
 pub(crate) use shukuzo_store::import::BATCH_BYTES;
-
-/// Below this many work units a scan stays on one worker.
-pub(crate) const MIN_PARALLEL_WORK: u64 = 64;
-const MIN_PARTITION_WORK: u64 = 8;
-
-/// Leaves short scans on one worker and keeps each split large enough to do useful work.
-pub(crate) fn partitions(work: u64, target: usize) -> usize {
-    if work < MIN_PARALLEL_WORK {
-        return 1;
-    }
-    target.max(1).min(usize::try_from(work / MIN_PARTITION_WORK).unwrap_or(usize::MAX))
-}
-
-/// Work indices assigned to one partition. Dividing before multiplying keeps the cuts in range.
-pub(crate) fn partition(work: u64, part: usize, count: usize) -> Range<u64> {
-    let part = u64::try_from(part).expect("a partition index fits u64");
-    let count = u64::try_from(count).expect("a partition count fits u64");
-    let base = work / count;
-    let remainder = work % count;
-    let start = part * base + part.min(remainder);
-    let end = start + base + u64::from(part < remainder);
-    start..end
-}
-
-pub(crate) fn block_count(blocks: &RangeInclusive<u32>) -> u64 {
-    (u64::from(*blocks.end()) + 1).saturating_sub(u64::from(*blocks.start()))
-}
-
-pub(crate) fn block_partition(
-    blocks: &RangeInclusive<u32>,
-    part: usize,
-    count: usize,
-) -> RangeInclusive<u32> {
-    let offsets = partition(block_count(blocks), part, count);
-    let first = u64::from(*blocks.start());
-    let start = u32::try_from(first + offsets.start).expect("the cut is inside the block range");
-    let end = u32::try_from(first + offsets.end - 1).expect("the cut is inside the block range");
-    start..=end
-}
 
 /// A decoder's account in its own `DataFusion` reservation. The pool decides each growth.
 pub(crate) fn budget(

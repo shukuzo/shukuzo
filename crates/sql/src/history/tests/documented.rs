@@ -1,17 +1,14 @@
 //! Every documented Finney statement answers the same rows over the committed slice whether or
 //! not joins push their dynamic filters into the history scans, and decodes no more blocks with
-//! them: a scan only skips blocks its filters reject and the parent applies every filter. Hashing
-//! joins and aggregations out to many partitions answers the same rows too.
+//! them: a scan only skips blocks its filters reject and the parent applies every filter.
 use crate::session::{Head, Session};
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
-use frame_metadata::v14;
 use futures::StreamExt as _;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use scale_info::meta_type;
 use shukuzo_store::testing::RANDOMNESS;
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
@@ -152,11 +149,11 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
     (rows, decoded)
 }
 
-/// Over one build of the slice, which every check only reads: each documented statement plans no
-/// repartition and fewer than 32 partitions per node on a host of 32 cores, and answers alike with
-/// and without dynamic filters and hash repartitioning.
+/// Over one build of the slice, which every check only reads: each documented statement plans
+/// every native scan at one partition and no repartition, and answers alike with and without
+/// dynamic filters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn statements_answer_alike_whatever_the_filters_and_partitions() {
+async fn statements_answer_alike_whatever_the_filters() {
     let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
@@ -164,7 +161,7 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
         std::fs::read_dir(&examples).unwrap().map(|entry| entry.unwrap().path()).collect();
     paths.sort();
     assert_eq!(paths.len(), 7);
-    let mut planning =
+    let planning =
         Session::new(&Head::new(Arc::clone(&built.store)), head.clone(), 64 << 20).await.unwrap();
     for path in &paths {
         let sql = std::fs::read_to_string(path).unwrap();
@@ -179,28 +176,31 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
             "open_events.sql" => &[("events", true), ("pallet", false)],
             other => panic!("undocumented ordering: {other}"),
         };
-        let nodes = partitions(&mut planning, &sql, 32).await;
+        let nodes = partitions(&planning, &sql).await;
         assert!(
             nodes.iter().all(|(name, _)| name != "RepartitionExec"),
             "{}: {nodes:?}",
             path.display()
         );
-        assert!(nodes.iter().all(|(_, count)| *count < 32), "{}: {nodes:?}", path.display());
+        assert!(
+            nodes
+                .iter()
+                .filter(|(name, _)| matches!(
+                    name.as_str(),
+                    "History" | "State" | "StreamingTableExec"
+                ))
+                .all(|(_, count)| *count == 1),
+            "{}: {nodes:?}",
+            path.display()
+        );
         let mut answers = Vec::new();
-        for (pushdown, repartition) in [("true", false), ("false", false), ("true", true)] {
+        for pushdown in ["true", "false"] {
             let mut session =
                 Session::new(&Head::new(Arc::clone(&built.store)), head.clone(), 64 << 20)
                     .await
                     .unwrap();
             let options = session.state_mut().config_mut().options_mut();
             options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
-            if repartition {
-                options.execution.target_partitions = 32;
-                options.optimizer.repartition_joins = true;
-                options.optimizer.repartition_aggregations = true;
-                options.optimizer.repartition_windows = true;
-                options.optimizer.repartition_sorts = true;
-            }
             let ordered = answer(&session, &sql).await;
             assert_ordered(&ordered.0, order);
             if path.file_name().unwrap() == "storage_upgrades.sql" {
@@ -218,7 +218,7 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
             }
             answers.push(ordered);
         }
-        let [(filtered, filtered_blocks), (unfiltered, unfiltered_blocks), (repartitioned, _)] =
+        let [(filtered, filtered_blocks), (unfiltered, unfiltered_blocks)] =
             answers.try_into().unwrap();
         assert!(!unfiltered.is_empty(), "{}", path.display());
         if path.file_name().unwrap() == "storage_upgrades.sql" {
@@ -245,7 +245,6 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
             assert_eq!(unfiltered, expected);
         }
         assert_eq!(filtered, unfiltered, "{}", path.display());
-        assert_eq!(filtered, repartitioned, "{}", path.display());
         assert!(
             filtered_blocks <= unfiltered_blocks,
             "{}: {filtered_blocks} blocks decoded with dynamic filters, {unfiltered_blocks} without",
@@ -255,12 +254,7 @@ async fn statements_answer_alike_whatever_the_filters_and_partitions() {
 }
 
 /// Every node's name and output partition count in `sql`'s physical plan.
-pub(crate) async fn partitions(
-    session: &mut Session,
-    sql: &str,
-    target: usize,
-) -> Vec<(String, usize)> {
-    session.state_mut().config_mut().options_mut().execution.target_partitions = target;
+pub(crate) async fn partitions(session: &Session, sql: &str) -> Vec<(String, usize)> {
     let plan = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
@@ -281,13 +275,12 @@ pub(crate) async fn partitions(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partitioned_scans_keep_sql_rows_and_global_limits() {
+async fn scans_keep_sql_rows_and_global_limits() {
     let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let mut session =
-        Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).await.unwrap();
+    let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).await.unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
     let wide =
         format!("SELECT block, index, call.name AS name, success {body} ORDER BY block, index");
@@ -301,23 +294,25 @@ async fn partitioned_scans_keep_sql_rows_and_global_limits() {
         "SELECT block, array_length(value) AS size FROM table_changes('System.Events', {first}, {last}) ORDER BY block"
     );
     let mut ordered = Vec::new();
-    for (sql, source, count) in [
-        (&wide, "History", 8),
-        (&events, "StreamingTableExec", 8),
-        (&history, "History", 1),
-        (&lists, "History", 8),
+    for (sql, source) in [
+        (&wide, "History"),
+        (&events, "StreamingTableExec"),
+        (&history, "History"),
+        (&lists, "History"),
     ] {
-        assert!(partitions(&mut session, sql, 1).await.contains(&(String::from(source), 1)));
-        let (serial, _) = answer(&session, sql).await;
-        assert_ne!(serial.len(), 0);
-        let plan = partitions(&mut session, sql, 8).await;
-        assert!(plan.contains(&(String::from(source), count)));
-        let (split, _) = answer(&session, sql).await;
-        assert_eq!(split, serial);
+        let plan = partitions(&session, sql).await;
+        assert!(plan.contains(&(String::from(source), 1)), "{plan:?}");
+        let (rows, _) = answer(&session, sql).await;
+        assert_ne!(rows.len(), 0);
         if sql == &wide {
-            assert!(plan.iter().any(|(node, _)| node == "SortPreservingMergeExec"), "{plan:?}");
-            assert!(!plan.iter().any(|(node, _)| node == "SortExec"), "{plan:?}");
-            ordered = serial;
+            assert!(
+                !plan.iter().any(|(node, _)| matches!(
+                    node.as_str(),
+                    "SortExec" | "SortPreservingMergeExec"
+                )),
+                "{plan:?}"
+            );
+            ordered = rows;
         }
     }
     let descending = format!(
@@ -327,11 +322,11 @@ async fn partitioned_scans_keep_sql_rows_and_global_limits() {
     assert_eq!(limited, ordered.into_iter().rev().skip(2).take(4).collect::<Vec<_>>());
     let short =
         format!("SELECT index FROM extrinsics WHERE block BETWEEN {} AND {last}", last - 62);
-    assert!(partitions(&mut session, &short, 8).await.contains(&(String::from("History"), 1)));
+    assert!(partitions(&session, &short).await.contains(&(String::from("History"), 1)));
     let fetch = format!("SELECT index {body} LIMIT 1");
-    assert!(partitions(&mut session, &fetch, 8).await.contains(&(String::from("History"), 1)));
-    ordered_limit_sources(&mut session, &body).await;
-    ordered_body_projections(&mut session, &body).await;
+    assert!(partitions(&session, &fetch).await.contains(&(String::from("History"), 1)));
+    ordered_limit_sources(&session, &body).await;
+    ordered_body_projections(&session, &body).await;
     let missing = last + 1;
     let invalid =
         format!("SELECT index FROM extrinsics WHERE block BETWEEN {first} AND {missing} LIMIT 1");
@@ -344,7 +339,7 @@ async fn partitioned_scans_keep_sql_rows_and_global_limits() {
 }
 
 /// Aliases preserve the two coordinates for both the raw and typed body readers.
-async fn ordered_body_projections(session: &mut Session, body: &str) {
+async fn ordered_body_projections(session: &Session, body: &str) {
     for (value, by_block, by_index) in [
         ("", false, false),
         (", call.name AS name", false, false),
@@ -356,39 +351,33 @@ async fn ordered_body_projections(session: &mut Session, body: &str) {
         let sql = format!(
             "SELECT index AS ordinal, block AS height{value} {body} ORDER BY height {block}, ordinal {index}"
         );
-        let plan = partitions(session, &sql, 8).await;
-        assert!(plan.contains(&(String::from("History"), 8)));
+        let plan = partitions(session, &sql).await;
+        assert!(plan.contains(&(String::from("History"), 1)));
         let sorts =
             plan.iter().any(|(node, _)| matches!(node.as_str(), "SortExec" | "PartialSortExec"));
         assert_eq!(sorts, by_block || by_index, "{sql}: {plan:?}");
-        let (many, _) = answer(session, &sql).await;
-        let _ = partitions(session, &sql, 1).await;
-        let (one, _) = answer(session, &sql).await;
-        assert_eq!(many, one, "{sql}");
-        assert_ordered(&many, &[("height", by_block), ("ordinal", by_index)]);
+        let (rows, _) = answer(session, &sql).await;
+        assert_ordered(&rows, &[("height", by_block), ("ordinal", by_index)]);
     }
 }
 
-/// Only a small bound with the source block first can keep its ordered reader.
-async fn ordered_limit_sources(session: &mut Session, body: &str) {
-    for (columns, order, fetch, count) in [
-        ("block, index", "block DESC, index DESC", 3, 1),
-        ("block AS slot, index AS ordinal", "slot DESC, ordinal DESC", 3, 1),
-        ("block, index", "index DESC, block DESC", 3, 8),
-        ("block, index", "block DESC, index DESC", 2048, 8),
+/// A bounded ordered read, with the source block first or not, reads one partition.
+async fn ordered_limit_sources(session: &Session, body: &str) {
+    for (columns, order, fetch) in [
+        ("block, index", "block DESC, index DESC", 3),
+        ("block AS slot, index AS ordinal", "slot DESC, ordinal DESC", 3),
+        ("block, index", "index DESC, block DESC", 3),
+        ("block, index", "block DESC, index DESC", 2048),
     ] {
         let sql = format!("SELECT {columns} {body} ORDER BY {order} LIMIT {fetch} OFFSET 2");
-        assert!(partitions(session, &sql, 8).await.contains(&(String::from("History"), count)));
-        let (many, _) = answer(session, &sql).await;
-        let _ = partitions(session, &sql, 1).await;
-        let (one, _) = answer(session, &sql).await;
-        assert_eq!(many, one);
-        assert_eq!(many.len(), fetch);
+        assert!(partitions(session, &sql).await.contains(&(String::from("History"), 1)));
+        let (rows, _) = answer(session, &sql).await;
+        assert_eq!(rows.len(), fetch);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dropping_partitioned_body_stream_refunds_every_worker() {
+async fn dropping_body_stream_refunds_its_reservation() {
     let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
@@ -397,16 +386,14 @@ async fn dropping_partitioned_body_stream_refunds_every_worker() {
         Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).await.unwrap();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let observed = Arc::new(crate::table::tests::Observations::default());
-    let config = session.state_mut().config_mut();
-    config.options_mut().execution.target_partitions = 8;
-    config.set_extension(Arc::clone(&observed));
+    session.state_mut().config_mut().set_extension(Arc::clone(&observed));
     let sql = format!(
         "SELECT block, index, call.name FROM extrinsics WHERE block BETWEEN {first} AND {last}"
     );
     let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while observed.starts.load(Ordering::SeqCst) < 2 {
+        while observed.starts.load(Ordering::SeqCst) < 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -585,7 +572,7 @@ async fn history_refusals_name_the_missing_block_or_declaration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partitioned_state_keeps_each_keys_versions_in_one_fold() {
+async fn state_keeps_each_keys_versions_in_one_fold() {
     let code = super::code(Vec::new());
     let states = (0..68_u32)
         .map(|block| {
@@ -607,37 +594,17 @@ async fn partitioned_state_keeps_each_keys_versions_in_one_fold() {
     let (_directory, store, headers, mut authority, _) =
         super::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     super::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let mut session = super::session(&store, 64 << 20).await;
+    let session = super::session(&store, 64 << 20).await;
     for query in [
         "SELECT encode(key, 'hex') AS key, from_block, to_block, encode(value, 'hex') AS value FROM state ORDER BY key, from_block",
         "SELECT encode(key, 'hex') AS key, encode(previous_value, 'hex') AS previous_value, encode(value, 'hex') AS value FROM storage_diff(0, 67) ORDER BY key",
     ] {
-        assert!(partitions(&mut session, query, 1).await.contains(&(String::from("State"), 1)));
-        let (serial, _) = answer(&session, query).await;
-        assert!(serial.len() > 64);
-        assert!(partitions(&mut session, query, 8).await.contains(&(String::from("State"), 8)));
-        let (split, plan) = observed(&session, query).await;
-        assert_eq!(split, serial);
-        let mut work = [0; 8];
-        let _ = plan
-            .apply(|node| {
-                if node.name() == "State"
-                    && let Some(metrics) = node.metrics()
-                {
-                    for metric in
-                        metrics.iter().filter(|metric| metric.value().name() == "rows_read")
-                    {
-                        work[metric.partition().unwrap()] += metric.value().as_usize();
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        assert!(work.iter().all(|rows| *rows > 0));
-        assert!(work.iter().max().unwrap() > &(4 * work.iter().min().unwrap()));
+        assert!(partitions(&session, query).await.contains(&(String::from("State"), 1)));
+        let (rows, _) = answer(&session, query).await;
+        assert!(rows.len() > 64);
     }
     let fetch = "SELECT key, value FROM state LIMIT 1";
-    assert!(partitions(&mut session, fetch, 8).await.contains(&(String::from("State"), 1)));
+    assert!(partitions(&session, fetch).await.contains(&(String::from("State"), 1)));
     let (rows, _) = answer(&session, fetch).await;
     assert_eq!(rows.len(), 1);
 
@@ -665,57 +632,4 @@ async fn assert_state_stream_lifetime(mut session: Session) {
     })
     .await
     .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn long_scalar_key_history_keeps_its_partitions() {
-    let code = super::code(vec![v14::PalletMetadata {
-        name: "Numbers",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Numbers",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Counter",
-                modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Map {
-                    hashers: vec![v14::StorageHasher::Identity],
-                    key: meta_type::<u16>(),
-                    value: meta_type::<u32>(),
-                },
-                default: Vec::new(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 1,
-    }]);
-    let key = [
-        frame_decode::storage::encode_storage_key_prefix("Numbers", "Counter").as_slice(),
-        &4_u16.encode(),
-    ]
-    .concat();
-    let states: Vec<_> = (0..=129_u32)
-        .map(|block| {
-            BTreeMap::from([(Vec::from(CODE), code.clone()), (key.clone(), block.encode())])
-        })
-        .collect();
-    let (_directory, store, headers, mut authority, _) =
-        super::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    super::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let mut session = super::session(&store, 64 << 20).await;
-    for (first, expected) in [(1, 8), (2, 1)] {
-        let sql = format!(
-            "SELECT block, value FROM table_changes('Numbers.Counter', {first}, 129) WHERE key_0 = 4 ORDER BY block"
-        );
-        assert!(
-            partitions(&mut session, &sql, 8).await.contains(&(String::from("History"), expected))
-        );
-        let (split, _) = answer(&session, &sql).await;
-        let _ = partitions(&mut session, &sql, 1).await;
-        let (one, _) = answer(&session, &sql).await;
-        assert_eq!(split, one);
-        assert_eq!(split.len(), 130 - first);
-    }
 }

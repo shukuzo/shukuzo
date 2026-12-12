@@ -17,7 +17,6 @@ pub(crate) fn engine(cache: Option<&Path>) -> Engine {
     let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
     let _ = config.cranelift_nan_canonicalization(false);
     let _ = config.max_wasm_stack(1024 * 1024);
-    let _ = config.parallel_compilation(true);
     let _ = config.wasm_features(WasmFeatures::all(), false);
     let _ = config.wasm_features(WASM_FEATURES, true);
     let _ = config.memory_guaranteed_dense_image_size(u64::MAX);

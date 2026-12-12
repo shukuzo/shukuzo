@@ -461,7 +461,7 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
                 Vec::new(),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    pools: tests::pools(),
+                    effects: shukuzo_store::sync::testing::observed,
                     budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                 },
             )

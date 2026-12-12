@@ -597,11 +597,7 @@ pub(crate) fn warped_later_proof()
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -775,7 +771,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
             }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 1 << 20 },
             },
             None,
@@ -1055,7 +1051,7 @@ fn warp_range_snapshots_wait_for_validation() {
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1240,15 +1236,7 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
             Vec::new(),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    closing: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
         )

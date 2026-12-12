@@ -55,11 +55,6 @@ struct Running {
 
 pub(crate) fn run() {
     check_readiness();
-    let pools = shukuzo_store::Pools {
-        state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        effects: shukuzo_store::sync::issue,
-    };
     let genesis = generated::genesis();
     let document = generated::document(&[(genesis.hash(), 0)]);
     let executor = shukuzo_test_support::runtime::executor();
@@ -81,7 +76,7 @@ pub(crate) fn run() {
             Some(Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: pools.clone(),
+                effects: shukuzo_store::sync::issue,
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
@@ -145,7 +140,7 @@ pub(crate) fn run() {
         measure(
             &format!("start SDK networking and RPC from {name}"),
             || prepare(&document, if populated { Some(image.path()) } else { None }),
-            |prepared| start(prepared, &document, &pools, head, &active),
+            |prepared| start(prepared, &document, head, &active),
             |running| drop(clean_stop(running, head)),
         );
         measure(
@@ -154,7 +149,6 @@ pub(crate) fn run() {
                 start(
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
-                    &pools,
                     head,
                     &active,
                 )
@@ -168,7 +162,6 @@ pub(crate) fn run() {
                 start(
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
-                    &pools,
                     head,
                     &active,
                 )
@@ -182,7 +175,6 @@ pub(crate) fn run() {
                 open(
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
-                    &pools,
                 )
             },
             |opened| {
@@ -208,7 +200,6 @@ pub(crate) fn run() {
                 open(
                     prepare(&document, if populated { Some(image.path()) } else { None }),
                     &document,
-                    &pools,
                 )
             },
             |opened| {
@@ -311,7 +302,7 @@ fn prepare(document: &[u8], image: Option<&Path>) -> Prepared {
     Prepared { runtime, config, signals, directory }
 }
 
-fn open(mut prepared: Prepared, document: &[u8], pools: &shukuzo_store::Pools) -> Opened {
+fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
     let (chain, storage) = service::chain(
         &prepared.config,
         document,
@@ -324,7 +315,7 @@ fn open(mut prepared: Prepared, document: &[u8], pools: &shukuzo_store::Pools) -
         &prepared.config,
         chain,
         shukuzo_store::pruning::Request::from(&Pruning::default()),
-        service::resources(pools.clone(), shukuzo_store::SeedableRandomState::fixed()),
+        service::resources(shukuzo_store::sync::issue, shukuzo_store::SeedableRandomState::fixed()),
         &crate::RANDOMNESS,
     )
     .unwrap();
@@ -332,19 +323,13 @@ fn open(mut prepared: Prepared, document: &[u8], pools: &shukuzo_store::Pools) -
     Opened { prepared, store, storage }
 }
 
-fn start(
-    prepared: Prepared,
-    document: &[u8],
-    pools: &shukuzo_store::Pools,
-    head: u32,
-    active: &Arc<()>,
-) -> Running {
+fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Running {
     assert_eq!(Arc::strong_count(active), 1, "one running node at a time");
     let listeners = {
         let _entered = prepared.runtime.enter();
         crate::rpc_listeners(&prepared.config)
     };
-    let Opened { prepared, store, storage } = open(prepared, document, pools);
+    let Opened { prepared, store, storage } = open(prepared, document);
     let Prepared { runtime, config, mut signals, directory } = prepared;
     let _entered = runtime.enter();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();

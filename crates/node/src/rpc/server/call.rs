@@ -694,7 +694,7 @@ impl Calls {
     /// written to `out` as `MethodResponse::response` would make it. A single call takes no
     /// serving permit: its work is one hash, one header or one stored value, read and written on
     /// the serving thread, which a permit would not shorten but would queue behind executions
-    /// it never waits for. The P serving threads, one call at a time each, bound such calls.
+    /// it never waits for. The `SERVING` threads, one call at a time each, bound such calls.
     fn point(
         &self,
         envelope: &Envelope<'_>,

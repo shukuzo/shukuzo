@@ -655,7 +655,7 @@ mod tests {
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),
@@ -763,7 +763,7 @@ mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),
@@ -903,7 +903,7 @@ mod tests {
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),

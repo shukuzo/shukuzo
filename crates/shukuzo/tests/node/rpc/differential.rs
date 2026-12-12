@@ -1063,7 +1063,7 @@ impl Pair {
             headers.push(child);
         }
         let head = headers.last().unwrap().clone();
-        let (store, _) = crate::node::store(&config, &command, &document, 1).unwrap();
+        let (store, _) = crate::node::store(&config, &command, &document).unwrap();
         {
             let _import = store.import_lock().write();
             let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);

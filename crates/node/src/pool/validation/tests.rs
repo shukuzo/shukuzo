@@ -149,7 +149,10 @@ impl Node {
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
+            service::resources(
+                shukuzo_store::sync::testing::observed,
+                shukuzo_store::SeedableRandomState::fixed(),
+            ),
             &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();

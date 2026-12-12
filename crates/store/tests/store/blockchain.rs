@@ -1,7 +1,6 @@
 use crate::support::chain::chain;
 use parity_scale_codec::Encode;
 use parking_lot::RwLock;
-use rayon::ThreadPoolBuilder;
 use sc_client_api::backend::{AuxStore, Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::in_mem;
 use sc_consensus_grandpa::AuthoritySetHardFork;
@@ -125,11 +124,7 @@ impl History {
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,

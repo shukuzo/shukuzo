@@ -68,7 +68,7 @@ fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, serv
     ))
     .unwrap();
     let (config, command) = crate::node::configuration(&document, path, &["--sync=full"], 32);
-    let (store, storage) = crate::node::store(&config, &command, &document, 1).unwrap();
+    let (store, storage) = crate::node::store(&config, &command, &document).unwrap();
     let service = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     (config, store, service)
 }

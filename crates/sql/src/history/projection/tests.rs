@@ -125,12 +125,11 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         inputs: Vec::new(),
         schema: fields(),
         selection: Some(Selection { _memory: Arc::new(selected), programs: Arc::from([]) }),
-        block_shares: 0,
         pool: Arc::clone(&pool),
     });
     let plan = Arc::new(Scan {
         outcomes: None,
-        properties: source.properties(&source.schema, None, 1),
+        properties: source.properties(&source.schema),
         source,
         projection_memory: reservation,
         metrics: ExecutionPlanMetricsSet::new(),

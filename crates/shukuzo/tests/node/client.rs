@@ -119,7 +119,7 @@ pub(crate) fn execution_client(
 /// An empty store at `path` over the chain spec `document` and the node's service over it.
 pub(crate) fn start(path: &Path, document: &[u8]) -> (Arc<Store>, Service) {
     let (config, command) = node::configuration(document, path, &["--sync=full"], 32);
-    let (store, genesis) = node::store(&config, &command, document, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, document).unwrap();
     let service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     (store, service)
 }
@@ -164,7 +164,7 @@ impl GeneratedHistory {
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::support::pools(),
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
             },
             None,
@@ -411,7 +411,7 @@ async fn check_cell(
         Vec::new(),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes },
         },
     )
@@ -673,7 +673,7 @@ fn hidden_execution_parent_is_executable() {
         let document = serde_json::to_vec(&document).unwrap();
         let (config, command) =
             node::configuration(&document, directory.path(), &["--sync=warp"], 32);
-        let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+        let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut parent = genesis.clone();
         let mut headers = Vec::new();
         for (index, state_root) in
@@ -906,7 +906,7 @@ async fn prepared_genesis_refuses_other_storage() {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = spec::small(&[spec::small_genesis()]);
     let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let (store, mut genesis) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, mut genesis) = node::store(&config, &command, &document).unwrap();
     let _ = genesis.top.insert(CODE.to_vec(), b"another genesis".to_vec());
     let error = service::new_partial(&config, Arc::clone(&store), genesis)
         .err()
@@ -1075,7 +1075,7 @@ fn upgrade_image() -> &'static Upgrade {
                 states: Some(shukuzo_node::cli::pruning::sdk_window()),
                 blocks: Some(shukuzo_node::cli::pruning::sdk_window()),
             }),
-            crate::support::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let mut operation = store.begin_operation().unwrap();
         assert_eq!(operation.reset_storage(storage, *version).unwrap(), genesis.state_root);
@@ -1113,7 +1113,7 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
     let image = upgrade_image();
     let (config, command) = node::configuration(&image.document, path, &["--sync=full"], 32);
     copy_upgrade(&service::store_directory(&config.data_path));
-    let (store, genesis) = node::store(&config, &command, &image.document, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, &image.document).unwrap();
     let Service {
         task_manager: tasks,
         parts:
@@ -1423,7 +1423,7 @@ async fn calls_pin_their_block() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (config, command) =
         node::configuration(&document, directory.path(), &["--sync=full", "--state-pruning=2"], 32);
-    let (store, genesis) = node::store(&config, &command, &document, 1).unwrap();
+    let (store, genesis) = node::store(&config, &command, &document).unwrap();
     let Service {
         task_manager: _tasks,
         parts:
@@ -1601,7 +1601,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             chain,
             shukuzo_store::pruning::Request::default(),
             service::resources(
-                crate::support::pools(),
+                shukuzo_store::sync::testing::observed,
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
             &shukuzo_store::testing::RANDOMNESS,
@@ -1646,7 +1646,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             chain,
             shukuzo_store::pruning::Request::default(),
             service::resources(
-                crate::support::pools(),
+                shukuzo_store::sync::testing::observed,
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
             &shukuzo_store::testing::RANDOMNESS,
@@ -2016,7 +2016,7 @@ fn execution_clients_share_runtimes() {
             node::configuration(&document, directory.path(), &["--sync=full"], 32);
         assert_eq!(config.executor.runtime_cache_size, 2);
         assert_eq!(config.executor.max_runtime_instances, 68);
-        let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+        let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut service =
             service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
         let mut headers = vec![genesis];
@@ -2246,7 +2246,7 @@ fn closing_compiles_no_executed_runtime() {
                         &["--sync=full"],
                         blocks_per_file,
                     );
-                    let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+                    let (store, storage) = node::store(&config, &command, &document).unwrap();
                     let service =
                         service::new_partial(&config, Arc::clone(&store), storage).unwrap();
                     // reason: the block ending a file range waits until the genesis snapshot has closed.

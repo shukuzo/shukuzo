@@ -8,7 +8,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::path::Path;
 use std::sync::Arc;
 
-use rayon::ThreadPoolBuilder;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
@@ -135,11 +134,7 @@ impl Recovery {
             Some(crate::pruning::Pruning { states: blocks, blocks }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -880,11 +875,7 @@ mod tests {
             }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,

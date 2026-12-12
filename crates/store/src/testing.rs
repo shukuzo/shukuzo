@@ -11,7 +11,7 @@ use sp_storage::StateVersion;
 use crate::finality::Finalized;
 use crate::pruning::Pruning;
 use crate::verify::Proven;
-use crate::{Pools, Row, Store, StoreError};
+use crate::{Row, Store, StoreError};
 
 pub use crate::store::testing::{
     KeptFile, Reader, RecordEntry, Snapshot, SnapshotRecords, archive_history_complete,
@@ -29,11 +29,11 @@ pub fn open(
     path: &Path,
     chain: impl Into<crate::chain::Request>,
     pruning: Option<Pruning>,
-    pools: Pools,
+    effects: crate::sync::Effects,
 ) -> Arc<Store> {
     let budgets = crate::Budgets { cache_bytes: 64 << 20 };
     let resources =
-        crate::Resources { hasher: crate::SeedableRandomState::fixed(), pools, budgets };
+        crate::Resources { hasher: crate::SeedableRandomState::fixed(), effects, budgets };
     Store::open(path, chain, Vec::new(), pruning, resources, None, &RANDOMNESS)
         .expect("the test store opens")
 }

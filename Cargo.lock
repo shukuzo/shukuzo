@@ -9554,7 +9554,6 @@ dependencies = [
  "parity-scale-codec",
  "prost 0.12.6",
  "prost 0.14.4",
- "rayon",
  "sc-client-api",
  "sc-network",
  "sc-network-common",
@@ -9751,7 +9750,6 @@ version = "0.1.0"
 dependencies = [
  "parity-scale-codec",
  "parking_lot 0.12.5",
- "rayon",
  "redb",
  "sc-client-api",
  "sc-client-db",
@@ -12098,7 +12096,6 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
- "rayon",
  "rustix 1.1.6",
  "serde",
  "serde_derive",

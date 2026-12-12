@@ -1124,7 +1124,6 @@ async fn storage_diff_reads_change_rows_only() {
                     }],
                     schema: Arc::clone(&schema),
                     selection: None,
-                    block_shares: 0,
                     pool: Arc::clone(&session.state().runtime_env().memory_pool),
                 })
             })
@@ -1432,11 +1431,7 @@ async fn history_preserves_child_tries() {
         directory.path(),
         chain,
         Some(Pruning::default()),
-        shukuzo_store::Pools {
-            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            effects: shukuzo_store::sync::testing::observed,
-        },
+        shukuzo_store::sync::testing::observed,
     );
     let mut authority = store.authority_set();
     for (index, header) in headers.iter().enumerate() {

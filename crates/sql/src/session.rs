@@ -92,7 +92,6 @@ pub struct Head {
     naming: String,
     executor: Option<Arc<Executor>>,
     planning: Option<Arc<PlanningWorker>>,
-    native_reads: Arc<Semaphore>,
     /// The latest finalized head served. It only moves forward, so it holds no older head's.
     latest: parking_lot::Mutex<Option<Arc<Declaration>>>,
     /// The declarations of each metadata identity a head or session holds, shared by every head
@@ -148,7 +147,6 @@ impl Head {
         let options = template.config().get_or_insert_default().options();
         let catalog = options.catalog.default_catalog.clone();
         let naming = options.catalog.default_schema.clone();
-        let native_reads = Arc::new(Semaphore::new(options.execution.target_partitions.max(1)));
         Self {
             store,
             template,
@@ -158,7 +156,6 @@ impl Head {
             naming,
             executor: None,
             planning: None,
-            native_reads,
             latest: parking_lot::Mutex::default(),
             runtimes: Arc::default(),
         }
@@ -211,7 +208,7 @@ impl Head {
         let mut config = original
             .clone()
             .with_extension(StatementControl::new(None))
-            .with_extension(Arc::clone(&self.native_reads));
+            .with_extension(Arc::new(Semaphore::new(1)));
         if let Some(worker) = &self.planning {
             config = config.with_extension(Arc::clone(worker));
         }
@@ -418,23 +415,16 @@ impl core::fmt::Debug for Session {
 /// The configuration and built-in and `ss58` functions every session over `store` starts from.
 pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     let mut config = SessionConfig::new()
-        .with_repartition_file_scans(false)
+        // reason: a statement reads its sources once, in order; a wider plan buys wall time
+        // with the same or more CPU and holds a batch per partition.
+        .with_target_partitions(1)
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(false);
     config.options_mut().optimizer.prefer_existing_sort = true;
     // reason: in-place sorting keeps the complete sort kernel within the statement's execution slot.
     config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
-    // reason: a round-robin repartition coalesces its input to `batch_size` rows whatever
-    // their bytes, so rows of a wide type, each batch bounded by `BATCH_BYTES`, join into one
-    // batch beyond the pool.
-    config.options_mut().optimizer.enable_round_robin_repartition = false;
-    // reason: native scans choose partitions for their own work. Hashing small inputs out to
-    // every core adds exchange and join setup whose cost grows with the number of cores.
-    let optimizer = &mut config.options_mut().optimizer;
-    optimizer.repartition_joins = false;
-    optimizer.repartition_aggregations = false;
-    optimizer.repartition_windows = false;
-    optimizer.repartition_sorts = false;
+    // reason: a sort above a union sorts once after the gather, not once per input.
+    config.options_mut().optimizer.repartition_sorts = false;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
     config.options_mut().sql_parser.enable_ident_normalization = false;
     let mut aggregates = SessionStateDefaults::default_aggregate_functions();

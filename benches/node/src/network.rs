@@ -48,48 +48,37 @@ pub(crate) struct Serving {
 }
 
 pub(crate) fn prepare() -> Serving {
-    prepare_sizes(&[], 0, None, &pools(), |index, _| key(index), value, None)
+    prepare_sizes(&[], 0, None, |index, _| key(index), value, None)
 }
 
 pub(crate) fn prepare_values() -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, &pools(), |index, _| key(index), value, None)
+    prepare_sizes(&[1, 16, 256], 0, None, |index, _| key(index), value, None)
 }
 
 pub(crate) fn prepare_keys(key: fn(u32, u32) -> Vec<u8>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, &pools(), key, value, None)
+    prepare_sizes(&[1, 16, 256], 0, None, key, value, None)
 }
 
 pub(crate) fn prepare_child(child: &ChildInfo, key: fn(u32, u32) -> Vec<u8>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, &pools(), key, value, Some(child))
+    prepare_sizes(&[1, 16, 256], 0, None, key, value, Some(child))
 }
 
 pub(crate) fn prepare_changes(value: fn(u32) -> Option<Vec<u8>>) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, None, &pools(), |index, _| key(index), value, None)
+    prepare_sizes(&[1, 16, 256], 0, None, |index, _| key(index), value, None)
 }
 
-pub(crate) fn prepare_headers(bytes: usize, pools: &shukuzo_store::Pools) -> Serving {
-    prepare_sizes(&[1, 16, 256], bytes, None, pools, |index, _| key(index), value, None)
+pub(crate) fn prepare_headers(bytes: usize) -> Serving {
+    prepare_sizes(&[1, 16, 256], bytes, None, |index, _| key(index), value, None)
 }
 
-pub(crate) fn prepare_codes(codes: &[Vec<u8>; CODES], pools: &shukuzo_store::Pools) -> Serving {
-    prepare_sizes(&[1, 16, 256], 0, Some(codes), pools, |index, _| key(index), value, None)
-}
-
-pub(crate) fn pools() -> shukuzo_store::Pools {
-    shukuzo_store::Pools {
-        state: Arc::new(
-            rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().unwrap(),
-        ),
-        closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        effects: shukuzo_store::sync::issue,
-    }
+pub(crate) fn prepare_codes(codes: &[Vec<u8>; CODES]) -> Serving {
+    prepare_sizes(&[1, 16, 256], 0, Some(codes), |index, _| key(index), value, None)
 }
 
 fn prepare_sizes(
     sizes: &[usize],
     digest: usize,
     codes: Option<&[Vec<u8>; CODES]>,
-    pools: &shukuzo_store::Pools,
     key: fn(u32, u32) -> Vec<u8>,
     value: fn(u32) -> Option<Vec<u8>>,
     child: Option<&ChildInfo>,
@@ -103,14 +92,11 @@ fn prepare_sizes(
     } else {
         format!("prepare {} blocks with {digest} digest bytes", LAST + 1)
     };
-    bench(&name, 1, || {
-        prepared.push(build(pools.clone(), sizes, digest, codes, key, value, child))
-    });
+    bench(&name, 1, || prepared.push(build(sizes, digest, codes, key, value, child)));
     prepared.pop().unwrap()
 }
 
 fn build(
-    pools: shukuzo_store::Pools,
     sizes: &[usize],
     digest: usize,
     codes: Option<&[Vec<u8>; CODES]>,
@@ -231,7 +217,7 @@ fn build(
         }),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools,
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,

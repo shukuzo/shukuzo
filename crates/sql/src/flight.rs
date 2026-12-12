@@ -165,6 +165,8 @@ pub struct Server {
     query_slots: usize,
     pools: Arc<Semaphore>,
     queries: Arc<Semaphore>,
+    /// The permits `queries` holds: how many statements, and calls sharing it, run at once.
+    serving: usize,
     /// The admission sojourn bound; none refuses a request whose permits are not free.
     target: Option<core::time::Duration>,
     #[expect(
@@ -320,6 +322,7 @@ impl Server {
             query_slots: queries,
             pools: Arc::new(Semaphore::new(queries)),
             queries: Arc::new(Semaphore::new(queries)),
+            serving: queries,
             target: None,
             #[expect(
                 clippy::disallowed_types,
@@ -330,10 +333,17 @@ impl Server {
         }
     }
 
-    /// Uses the serving owner's process semaphore and admission sojourn bound. A result stream
-    /// acquires its execution permits on first poll and holds them until it ends.
-    pub fn with_serving(mut self, queries: Arc<Semaphore>, target: core::time::Duration) -> Self {
+    /// Uses the serving owner's process semaphore of `serving` permits and admission sojourn
+    /// bound. A result stream acquires its execution permits on first poll and holds them until it
+    /// ends.
+    pub fn with_serving(
+        mut self,
+        queries: Arc<Semaphore>,
+        serving: usize,
+        target: core::time::Duration,
+    ) -> Self {
         self.queries = queries;
+        self.serving = serving;
         self.target = Some(target);
         self
     }
@@ -682,6 +692,7 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         let work = execution(
             Arc::clone(&self.queries),
+            self.serving,
             Some(Arc::clone(&connection.executing)),
             self.target,
         )
@@ -735,6 +746,7 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         let work = execution(
             Arc::clone(&self.queries),
+            self.serving,
             Some(Arc::clone(&connection.executing)),
             self.target,
         )
@@ -776,6 +788,7 @@ impl FlightService for Server {
         let (id, advertised) = Ticket::decode(&ticket.statement_handle)?;
         let work = execution(
             Arc::clone(&self.queries),
+            self.serving,
             Some(Arc::clone(&connection.executing)),
             self.target,
         )
@@ -1428,48 +1441,54 @@ fn compact_view<T: ByteViewType>(
     Ok(Arc::new(array.gc()))
 }
 
-/// Takes the request's connection and process capacity within the configured wait.
+/// Takes the request's connection and process capacity within the configured wait; `serving`
+/// is the process semaphore's width.
 async fn execution(
     pool: Arc<Semaphore>,
+    serving: usize,
     connection: Option<Arc<Semaphore>>,
     target: Option<core::time::Duration>,
 ) -> Result<Vec<Arc<OwnedSemaphorePermit>>, Status> {
-    let Some(target) = target else { return free_execution(pool, connection) };
-    // reason: Tokio's semaphore spends the caller's cooperative budget, and a spent budget
-    // would let the sojourn bound elapse while a permit is free.
-    tokio::time::timeout(target, tokio::task::coop::unconstrained(wait_execution(pool, connection)))
-        .await
-        .map_err(|_elapsed| busy())
-}
-
-/// The connection's permit, then the pool's, each only if free now; a refused pool permit
-/// returns the connection's.
-fn free_execution(
-    pool: Arc<Semaphore>,
-    connection: Option<Arc<Semaphore>>,
-) -> Result<Vec<Arc<OwnedSemaphorePermit>>, Status> {
+    let waited = target.unwrap_or(core::time::Duration::ZERO);
+    let deadline = target.map(|target| tokio::time::Instant::now() + target);
     let mut work = Vec::new();
     if let Some(connection) = connection {
-        work.push(Arc::new(connection.try_acquire_owned().map_err(|_no_permits| busy())?));
+        let Some(held) = permit(connection, deadline).await else { return Err(running(waited)) };
+        work.push(Arc::new(held));
     }
-    work.push(Arc::new(pool.try_acquire_owned().map_err(|_no_permits| busy())?));
+    let Some(held) = permit(pool, deadline).await else { return Err(busy(serving, waited)) };
+    work.push(Arc::new(held));
     Ok(work)
 }
 
-fn busy() -> Status {
-    Status::unavailable("Flight server is busy")
+/// `semaphore`'s permit if it is free now, or with a `deadline`, once it is free before then.
+async fn permit(
+    semaphore: Arc<Semaphore>,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<OwnedSemaphorePermit> {
+    let Some(deadline) = deadline else { return semaphore.try_acquire_owned().ok() };
+    // reason: Tokio's semaphore spends the caller's cooperative budget, and a spent budget
+    // would let the sojourn bound elapse while a permit is free.
+    tokio::time::timeout_at(deadline, tokio::task::coop::unconstrained(owned_permit(&semaphore)))
+        .await
+        .ok()
 }
 
-async fn wait_execution(
-    pool: Arc<Semaphore>,
-    connection: Option<Arc<Semaphore>>,
-) -> Vec<Arc<OwnedSemaphorePermit>> {
-    let mut work = Vec::new();
-    if let Some(connection) = connection {
-        work.push(Arc::new(owned_permit(&connection).await));
-    }
-    work.push(Arc::new(owned_permit(&pool).await));
-    work
+fn running(waited: core::time::Duration) -> Status {
+    Status::unavailable(format!(
+        "this connection is running another statement, the most a connection runs at once, and it \
+         did not end within {} ms; send this statement again when it has ended, or over another \
+         connection",
+        waited.as_millis()
+    ))
+}
+
+fn busy(serving: usize, waited: core::time::Duration) -> Status {
+    Status::unavailable(format!(
+        "SQL statements and JSON-RPC calls are running {serving} at once, the most this node runs, \
+         and none ended within {} ms; send this statement again when one has ended",
+        waited.as_millis()
+    ))
 }
 
 fn encode(

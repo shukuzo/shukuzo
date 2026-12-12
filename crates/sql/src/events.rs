@@ -10,13 +10,12 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use core::ops::RangeInclusive;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::view::ViewTable;
-use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableType};
+use datafusion::logical_expr::LogicalPlanBuilder;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::streaming::PartitionStream;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::col;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::decode::program::Program;
@@ -119,13 +118,18 @@ fn relation(
     if let Some(indexed) = &indexed {
         let _ = entries.insert(indexed.entry().clone());
     }
-    let table = Relation {
+    let ordered = indexed.is_none();
+    let relation = Relation {
         input: Arc::new(Input { reader, domain, programs, charge }),
-        schema,
+        schema: Arc::clone(&schema),
         blocks: blocks.clone(),
         indexed: indexed.map(Arc::new),
-        _partitions: None,
     };
+    let mut table = StreamingTable::try_new(schema, vec![Arc::new(relation)])?;
+    if ordered {
+        table = table
+            .with_sort_order(vec![col("block").sort(true, false), col("index").sort(true, false)]);
+    }
     let plan =
         LogicalPlanBuilder::scan("events", provider_as_source(Arc::new(table)), None)?.build()?;
     status::table(statement, plan, Some(entries), blocks)
@@ -138,72 +142,16 @@ struct Input {
     charge: Charge,
 }
 
-#[derive(Clone)]
 struct Relation {
     input: Arc<Input>,
     schema: SchemaRef,
     blocks: RangeInclusive<u32>,
     indexed: Option<Arc<Prepared>>,
-    _partitions: Option<Arc<Charge>>,
 }
 
 impl fmt::Debug for Relation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Events").field("blocks", &self.blocks).finish()
-    }
-}
-
-#[tonic::async_trait]
-impl TableProvider for Relation {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::View
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let target = state.config_options().execution.target_partitions;
-        let count = if limit.is_none() && self.indexed.is_none() {
-            table::partitions(table::block_count(&self.blocks), target)
-        } else {
-            1
-        };
-        let mut charge = self
-            .input
-            .charge
-            .budget()
-            .ok_or(StoreError::MissingAdmission)
-            .and_then(|budget| budget.charge(0).map_err(StoreError::from))
-            .map_err(external("event partitions"))?;
-        let bytes = count
-            .checked_mul(size_of::<Self>() + 4 * size_of::<Arc<dyn PartitionStream>>())
-            .ok_or(StoreError::SizeOverflow)
-            .map_err(external("event partitions"))?;
-        charge.grow(bytes).map_err(memory)?;
-        let charge = Arc::new(charge);
-        let mut partitions: Vec<Arc<dyn PartitionStream>> = Vec::with_capacity(count);
-        for part in 0..count {
-            let mut relation = self.clone();
-            relation.blocks = table::block_partition(&self.blocks, part, count);
-            relation._partitions = Some(Arc::clone(&charge));
-            partitions.push(Arc::new(relation));
-        }
-        let mut table = StreamingTable::try_new(Arc::clone(&self.schema), partitions)?;
-        if self.indexed.is_none() {
-            table = table.with_sort_order(vec![
-                col("block").sort(true, false),
-                col("index").sort(true, false),
-            ]);
-        }
-        TableProvider::scan(&table, state, projection, filters, limit).await
     }
 }
 

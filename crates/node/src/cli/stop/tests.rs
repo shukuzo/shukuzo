@@ -298,7 +298,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
         None,
     )
     .unwrap();
-    shukuzo_store::testing::open(directory, chain, None, crate::tests::pools())
+    shukuzo_store::testing::open(directory, chain, None, shukuzo_store::sync::testing::observed)
 }
 
 /// A failed start's or essential failure's teardown, as a running node's ends: blocking work

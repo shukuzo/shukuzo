@@ -2061,7 +2061,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
     .0;
     let mut authority = chain.authority_set();
     let directory = shukuzo_test_utils::directory::scratch();
-    let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let store = crate::Store::open(
         directory.path(),
         chain,
@@ -2069,11 +2068,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: pool(),
-                closing: pool(),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

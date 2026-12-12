@@ -28,7 +28,7 @@ use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
 };
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, CaseExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
@@ -57,9 +57,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-// Short fixed-width histories do less work than starting multiple cursors.
-const SMALL_SCALAR_RANGE: u64 = 128;
-
 pub(crate) fn changes(
     statement: &Statement,
     name: &datafusion::common::TableReference,
@@ -71,7 +68,6 @@ pub(crate) fn changes(
     let captured = statement.captured();
     let mut entries = BTreeSet::new();
     let mut reads = Vec::new();
-    let mut one_key = true;
     for crate::storage::Run { span, declared, removed } in runs {
         let (entry, storage) = (&declared.entry, &declared.storage);
         let _ = entries.insert(entry.clone());
@@ -87,8 +83,6 @@ pub(crate) fn changes(
             crate::storage::Lookup::Scan => Vec::new(),
             crate::storage::Lookup::Missing => continue,
         };
-        one_key &=
-            (0..storage.hashers().len()).all(|root| keys.iter().any(|(key, _)| *key == root));
         let relation = Relation::Changes { aligned: Arc::clone(aligned), prefix, removed };
         // reason: the writes of a range leave no block absent.
         let Inputs { files, open, absent: _, allocation } = capture_sources(
@@ -101,9 +95,8 @@ pub(crate) fn changes(
         let typed = typed(statement, entry, &span, &relation, Some(declared.as_ref()))?;
         reads.extend(inputs(&captured, entry, &span, typed.as_ref(), files, open, &allocation));
     }
-    // Each run's rows decode under its own declaration; one scan shares the blocks of them all.
-    let plan =
-        scan(statement, &table::views(&aligned.fields()), reads, None, usize::from(one_key))?;
+    // Each run's rows decode under its own declaration; one scan reads them all.
+    let plan = scan(statement, &table::views(&aligned.fields()), reads, None)?;
     status::table(statement, plan, Some(entries), blocks)
 }
 
@@ -160,19 +153,6 @@ impl Relation {
             | Self::Outcomes { aligned: _, plan: _ } => InputHistory::All,
             #[cfg(test)]
             Self::Typed(_) | Self::Raw => InputHistory::All,
-        }
-    }
-
-    /// The block shares a scan of this relation partitions its blocks by; zero leaves them whole.
-    const fn block_shares(&self) -> usize {
-        match self {
-            Self::BodyPositions
-            | Self::AlignedBodies(_)
-            | Self::Outcomes { aligned: _, plan: _ } => 1,
-            // The changes of an entry share their blocks across every run in one scan.
-            Self::Changes { aligned: _, prefix: _, removed: _ } => 0,
-            #[cfg(test)]
-            Self::Typed(_) | Self::Raw => 0,
         }
     }
 }
@@ -241,7 +221,6 @@ pub(crate) fn point(
             outcomes: None,
             schema,
             selection: None,
-            block_shares: 0,
             pool: Arc::clone(&statement.pool),
         })),
         None,
@@ -321,7 +300,6 @@ pub(crate) fn read(
                 outcomes: relation.outcomes(),
                 schema,
                 selection: None,
-                block_shares: 0,
                 pool: Arc::clone(&statement.pool),
             })),
             None,
@@ -334,7 +312,7 @@ pub(crate) fn read(
     let plan = if main.is_empty() {
         table::empty(schema)?
     } else {
-        scan(statement, &schema, main, relation.outcomes(), relation.block_shares())?
+        scan(statement, &schema, main, relation.outcomes())?
     };
     Ok((blocks, plan))
 }
@@ -537,14 +515,12 @@ fn scan(
     schema: &SchemaRef,
     inputs: Vec<Input>,
     outcomes: Option<Arc<crate::outcome::Plan>>,
-    block_shares: usize,
 ) -> Result<LogicalPlan> {
     let source = Arc::new(HistoryTable {
         inputs,
         outcomes,
         schema: Arc::clone(schema),
         selection: None,
-        block_shares,
         pool: Arc::clone(&statement.pool),
     });
     LogicalPlanBuilder::scan("history", provider_as_source(source), None)?.build()
@@ -723,8 +699,6 @@ struct HistoryTable {
     schema: SchemaRef,
     /// The `value` paths the statement reads, which `schema` declares; none decodes the whole value.
     selection: Option<Selection>,
-    /// This ordered provider's share of a history's worker target, or zero for an unsplit read.
-    block_shares: usize,
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
 }
@@ -890,12 +864,10 @@ impl TableProvider for HistoryTable {
             outcomes: None,
             schema,
             selection: self.selection.clone(),
-            block_shares: self.block_shares,
             pool: Arc::clone(&self.pool),
         });
         let fields = outcomes.as_ref().map(|outcomes| outcomes.fields()).unwrap_or(&source.schema);
-        let target = state.config_options().execution.target_partitions;
-        let properties = source.properties(fields, limit, target);
+        let properties = source.properties(fields);
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
             outcomes,
@@ -1118,19 +1090,6 @@ impl HistoryTable {
         blocks
     }
 
-    fn scalar_storage(&self) -> bool {
-        self.inputs.iter().all(|input| {
-            input.typed.as_ref().and_then(|typed| typed.declared.storage.as_ref()).is_some_and(
-                |storage| {
-                    storage.fields().fields().iter().all(|field| {
-                        field.data_type().primitive_width().is_some()
-                            || matches!(field.data_type(), DataType::Boolean | DataType::Null)
-                    })
-                },
-            )
-        })
-    }
-
     /// Body windows keep each block's native ordinal, and disjoint inputs never restart
     /// the ordinal in the same block at an input boundary.
     fn body_index(&self, schema: &SchemaRef) -> Option<usize> {
@@ -1142,25 +1101,8 @@ impl HistoryTable {
         if disjoint { Some(index) } else { None }
     }
 
-    fn properties(
-        &self,
-        schema: &SchemaRef,
-        limit: Option<usize>,
-        target: usize,
-    ) -> Arc<PlanProperties> {
+    fn properties(&self, schema: &SchemaRef) -> Arc<PlanProperties> {
         let ordered = self.ordered();
-        let count = match ordered.as_ref() {
-            Some(blocks) if self.block_shares > 0 && limit.is_none() => {
-                let blocks = table::block_count(blocks);
-                let count = table::partitions(blocks, target / self.block_shares);
-                if count > 1 && blocks <= SMALL_SCALAR_RANGE && self.scalar_storage() {
-                    1
-                } else {
-                    count
-                }
-            }
-            Some(_) | None => 1,
-        };
         let block = schema.fields().iter().position(|field| field.name() == "block");
         let block = block.filter(|_| ordered.is_some());
         let ascending = SortOptions { descending: false, nulls_first: false };
@@ -1176,7 +1118,7 @@ impl HistoryTable {
         });
         Arc::new(PlanProperties::new(
             EquivalenceProperties::new_with_orderings(Arc::clone(schema), order),
-            Partitioning::UnknownPartitioning(count),
+            Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ))
@@ -1186,7 +1128,6 @@ impl HistoryTable {
         self: &Arc<Self>,
         context: Arc<TaskContext>,
         scan: Option<&Scan>,
-        blocks: Option<RangeInclusive<u32>>,
         counters: Option<native::Counters>,
         partition: usize,
     ) -> SendableRecordBatchStream {
@@ -1205,15 +1146,14 @@ impl HistoryTable {
                 Arc::clone(&context),
                 move |output, active| {
                     let (body, charge) = outcome_output(output)?;
-                    let bodies =
-                        batches::batches(source, context, scan, blocks, counters, body, active)?;
+                    let bodies = batches::batches(source, context, scan, counters, body, active)?;
                     Ok(crate::outcome::Batches::new(bodies, projection, charge, reads))
                 },
             );
         }
         table::published_stream("history", fields, Arc::clone(&context), move |output, active| {
             let charge = table::charge(Arc::clone(output))?;
-            batches::batches(source, context, scan, blocks, counters, charge, active)
+            batches::batches(source, context, scan, counters, charge, active)
         })
     }
 }
@@ -1258,7 +1198,7 @@ impl PartitionStream for HistoryTable {
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        Arc::new(self.clone()).stream(ctx, None, None, None, 0)
+        Arc::new(self.clone()).stream(ctx, None, None, 0)
     }
 }
 
@@ -1377,35 +1317,7 @@ struct Scan {
     pruning: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-/// One worker for a bounded ordered body read small enough for one decoder window.
-pub(crate) fn serial_top(
-    plan: &dyn ExecutionPlan,
-    column: usize,
-    fetch: usize,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let scan = plan.downcast_ref::<Scan>()?;
-    let block_order = scan.schema().fields().get(column)?.name() == "block";
-    if scan.properties.partitioning.partition_count() == 1 || !block_order {
-        return None;
-    }
-    if !scan.source.extrinsics() || fetch > shukuzo_store::schema::batch_rows(&scan.source.schema) {
-        return None;
-    }
-    let mut serial = scan.clone();
-    serial.single_partition();
-    Some(Arc::new(serial))
-}
-
 impl Scan {
-    fn single_partition(&mut self) {
-        self.properties = Arc::new(
-            self.properties
-                .as_ref()
-                .clone()
-                .with_partitioning(Partitioning::UnknownPartitioning(1)),
-        );
-    }
-
     fn outcome_read(
         &self,
         partition: usize,
@@ -1422,13 +1334,7 @@ impl DisplayAs for Scan {
         if matches!(t, DisplayFormatType::Verbose)
             && let Some(blocks) = self.source.ordered()
         {
-            return write!(
-                f,
-                "History inputs: blocks={}..={}, partitions={}",
-                blocks.start(),
-                blocks.end(),
-                self.properties.partitioning.partition_count()
-            );
+            return write!(f, "History inputs: blocks={}..={}", blocks.start(), blocks.end());
         }
         match self.source.inputs.as_slice() {
             [
@@ -1491,9 +1397,6 @@ impl ExecutionPlan for Scan {
         scan.fetch = limit;
         if limit.is_some() {
             scan.pruning = Vec::new();
-            if scan.properties.partitioning.partition_count() > 1 {
-                scan.single_partition();
-            }
         }
         Some(Arc::new(scan))
     }
@@ -1583,11 +1486,6 @@ impl ExecutionPlan for Scan {
                 "history partition {partition} outside {count}"
             )));
         }
-        let blocks = if count == 1 {
-            None
-        } else {
-            self.source.ordered().map(|blocks| table::block_partition(&blocks, partition, count))
-        };
         let counters = native::Counters {
             reads: ["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"]
                 .map(|name| MetricBuilder::new(&self.metrics).counter(name, partition)),
@@ -1613,7 +1511,7 @@ impl ExecutionPlan for Scan {
         // probe side only once its build side has resolved the filter.
         let scan = self.clone();
         let stream = futures::StreamExt::flatten(futures::stream::once(async move {
-            scan.source.stream(context, Some(&scan), blocks, Some(counters), partition)
+            scan.source.stream(context, Some(&scan), Some(counters), partition)
         }));
         Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             fields,
@@ -1707,22 +1605,6 @@ fn implied(
             }
             _ => None,
         });
-    }
-    // reason: a row a CASE keeps is kept by one of its results, as DataFusion's partitioned
-    // hash join routes each row to its partition's filter.
-    if let Some(case) = expr.downcast_ref::<CaseExpr>() {
-        let mut results: Vec<_> = case.when_then_expr().iter().map(|(_, then)| then).collect();
-        results.extend(case.else_expr());
-        let mut either: Option<Arc<dyn PhysicalExpr>> = None;
-        for result in results {
-            let Some(result) = implied(result, schema, below)? else { return Ok(None) };
-            let joined: Arc<dyn PhysicalExpr> = match either {
-                Some(left) => Arc::new(BinaryExpr::new(left, Operator::Or, result)),
-                None => result,
-            };
-            either = Some(joined);
-        }
-        return Ok(either);
     }
     Ok(None)
 }

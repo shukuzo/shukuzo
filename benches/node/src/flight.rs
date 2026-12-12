@@ -51,8 +51,11 @@ fn serve(store: Arc<Store>, run: impl FnOnce(&Runtime, Channel)) {
     // As the node serves Flight SQL, without the runtime calls a node's executor declares.
     let queries = FLIGHT_BYTES / QUERY_BYTES;
     let hasher = *store.hasher();
-    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, queries, None)
-        .with_serving(Arc::new(tokio::sync::Semaphore::new(queries)), service::TARGET);
+    let server = Server::new(Arc::new(Head::new(store)), QUERY_BYTES, queries, None).with_serving(
+        Arc::new(tokio::sync::Semaphore::new(queries)),
+        queries,
+        service::TARGET,
+    );
     let serving = runtime.spawn(flight::serve(
         vec![listener],
         server,

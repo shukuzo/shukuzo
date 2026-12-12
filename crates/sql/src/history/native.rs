@@ -1,6 +1,5 @@
 use crate::error::external;
 use crate::history::{Input, Read, Scan, Typed, admit};
-use crate::preparation::overlap;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
@@ -287,12 +286,11 @@ pub(crate) struct Reading<'scan> {
     pub active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// The native rows of `input`, the `index`th input of its source, in `blocks` where given.
+/// The native rows of `input`, the `index`th input of its source.
 pub(crate) fn rows(
     index: usize,
     input: &Input,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
-    blocks: Option<RangeInclusive<u32>>,
     reading: Reading<'_>,
 ) -> Result<Source> {
     let typed = &input.typed;
@@ -301,13 +299,9 @@ pub(crate) fn rows(
             // reason: the latest reader merges all selected metadata windows together.
             unreachable!("latest inputs use the native selected-history fold")
         }
-        Read::File { view, kind, blocks: input_blocks, _allocation: _ } => file_rows(
-            &FileInput { index, view, kind, typed },
-            input_blocks,
-            blocks,
-            admitting,
-            reading,
-        ),
+        Read::File { view, kind, blocks, _allocation: _ } => {
+            file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
+        }
         Read::Point { history, sources, entry, block, prefix, exact, provenance, _inputs: _ } => {
             point_rows(
                 index,
@@ -346,34 +340,24 @@ struct PointKey<'key> {
 
 fn file_rows(
     file: &FileInput<'_>,
-    input_blocks: &RangeInclusive<u32>,
-    blocks: Option<RangeInclusive<u32>>,
+    blocks: &RangeInclusive<u32>,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     reading: Reading<'_>,
 ) -> Result<Source> {
     let FileInput { index, view, kind, typed } = *file;
     let Reading { context, scan, counters, batch_size: _, active } = reading;
-    let blocks = match blocks {
-        Some(requested) => {
-            let Some(shared) = overlap(requested, input_blocks) else {
-                return Ok(Source::Owned(Box::new(core::iter::empty())));
-            };
-            shared
-        }
-        None => input_blocks.clone(),
-    };
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     if let Some(typed) = typed
         && typed.aligned.is_none()
         && (typed.declared.storage.is_some() || typed.declared.extrinsics.is_some())
     {
         let _ = view
-            .declaration(entry, &typed.declared.metadata, &blocks)
+            .declaration(entry, &typed.declared.metadata, blocks)
             .map_err(external("history"))?;
     }
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
     let mut cursor =
-        view.scan(&Kind::Storage(kind.clone()), blocks).map_err(external("history"))?;
+        view.scan(&Kind::Storage(kind.clone()), blocks.clone()).map_err(external("history"))?;
     let direction =
         scan.map(|scan| scan.reverse).unwrap_or(shukuzo_store::import::Direction::Forward);
     cursor.select_reverse(direction).map_err(external("history"))?;

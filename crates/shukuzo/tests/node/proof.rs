@@ -222,7 +222,7 @@ async fn proof_export_selects_kept_files() {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
@@ -394,7 +394,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,

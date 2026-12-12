@@ -39,7 +39,7 @@ pub(crate) fn run() {
                         Some(Pruning::default()),
                         shukuzo_store::Resources {
                             hasher: shukuzo_store::SeedableRandomState::fixed(),
-                            pools: generated::pools(),
+                            effects: shukuzo_store::sync::issue,
                             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                         },
                         None,

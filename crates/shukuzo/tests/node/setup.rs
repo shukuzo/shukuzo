@@ -32,7 +32,7 @@ pub(crate) fn store(path: &Path, document: &[u8], blocks_per_file: u32) -> Arc<S
 
 pub(crate) fn store_chain(path: &Path, chain: Request) -> Arc<Store> {
     fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
-    shukuzo_store::testing::open(path, chain, None, crate::support::pools())
+    shukuzo_store::testing::open(path, chain, None, shukuzo_store::sync::testing::observed)
 }
 
 /// `base`'s store directory, sc-cli's configuration directory of `document`'s chain id under it.

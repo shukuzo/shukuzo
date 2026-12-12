@@ -302,7 +302,12 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     (directory, store, storage)
 }
 

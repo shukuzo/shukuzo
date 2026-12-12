@@ -214,20 +214,12 @@ pub(crate) fn run_child(
     run_with(|| network::prepare_child(child, key), operation);
 }
 
-pub(crate) fn run_headers(
-    bytes: usize,
-    pools: &shukuzo_store::Pools,
-    operation: impl FnOnce(Calls<'_>),
-) {
-    run_with(|| network::prepare_headers(bytes, pools), operation);
+pub(crate) fn run_headers(bytes: usize, operation: impl FnOnce(Calls<'_>)) {
+    run_with(|| network::prepare_headers(bytes), operation);
 }
 
-pub(crate) fn run_codes(
-    codes: &[Vec<u8>; network::CODES],
-    pools: &shukuzo_store::Pools,
-    operation: impl FnOnce(Calls<'_>),
-) {
-    run_with(|| network::prepare_codes(codes, pools), operation);
+pub(crate) fn run_codes(codes: &[Vec<u8>; network::CODES], operation: impl FnOnce(Calls<'_>)) {
+    run_with(|| network::prepare_codes(codes), operation);
 }
 
 fn run_with(prepare: impl FnOnce() -> network::Serving, operation: impl FnOnce(Calls<'_>)) {

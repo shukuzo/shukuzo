@@ -410,7 +410,6 @@ fn reopen_overriding(
     )
     .unwrap()
     .0;
-    let pools = pools();
     Store::open(
         directory,
         chain,
@@ -418,7 +417,7 @@ fn reopen_overriding(
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools,
+            effects: shukuzo_store::sync::testing::observed,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -624,8 +623,12 @@ fn bootstrapped<const N: usize>(
     let chain =
         Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store =
-        shukuzo_store::testing::open(directory.path(), chain, Some(Pruning::default()), pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        Some(Pruning::default()),
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authority = store.authority_set();
     let mut rows = Vec::new();
     for (index, header) in headers.iter().enumerate() {
@@ -716,7 +719,12 @@ pub(crate) fn peer(
     .unwrap()
     .0;
     let pruning = pruning(chain.extension());
-    let store = shukuzo_store::testing::open(directory.path(), chain, Some(pruning), pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        Some(pruning),
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authority = store.authority_set();
     let finalized = authority.advance(core::slice::from_ref(&headers[at]), None).unwrap().unwrap();
     shukuzo_store::testing::bootstrap(
@@ -885,7 +893,6 @@ async fn dropped_stream_stops_producer() {
         }],
         schema,
         selection: None,
-        block_shares: 0,
         pool: Arc::clone(&pool),
     };
     let mut stream = PartitionStream::execute(&source, context.task_ctx());
@@ -2080,21 +2087,10 @@ async fn typed_output_releases_finished_decoder_workspace() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// A state and a closing pool of their own for one store, so no other test's work runs on
-/// their threads.
 /// The versions of `entry` that `rows` hold.
 pub(crate) fn versions<'row>(entry: &Entry, rows: &'row [file::Row]) -> Vec<file::Version<'row>> {
     let body = matches!(entry, Entry::Extrinsics);
     rows.iter().map(|row| if body { row.body_version() } else { row.version() }.unwrap()).collect()
-}
-
-pub(crate) fn pools() -> shukuzo_store::Pools {
-    let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
-    shukuzo_store::Pools {
-        state: pool(),
-        closing: pool(),
-        effects: shukuzo_store::sync::testing::observed,
-    }
 }
 
 fn write_states() -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {

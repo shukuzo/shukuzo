@@ -217,8 +217,7 @@ fn ledger<const N: usize>(
 async fn value_paths_compile_once_per_metadata_identity() {
     async fn compiled<const N: usize>(upgrade: Option<usize>) -> usize {
         let (_directory, store) = ledger::<N>(upgrade);
-        let mut session = tests::session(&store, 64 << 20).await;
-        session.state_mut().config_mut().options_mut().execution.target_partitions = 8;
+        let session = tests::session(&store, 64 << 20).await;
         let (logical, _) = session
             .prepare(
                 "SELECT block, index, call.name AS name FROM extrinsics WHERE block > 4093 ORDER BY block, index",
@@ -234,7 +233,7 @@ async fn value_paths_compile_once_per_metadata_identity() {
                 if let Some(scan) = plan.downcast_ref::<Scan>() {
                     programs += scan.source.selection.as_ref().unwrap().programs.len();
                     let count = scan.properties().output_partitioning().partition_count();
-                    assert_eq!(count, if N > 64 { 8 } else { 1 });
+                    assert_eq!(count, 1);
                 }
                 Ok(TreeNodeRecursion::Continue)
             })

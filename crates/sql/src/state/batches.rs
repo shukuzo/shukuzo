@@ -2,7 +2,7 @@ use crate::state::differences::Changes;
 use crate::state::intervals::{Intervals, Ranges};
 use crate::state::{Batches, Column, Counters, Output, StateTable, trie};
 use arrow::array::RecordBatch;
-use core::ops::{Range, RangeBounds};
+use core::ops::RangeBounds;
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::merkle::Entry;
@@ -22,8 +22,6 @@ enum Rows {
 pub(crate) struct Execution {
     /// The fold executed.
     pub source: StateTable,
-    /// Every version of each entry is read by just this execution.
-    pub entries: Range<usize>,
     /// The reservation the reads of the fold's entries grow.
     pub working: MemoryReservation,
     /// What the execution counts.
@@ -38,7 +36,7 @@ pub(crate) fn batches(
     output: Arc<MemoryReservation>,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> impl Iterator<Item = Result<RecordBatch>> + Send {
-    let mut next_entry = execution.entries.clone();
+    let mut next_entry = 0;
     let mut entry: Option<EntryRows> = None;
     let mut remaining = execution.source.fetch;
     core::iter::from_fn(move || {
@@ -85,7 +83,7 @@ pub(crate) fn batches(
 fn fill(
     batches: &mut Batches<'_>,
     entry: &mut Option<EntryRows>,
-    next_entry: &mut Range<usize>,
+    next_entry: &mut usize,
     execution: &Execution,
     active: &Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<bool> {
@@ -139,12 +137,12 @@ fn step(entry: &mut Option<EntryRows>, batches: &mut Batches<'_>) -> Option<Resu
 
 fn select(
     execution: &Execution,
-    next_entry: &mut Range<usize>,
+    next_entry: &mut usize,
     active: &Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<Option<EntryRows>> {
     let source = &execution.source;
-    for at in next_entry {
-        let (key, blocks) = source.entries.get(at).expect("the partition indexes the entries");
+    while let Some((key, blocks)) = source.entries.get(*next_entry) {
+        *next_entry += 1;
         let prefix: &[u8] = match key {
             Entry::Main(key) => key.bytes(),
             Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],

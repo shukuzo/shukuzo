@@ -26,7 +26,6 @@ use arc_swap::ArcSwap;
 use event_listener::Event;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use parking_lot::{Mutex, MutexGuard, RwLock};
-use rayon::ThreadPool;
 use redb::{
     Database, MultimapTableHandle as _, ReadOnlyTable, ReadTransaction, ReadableDatabase as _,
     ReadableTable, ReadableTableMetadata as _, Table, TableDefinition, TableHandle as _,
@@ -1705,8 +1704,6 @@ pub struct Store {
     /// Each commit and the store's end. Its guard follows tree and takes no other.
     progress: Arc<progress::Progress>,
     chain: Arc<Chain>,
-    pool: Arc<ThreadPool>,
-    closing_pool: Arc<ThreadPool>,
     /// Leaf node-cache shards; their guards never span I/O or callbacks.
     nodes: Arc<SharedCache>,
     /// Leaf runtime-cache maps, keyed by content. Their guards end before preparation or I/O.
@@ -1740,7 +1737,7 @@ impl fmt::Debug for Store {
 pub(crate) enum Site {
     /// Closing's attempt to take the closing slot, before it waits for the slot.
     Slot,
-    /// The start of each closing pass on the closing pool, under the closing slot.
+    /// The start of each closing pass, under the closing slot.
     Close,
     /// Retirement, after it finds a file has no owner and before it unlinks it.
     Unlink,
@@ -3113,19 +3110,6 @@ pub(crate) struct StateImport<'import, Enacted> {
     pub body: Option<&'import [u8]>,
 }
 
-/// What a store runs on: the two thread pools of its work, which must be distinct, and the
-/// synchronization of its files.
-#[derive(Debug, Clone)]
-pub struct Pools {
-    /// Runs received state; States hold it.
-    pub state: Arc<ThreadPool>,
-    /// Runs closing; post-finish Index files use it.
-    pub closing: Arc<ThreadPool>,
-    /// Makes the store's files durable: `sync::issue`, or a test's function that models stable
-    /// storage.
-    pub effects: crate::sync::Effects,
-}
-
 /// The random values an open takes from its caller: the identity a store created by this open
 /// records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3134,13 +3118,14 @@ pub struct Randomness {
     pub identity: [u8; STORE_ID_BYTES],
 }
 
-/// The threads a store runs on and the memory and descriptors it may hold.
+/// The synchronization of a store's files and the memory and descriptors it may hold.
 #[derive(Debug, Clone)]
 pub struct Resources {
     /// The caller-owned state for the store and its keyed tables.
     pub hasher: crate::SeedableRandomState,
-    /// The store's thread pools.
-    pub pools: Pools,
+    /// Makes the store's files durable: `sync::issue`, or a test's function that models stable
+    /// storage.
+    pub effects: crate::sync::Effects,
     /// The store's memory and descriptor budgets.
     pub budgets: Budgets,
 }
@@ -3179,24 +3164,15 @@ pub(crate) const DESCRIPTORS_BESIDE_FILES: u64 = 4096;
 /// databases, spilled segments, sockets and the SDK's own.
 pub(crate) const MERGE_DESCRIPTORS: u64 = DESCRIPTORS_BESIDE_FILES / 2;
 
-/// The fewest runs a scratch merge reads at once; a merge of one run only copies it.
-const LEAST_FAN_IN: u64 = 2;
-
 /// The descriptors a scratch merge holds beside its fan-in: the one run more that a level reads,
 /// and the run it writes.
 const MERGE_HELD_BESIDE_FAN_IN: u64 = 2;
 
-/// The run files one scratch merge reads at once, so that every closing and state thread merging
-/// at once stays within the `share` of descriptors the merges have.
-pub(crate) fn scratch_fan_in(share: u64, pools: &Pools) -> Result<usize, StoreError> {
-    let threads = pools.closing.current_num_threads() + pools.state.current_num_threads();
-    let threads = u64::try_from(threads).expect("a thread count fits 64 bits");
-    let fan_in = (share / threads).saturating_sub(MERGE_HELD_BESIDE_FAN_IN);
-    if fan_in < LEAST_FAN_IN {
-        let each = LEAST_FAN_IN + MERGE_HELD_BESIDE_FAN_IN;
-        return Err(StoreError::MergeDescriptorLimit { threads, each, share });
-    }
-    Ok(usize::try_from(fan_in).expect("a share of a 64-bit count fits a fan-in"))
+/// The runs one scratch merge reads, within the `share` of descriptors the merges have; merges
+/// run one at a time under the closing slot.
+pub(crate) fn scratch_fan_in(share: u64) -> usize {
+    usize::try_from(share - MERGE_HELD_BESIDE_FAN_IN)
+        .expect("a share of a 64-bit count fits a fan-in")
 }
 
 /// Refuses a store with more kept `files` than the process's hard open-file limit holds beside the
@@ -3240,10 +3216,8 @@ pub struct Accepted<'open> {
     requested: pruning::Request,
     registry: Option<&'open Registry>,
     randomness: Option<&'open Randomness>,
-    hasher: crate::SeedableRandomState,
-    pools: Pools,
+    resources: Resources,
     scratch_fan_in: usize,
-    cache_bytes: u64,
     writes: crate::metrics::Writes,
 }
 
@@ -3332,8 +3306,9 @@ impl<'open> Accepted<'open> {
     pub fn opening(self) -> Result<Opening<'open>, StoreError> {
         let mut created = self;
         if created.randomness.is_some() {
-            created.admission =
-                created.admission.create_directory(created.cache_bytes, &created.writes)?;
+            created.admission = created
+                .admission
+                .create_directory(created.resources.budgets.cache_bytes, &created.writes)?;
         }
         if created.admission.fresh() {
             return created.load();
@@ -3349,10 +3324,8 @@ impl<'open> Accepted<'open> {
             requested,
             registry,
             randomness,
-            hasher,
-            pools,
+            resources: Resources { hasher, effects: _, budgets: Budgets { cache_bytes } },
             scratch_fan_in,
-            cache_bytes,
             writes,
         } = self;
         let (directory, source) = admission.into_parts();
@@ -3398,7 +3371,6 @@ impl<'open> Accepted<'open> {
             dense,
             chain,
             overrides,
-            pools,
             registry,
         )?;
         if let Some(from) = upgrading {
@@ -3532,8 +3504,7 @@ impl Store {
         Ok(Checked { intact, damaged })
     }
 
-    /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files;
-    /// its pools are distinct.
+    /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files.
     /// With `registry`, the store times each operation, its open phases included, and once open
     /// registers those times, its writes since it began, its drained block and its occupancy.
     pub fn open<Source: Into<crate::chain::Request>>(
@@ -3650,12 +3621,8 @@ impl Store {
             }
             None => (pruning::Request::default(), None, None),
         };
-        let Resources { hasher, pools, budgets: Budgets { cache_bytes } } = resources;
-        if Arc::ptr_eq(&pools.state, &pools.closing) {
-            return Err(StoreError::DuplicatePool);
-        }
-        let scratch_fan_in = scratch_fan_in(merge_descriptors, &pools)?;
-        let writes = crate::metrics::Writes::build(pools.effects)?;
+        let scratch_fan_in = scratch_fan_in(merge_descriptors);
+        let writes = crate::metrics::Writes::build(resources.effects)?;
         Ok(Accepted {
             admission,
             request,
@@ -3663,10 +3630,8 @@ impl Store {
             requested,
             registry,
             randomness,
-            hasher,
-            pools,
+            resources,
             scratch_fan_in,
-            cache_bytes,
             writes,
         })
     }
@@ -3676,7 +3641,6 @@ impl Store {
         dense: Option<crate::nodes::head::Head>,
         chain: Arc<Chain>,
         overrides: BTreeMap<u32, Arc<runtime::Code>>,
-        pools: Pools,
         registry: Option<&Registry>,
     ) -> Result<Arc<Self>, StoreError> {
         if cfg!(target_os = "linux") {
@@ -3691,7 +3655,7 @@ impl Store {
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
         let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
-        let store = Self::assemble(core, nodes, progress, chain, overrides, histograms, pools);
+        let store = Self::assemble(core, nodes, progress, chain, overrides, histograms);
         let published = store.catalogued(&read)?;
         descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, dense)?;
@@ -3782,7 +3746,6 @@ impl Store {
         chain: Arc<Chain>,
         overrides: BTreeMap<u32, Arc<runtime::Code>>,
         histograms: Option<Metrics>,
-        pools: Pools,
     ) -> Arc<Self> {
         let overlay =
             GenerationQueue::new(Arc::clone(progress.committed()), chain.blocks_per_file());
@@ -3802,8 +3765,6 @@ impl Store {
                 tree: RwLock::new(tree),
                 progress,
                 chain,
-                pool: pools.state,
-                closing_pool: pools.closing,
                 nodes,
                 runtimes,
                 warp: Mutex::new(None),
@@ -3878,24 +3839,16 @@ impl Store {
         read: ReadTransaction,
         dense: Option<crate::nodes::head::Head>,
     ) -> Result<(), StoreError> {
-        // reason: the key index rebuild reads only the catalogue and the applied block, and the
-        // steps beside it read headers and the applied flat rows, never the key index; the
-        // drained state's reads that need it follow the join, which precedes the install of the
+        // reason: the key index rebuild reads only the catalogue and the applied block; the
+        // drained state's reads that need it follow the reopen, which precedes the install of the
         // first publication, and no other owner of the store exists before it returns, so no
         // reader sees a publication without the index. A failed rebuild fails the open.
-        let (catalogue, applied) = (published.catalogue.clone(), published.view.applied);
-        let (indexes, joined) = self.pool.join(
-            || {
-                crate::state::index::rebuild(
-                    &catalogue,
-                    &self.chain().genesis_hash(),
-                    self.chain().blocks_per_file(),
-                    applied,
-                )
-            },
-            || self.reopen(published, read),
-        );
-        drop(catalogue);
+        let indexes = crate::state::index::rebuild(
+            &published.catalogue,
+            &self.chain().genesis_hash(),
+            self.chain().blocks_per_file(),
+            published.view.applied,
+        )?;
         let Reopened {
             published: mut recovered,
             drained: (drained, ordinal),
@@ -3903,8 +3856,8 @@ impl Store {
             block_rows,
             body_rows,
             change_rows,
-        } = joined?;
-        recovered.indexes = indexes?;
+        } = self.reopen(published, read)?;
+        recovered.indexes = indexes;
         let Undrained {
             overlay: derived_overlay,
             drained: drained_merkle,
@@ -5506,11 +5459,6 @@ impl Store {
         &self.progress
     }
 
-    /// The pool closings write their files on.
-    pub(crate) const fn closing_pool(&self) -> &Arc<ThreadPool> {
-        &self.closing_pool
-    }
-
     /// The node cache.
     pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
         &self.nodes
@@ -5753,63 +5701,62 @@ impl Store {
     }
 
     /// Closes bootstrap snapshots before draining, then drains through the end of the complete
-    /// history range awaiting closing and records it. The caller takes the closing slot and the
-    /// work runs on the closing pool, whose width bounds it and whose threads name it.
+    /// history range awaiting closing and records it. Runs on its caller, under the closing slot.
     pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
         self.core.reach(crate::probe::Site::Fault(Site::Slot));
         let mut closing = self.closing.lock();
-        // reason: every other user of the closing pool takes the slot before it enters the pool,
-        // so no pool thread waits for the slot held here while this work waits for a pool thread.
-        let closed = self
-            .closing_pool
-            .install(|| -> Result<_, StoreError> {
-                self.core.reach(crate::probe::Site::Fault(Site::Close));
-                let head = self.core.published.load().published.committed;
-                let bootstrap = matches!(
-                    close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,
-                    Some(file::Range::Snapshot(_))
-                );
-                if !bootstrap && *closing != head {
-                    // reason: a state below the drained state reconstructs each item from a snapshot,
-                    // which an item first written within the range awaiting closing has only once its
-                    // closing writes it from the range's last block; generations end at file range
-                    // ends, so the drain stops there until that range closes.
-                    let end =
-                        close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())?
-                            .map(|range| *range.end())
-                            .or_else(|| head.map(|head| head.number()));
-                    while self.drain(&closing, end)? {}
-                    *closing = head;
-                }
-                let closed = close::close(self, &self.closing_pool)?;
-                if closed.is_some() && self.overlay.read().frozen().is_some() {
-                    *closing = None;
-                }
-                if let Some(file::Range::Changes(blocks)) = &closed {
-                    let end = *blocks.end();
-                    let first = self
-                        .window()
-                        .floor()
-                        .max(end / self.chain.blocks_per_file() * self.chain.blocks_per_file());
-                    if first <= end && close::gap::blocks(self, first..=end)? {
-                        close::gap::bodies(self, first..=end)?;
-                    }
-                }
-                if closed.is_some() {
-                    self.core.release_unused()?;
-                }
-                let files = self.core.files.write();
-                prune::retired(self, &files)?;
-                Ok(closed)
-            })
-            // reason: commits wait on closing, so its failure is the store's own end, also during
-            // an orderly stop.
-            .map_err(|error| self.progress.fail(error))?;
+        // reason: commits wait on closing, so its failure is the store's own end, also during an
+        // orderly stop.
+        let closed = self.close_held(&mut closing).map_err(|error| self.progress.fail(error))?;
         drop(closing);
         if closed.is_some() {
             self.progress.notify();
         }
         Ok(closed.map(|range| range.blocks()))
+    }
+
+    /// One pass of `close` under the closing slot that `closing` holds.
+    fn close_held(
+        &self,
+        closing: &mut MutexGuard<'_, Option<CommittedHead>>,
+    ) -> Result<Option<file::Range>, StoreError> {
+        self.core.reach(crate::probe::Site::Fault(Site::Close));
+        let head = self.core.published.load().published.committed;
+        let bootstrap = matches!(
+            close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,
+            Some(file::Range::Snapshot(_))
+        );
+        if !bootstrap && **closing != head {
+            // reason: a state below the drained state reconstructs each item from a snapshot,
+            // which an item first written within the range awaiting closing has only once its
+            // closing writes it from the range's last block; generations end at file range
+            // ends, so the drain stops there until that range closes.
+            let end = close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())?
+                .map(|range| *range.end())
+                .or_else(|| head.map(|head| head.number()));
+            while self.drain(closing, end)? {}
+            **closing = head;
+        }
+        let closed = close::close(self)?;
+        if closed.is_some() && self.overlay.read().frozen().is_some() {
+            **closing = None;
+        }
+        if let Some(file::Range::Changes(blocks)) = &closed {
+            let end = *blocks.end();
+            let first = self
+                .window()
+                .floor()
+                .max(end / self.chain.blocks_per_file() * self.chain.blocks_per_file());
+            if first <= end && close::gap::blocks(self, first..=end)? {
+                close::gap::bodies(self, first..=end)?;
+            }
+        }
+        if closed.is_some() {
+            self.core.release_unused()?;
+        }
+        let files = self.core.files.write();
+        prune::retired(self, &files)?;
+        Ok(closed)
     }
 
     /// The first block whose state the store keeps in full, where it keeps one.

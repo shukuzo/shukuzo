@@ -8,9 +8,8 @@ use sp_blockchain::HeaderBackend as _;
 use sp_runtime::DigestItem;
 
 pub(crate) fn run() {
-    let pools = network::pools();
     for bytes in [1, 16, 256] {
-        calls::run_headers(bytes, &pools, |calls| {
+        calls::run_headers(bytes, |calls| {
             let chain = calls::chain(&calls.built.client, calls::executor());
             for (place, number) in network::places() {
                 let header = &calls.built.headers[number as usize];

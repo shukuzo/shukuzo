@@ -28,7 +28,6 @@ nix = { workspace = true, features = ["signal"] }
 parity-scale-codec.workspace = true
 prost.workspace = true
 prost-sdk.workspace = true
-rayon.workspace = true
 sc-client-api.workspace = true
 sc-network.workspace = true
 sc-network-common.workspace = true

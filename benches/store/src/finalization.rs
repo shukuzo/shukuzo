@@ -44,7 +44,6 @@ pub(crate) struct Held {
 }
 
 pub(crate) fn run() {
-    let _ = generated::pools();
     let inputs = prepare_inputs("prepare the shared finality inputs", || inputs(16, 1, 256, true));
     for blocks in [1, 16, 256] {
         let mut prepared = Vec::with_capacity(2);
@@ -143,7 +142,7 @@ pub(crate) fn inputs_at(
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: generated::pools(),
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
         },
         None,
@@ -175,7 +174,7 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
         Some(pruning),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: generated::pools(),
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
         },
         None,

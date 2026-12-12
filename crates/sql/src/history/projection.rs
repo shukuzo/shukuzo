@@ -186,7 +186,6 @@ fn narrow(
             None => fields,
         },
         selection: Some(Selection { _memory: memory, programs }),
-        block_shares: raw.block_shares,
         pool: Arc::clone(&raw.pool),
     }))
 }

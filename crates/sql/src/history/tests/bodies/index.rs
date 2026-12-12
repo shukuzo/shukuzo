@@ -1312,7 +1312,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
 }
 
 #[tokio::test]
-async fn lookup_streams_wait_for_a_native_read_permit() {
+async fn lookup_streams_wait_for_their_sessions_read_permit() {
     let event_source =
         frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let account = AccountId32::new([3; 32]);
@@ -1344,22 +1344,29 @@ async fn lookup_streams_wait_for_a_native_read_permit() {
     }
     store.close_all().unwrap();
 
-    let head = Head::new(Arc::clone(&store)).with_target_partitions(1);
-    let permit = head.native_reads().try_acquire().unwrap();
-    assert_eq!(head.native_reads().available_permits(), 0);
-    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let head = Head::new(Arc::clone(&store));
+    let waiting = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let other = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let reads = waiting.native_reads();
+    let permit = reads.try_acquire().unwrap();
+    assert_eq!(reads.available_permits(), 0);
     let sql = format!(
         "SELECT * FROM events('sp_core::crypto::AccountId32', '{}', 0, 3)",
         account.to_ss58check()
     );
-    let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
+    let mut stream = waiting.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
     let wait = Duration::from_secs(2);
     assert_matches!(tokio::time::timeout(wait, stream.next()).await, Err(_));
+    let mut answered = other.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
+    let mut rows = 0;
+    while let Some(batch) = tokio::time::timeout(wait, answered.next()).await.unwrap() {
+        rows += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows, 3);
     drop(permit);
     let first = tokio::time::timeout(wait, stream.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(first.num_rows(), 1);
-    let released =
-        tokio::time::timeout(wait, head.native_reads().acquire()).await.unwrap().unwrap();
+    let released = tokio::time::timeout(wait, reads.acquire()).await.unwrap().unwrap();
     drop(released);
     let mut rows = first.num_rows();
     while let Some(batch) = tokio::time::timeout(wait, stream.next()).await.unwrap() {

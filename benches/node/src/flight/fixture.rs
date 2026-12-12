@@ -53,7 +53,6 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
     assert_eq!(chain.genesis(), &headers[0]);
     let directory = shukuzo_test_utils::directory::scratch();
     let hasher = SeedableRandomState::fixed();
-    let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let store = Store::open(
         directory.path(),
         chain,
@@ -61,11 +60,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher,
-            pools: shukuzo_store::Pools {
-                state: pool(),
-                closing: pool(),
-                effects: shukuzo_store::sync::issue,
-            },
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,

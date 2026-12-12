@@ -198,16 +198,6 @@ pub enum StoreError {
         /// The hard open-file limit the process runs under.
         limit: u64,
     },
-    /// The store's closing and state `threads`, merging at once, cannot each hold the `each`
-    /// descriptors of a merge of two runs within the `share` the scratch merges have.
-    MergeDescriptorLimit {
-        /// The closing and state pools' threads.
-        threads: u64,
-        /// The descriptors one merge of two runs holds.
-        each: u64,
-        /// The descriptors the scratch merges share.
-        share: u64,
-    },
     /// The chain spec states its checkpoint again among its hard forks.
     DuplicateCheckpoint,
     /// More than one code substitute starts at `block`.
@@ -215,8 +205,6 @@ pub enum StoreError {
         /// The block both substitutes start at.
         block: u32,
     },
-    /// The state and closing thread pools are one pool.
-    DuplicatePool,
     /// Two execution scratch directories save the same end `block`.
     DuplicateScratch {
         /// The shared end block.
@@ -726,14 +714,12 @@ impl StoreError {
             | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrieTooDeep
-            | Self::DescriptorLimit { files: _, limit: _ }
-            | Self::MergeDescriptorLimit { threads: _, each: _, share: _ } => ErrorKind::Exhausted,
+            | Self::DescriptorLimit { files: _, limit: _ } => ErrorKind::Exhausted,
             Self::AncestryMismatch
             | Self::BlocksPerFileMismatch { stored: _ }
             | Self::ChainMismatch { genesis: _ }
             | Self::ChainSpecMismatch { block: _ }
             | Self::CheckpointMismatch { block: _ }
-            | Self::DuplicatePool
             | Self::InvalidBlock { hash: _ }
             | Self::InvalidBlocksPerFile
             | Self::InvalidCursor
@@ -995,21 +981,12 @@ impl StoreError {
                      limit must be raised to at least {needed}"
                 )
             }
-            Self::MergeDescriptorLimit { threads, each, share } => write!(
-                out,
-                "the store's {threads} closing and state threads need {} descriptors to merge two \
-                 runs each at once, above the {share} the node keeps for merges; the node must run \
-                 on at most {} threads",
-                threads.saturating_mul(*each),
-                share / each
-            ),
             Self::DuplicateCheckpoint => {
                 out.write_str("hard forks restate the warp sync checkpoint's block")
             }
             Self::DuplicateCodeSubstitute { block } => {
                 write!(out, "more than one code substitute starts at block {block}")
             }
-            Self::DuplicatePool => out.write_str("state and closing pools are one pool"),
             Self::DuplicateScratch { block } => write!(
                 out,
                 "two execution checkpoints record end block {block}"
@@ -1352,10 +1329,8 @@ impl error::Error for StoreError {
             | Self::CountOverflow
             | Self::DatabaseEmpty
             | Self::DescriptorLimit { files: _, limit: _ }
-            | Self::MergeDescriptorLimit { threads: _, each: _, share: _ }
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
-            | Self::DuplicatePool
             | Self::DuplicateScratch { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
             | Self::MissingEventDeclaration

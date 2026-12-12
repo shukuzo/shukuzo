@@ -24,11 +24,8 @@ use crate::file::{self, Kind};
 use crate::import::index::snapshot::tests::sizes;
 use crate::store::tests::Signed;
 
-/// Closing pool width.
-const WORKERS: usize = 2;
-/// The scratch merges' share of the descriptors: four for the state thread and each closing
-/// worker, so every merge reads at fan-in F = 2.
-const MERGE_DESCRIPTORS: u64 = 12;
+/// The scratch merges' share of the descriptors, so every merge reads at fan-in F = 2.
+const MERGE_DESCRIPTORS: u64 = 4;
 /// Accounts one block adds to the index and the next removes, so one Index changes file holds
 /// twice as many rows, about twenty pages that run building reduces repeatedly at fan-in F, and
 /// the due snapshot keeps few members.
@@ -123,34 +120,15 @@ fn runtime(names: &[&'static str]) -> Vec<u8> {
     crate::import::tests::kept::runtime_keyed(false, &entries)
 }
 
-/// The pools a measured store runs on.
-struct Pools {
-    /// The pool state reads run on.
-    state: Arc<rayon::ThreadPool>,
-    /// The pool closings run on.
-    closing: Arc<rayon::ThreadPool>,
-}
-
-fn pools() -> Pools {
-    let state = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let closing = rayon::ThreadPoolBuilder::new().num_threads(WORKERS).build().unwrap();
-    Pools { state: Arc::new(state), closing: Arc::new(closing) }
-}
-
 /// A store over `chain`, keeping all history.
-fn open(chain: &Signed, path: &std::path::Path, pools: &Pools) -> Arc<Store> {
-    let Pools { state, closing } = pools;
+fn open(chain: &Signed, path: &std::path::Path) -> Arc<Store> {
     let store = Store::open_at(
         path,
         chain.chain(),
         Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::clone(state),
-                closing: Arc::clone(closing),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         &crate::store::Creating {
@@ -280,7 +258,7 @@ fn measured(
     close: impl FnOnce() -> Option<RangeInclusive<u32>>,
 ) -> Option<Closed> {
     let before = catalogue(store);
-    let reads = reads::reset([crate::store::tests::pool(store), store.closing_pool()], 1 << 12);
+    let reads = reads::reset(1 << 12);
     let blocks = close()?;
     let written = written(store, &before);
     let head = store
@@ -466,7 +444,7 @@ fn removes_paged_long_members(store: &Arc<Store>, (kind, point, since): &(Kind, 
 /// files after the first history point's snapshots and writes the first Index snapshot; the
 /// due one writes every kind and an Index snapshot merging that snapshot, the kept ranges'
 /// Index changes and its own; the last writes a multi-slice file and new code.
-fn head(pools: &Pools) -> Vec<String> {
+fn head() -> Vec<String> {
     let segment = crate::store::SEGMENT_BLOCKS;
     let mut bootstrap: Collection = (0..MEMBERS)
         .map(|index| (kept("Written", account(u32::MAX - index)), Some(0_u32.encode())))
@@ -477,7 +455,7 @@ fn head(pools: &Pools) -> Vec<String> {
     // the first changes files' first block one past the segment, inside the first range closing.
     chain.headers[0].number = segment;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(&chain, directory.path(), pools);
+    let store = open(&chain, directory.path());
     let child = b"child".to_vec();
     let large = b"large".to_vec();
     let due = 2 + KEPT;
@@ -593,7 +571,7 @@ fn head(pools: &Pools) -> Vec<String> {
 }
 
 /// A historical execution's closing through `Run::record`.
-fn execution(pools: &Pools) -> Vec<String> {
+fn execution() -> Vec<String> {
     use crate::execution::{self, Run};
     let chain = Signed::bootstrapped(vec![(
         None,
@@ -603,7 +581,7 @@ fn execution(pools: &Pools) -> Vec<String> {
         ],
     )]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(&chain, directory.path(), pools);
+    let store = open(&chain, directory.path());
     let mut trie = sp_trie::MemoryDB::<BlakeTwo256>::default();
     let mut root = H256::zero();
     {
@@ -740,8 +718,7 @@ fn execution(pools: &Pools) -> Vec<String> {
 
 /// Both callers' closings read back none of the files they write.
 pub(crate) fn closing_reads_no_written_file() {
-    let pools = pools();
-    let mut refused = head(&pools);
-    refused.extend(execution(&pools));
+    let mut refused = head();
+    refused.extend(execution());
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }

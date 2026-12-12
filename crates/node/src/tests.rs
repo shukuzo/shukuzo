@@ -38,26 +38,6 @@ pub(crate) fn configured(
     (*run, config)
 }
 
-/// A state and a closing pool of their own for one store, so no other test's work runs on
-/// their threads.
-pub(crate) fn pools() -> shukuzo_store::Pools {
-    let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-    shukuzo_store::Pools {
-        state: pool(),
-        closing: pool(),
-        effects: shukuzo_store::sync::testing::observed,
-    }
-}
-
-/// A bootstrap awaiting closing, followed by one authenticated block with unchanged state.
-pub(crate) fn closing_store() -> (
-    shukuzo_test_utils::directory::Scratch,
-    Arc<shukuzo_store::Store>,
-    shukuzo_store::finality::Finalized,
-) {
-    closing_store_over(pools())
-}
-
 /// Runs `fault` once, in place of the next synchronization under `root` while the returned
 /// registration lives: in a store's closing pass, the first file the pass writes.
 pub(crate) fn at_next_sync(
@@ -74,10 +54,8 @@ pub(crate) fn at_next_sync(
     shukuzo_store::sync::testing::observe(root, observer)
 }
 
-/// [`closing_store`] over the state and closing `pools`.
-pub(crate) fn closing_store_over(
-    pools: shukuzo_store::Pools,
-) -> (
+/// A bootstrap awaiting closing, followed by one authenticated block with unchanged state.
+pub(crate) fn closing_store() -> (
     shukuzo_test_utils::directory::Scratch,
     Arc<shukuzo_store::Store>,
     shukuzo_store::finality::Finalized,
@@ -93,7 +71,12 @@ pub(crate) fn closing_store_over(
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::testing::open(directory.path(), chain, None, pools);
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authorities = store.authority_set();
     let genesis =
         authorities.advance(core::slice::from_ref(store.chain().genesis()), None).unwrap().unwrap();

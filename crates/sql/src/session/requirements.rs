@@ -1,4 +1,3 @@
-use crate::session::Depth;
 use arrow::datatypes::{DataType, Field};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
@@ -18,10 +17,9 @@ use datafusion::physical_optimizer::enforce_sorting::{
     PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort, ensure_sorting,
     parallelize_sorts, replace_with_partial_sort,
 };
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::CrossJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use std::sync::Arc;
 
 // reason: DataFusion 55.0's sort-pushdown pass forwards output fetch below OFFSET and other
@@ -45,7 +43,7 @@ impl PhysicalOptimizerRule for EnsureRequirements {
                 .data()?
         };
         let distributed = DistributionContext::new_default(plan)
-            .transform_up(|context| distribute(context, config))
+            .transform_up(|context| ensure_distribution(context, config))
             .data()?;
         let sorted = PlanWithCorrespondingSort::new_default(distributed.plan)
             .transform_up(ensure_sorting)?
@@ -76,50 +74,6 @@ impl PhysicalOptimizerRule for EnsureRequirements {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// Keep a small block-first `TopK` on its ordered cursor before distribution inserts a gather.
-fn distribute(
-    mut context: DistributionContext,
-    config: &ConfigOptions,
-) -> Result<Transformed<DistributionContext>> {
-    let input = if config.optimizer.enable_sort_pushdown
-        && let Some(top) = context.plan.downcast_ref::<SortExec>()
-        && let Some(fetch) = top.fetch()
-        && top.input().properties().partitioning.partition_count() > 1
-        && let Some(first) = top.expr().first().expr.downcast_ref::<Column>()
-    {
-        serial_input(top.input(), first.index(), fetch, Depth::ROOT)?
-    } else {
-        None
-    };
-    let Some(input) = input else { return ensure_distribution(context, config) };
-    let child = context.children.first_mut().expect("the sort has one input");
-    *child = DistributionContext::new_default(input);
-    let mut result = ensure_distribution(context.update_plan_from_children()?, config)?;
-    result.transformed = true;
-    Ok(result)
-}
-
-/// Follows the sort's first column through direct projections and aliases only.
-fn serial_input(
-    plan: &Arc<dyn ExecutionPlan>,
-    column: usize,
-    fetch: usize,
-    depth: Depth,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
-        return Ok(crate::history::serial_top(plan.as_ref(), column, fetch));
-    };
-    let Some(field) =
-        projection.expr().get(column).and_then(|field| field.expr.downcast_ref::<Column>())
-    else {
-        return Ok(None);
-    };
-    let Some(below) = depth.descend() else { return Ok(None) };
-    serial_input(projection.input(), field.index(), fetch, below)?
-        .map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input]))
-        .transpose()
 }
 
 const LIST_MEMBER: &str = "value";

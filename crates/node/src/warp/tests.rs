@@ -820,7 +820,7 @@ fn reopen_sync_store(
     path: &std::path::Path,
     chain: Arc<shukuzo_store::chain::Chain>,
 ) -> Arc<shukuzo_store::Store> {
-    shukuzo_store::testing::open(path, chain, None, crate::tests::pools())
+    shukuzo_store::testing::open(path, chain, None, shukuzo_store::sync::testing::observed)
 }
 
 #[tokio::test]
@@ -1250,7 +1250,12 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
         let image = shukuzo_test_utils::directory::scratch();
         let path = image.path().join("store");
         shukuzo_test_utils::directory::copy(directory.path(), &path);
-        let recovered = shukuzo_store::testing::open(&path, chain, None, crate::tests::pools());
+        let recovered = shukuzo_store::testing::open(
+            &path,
+            chain,
+            None,
+            shukuzo_store::sync::testing::observed,
+        );
         let info = recovered.info();
         assert_eq!(
             (info.best_hash, info.best_number, info.finalized_number),

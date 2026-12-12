@@ -269,25 +269,12 @@ impl TableProvider for StateTable {
             schema: Arc::clone(&schema),
             fetch: limit,
         };
-        let blocks =
-            source.entries.first().map(|(_, span)| *span.start()..=(*span.end()).min(source.until));
-        let large =
-            blocks.is_some_and(|kept| table::block_count(&kept) >= table::MIN_PARALLEL_WORK);
-        let unrestricted = source.prefix.is_empty() && source.child.is_empty();
-        let partitions = if large && limit.is_none() && unrestricted {
-            table::partitions(
-                u64::try_from(source.entries.len()).expect("an entry count fits u64"),
-                state.config_options().execution.target_partitions,
-            )
-        } else {
-            1
-        };
         Ok(Arc::new(Scan {
             fold: source,
             columns,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
-                Partitioning::UnknownPartitioning(partitions),
+                Partitioning::UnknownPartitioning(1),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
@@ -438,7 +425,7 @@ impl Counters {
     }
 }
 
-/// The plan of a fold, with a disjoint range of entries per partition.
+/// The plan of a fold: its one partition, projected.
 #[derive(Debug)]
 struct Scan {
     /// The fold, whose schema is the projected one.
@@ -452,12 +439,7 @@ struct Scan {
 impl DisplayAs for Scan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if matches!(t, DisplayFormatType::Verbose) {
-            return write!(
-                f,
-                "State: entries={}, partitions={}",
-                self.fold.entries.len(),
-                self.properties.partitioning.partition_count()
-            );
+            return write!(f, "State: entries={}", self.fold.entries.len());
         }
         write!(f, "State")
     }
@@ -503,14 +485,9 @@ impl ExecutionPlan for Scan {
                 "state partition {partition} outside {count}"
             )));
         }
-        let work = u64::try_from(self.fold.entries.len()).expect("an entry count fits u64");
-        let entries = table::partition(work, partition, count);
-        let first = usize::try_from(entries.start).expect("an entry belongs to the input");
-        let end = usize::try_from(entries.end).expect("entry bounds fit the input");
         let batch_size = context.session_config().batch_size();
         let execution = batches::Execution {
             source: self.fold.clone(),
-            entries: first..end,
             working: MemoryConsumer::new("state").register(context.memory_pool()),
             counters: Arc::new(Counters::new(&self.metrics, partition)),
             columns: Arc::clone(&self.columns),

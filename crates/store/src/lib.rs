@@ -17,7 +17,6 @@
 //! use shukuzo_test_support::spec;
 //! use std::collections::BTreeSet;
 //! use std::num::NonZeroU32;
-//! use std::sync::Arc;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let executor = shukuzo_test_support::runtime::executor();
@@ -35,18 +34,13 @@
 //! let (chain, _) = Request::new(&spec::small(&forks), &executor, files, None)?;
 //!
 //! let directory = shukuzo_test_utils::directory::scratch();
-//! let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
 //! let store = Store::open(
 //!     directory.path(),
 //!     chain.clone(),
 //!     Vec::new(),
 //!     None,
 //!     shukuzo_store::Resources {
-//!         pools: shukuzo_store::Pools {
-//!             state: pool(),
-//!             closing: pool(),
-//!             effects: shukuzo_store::sync::issue,
-//!         },
+//!         effects: shukuzo_store::sync::issue,
 //!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),
 //!     },
@@ -148,7 +142,7 @@ pub use crate::store::gap::{Ancestry, Settlement, Window};
 // plainstyle-allow(imports): `Candidate` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::store::{
     Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, BlockTimeOrder,
-    BlockTimes, Budgets, Cause, Changed, Checked, Closed, End, Holding, ImportHold, Opening, Pools,
+    BlockTimes, Budgets, Cause, Changed, Checked, Closed, End, Holding, ImportHold, Opening,
     Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
 pub use crate::unfinalized::{UNFINALIZED_BLOCKS, Unfinalized};

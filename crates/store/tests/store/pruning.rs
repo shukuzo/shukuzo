@@ -1,9 +1,7 @@
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo};
 use shukuzo_core::merkle::Entry;
@@ -90,11 +88,7 @@ fn pruning_is_a_store_fact() {
             pruning,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -145,11 +139,7 @@ fn pruning_refusal_names_flags() {
             pruning,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,

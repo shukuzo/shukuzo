@@ -2,11 +2,10 @@
 //! (`vectors/slice/`), as the node builds one: the slice's first state
 //! bootstrapped under its declared authority's justification, each block committed once a
 //! justification finalizes it, and earlier complete ranges closed before further commits.
-//! The last complete range can remain pending for a subsequent close. Store work runs on the
-//! calling thread, which is the store's one-thread pool; closing has a thread of its own.
+//! The last complete range can remain pending for a subsequent close. Store work, closing
+//! included, runs on the calling thread.
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
@@ -111,21 +110,8 @@ fn bootstrap(store: &Store, slice: &slice::Slice, threshold: Option<u32>, genesi
     shukuzo_store::testing::bootstrap(store, rows, genesis);
 }
 
-/// A new store in a scratch directory, with the node's pools and capacities.
+/// A new store in a scratch directory, with the node's effects and capacities.
 fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
-    let pools = shukuzo_store::Pools {
-        state: Arc::new(
-            ThreadPoolBuilder::new()
-                .num_threads(1)
-                .use_current_thread()
-                .build()
-                .expect("the current-thread pool builds"),
-        ),
-        closing: Arc::new(
-            ThreadPoolBuilder::new().num_threads(1).build().expect("the closing pool builds"),
-        ),
-        effects: shukuzo_store::sync::issue,
-    };
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),
@@ -134,7 +120,7 @@ fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools,
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
         },
         None,

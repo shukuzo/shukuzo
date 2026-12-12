@@ -2,7 +2,6 @@ use crate::call::{Function, Pin, Request, pinned};
 use crate::error::SqlError;
 use core::num::NonZeroU32;
 use datafusion::common::DataFusionError;
-use rayon::ThreadPoolBuilder;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::blockchain::Error;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -33,7 +32,12 @@ fn refused_pins_are_unavailable() {
         shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
             .unwrap()
             .0;
-    let store = shukuzo_store::testing::open(directory.path(), chain, Some(pruning), pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        Some(pruning),
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authority = store.authority_set();
     let first = authority.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
     let rows = top.iter().map(|(key, value)| shukuzo_store::Row {
@@ -75,15 +79,6 @@ fn pin_errors_preserve_unavailable_and_backend_causes() {
     }
 }
 
-fn pools() -> shukuzo_store::Pools {
-    let pool = || Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-    shukuzo_store::Pools {
-        state: pool(),
-        closing: pool(),
-        effects: shukuzo_store::sync::testing::observed,
-    }
-}
-
 #[test]
 fn call_coverage_stays_at_the_captured_publication_during_backfill() {
     let top = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, empty_metadata()))]);
@@ -104,7 +99,12 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
         shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
             .unwrap()
             .0;
-    let store = shukuzo_store::testing::open(directory.path(), chain, None, pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     let fragments: Vec<_> = headers[1..]
         .iter()
         .zip(proofs)

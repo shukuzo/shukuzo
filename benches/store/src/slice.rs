@@ -3,7 +3,6 @@
 //! the slice's test authority and closed, and each later block ready to import as the node
 //! imports it.
 
-use crate::generated;
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{
@@ -71,8 +70,7 @@ pub(crate) fn deep() -> Slice {
     slice.deep(code.version().state_version())
 }
 
-/// `slice`'s store after its bootstrap and the slice's later blocks, oldest first. The store's
-/// state pool is one thread of its own and its closing pool the calling thread.
+/// `slice`'s store after its bootstrap and the slice's later blocks, oldest first.
 pub(crate) fn bootstrapped(slice: &Slice) -> (Bootstrapped, Vec<Block>) {
     bootstrapped_with(slice, CACHE_BYTES)
 }
@@ -94,7 +92,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: generated::pools(),
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes },
         },
         None,

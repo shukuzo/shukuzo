@@ -886,7 +886,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,

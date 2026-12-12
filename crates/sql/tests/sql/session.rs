@@ -41,8 +41,12 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         .enumerate()
         .map(|(set_id, header)| spec::fork(set_id as u64, (header.hash(), header.number)))
         .collect();
-    let pools = crate::support::pools();
-    let store = shukuzo_store::testing::open(path, chain(&forks), Some(Pruning::default()), pools);
+    let store = shukuzo_store::testing::open(
+        path,
+        chain(&forks),
+        Some(Pruning::default()),
+        shukuzo_store::sync::testing::observed,
+    );
     (store, [first, second])
 }
 

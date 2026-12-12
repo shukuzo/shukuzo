@@ -79,7 +79,6 @@ fn changes_decode_borrows_the_buffered_row() {
 #[test]
 fn recovery_heap_stays_within_its_limit() {
     let pool = Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-    let closing = Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let mut samples = Vec::new();
     for finalized in [false, true] {
         let limits =
@@ -109,11 +108,7 @@ fn recovery_heap_stays_within_its_limit() {
                         request,
                         Vec::new(),
                         crate::Resources {
-                            pools: crate::Pools {
-                                state: Arc::clone(&pool),
-                                closing: Arc::clone(&closing),
-                                effects: crate::sync::testing::observed,
-                            },
+                            effects: crate::sync::testing::observed,
                             budgets: crate::Budgets { cache_bytes: 64 << 20 },
                             hasher: crate::SeedableRandomState::fixed(),
                         },

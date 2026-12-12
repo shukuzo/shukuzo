@@ -1392,11 +1392,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         directory.path(),
         chain,
         Some(Pruning::default()),
-        shukuzo_store::Pools {
-            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-            effects: shukuzo_store::sync::testing::observed,
-        },
+        shukuzo_store::sync::testing::observed,
     );
     let fragments = headers
         .iter()

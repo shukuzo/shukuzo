@@ -61,11 +61,6 @@ impl BlockDownloader<Block> for Response {
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
-    let pools = shukuzo_store::Pools {
-        state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        effects: shukuzo_store::sync::issue,
-    };
     let executor = shukuzo_test_support::runtime::executor();
     let (chain, storage) = Request::new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
@@ -107,7 +102,7 @@ pub(crate) fn run() {
                 Some(Pruning::default()),
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    pools: pools.clone(),
+                    effects: shukuzo_store::sync::issue,
                     budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
                 },
                 None,

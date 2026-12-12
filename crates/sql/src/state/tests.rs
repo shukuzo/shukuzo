@@ -196,7 +196,6 @@ fn close_difference_fixture(
 #[cfg(target_os = "linux")]
 #[test]
 fn closed_difference_repeats_its_read_count() {
-    use crate::history::tests;
     use crate::state::differences::Changes;
     use shukuzo_core::merkle::{Entry, Key};
     use shukuzo_store::chain::Request;
@@ -227,7 +226,7 @@ fn closed_difference_repeats_its_read_count() {
             None,
             Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: tests::pools(),
+                effects: shukuzo_store::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 8 << 20 },
             },
             None,

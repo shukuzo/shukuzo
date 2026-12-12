@@ -55,7 +55,7 @@ pub(crate) fn starting_pruned_at(
         blocks.map(|blocks| crate::pruning::Pruning { states: Some(blocks), blocks: Some(blocks) }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -748,16 +748,14 @@ pub(crate) fn seeded_execution(
 }
 
 /// Backfill and execution recording each hold closing during their work before the other
-/// writers start. All three writers complete after that first writer releases the slot,
-/// on a closing pool of one thread.
+/// writers start. All three writers complete after that first writer releases the slot.
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "detached writers carry their results through bounded channels so a deadlock can fail"
 )]
-fn closing_completes_at_width_one_beside_backfill_and_execution() {
+fn closing_completes_beside_backfill_and_execution() {
     for execution_first in [false, true] {
-        let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, storage) = Request::new(
             &generated::document(&[(generated::genesis().hash(), 0)]),
@@ -776,11 +774,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
             }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: pool(),
-                    closing: pool(),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -862,11 +856,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
             held
         };
         let (attempted, attempting) = mpsc::sync_channel(1);
-        let caller = Arc::clone(&store);
-        store.inject(crate::store::Site::Slot, move || {
-            assert!(caller.closing_pool().current_thread_index().is_none());
-            attempted.send(()).unwrap();
-        });
+        store.inject(crate::store::Site::Slot, move || attempted.send(()).unwrap());
         let (closed, closing) = mpsc::sync_channel(1);
         let writer = Arc::clone(&store);
         let _ = std::thread::spawn(move || closed.send(writer.close()).unwrap());
@@ -885,68 +875,6 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
         );
         assert_eq!(store.lowest_block().unwrap().unwrap().number, 0);
     }
-}
-
-/// A producer takes the closing slot before it submits work to the closing pool, as recording and
-/// execution closing do. Closing started while such a producer holds the slot attempts the slot
-/// outside the one-thread closing pool, so the producer's submission, made only once closing
-/// attempts the slot, runs, and closing then completes. Closing that attempted the slot inside the
-/// pool would hold the pool's only thread while waiting for the slot, and the producer's
-/// submission would wait for that thread.
-#[test]
-fn closing_waits_for_the_slot_outside_its_pool() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        crate::chain::tests::chain(&[spec::small_genesis()]),
-        Vec::new(),
-        Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
-    let (held, holding) = mpsc::sync_channel(1);
-    let (submit, submitting) = mpsc::sync_channel(1);
-    let (submitted, ran) = mpsc::sync_channel(1);
-    let (attempted, attempting) = mpsc::sync_channel(1);
-    let (closed, closing) = mpsc::sync_channel(1);
-    let caller = Arc::clone(&store);
-    store.inject(crate::store::Site::Slot, move || {
-        assert!(caller.closing_pool().current_thread_index().is_none());
-        attempted.send(()).unwrap()
-    });
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the producer and closing outlive a failing schedule, whose wait the test bounds instead of joining"
-    )]
-    {
-        let producer = Arc::clone(&store);
-        let _ = std::thread::spawn(move || {
-            let _slot_guard = producer.closing().lock();
-            held.send(()).unwrap();
-            submitting.recv_timeout(Duration::from_secs(10)).unwrap();
-            producer.closing_pool().install(|| ());
-            submitted.send(()).unwrap();
-        });
-        holding.recv_timeout(Duration::from_secs(10)).unwrap();
-        let store = Arc::clone(&store);
-        let _ = std::thread::spawn(move || closed.send(store.close().map(drop)).unwrap());
-    }
-    // reason: the timeouts only bound a failing schedule; each step waits for the one before it.
-    attempting.recv_timeout(Duration::from_secs(10)).expect("closing attempted the slot");
-    assert!(closing.try_recv().is_err(), "closing ran while a producer held the slot");
-    submit.send(()).unwrap();
-    ran.recv_timeout(Duration::from_secs(10))
-        .expect("the producer's submission waited for the pool thread closing held");
-    closing
-        .recv_timeout(Duration::from_secs(10))
-        .expect("closing finished once the producer released the slot")
-        .unwrap();
 }
 
 /// The changes of a block over `parent` that writes no storage.
@@ -1093,7 +1021,7 @@ fn absent_heap_pages_seed_survives_reopen_under(warp: Option<u64>) {
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1196,7 +1124,7 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -2761,7 +2689,7 @@ fn generated_store(
         pruning,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

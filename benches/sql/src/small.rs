@@ -3,7 +3,6 @@ use core::ops::RangeInclusive;
 use shukuzo_core::merkle::StorageBytes;
 use std::sync::Arc;
 
-use rayon::ThreadPoolBuilder;
 use shukuzo_core::block::Header;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
@@ -46,7 +45,6 @@ pub(crate) fn store() -> (Scratch, Arc<Store>) {
 }
 
 pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
-    let pool = || Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),
@@ -55,11 +53,7 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: pool(),
-                closing: pool(),
-                effects: shukuzo_store::sync::issue,
-            },
+            effects: shukuzo_store::sync::issue,
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,

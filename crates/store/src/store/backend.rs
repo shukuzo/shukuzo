@@ -1842,7 +1842,7 @@ impl Store {
             crate::close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,
             Some(crate::file::Range::Snapshot(_))
         ) {
-            let _ = crate::close::close(self, &self.closing_pool)?;
+            let _ = crate::close::close(self)?;
         }
         Ok(())
     }
@@ -3334,7 +3334,7 @@ pub(crate) mod tests {
         fn resources(cache_bytes: u64, hasher: crate::SeedableRandomState) -> crate::Resources {
             crate::Resources {
                 hasher,
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
             }
         }
@@ -3884,11 +3884,7 @@ pub(crate) mod tests {
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -4015,7 +4011,7 @@ pub(crate) mod tests {
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -4254,11 +4250,7 @@ pub(crate) mod tests {
             chain.chain(),
             Vec::new(),
             crate::Resources {
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
                 hasher: crate::SeedableRandomState::fixed(),
             },
@@ -4602,11 +4594,7 @@ pub(crate) mod tests {
             chain.chain(),
             Vec::new(),
             crate::Resources {
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
@@ -4684,15 +4672,7 @@ pub(crate) mod tests {
                     chain.chain(),
                     Vec::new(),
                     crate::Resources {
-                        pools: crate::Pools {
-                            state: Arc::new(
-                                ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                            ),
-                            closing: Arc::new(
-                                ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                            ),
-                            effects: crate::sync::testing::observed,
-                        },
+                        effects: crate::sync::testing::observed,
                         budgets: crate::Budgets { cache_bytes: 64 << 20 },
                         hasher: crate::SeedableRandomState::fixed(),
                     },
@@ -4810,11 +4790,7 @@ pub(crate) mod tests {
             chain.chain(),
             Vec::new(),
             crate::Resources {
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
@@ -4986,11 +4962,7 @@ pub(crate) mod tests {
             chain.chain(),
             Vec::new(),
             crate::Resources {
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
@@ -6639,11 +6611,7 @@ pub(crate) mod tests {
                 None,
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),
-                    pools: crate::Pools {
-                        state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        effects: crate::sync::testing::observed,
-                    },
+                    effects: crate::sync::testing::observed,
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{v14, v15};
 use parity_scale_codec::{Encode, Output};
-use rayon::ThreadPoolBuilder;
 use redb::TableHandle as _;
 use scale_info::{MetaType, TypeInfo, meta_type};
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -262,11 +261,7 @@ pub(crate) fn history_with_child_values(
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1249,7 +1244,7 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,

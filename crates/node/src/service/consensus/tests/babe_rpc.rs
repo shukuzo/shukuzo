@@ -134,7 +134,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
             &crate::service::store_directory(&config.data_path),
             chain,
             None,
-            crate::tests::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         (store, partial)

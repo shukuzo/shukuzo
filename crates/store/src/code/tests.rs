@@ -6,7 +6,6 @@ use std::io;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use rayon::ThreadPoolBuilder;
 use redb::backends::InMemoryBackend;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, StorageBackend};
 use sc_client_api::backend::Backend as _;
@@ -73,11 +72,7 @@ fn captures_without_files_keep_core() {
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -194,11 +189,7 @@ fn code_read_failure_is_not_absence() {
             Some(Pruning::default()),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -561,11 +552,7 @@ fn coded<const N: usize>(
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -723,7 +710,7 @@ fn code_bytes_read_the_value_path_only() {
                 Some(Pruning::default()),
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),
-                    pools: crate::store::tests::pools(),
+                    effects: crate::sync::testing::observed,
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,
@@ -1164,7 +1151,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -1250,7 +1237,7 @@ fn reopened_code_history_preserves_identities() {
         Some(Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1332,7 +1319,7 @@ fn code_sources_leave_with_pruned_blocks() {
         Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1421,8 +1408,7 @@ fn code_identities_survive_reopen_and_pruning() {
     assert_eq!(hashes(&store, 0..=head), expected);
     let chain = Arc::clone(store.chain());
     let reopen = || {
-        let pools = crate::store::tests::pools();
-        let reads = crate::file::raw::tests::reads::reset([&pools.state, &pools.closing], 1 << 12);
+        let reads = crate::file::raw::tests::reads::reset(1 << 12);
         let store = Store::open(
             directory.path(),
             Arc::clone(&chain),
@@ -1430,7 +1416,7 @@ fn code_identities_survive_reopen_and_pruning() {
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools,
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -1623,7 +1609,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,

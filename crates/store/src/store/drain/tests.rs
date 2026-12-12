@@ -561,18 +561,12 @@ impl History {
         let Self { store, states, chain, sdk, authorities, _directory } = self;
         drop(store);
         closed(_directory.path());
-        let pool =
-            || std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
         let store = crate::Store::open_existing(
             _directory.path(),
             chain.chain(),
             Vec::new(),
             crate::Resources {
-                pools: crate::Pools {
-                    state: pool(),
-                    closing: pool(),
-                    effects: crate::sync::testing::observed,
-                },
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
@@ -1307,15 +1301,7 @@ fn index_rebuilt_at_open_equals_the_drained_one() {
         chain.chain(),
         Vec::new(),
         crate::Resources {
-            pools: crate::Pools {
-                state: std::sync::Arc::new(
-                    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                ),
-                closing: std::sync::Arc::new(
-                    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                ),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },

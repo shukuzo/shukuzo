@@ -1,5 +1,4 @@
 use core::ops::RangeInclusive;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -37,24 +36,6 @@ mod reads;
 mod replacement;
 mod reverse;
 mod vectors;
-
-/// The native reader of `file`, which this closing wrote into the store's directory.
-pub(crate) fn persisted(
-    store: &Store,
-    file: File,
-    workspace: &mut shukuzo_core::memory::Charge,
-) -> Result<file::raw::Pages<'static>, StoreError> {
-    let path = store.core().directory.join(file.name());
-    let input = fs::File::open(&path).map_err(crate::error::access(&path))?;
-    let (reader, _) = file::testing::native(
-        input,
-        &file,
-        &store.chain().genesis().hash(),
-        workspace,
-        store.chain().blocks_per_file(),
-    )?;
-    Ok(reader)
-}
 
 /// Closing reads back none of the files it writes, through `close::close` and a historical
 /// execution's closing.
@@ -144,51 +125,6 @@ fn replacement_captures_partial_sources_without_retiring_them() {
         !held.matches(&store.core().db.begin_read().unwrap().open_table(FILES).unwrap()).unwrap(),
         "a changed partial source requires preparation again"
     );
-}
-
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a detached thread lets the completion deadline fail without joining a blocked Rayon scope"
-)]
-fn closing_runs_at_most_pool_width_tasks() {
-    let (completed, completion) = std::sync::mpsc::sync_channel(1);
-    let _ = std::thread::spawn(move || {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let live = AtomicUsize::new(0);
-        let peak = AtomicUsize::new(0);
-        let entered = AtomicUsize::new(0);
-        let first = std::sync::Barrier::new(2);
-        let results = pool.install(|| {
-            close::workers(&pool, (0..16).collect(), |task: usize| {
-                let held = live.fetch_add(1, Ordering::Relaxed) + 1;
-                let _ = peak.fetch_max(held, Ordering::Relaxed);
-                if entered.fetch_add(1, Ordering::Relaxed) < 2 {
-                    let _ = first.wait();
-                }
-                while matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {}
-                let _ = live.fetch_sub(1, Ordering::Relaxed);
-                task
-            })
-        });
-        completed
-            .send((results, peak.load(Ordering::Relaxed), live.load(Ordering::Relaxed)))
-            .unwrap();
-    });
-    let (results, peak, live) =
-        completion.recv_timeout(core::time::Duration::from_secs(10)).unwrap();
-    assert_eq!(results, (0..16).collect::<Vec<_>>());
-    assert_eq!(peak, 2);
-    assert_eq!(live, 0);
-}
-
-/// Reader-derived counts for comparison with the writer and publication facts.
-pub(crate) fn counted(
-    input: &mut file::raw::Pages<'_>,
-) -> Result<close::snapshot::Counts, StoreError> {
-    let mut counts = close::snapshot::Counts::new();
-    input.logical_counts(|block, rows| close::testing::count(&mut counts, block, rows))?;
-    Ok(counts)
 }
 
 /// The bytes of one file of `kind` over `blocks` that closing's writer gives over `store`'s
@@ -970,10 +906,7 @@ fn closing_syncs_its_files_then_their_directory_once() {
     while store.drain(&closing, None).unwrap() {}
     let writes = &store.core().writes;
     let before = (writes.history_syncs.get(), writes.directory_syncs.get());
-    assert_eq!(
-        close::close(&store, store.closing_pool()).unwrap(),
-        Some(file::Range::Changes(29..=31))
-    );
+    assert_eq!(close::close(&store).unwrap(), Some(file::Range::Changes(29..=31)));
     let files = writes.history_syncs.get() - before.0;
     assert!(files > 1, "the range closes {files} files");
     assert_eq!(
@@ -1205,7 +1138,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             Vec::new(),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
         );
@@ -1793,7 +1726,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         let closing = store.closing().lock();
         while store.drain(&closing, None).unwrap() {}
         let observing = crate::sync::testing::observe(&store.core().directory, observer);
-        let closed = close::close(&store, store.closing_pool());
+        let closed = close::close(&store);
         drop(observing);
         assert_eq!(closed.unwrap(), Some(file::Range::Changes(header.number..=header.number)));
         assert!(pending.lock().is_none(), "the late proof arrived while closing wrote its range");
@@ -1902,11 +1835,7 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -2049,7 +1978,7 @@ fn head_closing_packs_entries_by_kind() {
         let closing = store.closing().lock();
         while store.drain(&closing, None).unwrap() {}
         assert_eq!(
-            close::close(&store, store.closing_pool()).unwrap(),
+            close::close(&store).unwrap(),
             Some(file::Range::Changes(BLOCKS_PER_FILE..=end))
         );
     }
@@ -2098,11 +2027,7 @@ fn head_closing_packs_entries_by_kind() {
         Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
     )
@@ -2897,12 +2822,11 @@ fn merkle_segments(store: &Store) -> usize {
 }
 
 #[test]
-fn packed_files_are_identical_at_one_and_n_threads() {
-    let write = |threads| {
+fn packed_files_are_identical_across_closings() {
+    let write = || {
         let (_directory, store, end, _) = kept_inputs();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         assert_eq!(
-            close::close(&store, &pool).unwrap(),
+            close::close(&store).unwrap(),
             Some(file::Range::Changes(BLOCKS_PER_FILE..=end))
         );
         let files = store.core().db.begin_read().unwrap().open_table(FILES).unwrap();
@@ -2920,7 +2844,7 @@ fn packed_files_are_identical_at_one_and_n_threads() {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    assert_eq!(write(1), write(4));
+    assert_eq!(write(), write());
 }
 
 #[test]
@@ -2934,7 +2858,7 @@ fn closing_decodes_within_slice_intersections() {
     {
         let _import = store.import_lock().upgradable_read();
         assert_eq!(
-            close::close(&store, store.closing_pool()).unwrap(),
+            close::close(&store).unwrap(),
             Some(file::Range::Changes(BLOCKS_PER_FILE..=end))
         );
     }
@@ -3263,18 +3187,13 @@ fn closing_merge(sources: u32) -> (usize, u64) {
     drop(store);
     // The page cache keeps what a read decodes within its own capacity: with none, the measured
     // peak is the merge's own.
-    let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let store = Store::open_existing(
         directory.path(),
         chain.chain(),
         Vec::new(),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::Pools {
-                state: pool(),
-                closing: pool(),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 0 },
         },
     )

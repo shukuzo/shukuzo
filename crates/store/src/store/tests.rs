@@ -221,7 +221,7 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -303,7 +303,7 @@ fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -321,7 +321,7 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -1544,11 +1544,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: crate::sync::testing::observed,
-            },
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -1600,7 +1596,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
         }),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -1674,7 +1670,7 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
             }),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 64 << 20_u32 },
             },
             None,
@@ -1790,7 +1786,7 @@ fn reopen_refused(
         requested,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -1854,7 +1850,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
@@ -1913,7 +1909,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
@@ -1942,7 +1938,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
@@ -2100,55 +2096,6 @@ pub(crate) fn budget() -> Arc<shukuzo_core::memory::Budget> {
     Arc::new(shukuzo_core::memory::Budget::new(512 << 20_u32).unwrap())
 }
 
-/// A pool of `threads` threads.
-fn pool_of(threads: usize) -> Arc<ThreadPool> {
-    Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap())
-}
-
-/// A state and a closing pool of one thread each for one store, the two threads a
-/// two-descriptor store serves, so no other test's work runs on them.
-pub(crate) fn pools() -> Pools {
-    Pools { state: pool_of(1), closing: pool_of(1), effects: crate::sync::testing::observed }
-}
-
-/// The scratch merges' share of the descriptors gives each closing and state thread a merge of
-/// two runs at the least; below that, open refuses and states the figures.
-#[test]
-fn scratch_fan_in_splits_the_merges_share_among_the_pool_threads() {
-    let pools = pools();
-    assert_eq!(scratch_fan_in(MERGE_DESCRIPTORS, &pools).unwrap(), 1022);
-    assert_eq!(scratch_fan_in(8, &pools).unwrap(), 2);
-    let error = scratch_fan_in(7, &pools).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-    assert_eq!(
-        error.to_string(),
-        "the store's 2 closing and state threads need 8 descriptors to merge two runs each at \
-         once, above the 7 the node keeps for merges; the node must run on at most 1 threads"
-    );
-    let directory = shukuzo_test_utils::directory::scratch();
-    let refused = Store::open_at(
-        directory.path(),
-        chain(&[spec::small_genesis()]),
-        Vec::new(),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools,
-            budgets: Budgets { cache_bytes: 64 << 20 },
-        },
-        &Creating {
-            pruning: pruning::Request::default(),
-            registry: None,
-            randomness: &crate::testing::RANDOMNESS,
-        },
-        7,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(refused, StoreError::MergeDescriptorLimit { threads: 2, each: 4, share: 7 }),
-        "{refused:?}"
-    );
-}
-
 /// A store over the test chain with `forks`, keeping all history.
 pub(crate) fn open(
     path: &Path,
@@ -2179,7 +2126,7 @@ pub(crate) fn open_pruned(
         Some(pruning),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -2193,34 +2140,7 @@ pub(crate) fn open_pruned(
 #[test]
 fn dropped_store_releases_its_directory() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let pool = pools().state;
-    let refused = directory.path().join("aliased");
-    let error = Store::open(
-        &refused,
-        chain(&[spec::small_genesis()]),
-        Vec::new(),
-        Some(Pruning::default()),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools: Pools {
-                state: Arc::clone(&pool),
-                closing: pool,
-                effects: crate::sync::testing::observed,
-            },
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .expect_err("aliased state and closing pool roles must be refused");
-    assert_eq!(error.kind(), crate::ErrorKind::Request);
-    assert!(matches!(error, StoreError::DuplicatePool), "{error:?}");
-    assert!(!refused.exists(), "aliased pools must be refused before filesystem mutation");
     let store = open(directory.path(), &[spec::small_genesis()]);
-    assert!(
-        !Arc::ptr_eq(&store.pool, &store.closing_pool),
-        "shared test resources must keep the state and closing roles distinct"
-    );
     let inherited = store.core.lock_guard.0.try_clone().unwrap();
     drop(store);
     drop(open(directory.path(), &[spec::small_genesis()]));
@@ -2375,7 +2295,7 @@ fn flat_state_serves_backend() {
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
@@ -2475,7 +2395,7 @@ fn flat_state_serves_backend() {
         Some(Pruning::default()),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 4 << 30_u32 },
         },
         None,
@@ -2982,7 +2902,7 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: CACHE_BYTES },
         },
         None,
@@ -3172,7 +3092,7 @@ fn materialize_resolves_by_hash() {
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: bytes },
             },
             None,
@@ -3388,7 +3308,7 @@ fn root_error_names_entry() {
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 64 << 20_u32 },
             },
             None,
@@ -3503,247 +3423,225 @@ fn storage_root_matches_delta_trie_root() {
             },
         ))
         .collect();
-    for threads in [1, 8] {
-        for bytes in [1, 1 << 20_u32] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = Store::open(
-                directory.path(),
-                chain(&[spec::small_genesis()]),
-                Vec::new(),
-                Some(Pruning::default()),
-                Resources {
-                    hasher: crate::SeedableRandomState::fixed(),
-                    pools: Pools {
-                        state: pool_of(threads),
-                        closing: pool_of(threads),
-                        effects: crate::sync::testing::observed,
-                    },
-                    budgets: Budgets { cache_bytes: bytes },
-                },
-                None,
-                &crate::testing::RANDOMNESS,
-            )
-            .unwrap();
-            assert_eq!(write_rows(&store, &rows).root(), root);
+    for bytes in [1, 1 << 20_u32] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = Store::open(
+            directory.path(),
+            chain(&[spec::small_genesis()]),
+            Vec::new(),
+            Some(Pruning::default()),
+            Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                effects: crate::sync::testing::observed,
+                budgets: Budgets { cache_bytes: bytes },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+        assert_eq!(write_rows(&store, &rows).root(), root);
 
-            for version in [StateVersion::V0, StateVersion::V1] {
-                let deltas = [
-                    Vec::new(),
-                    vec![(neighbor.clone(), Some(vec![7; 64]))],
-                    vec![(first.clone(), None), (second.clone(), None)],
-                    vec![(third.clone(), None), (neighbor.clone(), Some(vec![8; 64]))],
-                    vec![(Vec::from(b":code"), Some(vec![9; 64]))],
-                    vec![(Vec::from(b":code"), None)],
-                    vec![(Vec::from(b":new"), Some(vec![10; 64]))],
-                    vec![(first.clone(), None), (first.clone(), Some(vec![11; 64]))],
-                    top.iter().map(|row| (row.key.clone(), None)).collect(),
-                    // Short keys that are byte prefixes of other entries' keys.
-                    vec![
-                        (Vec::from(b":cod"), Some(vec![12; 64])),
-                        (Vec::new(), Some(vec![13; 4])),
-                        (vec![0x10; 16], Some(vec![14; 4])),
-                        ([b":code".as_slice(), &[1; 32]].concat(), Some(vec![15; 4])),
-                    ],
-                    vec![(Vec::from(b":code"), None), (vec![0x10; 16], None)],
-                ];
-                for delta in deltas {
-                    clear(&store.nodes);
-                    let state = capture_state(&store, root);
-                    let mut independent = expected.clone();
-                    let wanted = match version {
-                        StateVersion::V0 => {
-                            sp_trie::delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _>(
-                                &mut independent,
-                                root,
-                                delta.clone(),
-                                None,
-                                None,
-                            )
-                        }
-                        StateVersion::V1 => {
-                            sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-                                &mut independent,
-                                root,
-                                delta.clone(),
-                                None,
-                                None,
-                            )
-                        }
-                    }
-                    .unwrap();
-                    let (actual, transaction) = state.storage_root(
-                        delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                        version,
-                    );
-                    assert_eq!(actual, wanted, "version {version:?} delta {delta:?}");
-                    drop(transaction);
-                    let (normalized, _) =
-                        crate::nodes::update::normalized(delta.clone(), Vec::new());
-                    let borrowed: Vec<_> = normalized
-                        .iter()
-                        .map(|(key, value)| (key.as_slice(), value.as_deref()))
-                        .collect();
-                    let (computed_root, transaction, old) = crate::nodes::update::main_root(
-                        state.root(),
-                        &borrowed,
-                        version,
-                        &|hash, prefix| state.flat().node(None, hash, &prefix),
-                    )
-                    .unwrap();
-                    let computed = crate::nodes::update::TrieUpdate {
-                        root: computed_root,
-                        transaction,
-                        main: normalized,
-                        children: Vec::new(),
-                        old: (old, Vec::new()),
-                        taken: (Vec::new(), Vec::new()),
-                        lost: Vec::new(),
-                        head: None,
-                    };
-                    let merkle = computed
-                        .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
-                        .unwrap();
-                    let values =
-                        crate::state::successor(state.merkle().unwrap(), merkle.clone()).unwrap();
-                    let mut nodes = computed.transaction;
-                    assert_eq!(values.materialize(&mut nodes), wanted);
-                    let overlay = crate::nodes::delta::Delta::over(
-                        |hash: &H256, prefix: hash_db::Prefix<'_>| match nodes
-                            .raw(hash, prefix)
-                            .filter(|(_, count)| *count > 0)
-                        {
-                            Some((node, _)) => Ok(Some(node.clone())),
-                            None => state.flat().node(None, hash, &prefix),
-                        },
-                        crate::SeedableRandomState::fixed(),
-                    );
-                    let mut kept: BTreeMap<_, _> =
-                        top.iter().map(|row| (row.key.clone(), row.value.bytes.clone())).collect();
-                    for (key, value) in &delta {
-                        match value {
-                            Some(value) => {
-                                let _ = kept.insert(key.clone(), value.clone());
-                            }
-                            None => {
-                                let _ = kept.remove(key);
-                            }
-                        }
-                    }
-                    let overlay_db: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &overlay;
-                    for (key, value) in kept {
-                        assert_eq!(
-                            sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-                                &overlay_db,
-                                &wanted,
-                                &key,
-                                None,
-                                None,
-                            )
-                            .unwrap(),
-                            Some(value),
-                            "materialized version {version:?} delta {delta:?}"
-                        );
-                    }
-                    assert_eq!(state.merkle().unwrap().root(), root);
-                    assert_eq!(state.storage(b":code").unwrap(), Some(vec![1; 64]));
-                }
-                for delta in [
-                    Vec::new(),
-                    vec![(Vec::from(b"a"), Some(vec![12; 64]))],
-                    vec![(Vec::from(b"a"), None), (Vec::from(b"b"), None)],
-                ] {
-                    clear(&store.nodes);
-                    let state = capture_state(&store, root);
-                    let mut independent = expected.clone();
-                    let wanted =
-                        match version {
-                            StateVersion::V0 => sp_trie::child_delta_trie_root::<
-                                LayoutV0<BlakeTwo256>,
-                                _,
-                                _,
-                                _,
-                                _,
-                                _,
-                                _,
-                            >(
-                                child.keyspace(),
-                                &mut independent,
-                                child_root,
-                                delta.clone(),
-                                None,
-                                None,
-                            ),
-                            StateVersion::V1 => sp_trie::child_delta_trie_root::<
-                                LayoutV1<BlakeTwo256>,
-                                _,
-                                _,
-                                _,
-                                _,
-                                _,
-                                _,
-                            >(
-                                child.keyspace(),
-                                &mut independent,
-                                child_root,
-                                delta.clone(),
-                                None,
-                                None,
-                            ),
-                        }
-                        .unwrap();
-                    let (actual, empty, transaction) = state.child_storage_root(
-                        &child,
-                        delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                        version,
-                    );
-                    assert_eq!(actual, wanted);
-                    assert_eq!(empty, actual == EMPTY_TRIE_ROOT);
-                    drop(transaction);
-                    let top_delta = [(
-                        Vec::from(child.prefixed_storage_key().as_slice()),
-                        if empty { None } else { Some(Vec::from(actual.as_bytes())) },
-                    )];
-                    let wanted = match version {
-                        StateVersion::V0 => {
-                            sp_trie::delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _>(
-                                &mut independent,
-                                root,
-                                top_delta.clone(),
-                                None,
-                                None,
-                            )
-                        }
-                        StateVersion::V1 => {
-                            sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-                                &mut independent,
-                                root,
-                                top_delta.clone(),
-                                None,
-                                None,
-                            )
-                        }
-                    }
-                    .unwrap();
-                    assert_eq!(
-                        state
-                            .storage_root(
-                                top_delta
-                                    .iter()
-                                    .map(|(key, value)| (key.as_slice(), value.as_deref())),
-                                version
-                            )
-                            .0,
-                        wanted
-                    );
-                }
+        for version in [StateVersion::V0, StateVersion::V1] {
+            let deltas = [
+                Vec::new(),
+                vec![(neighbor.clone(), Some(vec![7; 64]))],
+                vec![(first.clone(), None), (second.clone(), None)],
+                vec![(third.clone(), None), (neighbor.clone(), Some(vec![8; 64]))],
+                vec![(Vec::from(b":code"), Some(vec![9; 64]))],
+                vec![(Vec::from(b":code"), None)],
+                vec![(Vec::from(b":new"), Some(vec![10; 64]))],
+                vec![(first.clone(), None), (first.clone(), Some(vec![11; 64]))],
+                top.iter().map(|row| (row.key.clone(), None)).collect(),
+                // Short keys that are byte prefixes of other entries' keys.
+                vec![
+                    (Vec::from(b":cod"), Some(vec![12; 64])),
+                    (Vec::new(), Some(vec![13; 4])),
+                    (vec![0x10; 16], Some(vec![14; 4])),
+                    ([b":code".as_slice(), &[1; 32]].concat(), Some(vec![15; 4])),
+                ],
+                vec![(Vec::from(b":code"), None), (vec![0x10; 16], None)],
+            ];
+            for delta in deltas {
+                clear(&store.nodes);
                 let state = capture_state(&store, root);
-                let absent = ChildInfo::new_default(b"absent");
-                let (actual, empty, _) = state.child_storage_root(&absent, iter::empty(), version);
-                assert!(empty);
-                assert_eq!(actual, EMPTY_TRIE_ROOT);
+                let mut independent = expected.clone();
+                let wanted = match version {
+                    StateVersion::V0 => {
+                        sp_trie::delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _>(
+                            &mut independent,
+                            root,
+                            delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                    StateVersion::V1 => {
+                        sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
+                            &mut independent,
+                            root,
+                            delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                }
+                .unwrap();
+                let (actual, transaction) = state.storage_root(
+                    delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                    version,
+                );
+                assert_eq!(actual, wanted, "version {version:?} delta {delta:?}");
+                drop(transaction);
+                let (normalized, _) = crate::nodes::update::normalized(delta.clone(), Vec::new());
+                let borrowed: Vec<_> = normalized
+                    .iter()
+                    .map(|(key, value)| (key.as_slice(), value.as_deref()))
+                    .collect();
+                let (computed_root, transaction, old) = crate::nodes::update::main_root(
+                    state.root(),
+                    &borrowed,
+                    version,
+                    &|hash, prefix| state.flat().node(None, hash, &prefix),
+                )
+                .unwrap();
+                let computed = crate::nodes::update::TrieUpdate {
+                    root: computed_root,
+                    transaction,
+                    main: normalized,
+                    children: Vec::new(),
+                    old: (old, Vec::new()),
+                    taken: (Vec::new(), Vec::new()),
+                    lost: Vec::new(),
+                    head: None,
+                };
+                let merkle = computed
+                    .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
+                    .unwrap();
+                let values =
+                    crate::state::successor(state.merkle().unwrap(), merkle.clone()).unwrap();
+                let mut nodes = computed.transaction;
+                assert_eq!(values.materialize(&mut nodes), wanted);
+                let overlay = crate::nodes::delta::Delta::over(
+                    |hash: &H256, prefix: hash_db::Prefix<'_>| match nodes
+                        .raw(hash, prefix)
+                        .filter(|(_, count)| *count > 0)
+                    {
+                        Some((node, _)) => Ok(Some(node.clone())),
+                        None => state.flat().node(None, hash, &prefix),
+                    },
+                    crate::SeedableRandomState::fixed(),
+                );
+                let mut kept: BTreeMap<_, _> =
+                    top.iter().map(|row| (row.key.clone(), row.value.bytes.clone())).collect();
+                for (key, value) in &delta {
+                    match value {
+                        Some(value) => {
+                            let _ = kept.insert(key.clone(), value.clone());
+                        }
+                        None => {
+                            let _ = kept.remove(key);
+                        }
+                    }
+                }
+                let overlay_db: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &overlay;
+                for (key, value) in kept {
+                    assert_eq!(
+                        sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
+                            &overlay_db,
+                            &wanted,
+                            &key,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                        Some(value),
+                        "materialized version {version:?} delta {delta:?}"
+                    );
+                }
+                assert_eq!(state.merkle().unwrap().root(), root);
+                assert_eq!(state.storage(b":code").unwrap(), Some(vec![1; 64]));
             }
-            assert!(expected.get(&root, hash_db::EMPTY_PREFIX).is_some());
+            for delta in [
+                Vec::new(),
+                vec![(Vec::from(b"a"), Some(vec![12; 64]))],
+                vec![(Vec::from(b"a"), None), (Vec::from(b"b"), None)],
+            ] {
+                clear(&store.nodes);
+                let state = capture_state(&store, root);
+                let mut independent = expected.clone();
+                let wanted = match version {
+                    StateVersion::V0 => {
+                        sp_trie::child_delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _, _>(
+                            child.keyspace(),
+                            &mut independent,
+                            child_root,
+                            delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                    StateVersion::V1 => {
+                        sp_trie::child_delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _, _>(
+                            child.keyspace(),
+                            &mut independent,
+                            child_root,
+                            delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                }
+                .unwrap();
+                let (actual, empty, transaction) = state.child_storage_root(
+                    &child,
+                    delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                    version,
+                );
+                assert_eq!(actual, wanted);
+                assert_eq!(empty, actual == EMPTY_TRIE_ROOT);
+                drop(transaction);
+                let top_delta = [(
+                    Vec::from(child.prefixed_storage_key().as_slice()),
+                    if empty { None } else { Some(Vec::from(actual.as_bytes())) },
+                )];
+                let wanted = match version {
+                    StateVersion::V0 => {
+                        sp_trie::delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _>(
+                            &mut independent,
+                            root,
+                            top_delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                    StateVersion::V1 => {
+                        sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
+                            &mut independent,
+                            root,
+                            top_delta.clone(),
+                            None,
+                            None,
+                        )
+                    }
+                }
+                .unwrap();
+                assert_eq!(
+                    state
+                        .storage_root(
+                            top_delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                            version
+                        )
+                        .0,
+                    wanted
+                );
+            }
+            let state = capture_state(&store, root);
+            let absent = ChildInfo::new_default(b"absent");
+            let (actual, empty, _) = state.child_storage_root(&absent, iter::empty(), version);
+            assert!(empty);
+            assert_eq!(actual, EMPTY_TRIE_ROOT);
         }
+        assert!(expected.get(&root, hash_db::EMPTY_PREFIX).is_some());
     }
 }
 
@@ -3892,7 +3790,7 @@ fn admission_refuses_a_state_database_from_a_divergent_history() {
             Some(Pruning::default()),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -4330,7 +4228,7 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
         }),
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -4516,7 +4414,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         chain(&[spec::small_genesis()]),
         Vec::new(),
         Resources {
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
@@ -4530,7 +4428,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         None,
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -5218,7 +5116,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
             pruning::Request::from(&requested),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -5248,7 +5146,7 @@ pub(crate) fn opened_stating(
             pruning::Request::from(pruning),
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
-                pools: pools(),
+                effects: crate::sync::testing::observed,
                 budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
@@ -5335,7 +5233,7 @@ fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, Sto
         signed.chain(),
         Vec::new(),
         Resources {
-            pools: pools(),
+            effects: crate::sync::testing::observed,
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
             hasher: crate::SeedableRandomState::fixed(),
         },
@@ -5350,11 +5248,6 @@ pub(crate) fn advance<'write, K: redb::Key + 'static, V: redb::Value + 'static>(
 ) -> Result<Table<'write, K, V>, StoreError> {
     files_changed(&mut write.open_table(METADATA)?, &mut write.open_table(CATALOGUE_REVISION)?)?;
     Ok(write.open_table(table)?)
-}
-
-/// The store's work pool.
-pub(crate) const fn pool(store: &Store) -> &Arc<ThreadPool> {
-    &store.pool
 }
 
 /// The small genesis whose authority is the signed fixtures' key, so a test can justify the blocks

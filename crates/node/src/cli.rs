@@ -353,14 +353,20 @@ impl Location {
     }
 }
 
-/// The process's Tokio runtime, counting its threads in the SDK's thread metrics, as sc-cli builds
-/// it (`runner.rs:28-39`).
+/// The worker threads of the process's Tokio runtime. The network, sync, Flight SQL and its result
+/// streams, and JSON-RPC's accept and socket readiness run there; a synchronous wait on a worker
+/// goes through `block_in_place`.
+const NODE_WORKERS: usize = 2;
+
+/// The process's Tokio runtime on `NODE_WORKERS` workers, counting its threads in the SDK's thread
+/// metrics, as sc-cli builds it (`runner.rs:28-39`).
 ///
 /// # Errors
 ///
 /// The operating system's refusal of a thread or the I/O driver.
 pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(NODE_WORKERS)
         .on_thread_start(|| {
             sc_utils::metrics::TOKIO_THREADS_ALIVE.inc();
             sc_utils::metrics::TOKIO_THREADS_TOTAL.inc();

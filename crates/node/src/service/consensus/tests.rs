@@ -76,7 +76,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
             &crate::service::store_directory(&config.data_path),
             chain,
             None,
-            crate::tests::pools(),
+            shukuzo_store::sync::testing::observed,
         );
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         let (link, serving, imports, registration) = (
@@ -404,7 +404,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         &crate::service::store_directory(&config.data_path),
         chain,
         None,
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);
@@ -549,7 +549,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         &crate::service::store_directory(&config.data_path),
         chain,
         None,
-        crate::tests::pools(),
+        shukuzo_store::sync::testing::observed,
     );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);

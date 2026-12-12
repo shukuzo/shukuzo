@@ -143,13 +143,12 @@ impl Admission {
         crate::Store::accepted(self, chain, overrides, resources, None, share)?.open()
     }
 
-    /// Accepts the inputs of a creating open of the admitted store, its runtime `overrides`, its
-    /// pools and its descriptor budget, making and changing nothing.
+    /// Accepts the inputs of a creating open of the admitted store, its runtime `overrides` and
+    /// its resources, making and changing nothing.
     ///
     /// # Errors
     ///
-    /// An override that does not compile or repeats a spec version, one pool given as both, and
-    /// more pool threads than the merges' share of the descriptors lets merge at once.
+    /// An override that does not compile or repeats a spec version.
     pub fn accept<'open>(
         self,
         chain: crate::chain::Request,

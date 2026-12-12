@@ -1846,7 +1846,6 @@ fn config(cache_path: Option<&Path>) -> Result<wasmtime::Config, WasmError> {
         }
     });
     let _ = config.max_wasm_stack(NATIVE_STACK);
-    let _ = config.parallel_compilation(true);
     let _ = config.wasm_features(WasmFeatures::all(), false);
     let _ = config.wasm_features(WASM_FEATURES, true);
     // RuntimeBlob admits chain input before the executor lowers known integer products.

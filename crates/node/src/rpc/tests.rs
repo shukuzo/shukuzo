@@ -1572,7 +1572,12 @@ async fn runtime_version_answers_without_compiling() {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
     let genesis = store
         .authority_set()
         .advance(core::slice::from_ref(store.chain().genesis()), None)

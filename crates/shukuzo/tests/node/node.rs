@@ -3,7 +3,6 @@
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::Pin;
 use futures::FutureExt as _;
-use rayon::ThreadPoolBuilder;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
@@ -86,13 +85,12 @@ pub(crate) fn configuration(
 }
 
 /// The store of the node `config` configures over `document`, opened as the service opens it with
-/// the pruning `command` requests, on `threads` threads, and the chain's genesis storage. Its
+/// the pruning `command` requests, and the chain's genesis storage. Its
 /// executor compiles through the build directory's cache, as a node caches under its base path.
 pub(crate) fn store(
     config: &Configuration,
     command: &Command,
     document: &[u8],
-    threads: usize,
 ) -> Result<(Arc<Store>, Storage), Box<dyn core::error::Error + Send + Sync>> {
     let (chain, genesis) = service::chain(
         config,
@@ -122,11 +120,7 @@ pub(crate) fn store(
         chain,
         pruning,
         service::resources(
-            shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
-                effects: shukuzo_store::sync::testing::observed,
-            },
+            shukuzo_store::sync::testing::observed,
             shukuzo_store::SeedableRandomState::fixed(),
         ),
         &shukuzo_store::testing::RANDOMNESS,

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rayon::ThreadPoolBuilder;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::merkle::Entry;
@@ -299,26 +298,7 @@ fn restore(root: &Path, image: &Image) {
 /// range publication.
 const SEEDS: u64 = 40;
 
-fn pools(threads: usize) -> crate::Pools {
-    let pool = || {
-        let thread = std::thread::current();
-        let name = thread.name().expect("the test names its workers").to_owned();
-        Arc::new(
-            ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(move |index| format!("{name}/{index}"))
-                .build()
-                .unwrap(),
-        )
-    };
-    crate::Pools { state: pool(), closing: pool(), effects: crate::sync::testing::observed }
-}
-
-fn open_with(
-    recovery: &Recovery,
-    directory: &Path,
-    pools: crate::Pools,
-) -> Result<Arc<Store>, StoreError> {
+fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError> {
     Store::open(
         directory,
         Arc::clone(&recovery.chain),
@@ -329,16 +309,12 @@ fn open_with(
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools,
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
     )
-}
-
-fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Store>, StoreError> {
-    open_with(recovery, directory, pools(threads))
 }
 
 /// Runs `operation` until the first synchronization of the directory `root` at which `stop`
@@ -385,12 +361,12 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
         &root,
         |root| root.join("store.redb").exists(),
         || {
-            drop(open(&recovery, &root, 1));
+            drop(open(&recovery, &root));
         },
     );
     assert!(root.join("store.redb").exists() && root.join("pending/store.redb").exists());
-    stopped_at(&mut power, &root, |_| true, || drop(open(&recovery, &root, 1)));
-    drop(open(&recovery, &root, 1).unwrap());
+    stopped_at(&mut power, &root, |_| true, || drop(open(&recovery, &root)));
+    drop(open(&recovery, &root).unwrap());
     for seed in 0..CREATION_SEEDS * 4 {
         let image = {
             let mut disk = power.disk.lock();
@@ -405,7 +381,7 @@ fn a_main_named_before_a_stop_stays_named_through_later_opens() {
             "seed {seed}: {:?}",
             image.keys().collect::<Vec<_>>()
         );
-        drop(open(&recovery, &path, 1).unwrap());
+        drop(open(&recovery, &path).unwrap());
     }
 }
 
@@ -422,7 +398,7 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
         &mut power,
         &root,
         |root| root.join(crate::store::view::FILE).exists() && !root.join("store.redb").exists(),
-        || drop(open(&recovery, &root, 1)),
+        || drop(open(&recovery, &root)),
     );
     let staged = root.join("pending").join("store.redb");
     assert!(root.join(crate::store::view::FILE).exists() && staged.exists());
@@ -438,7 +414,7 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(1),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -457,7 +433,7 @@ fn unnamed(power: &mut PowerLoss, recovery: &Recovery, root: &Path) {
         power,
         root,
         |root| root.join(crate::store::view::FILE).exists() && !root.join("store.redb").exists(),
-        || drop(open(recovery, root, 1)),
+        || drop(open(recovery, root)),
     );
     assert!(root.join(crate::store::view::FILE).exists());
     assert!(root.join("pending").join("store.redb").exists() && !root.join("store.redb").exists());
@@ -477,7 +453,7 @@ fn creating(
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(1),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -505,7 +481,7 @@ fn forward_completion_makes_the_state_durable_before_naming_the_main() {
         &root,
         |root| root.join("store.redb").exists(),
         || {
-            drop(open(&recovery, &root, 1));
+            drop(open(&recovery, &root));
         },
     );
     let mut image = power.disk.lock().stable();
@@ -515,7 +491,7 @@ fn forward_completion_makes_the_state_durable_before_naming_the_main() {
     restore(restored.path(), &image);
     let path = restored.path().join("store");
     assert!(path.join(crate::store::view::FILE).exists(), "{:?}", image.keys().collect::<Vec<_>>());
-    drop(open(&recovery, &path, 1).unwrap());
+    drop(open(&recovery, &path).unwrap());
 }
 
 /// A staged main of one creation beside the published state of another is refused before
@@ -566,7 +542,7 @@ fn forward_completion_names_nothing_for_a_refused_request() {
         Arc::clone(&recovery.chain),
         Vec::new(),
         crate::Resources {
-            pools: pools(1),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
@@ -603,8 +579,8 @@ fn finalized_change_order_survives_reopen_and_later_import() {
     let recovery = Recovery::new();
     let directories =
         [shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch()];
-    let expected = open(&recovery, directories[0].path(), 1).unwrap();
-    let mut actual = open(&recovery, directories[1].path(), 1).unwrap();
+    let expected = open(&recovery, directories[0].path()).unwrap();
+    let mut actual = open(&recovery, directories[1].path()).unwrap();
     recovery.bootstrap(&expected).unwrap();
     recovery.bootstrap(&actual).unwrap();
 
@@ -630,7 +606,7 @@ fn finalized_change_order_survives_reopen_and_later_import() {
         if index == 0 {
             let before = snapshot(&actual);
             drop(actual);
-            actual = open(&recovery, directories[1].path(), 1).unwrap();
+            actual = open(&recovery, directories[1].path()).unwrap();
             assert_snapshot(&snapshot(&actual), &before, index as u64);
         }
     }
@@ -744,7 +720,7 @@ impl Reference {
         let expected = &self.expected;
         let first = recovery.headers[0].number;
         let last = recovery.headers.last().unwrap().number;
-        let store = open(recovery, path, 1).unwrap();
+        let store = open(recovery, path).unwrap();
         intact(&store, seed);
         for index in (0..recovery.changes.len()).filter(|index| operates(recovery, *index)) {
             let hash = recovery.headers[index + 1].hash();
@@ -785,7 +761,7 @@ impl Reference {
         let length = fs::metadata(&damaged).unwrap().len();
         drop(store);
         damage_footer(&damaged, length, &mut random);
-        let refused = open(recovery, path, 1).and_then(|store| {
+        let refused = open(recovery, path).and_then(|store| {
             let pin = store.pin(kind, *from)?;
             let mut rows = pin.scan_blocks(
                 512 << 20,
@@ -815,7 +791,7 @@ impl Reference {
         reached: usize,
     ) {
         let (written, accepted) = (&self.written, &self.accepted);
-        let receiver = open(recovery, path, 1).unwrap();
+        let receiver = open(recovery, path).unwrap();
         intact(&receiver, seed);
         let recovered = snapshot(&receiver);
         // reason: a test store's range publication commits its flat rows to the state database
@@ -843,7 +819,7 @@ impl Reference {
         let file = File::import(&mut bytes.as_slice()).unwrap();
         let damaged = receiver.core.directory.join(file.name());
         drop(receiver);
-        let receiver = open(recovery, path, 1).unwrap();
+        let receiver = open(recovery, path).unwrap();
         damage_footer(&damaged, bytes.len() as u64, &mut random);
         let read = || -> Result<(), StoreError> {
             let pin = receiver.pin(kind, *from)?;
@@ -911,13 +887,13 @@ fn closed(store: &Store, directory: &Path) -> Vec<(Kind, u32, Vec<u8>)> {
     files
 }
 
-/// Imports the workload over pools of 1, 2 and 8 threads: every closing writes the same files.
+/// Imports the workload three times: every closing writes the same files.
 #[test]
-fn closing_is_thread_count_independent() {
+fn closing_is_deterministic() {
     let recovery = Recovery::new();
-    let files = [1, 2, 8].map(|threads| {
+    let files = [(); 3].map(|()| {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(&recovery, directory.path(), threads).unwrap();
+        let store = open(&recovery, directory.path()).unwrap();
         recovery.bootstrap(&store).unwrap();
         let captured = || {
             rows(&store)
@@ -936,7 +912,7 @@ fn closing_is_thread_count_independent() {
         files
     });
     assert!(files[0].iter().any(|rows| rows.len() > 10));
-    for (threads, actual) in [(2, &files[1]), (8, &files[2])] {
+    for (run, actual) in [(2, &files[1]), (3, &files[2])] {
         let different = files[0]
             .iter()
             .zip(actual)
@@ -944,9 +920,9 @@ fn closing_is_thread_count_independent() {
             .find(|(_, (expected, actual))| expected != actual);
         assert!(
             different.is_none(),
-            "canonical records/bytes differ between 1 and {threads} workers at {different:?}"
+            "canonical records/bytes differ between runs 1 and {run} at {different:?}"
         );
-        assert_eq!(files[0].len(), actual.len(), "closing count for 1 and {threads} workers");
+        assert_eq!(files[0].len(), actual.len(), "closing count for runs 1 and {run}");
     }
 }
 
@@ -969,7 +945,7 @@ fn rows(store: &Store) -> Vec<((Kind, u32), file::Record)> {
 fn missing_body_file_keeps_headers() {
     let recovery = Recovery::new();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(&recovery, directory.path(), 1).unwrap();
+    let store = open(&recovery, directory.path()).unwrap();
     recovery.bootstrap(&store).unwrap();
     step(&recovery, &store, 0).unwrap();
     step(&recovery, &store, 1).unwrap();
@@ -999,14 +975,7 @@ fn missing_body_file_keeps_headers() {
 const CREATION_SEEDS: u64 = 4;
 
 /// Opens one recorded creation image, preserving the creation recovery assertions.
-fn recover_creation(
-    recovery: &Recovery,
-    pools: &crate::Pools,
-    image: &Image,
-    loss: u64,
-    seed: u64,
-    calls: u64,
-) -> bool {
+fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, calls: u64) -> bool {
     let directory = shukuzo_test_utils::directory::scratch();
     restore(directory.path(), image);
     let path = directory.path().join("store");
@@ -1015,7 +984,7 @@ fn recover_creation(
         Arc::clone(&recovery.chain),
         Vec::new(),
         crate::Resources {
-            pools: pools.clone(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
@@ -1033,7 +1002,7 @@ fn recover_creation(
             false
         }
     };
-    let store = open_with(recovery, &path, pools.clone()).unwrap();
+    let store = open(recovery, &path).unwrap();
     recovery.bootstrap(&store).unwrap();
     // reason: closing leaves no file of its own in `pending`.
     assert!(match fs::read_dir(path.join("pending")) {
@@ -1049,13 +1018,12 @@ const RECOVERY_SEEDS: u64 = 2;
 /// Opens a creation image while power is lost at each synchronization of that open, and opens
 /// each image the second loss leaves to completion. Each second image is checked before the next
 /// is made, so one image is held at a time.
-fn recover_creation_twice(recovery: &Arc<Recovery>, pools: &crate::Pools, image: &Image) {
+fn recover_creation_twice(recovery: &Arc<Recovery>, image: &Image) {
     let directory = shukuzo_test_utils::directory::scratch();
     restore(directory.path(), image);
     let mut observed = PowerLoss::new(directory.path());
     let observer: Observer = {
-        let (disk, recovery, pools) =
-            (Arc::clone(&observed.disk), Arc::clone(recovery), pools.clone());
+        let (disk, recovery) = (Arc::clone(&observed.disk), Arc::clone(recovery));
         Arc::new(move |_, _, _| {
             if std::thread::panicking() {
                 return;
@@ -1068,7 +1036,7 @@ fn recover_creation_twice(recovery: &Arc<Recovery>, pools: &crate::Pools, image:
                 };
                 let directory = shukuzo_test_utils::directory::scratch();
                 restore(directory.path(), &second);
-                let reopened = open_with(&recovery, &directory.path().join("store"), pools.clone());
+                let reopened = open(&recovery, &directory.path().join("store"));
                 assert!(
                     reopened.as_ref().is_ok_and(|store| store.head().is_none()),
                     "{:?}, names {:?}",
@@ -1080,7 +1048,7 @@ fn recover_creation_twice(recovery: &Arc<Recovery>, pools: &crate::Pools, image:
     };
     let capturing = observed.before(observer);
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        drop(open_with(recovery, &directory.path().join("store"), pools.clone()).unwrap());
+        drop(open(recovery, &directory.path().join("store")).unwrap());
     }));
     drop(capturing);
     if let Err(panic) = driven {
@@ -1098,16 +1066,14 @@ fn recover_creation_twice(recovery: &Arc<Recovery>, pools: &crate::Pools, image:
 fn recorded_creation_images_leave_no_store() {
     let cuts: Arc<[u64]> = (0..CREATION_SEEDS).collect();
     let recovery = Arc::new(Recovery::new());
-    let shared_pools = pools(1);
     let reference = shukuzo_test_utils::directory::scratch();
     let mut observed = PowerLoss::new(reference.path());
     let complete = Arc::new(Mutex::new(Vec::new()));
     let observer: Observer = {
-        let (disk, cuts, recovery, shared_pools, complete) = (
+        let (disk, cuts, recovery, complete) = (
             Arc::clone(&observed.disk),
             Arc::clone(&cuts),
             Arc::clone(&recovery),
-            shared_pools.clone(),
             Arc::clone(&complete),
         );
         Arc::new(move |_, _, _| {
@@ -1121,19 +1087,16 @@ fn recorded_creation_images_leave_no_store() {
                     disk.random = SplitMix64(seed);
                     disk.image()
                 };
-                let recovered =
-                    recover_creation(&recovery, &shared_pools, &image, loss, seed, loss);
+                let recovered = recover_creation(&recovery, &image, loss, seed, loss);
                 complete.lock().push(recovered);
-                recover_creation_twice(&recovery, &shared_pools, &image);
+                recover_creation_twice(&recovery, &image);
             }
         })
     };
     let capturing = observed.before(observer);
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        store = Some(
-            open_with(&recovery, &reference.path().join("store"), shared_pools.clone()).unwrap(),
-        );
+        store = Some(open(&recovery, &reference.path().join("store")).unwrap());
         drop(store.take());
     }));
     drop(capturing);
@@ -1150,7 +1113,7 @@ fn recorded_creation_images_leave_no_store() {
             disk.random = SplitMix64(seed);
             disk.image()
         };
-        let recovered = recover_creation(&recovery, &shared_pools, &image, calls + 1, seed, calls);
+        let recovered = recover_creation(&recovery, &image, calls + 1, seed, calls);
         complete.lock().push(recovered);
     }
     let complete = complete.lock();
@@ -1162,7 +1125,6 @@ fn recorded_creation_images_leave_no_store() {
 /// removes the other's `pending` database nor commits beside it.
 #[test]
 fn concurrent_creation_is_refused() {
-    let pool = || crate::store::tests::pools();
     let directory = shukuzo_test_utils::directory::scratch();
     let path = directory.path().join("store");
     let tried = Arc::new(AtomicBool::new(false));
@@ -1180,7 +1142,7 @@ fn concurrent_creation_is_refused() {
                     None,
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
-                        pools: pool(),
+                        effects: crate::sync::testing::observed,
                         budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     },
                     None,
@@ -1198,7 +1160,7 @@ fn concurrent_creation_is_refused() {
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pool(),
+            effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
@@ -1215,7 +1177,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             Vec::new(),
             crate::Resources {
-                pools: pool(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed()
             }
@@ -1229,7 +1191,7 @@ fn concurrent_creation_is_refused() {
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             Vec::new(),
             crate::Resources {
-                pools: pool(),
+                effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },

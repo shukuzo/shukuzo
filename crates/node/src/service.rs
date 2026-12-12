@@ -10,19 +10,9 @@
     reason = "`pool`, `prepared`, `rpc`, `consensus`, `engines` and `runtime_apis` have their external interface at the service path, which main, the benches and the integration tests use"
 )]
 
-/// P, the available parallelism: JSON-RPC serves on P threads, and its throughput, fairness and
-/// lag are stated against P. CPU availability is runtime-dependent, so the constant selects the
-/// upstream function.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one definition of P that every command, the serving limit and the tests share"
-)]
-#[expect(
-    clippy::min_ident_chars,
-    reason = "the serving limits, their fairness and lag are stated against P, and every command spells it"
-)]
-pub(crate) const P: fn() -> std::io::Result<core::num::NonZeroUsize> =
-    std::thread::available_parallelism;
+/// How many served computations run at once: JSON-RPC serves on as many threads and admits as
+/// many calls, and Flight SQL statements and their planning hold the same permits.
+pub const SERVING: usize = 2;
 
 pub use crate::informant::Moment;
 pub use crate::pool::TransactionPool;
@@ -260,59 +250,30 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
-/// Closing tasks one store runs at once, the closing pool's width on larger machines; it bounds
-/// simultaneous workspaces, not throughput.
-pub const CLOSING_WORKERS: usize = 8;
-
-/// The process's SQL planning pool, at available parallelism, separate from async serving and
-/// native source workers. Jobs retain their resources until they end, including after cancellation.
+/// The process's SQL planning pool, `SERVING` threads named `sql-plan-{i}`, separate from async
+/// serving and native source workers. Jobs retain their resources until they end, including after
+/// cancellation.
 pub fn planning_worker() -> Result<PlanningWorker, std::io::Error> {
     let pool = planning_pool()?;
     Ok(PlanningWorker::new(move |job| pool.spawn(job)))
 }
 
 fn planning_pool() -> Result<Arc<ThreadPool>, std::io::Error> {
-    pool("sql-plan", P()?.get(), Some(PLANNING_STACK_BYTES))
-}
-
-/// The state and closing pools one node process gives its store.
-///
-/// Their threads are named `state-{i}` and `closing-{i}`, within Linux's 15-byte thread name, so a
-/// thread listing, a sampler or a panic message attributes their work.
-pub fn pools() -> Result<shukuzo_store::Pools, std::io::Error> {
-    let parallelism = P()?.get();
-    Ok(shukuzo_store::Pools {
-        state: pool("state", parallelism, None)?,
-        closing: pool("closing", parallelism.min(CLOSING_WORKERS), None)?,
-        effects: shukuzo_store::sync::issue,
-    })
-}
-
-/// A pool of `threads` threads named `{role}-{i}`, each with `stack` bytes of stack where given.
-fn pool(
-    role: &'static str,
-    threads: usize,
-    stack: Option<usize>,
-) -> Result<Arc<ThreadPool>, std::io::Error> {
     let builder = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(move |index| format!("{role}-{index}"));
-    let builder = match stack {
-        Some(bytes) => builder.stack_size(bytes),
-        None => builder,
-    };
+        .num_threads(SERVING)
+        .thread_name(|index| format!("sql-plan-{index}"))
+        .stack_size(PLANNING_STACK_BYTES);
     builder.build().map(Arc::new).map_err(std::io::Error::other)
 }
 
-/// Builds rayon's global pool once, at the machine's available parallelism.
+/// Builds rayon's global pool once, with one thread.
 ///
-/// The binary owns it: wasmtime's parallel compilation reaches it from any thread outside a pool
-/// (`rayon-core-1.13.0/src/registry.rs:162,324-334`), which would otherwise build it lazily.
+/// The binary owns it: the BLS12-381 host calls run ark-ec's chunked pairing loop, whose
+/// `parallel` feature sp-crypto-ec-utils' `std` forces, on it from any thread outside a pool
+/// (`rayon-core-1.13.0/src/registry.rs:162,324-334`), and rayon would otherwise build it lazily
+/// at the machine's width. Drand's pulse verification passes that loop one chunk.
 pub fn global_pool() -> Result<(), std::io::Error> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(P()?.get())
-        .build_global()
-        .map_err(std::io::Error::other)
+    rayon::ThreadPoolBuilder::new().num_threads(1).build_global().map_err(std::io::Error::other)
 }
 
 /// GRANDPA imports a block's justification, and its voter persists one, only every this many
@@ -457,12 +418,12 @@ fn levels(base: &Path, data: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
 
 /// The node's store resources with its cache and descriptor budgets.
 pub fn resources(
-    pools: shukuzo_store::Pools,
+    effects: shukuzo_store::sync::Effects,
     hasher: SeedableRandomState,
 ) -> shukuzo_store::Resources {
     shukuzo_store::Resources {
         hasher,
-        pools,
+        effects,
         budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
     }
 }
@@ -615,7 +576,7 @@ pub fn open(
     data_directories(
         config.base_path.path(),
         &config.data_path.join("executor"),
-        resources.pools.effects,
+        resources.effects,
     )?;
     open_admitted(config, admission, inputs, chain, pruning, resources, randomness)
 }
@@ -870,7 +831,7 @@ pub fn new_partial(
             import_queue,
             transaction_pool,
             link,
-            serving: Arc::new(tokio::sync::Semaphore::new(P()?.get())),
+            serving: Arc::new(tokio::sync::Semaphore::new(SERVING)),
             consensus,
             voter,
             head_executing,
