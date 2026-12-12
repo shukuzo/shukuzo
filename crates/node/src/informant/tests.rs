@@ -536,7 +536,7 @@ async fn terminated_network_backend_ends_the_node() {
     drop(node.parts.backend);
     drop(node.parts.keystore_container);
     drop(node.parts.transaction_pool);
-    drop((node.parts.link, node.parts.serving, node.parts.consensus, node.parts.voter));
+    drop((node.parts.link, node.parts.serving, node.parts.consensus));
     let client_tasks = client_tasks.into_task_registry();
     for (name, tasks) in [("backend", &backend_tasks), ("client", &client_tasks)] {
         let running = match tokio::time::timeout(

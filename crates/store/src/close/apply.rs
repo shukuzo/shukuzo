@@ -494,10 +494,10 @@ mod tests {
     /// The writes of three file ranges whose blocks each rewrite 16 of 4096 keys with hashed
     /// values, a quarter of the keys per range, counted per range: a drain writes no page of the
     /// state database; the close commits the state database once, flushed, as one two-phase
-    /// commit, whose syncs are redb's two plus one per file growth. The state database's allocated
-    /// pages stay within twice its tables' pages; its file length, which redb doubles below one
-    /// full region, is printed beside them. The bytes per block of each file kind are printed
-    /// against a bound of 0.9 MB per block.
+    /// commit, whose syncs are redb's two plus one when the file grew. The state database's
+    /// allocated pages stay within twice its tables' pages; its file length, which redb doubles
+    /// below one full region, is printed beside them. The bytes per block of each file kind are
+    /// printed against a bound of 0.9 MB per block.
     #[test]
     fn ranges_write_the_state_database_once() {
         const KEYS: u32 = 4096;

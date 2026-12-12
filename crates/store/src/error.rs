@@ -157,8 +157,8 @@ pub enum StoreError {
     },
     /// The authenticated ancestry changed while it was recorded.
     AncestryMismatch,
-    /// The live importers stopped before the store recorded the configured hard fork at `block`
-    /// under set `set`; the next start continues under the declared set.
+    /// Import reached the configured hard fork at `block`, which declares set `set`; the next
+    /// start records it and continues under the declared set.
     AuthoritySetExpired {
         /// The fork's block number.
         block: u32,

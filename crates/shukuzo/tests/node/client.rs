@@ -452,7 +452,6 @@ async fn check_cell(
                 link: _,
                 serving: _,
                 consensus: _,
-                voter: _,
                 head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), history.genesis_storage.clone()).unwrap();
@@ -994,7 +993,6 @@ fn upgrade(
                 link: _,
                 serving: _,
                 consensus: _,
-                voter: _,
                 head_executing: _,
             },
     } = service;
@@ -1134,7 +1132,6 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
                 link: _,
                 serving: _,
                 consensus: _,
-                voter: _,
                 head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
@@ -1455,7 +1452,6 @@ async fn calls_pin_their_block() {
                 link: _,
                 serving: _,
                 consensus: _,
-                voter: _,
                 head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();

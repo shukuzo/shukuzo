@@ -13,6 +13,7 @@ use sp_core::Pair as _;
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::Keystore as _;
 
+use crate::service::engines::tests::constructions;
 use crate::service::tests::justify;
 use crate::service::{Consensus, Service};
 
@@ -27,14 +28,8 @@ pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
     module
 }
 
-/// The BABE engines the live engines built, and whether they selected the live chain's.
-pub(crate) fn constructions(consensus: &Consensus) -> (usize, bool) {
-    let counted = |site| consensus.counts.counted(site);
-    (counted(crate::probe::Site::BabeBuilt), counted(crate::probe::Site::BabeChained) > 0)
-}
-
 pub(crate) async fn unchanged(module: &RpcModule<()>, consensus: &Consensus) -> Value {
-    let before = constructions(consensus);
+    let before = constructions(&consensus.engines);
     let request =
         json!({"jsonrpc":"2.0","id":1,"method":"babe_epochAuthorship","params":[]}).to_string();
     let mut answers = Vec::new();
@@ -45,7 +40,11 @@ pub(crate) async fn unchanged(module: &RpcModule<()>, consensus: &Consensus) -> 
             .unwrap();
         answers.push(serde_json::from_str::<Value>(&answer).unwrap());
     }
-    assert_eq!(constructions(consensus), before, "RPC requests construct no consensus engine");
+    assert_eq!(
+        constructions(&consensus.engines),
+        before,
+        "RPC requests construct no consensus engine"
+    );
     assert!(answers.windows(2).all(|pair| pair[0] == pair[1]));
     answers.remove(0)
 }
@@ -147,7 +146,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Aura));
     let rpc = module(&partial, &store);
     assert_eq!(unchanged(&rpc, engines).await["error"]["message"], json!("Method not found"));
-    let before = constructions(engines);
+    let before = constructions(&engines.engines);
     let genesis = store.chain().genesis().clone();
     let mut current = generated::epoch(1, 13);
     current.config = BabeEpochConfiguration {
@@ -243,7 +242,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     assert_eq!(claims["secondary_vrf"], serde_json::json!((13u64..23).collect::<Vec<_>>()));
 
     assert!(
-        !before.1 && constructions(engines).1,
+        !before.1 && constructions(&engines.engines).1,
         "the state import constructs its consensus engine"
     );
     drop(rpc);

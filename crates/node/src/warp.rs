@@ -457,8 +457,8 @@ pub struct Network {
 ///
 /// SDK warp sync, `sdk` given that target,
 /// downloads the target block: the warp receives its state and imports it through `engines`, whose
-/// import publishes the target as the best block SDK sync announces, and tells SDK sync the target is
-/// finalized; chain sync's peers join at it (`Strategy`).
+/// import restores the target's consensus mode and makes it the best block SDK sync announces, and
+/// tells SDK sync the target is finalized; chain sync's peers join at it (`Strategy`).
 pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     store: Arc<Store>,
     proving: Proving,

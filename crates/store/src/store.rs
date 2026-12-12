@@ -4421,8 +4421,8 @@ impl Store {
     }
 
     /// Records the hard fork's finalized path and declared GRANDPA set. The caller holds
-    /// the import write guard before live consensus starts or after its importers and voter
-    /// have been dropped. An earlier authority enactment leaves the crossing pending.
+    /// the import write guard before the service's importers and voter exist. An earlier
+    /// authority enactment leaves the crossing pending.
     pub fn cross(&self) -> Result<(), StoreError> {
         let Some(ControlFlow::Continue(Crossing { authorities, at: _, blocks, enacted })) =
             self.prepare_crossing()?

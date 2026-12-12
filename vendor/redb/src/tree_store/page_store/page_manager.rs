@@ -915,6 +915,15 @@ impl TransactionalMemory {
     }
 
     fn write_header(&self, header: &DatabaseHeader) -> Result {
+        // A header must not name pages past a file length that a crash could still lose. Every
+        // header written while the database is writable requires recovery, which rebuilds the
+        // layout from the file length and reads those pages past the end of the file: an I/O
+        // error, not a checksum failure, so it cannot fall back to the previous commit, and every
+        // open fails although that commit was intact. No caller holds a writable page, so this
+        // flush writes final pages once.
+        if self.storage.extended() {
+            self.storage.flush()?;
+        }
         self.storage
             .write(0, DB_HEADER_SIZE, true)?
             .mem_mut()
@@ -1723,13 +1732,6 @@ impl TransactionalMemory {
         assert!(new_layout.len() >= layout.len());
 
         self.storage.resize(new_layout.len())?;
-        // Make the larger file durable before its layout can reach the on-disk header. A
-        // subsequent commit writes this layout into the header, whose layout fields are shared by
-        // both commit slots; if a crash persisted that header but not the file extension, every
-        // open would fail with "File truncated below stored layout" even though the previous
-        // durable state was intact. This mirrors the shrink path, which reduces the file only
-        // after the smaller layout is durable.
-        self.storage.sync_file()?;
 
         state.allocators_mut().resize_to(new_layout);
         state.header.set_layout(new_layout);

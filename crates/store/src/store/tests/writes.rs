@@ -474,10 +474,14 @@ fn database_growth_does_not_flush_held_blocks() {
         .unwrap();
     store.close_all().unwrap();
     assert!(fs::metadata(&database).unwrap().len() > before, "actual redb growth");
-    assert!(synchronized.load(Ordering::SeqCst) > 0, "growth reached backend sync");
+    assert_eq!(
+        synchronized.load(Ordering::SeqCst),
+        0,
+        "growth in an unflushed commit reaches no sync"
+    );
     let finalized = store.finalized(None).unwrap().unwrap();
     assert_eq!(finalized.header(), &parent);
-    assert!(store.core.unflushed.load(Ordering::SeqCst), "growth sync is not a flushed commit");
+    assert!(store.core.unflushed.load(Ordering::SeqCst), "growth is not a flushed commit");
     finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
     let finalized = store.finalized(None).unwrap().unwrap();
     assert_eq!(finalized.header(), &header);

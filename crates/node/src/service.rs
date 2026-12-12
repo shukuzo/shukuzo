@@ -20,7 +20,7 @@ pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::concurrency::TARGET;
 pub use crate::rpc::{Listeners, reserve};
-pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown, Voter};
+pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown};
 pub use engines::Engines;
 
 use core::num::NonZeroU32;
@@ -151,7 +151,6 @@ pub struct Parts {
     pub link: GrandpaLinkHalf,
     pub serving: Arc<tokio::sync::Semaphore>,
     pub consensus: Consensus,
-    pub voter: Voter,
     pub head_executing: HeadExecuting,
 }
 
@@ -741,8 +740,9 @@ pub fn new_partial(
 ) -> Result<Service, sc_service::Error> {
     let _client_guard = phase(config, "client")?;
     {
-        // reason: a stop between a hard fork's import and its crossing leaves it held; GRANDPA
-        // reads the declared set only once the store has crossed it.
+        // reason: a hard fork is crossed only here, before any SDK writer exists; the run that
+        // imports it ends there (`End::Crossed`), and GRANDPA reads the declared set only once
+        // the store has crossed it.
         let _import_guard = store.import_lock().write();
         store
             .cross()
@@ -784,8 +784,7 @@ pub fn new_partial(
         grandpa.clone(),
     )?;
     let engines = engines::live(&client, &store, select_chain, prepared, &transaction_pool);
-    let (consensus, voter) =
-        consensus::start(&startup, &store, engines, grandpa).map_err(client_error)?;
+    let consensus = Consensus::new(Arc::clone(&store), engines, grandpa).map_err(client_error)?;
     let import_queue = BasicQueue::new(
         consensus.clone(),
         Box::new(consensus.clone()),
@@ -805,7 +804,6 @@ pub fn new_partial(
             link,
             serving: Arc::new(tokio::sync::Semaphore::new(SERVING)),
             consensus,
-            voter,
             head_executing,
         },
     })
@@ -906,7 +904,6 @@ fn new_full(
         link,
         serving,
         consensus: engines,
-        voter: registration,
         head_executing,
     } = parts;
     let consensus = engines.state();
@@ -1060,17 +1057,24 @@ fn new_full(
             metrics,
         })?;
     // reason: the client notifies no import of initial sync (SDK `client.rs:589-593`), so the SDK
-    // network future (`lib.rs:223-228`) leaves sync's handshake at its first best block; live
-    // consensus publishes each best block an import moves to, and sync announces it here.
-    let mut best = engines.best();
-    let announcing = Arc::clone(&sync_service);
+    // network future (`lib.rs:223-228`) leaves sync's handshake at its first best block; sync
+    // announces each best block a store commit moves to here.
+    let (announcing, best) = (Arc::clone(&sync_service), Arc::clone(&store));
     spawn.spawn(
         "best-block",
         Some("networking"),
         supervised(Arc::downgrade(&store), "best-block", async move {
-            while best.changed().await.is_ok() {
-                let (hash, number) = *best.borrow_and_update();
-                announcing.new_best_block_imported(hash, number);
+            let mut last = best.info().best_hash;
+            // reason: a wait's error is an end the store already holds.
+            while let Ok(committed) = best.changed() {
+                let info = best.info();
+                if info.best_hash != last {
+                    last = info.best_hash;
+                    announcing.new_best_block_imported(info.best_hash, info.best_number);
+                }
+                if committed.await.is_err() {
+                    break;
+                }
             }
             Ok::<(), core::convert::Infallible>(())
         })
@@ -1298,7 +1302,7 @@ fn new_full(
         telemetry: None,
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
     })?;
-    let shutdown = registration.start(essential, voter.boxed());
+    let shutdown = consensus::spawn_voter(essential, voter.boxed());
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);

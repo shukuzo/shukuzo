@@ -112,7 +112,7 @@ async fn prepared_import_skips_queued_without_import_existing() {
         partial.parts.import_queue,
         partial.parts.keystore_container,
         partial.parts.transaction_pool,
-        (partial.parts.link, partial.parts.serving, partial.parts.consensus, partial.parts.voter),
+        (partial.parts.link, partial.parts.serving, partial.parts.consensus),
     ));
     shukuzo_test_support::service::shutdown(partial.task_manager).await;
 }

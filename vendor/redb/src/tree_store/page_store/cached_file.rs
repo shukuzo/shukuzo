@@ -266,6 +266,9 @@ pub(super) struct PagedCachedFile {
     // cannot observe them: pages are copy-on-write, and a freed offset is only reallocated once
     // no live read transaction can reference it.
     committed_pages_buffered: AtomicBool,
+    // True from a resize that grows the file until the next sync, while a crash could still lose
+    // the new length.
+    extended: AtomicBool,
     max_cache_size: usize,
     // Rotates the starting stripe for read-cache eviction
     next_eviction_stripe: AtomicUsize,
@@ -306,6 +309,7 @@ impl PagedCachedFile {
             read_cache_bytes: AtomicUsize::new(0),
             write_buffer_bytes: AtomicUsize::new(0),
             committed_pages_buffered: AtomicBool::new(false),
+            extended: AtomicBool::new(false),
             max_cache_size,
             next_eviction_stripe: AtomicUsize::new(0),
             #[cfg(feature = "cache_metrics")]
@@ -472,9 +476,15 @@ impl PagedCachedFile {
         let old_len = self.file.len()?;
         if len < old_len {
             self.invalidate_read_cache_above(len);
+        } else if len > old_len {
+            self.extended.store(true, Ordering::Release);
         }
 
         self.file.set_len(len)
+    }
+
+    pub(super) fn extended(&self) -> bool {
+        self.extended.load(Ordering::Acquire)
     }
 
     // Drop cached read pages whose offset is at or beyond `threshold`.
@@ -497,7 +507,7 @@ impl PagedCachedFile {
     pub(super) fn flush(&self) -> Result {
         self.flush_write_buffer()?;
 
-        self.file.sync_data()
+        self.sync_file()
     }
 
     pub(super) fn release_unused(&self, offset: u64, len: u64) -> Result<bool> {
@@ -509,10 +519,10 @@ impl PagedCachedFile {
     }
 
     // Make the backing file durable without flushing the in-memory write buffer. `set_len` is
-    // issued directly to the file (it is not buffered), so this is enough to make the current file
-    // length durable, and unlike `flush()` it is safe to call while writable pages are still
-    // outstanding (e.g. during `grow()`).
+    // issued directly to the file (it is not buffered), so this makes the current file length
+    // durable. A failed sync fails the backend, so clearing the mark first loses nothing.
     pub(super) fn sync_file(&self) -> Result {
+        self.extended.store(false, Ordering::Release);
         self.file.sync_data()
     }
 

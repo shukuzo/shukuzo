@@ -70,14 +70,6 @@ pub struct Import {
     received: Option<Arc<shukuzo_store::execution::Completed>>,
 }
 impl Import {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a weak handle is the observation: it must not keep the context alive"
-    )]
-    pub(crate) fn context(&self) -> std::sync::Weak<RuntimeCalls> {
-        Arc::downgrade(&self.context)
-    }
-
     #[expect(clippy::result_large_err, reason = "the service uses the SDK error type")]
     pub(crate) fn new(
         config: ClientConfig<Block>,

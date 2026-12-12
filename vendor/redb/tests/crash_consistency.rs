@@ -1,10 +1,11 @@
 //! Regression test for a crash during a transaction that grows the database file.
 //!
-//! `grow()` extends the file with `set_len` and a subsequent commit writes the grown layout into
-//! the header, whose layout fields are shared by both commit slots. If a crash persisted that
-//! header but not the file extension, every later open failed with
-//! `Corrupted("File truncated below stored layout")` -- permanent data loss -- even though the
-//! previous durable state was intact. The fix makes the file extension durable as the file grows.
+//! `grow()` extends the file with `set_len` and a subsequent commit writes a header that names
+//! pages in the grown part. If a crash persisted that header but not the file extension, recovery
+//! read those pages past the end of the file: an I/O error, not a checksum failure, so it could not
+//! fall back to the previous commit, and every later open failed -- permanent data loss -- even
+//! though the previous durable state was intact. The fix makes the file extension durable before
+//! a header that carries it is written.
 
 #[cfg(feature = "experimental-api-5")]
 use redb::ReadableTable;

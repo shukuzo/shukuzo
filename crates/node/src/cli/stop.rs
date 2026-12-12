@@ -133,8 +133,8 @@ pub enum Ended {
     /// A task the node cannot run without failed: one of Shukuzo's with its error, or one of the
     /// SDK's, whose task manager states no cause.
     Failed(std::sync::Arc<dyn core::error::Error + Send + Sync>),
-    /// The store crossed the configured hard fork at `block` to set `set`: an orderly end, from
-    /// which the next start continues under that set.
+    /// Import reached the configured hard fork at `block`, which declares set `set`: an orderly
+    /// end, from which the next start crosses it and continues under that set.
     Crossed {
         /// The set the fork declares.
         set: u64,

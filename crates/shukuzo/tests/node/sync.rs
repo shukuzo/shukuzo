@@ -1496,7 +1496,6 @@ fn voter_finalization_commits() {
                     import_queue: queue,
                     transaction_pool: pool,
                     link,
-                    voter: registration,
                     backend: _,
                     genesis: _,
                     serving: _,
@@ -1543,7 +1542,7 @@ fn voter_finalization_commits() {
             offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(pool),
         })
         .unwrap();
-        let _shutdown = registration.start(&tasks.spawn_essential_handle(), Box::pin(voter));
+        tasks.spawn_essential_handle().spawn_blocking(service::GRANDPA_VOTER, None, voter);
         let mut authority = node::Sdk::new(tasks, client.clone()).with_task(syncing_ended);
 
         let (node_config, service) = open(

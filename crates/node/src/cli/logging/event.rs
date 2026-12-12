@@ -737,8 +737,8 @@ pub enum Ending<'text> {
     Stopping {
         signal: &'text str,
     },
-    /// The store crossed the configured hard fork at `block` to set `set`; the run ends and the
-    /// next start continues under that set, so the line names the restart that continues it.
+    /// Import reached the configured hard fork at `block`, which declares set `set`; the run ends
+    /// and the next start crosses it, so the line names the restart that continues it.
     Crossed {
         set: u64,
         block: u32,

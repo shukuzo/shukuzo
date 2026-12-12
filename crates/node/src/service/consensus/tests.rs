@@ -1,238 +1,141 @@
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use core::time::Duration;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 use futures::FutureExt as _;
 use parity_scale_codec::Encode as _;
-use sc_client_api::AuxStore as _;
+use sc_client_api::{AuxStore as _, HeaderBackend as _};
 use sc_consensus::{
-    BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
+    BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult,
+    JustificationImport as _, StateAction,
 };
 use shukuzo_store::End;
+use shukuzo_store::finality::record;
 use shukuzo_test_support::{generated, history, spec};
 use shukuzo_test_utils::wait;
 use sp_consensus_babe::digests::{PreDigest, SecondaryPlainPreDigest};
+use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::Pair as _;
 
-use crate::service::consensus::{Shutdown, Voter, Voting, spawn_voter};
+use crate::service::consensus::{Shutdown, spawn_voter};
+use crate::service::engines::tests::constructions;
+use crate::service::tests::{authority, justify};
 
 mod babe_rpc;
 
-/// A completed crossing has no SDK importer or voter left: closed request handles execute
-/// nothing, and the set GRANDPA loads remains the declaration.
+/// The store over `document` at `config`'s data path and the partial service over it.
+fn opened(
+    config: &sc_service::Configuration,
+    document: &[u8],
+) -> (Arc<shukuzo_store::Store>, crate::service::Service) {
+    let (chain, storage) = crate::service::chain(config, document, None, None, None).unwrap();
+    std::fs::create_dir_all(
+        std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
+    )
+    .unwrap();
+    let store = shukuzo_store::testing::open(
+        &crate::service::store_directory(&config.data_path),
+        chain,
+        None,
+        shukuzo_store::sync::testing::observed,
+    );
+    let service = crate::service::new_partial(config, Arc::clone(&store), storage).unwrap();
+    (store, service)
+}
+
+/// Stops `service` and waits for its database, which `store` shares, to close.
+async fn close(store: Arc<shukuzo_store::Store>, service: crate::service::Service) {
+    let closed = store.closed();
+    drop(store);
+    let crate::service::Service { task_manager, parts } = service;
+    drop(parts);
+    shukuzo_test_support::service::shutdown(task_manager).await;
+    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+}
+
+/// A hard fork held behind the enactment its parent signals holds the next block's import until
+/// the justification enacting that change, which crosses the fork: the run ends with the held
+/// import and every later import refused and finality where the justification left it, and the
+/// next start records the fork's finality and declared set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crossed_consensus_has_zero_sdk_writers() {
-    struct Importers {
-        context: std::sync::Weak<crate::prepared::RuntimeCalls>,
-        ended: Option<tokio::sync::oneshot::Sender<usize>>,
-    }
-    impl Drop for Importers {
-        fn drop(&mut self) {
-            if let Some(ended) = self.ended.take() {
-                let _sent = ended.send(self.context.strong_count());
-            }
-        }
-    }
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let genesis = generated::genesis();
-        let first = history::child(&genesis, genesis.state_root);
-        let second = history::child(&first, first.state_root);
-        let third = history::child(&second, second.state_root);
-        let mut origin = spec::fork(0, (genesis.hash(), 0));
-        origin.authorities =
-            vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1)];
-        let mut declared = spec::fork(7, (second.hash(), 2));
-        declared.authorities =
-            vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&[3; 32]).public(), 1)];
-        let document = serde_json::to_vec(&spec::document(
-            "generated",
-            [(sp_storage::well_known_keys::CODE.to_vec(), generated::code())],
-            &[origin, declared],
-        ))
-        .unwrap();
-        let path = directory.path().join("chain.json");
-        std::fs::write(&path, &document).unwrap();
-        let (_, mut config) = crate::tests::configured(
-            &document,
-            &[
-                "--chain",
-                path.to_str().unwrap(),
-                "--base-path",
-                directory.path().to_str().unwrap(),
-                "--no-prometheus",
-            ],
-        );
-        config.network.sync_mode = sc_network::config::SyncMode::Full;
-        let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
-        std::fs::create_dir_all(
-            std::path::Path::new(&crate::service::store_directory(&config.data_path))
-                .parent()
-                .unwrap(),
+async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let genesis = generated::genesis();
+    let next = || vec![(authority(1).public(), 1)];
+    let mut first = history::child(&genesis, genesis.state_root);
+    first.digest.push(sp_runtime::DigestItem::Consensus(
+        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
+            sp_consensus_grandpa::ScheduledChange { next_authorities: next(), delay: 0 },
         )
-        .unwrap();
-        let store = shukuzo_store::testing::open(
-            &crate::service::store_directory(&config.data_path),
-            chain,
-            None,
-            shukuzo_store::sync::testing::observed,
-        );
-        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-        let (link, serving, imports, registration) = (
-            partial.parts.link,
-            partial.parts.serving,
-            partial.parts.consensus,
-            partial.parts.voter,
-        );
-        let mut engines = imports.clone();
-        let context = imports.context.clone();
-        assert!(context.strong_count() > 0);
-
-        let writer = Arc::new(());
-        let voter = Arc::downgrade(&writer);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let written = Arc::clone(&writes);
-        let client = Arc::clone(&partial.parts.client);
-        let (began, started) = tokio::sync::oneshot::channel();
-        let (ended, importers) = tokio::sync::oneshot::channel();
-        let held = Importers { context: context.clone(), ended: Some(ended) };
-        let shutdown = registration.start(
-            &partial.task_manager.spawn_essential_handle(),
-            async move {
-                let _writer = writer;
-                let _importers = held;
-                client.insert_aux(&[(&b"crossing"[..], &b"before"[..])], &[]).unwrap();
-                let _ = written.fetch_add(1, Ordering::SeqCst);
-                began.send(()).unwrap();
-                core::future::pending::<()>().await;
-            }
-            .boxed(),
-        );
-        started.await.unwrap();
-        let incoming = |header| {
-            let mut block =
-                BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, header);
-            block.body = Some(Vec::new());
-            block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-            block
-        };
-        let _ = imports.import_block(incoming(first)).await.unwrap();
-        let _ = imports.import_block(incoming(second)).await.unwrap();
-        assert!(matches!(store.ended(), Some(End::Crossed { set: 7, block: 2 })));
-        assert!(
-            importers.await.unwrap() > 0,
-            "SDK importers keep voter-command senders until the voter drops"
-        );
-        assert_eq!(context.strong_count(), 0, "zero SDK preparation contexts");
-        assert_eq!(voter.strong_count(), 0, "zero voter auxiliary writers");
-        assert!(imports.requests.is_closed());
-        assert!(imports.finality.is_closed());
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        let closed = imports.import_block(incoming(third.clone())).await.unwrap_err();
-        assert!(
-            matches!(&closed, sp_consensus::Error::ClientImport(message)
-                if message == "the live consensus importer has stopped"),
-            "{closed:?}"
-        );
-        assert!(
-            sc_consensus::JustificationImport::import_justification(
-                &mut engines,
-                third.hash(),
-                third.number,
-                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::new()),
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
-        assert_eq!(writes.load(Ordering::SeqCst), 1);
-        assert_eq!(partial.parts.client.get_aux(b"crossing").unwrap(), Some(b"before".to_vec()));
-        let bytes = partial
-            .parts
-            .client
-            .get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET)
-            .unwrap()
-            .unwrap();
-        assert_eq!(shukuzo_store::finality::record::grandpa_set(&bytes).unwrap().0, 7);
-        drop((
-            link,
-            serving,
-            imports,
-            engines,
-            partial.parts.client,
-            partial.parts.backend,
-            partial.parts.import_queue,
-            partial.parts.keystore_container,
-            partial.parts.transaction_pool,
-        ));
-        let registry = shutdown(partial.task_manager).await.unwrap();
-        let _ = crate::cli::stop::wait(
-            async { Ok(registry) },
-            None,
-            crate::cli::stop::tests::deadline(),
-            &mut None,
-        )
-        .await
-        .unwrap();
-    })
-    .await
-    .expect("the crossing stops and drops every SDK writer");
-}
-
-/// A voter that finishes before its stop request yields an error to the crossing.
-#[tokio::test]
-async fn voter_completion_cannot_acknowledge_an_orderly_stop() {
-    let (ended, stopped) = tokio::sync::oneshot::channel();
-    let voting = Voting { future: Some(core::future::ready(()).boxed()), ended: Some(ended) };
-    assert_eq!(voting.now_or_never(), Some(()));
-    assert!(stopped.await.unwrap().is_err());
-}
-
-/// A voter registered after the consensus lifetime closes cannot execute an SDK write.
-#[tokio::test]
-async fn voter_registered_after_crossing_is_dropped_without_a_poll() {
-    struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            if let Some(ended) = self.0.take() {
-                let _sent = ended.send(());
-            }
-        }
+        .encode(),
+    ));
+    let second = history::child(&first, first.state_root);
+    let third = history::child(&second, second.state_root);
+    let mut origin = spec::fork(0, (genesis.hash(), 0));
+    origin.authorities = vec![(authority(0).public(), 1)];
+    let mut declared = spec::fork(7, (second.hash(), 2));
+    declared.authorities = next();
+    let document = serde_json::to_vec(&spec::document(
+        "generated",
+        [(sp_storage::well_known_keys::CODE.to_vec(), generated::code())],
+        &[origin, declared],
+    ))
+    .unwrap();
+    let path = directory.path().join("chain.json");
+    std::fs::write(&path, &document).unwrap();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--no-prometheus",
+        ],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    let incoming = |header| {
+        let mut block = BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, header);
+        block.body = Some(Vec::new());
+        block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+        block
+    };
+    let (store, service) = opened(&config, &document);
+    let importing = &service.parts.consensus;
+    let mut justifying = importing.clone();
+    for header in [&first, &second] {
+        let imported = importing.import_block(incoming(header.clone())).await.unwrap();
+        assert!(matches!(imported, ImportResult::Imported(_)), "{imported:?}");
     }
+    let mut held = importing.import_block(incoming(third.clone()));
+    assert!(held.as_mut().now_or_never().is_none(), "the held fork holds the next import");
+    assert!(store.ended().is_none());
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let manager =
-            sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-        let (register, registered) = tokio::sync::oneshot::channel();
-        drop(registered);
-        let (ended, dropped) = tokio::sync::oneshot::channel();
-        let held = Dropped(Some(ended));
-        let polls = Arc::new(AtomicUsize::new(0));
-        let polled = Arc::clone(&polls);
-        let stop = Voter { register }.start(
-            &manager.spawn_essential_handle(),
-            async move {
-                let _held = held;
-                let _ = polled.fetch_add(1, Ordering::SeqCst);
-                core::future::pending::<()>().await;
-            }
-            .boxed(),
-        );
-        dropped.await.unwrap();
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
-        let registry = stop(manager).await.unwrap();
-        let _ = crate::cli::stop::wait(
-            async { Ok(registry) },
-            None,
-            crate::cli::stop::tests::deadline(),
-            &mut None,
-        )
-        .await
-        .unwrap();
-    })
-    .await
-    .expect("the closed consensus lifetime drops the unpolled voter");
+    let proof = (GRANDPA_ENGINE_ID, justify(&first, 0).encode());
+    justifying.import_justification(first.hash(), first.number, proof).await.unwrap();
+    assert!(matches!(store.ended(), Some(End::Crossed { set: 7, block: 2 })));
+    let refused = wait::completed("the justification releases the held import", held).await;
+    assert!(matches!(refused, Err(sp_consensus::Error::ClientImport(_))), "{refused:?}");
+    let before = shukuzo_store::sync::testing::counts(&store).root_updates;
+    let refused = importing.import_block(incoming(third.clone())).await;
+    assert!(matches!(refused, Err(sp_consensus::Error::ClientImport(_))), "{refused:?}");
+    let proof = (GRANDPA_ENGINE_ID, justify(&second, 1).encode());
+    let refused = justifying.import_justification(second.hash(), second.number, proof).await;
+    assert!(matches!(refused, Err(sp_consensus::Error::ClientImport(_))), "{refused:?}");
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
+    assert!(service.parts.client.header(third.hash()).unwrap().is_none());
+    assert_eq!(service.parts.client.info().finalized_hash, first.hash());
+    let bytes = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+    assert_eq!(record::grandpa_set(&bytes).unwrap(), (1, next()));
+    drop(justifying);
+    close(store, service).await;
+
+    let (store, service) = opened(&config, &document);
+    assert!(store.ended().is_none(), "a crossing at the start ends nothing");
+    assert_eq!(service.parts.client.info().finalized_hash, second.hash());
+    let bytes = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+    assert_eq!(record::grandpa_set(&bytes).unwrap(), (7, next()));
+    close(store, service).await;
 }
 
 /// The stop acknowledgement follows destruction of the SDK future, while its network is live.
@@ -395,18 +298,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         ],
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
-    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
-    std::fs::create_dir_all(
-        std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
-    )
-    .unwrap();
-    let store = shukuzo_store::testing::open(
-        &crate::service::store_directory(&config.data_path),
-        chain,
-        None,
-        shukuzo_store::sync::testing::observed,
-    );
-    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
+    let (store, partial) = opened(&config, &document);
     let rpc = babe_rpc::module(&partial, &store);
     let engines = &partial.parts.consensus;
     let absent = babe_rpc::unchanged(&rpc, engines).await;
@@ -432,7 +324,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         let refused = sc_consensus::Verifier::verify(engines, block).await.err().unwrap();
         assert!(refused.contains("Bad signature"), "slot {slot}: {refused}");
     }
-    assert_eq!(babe_rpc::constructions(engines), (1, false));
+    assert_eq!(constructions(&engines.engines), (1, false));
 
     let publication = engines.state();
     let initial = Arc::clone(&*publication.borrow());
@@ -527,31 +419,13 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         let reader = engines.state();
         assert!(Arc::ptr_eq(&selected, &*reader.borrow()));
     }
-    assert_eq!(babe_rpc::constructions(engines), (1, true));
+    assert_eq!(constructions(&engines.engines), (1, true));
     assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
 
     drop(rpc);
-    let closed = store.closed();
-    drop(store);
-    drop((
-        partial.parts.client,
-        partial.parts.backend,
-        partial.parts.import_queue,
-        partial.parts.keystore_container,
-        partial.parts.transaction_pool,
-        (partial.parts.link, partial.parts.serving, partial.parts.consensus, partial.parts.voter),
-    ));
-    shukuzo_test_support::service::shutdown(partial.task_manager).await;
-    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+    close(store, partial).await;
 
-    let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();
-    let store = shukuzo_store::testing::open(
-        &crate::service::store_directory(&config.data_path),
-        chain,
-        None,
-        shukuzo_store::sync::testing::observed,
-    );
-    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
+    let (store, partial) = opened(&config, &document);
     let rpc = babe_rpc::module(&partial, &store);
     assert_eq!(babe_rpc::unchanged(&rpc, &partial.parts.consensus).await, before_import);
     let publication = partial.parts.consensus.state();
@@ -562,20 +436,11 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));
     }
     assert_eq!(
-        babe_rpc::constructions(&partial.parts.consensus),
+        constructions(&partial.parts.consensus.engines),
         (0, true),
         "one startup construction, zero from reads"
     );
     assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
     drop(rpc);
-    drop(store);
-    drop((
-        partial.parts.client,
-        partial.parts.backend,
-        partial.parts.import_queue,
-        partial.parts.keystore_container,
-        partial.parts.transaction_pool,
-        (partial.parts.link, partial.parts.serving, partial.parts.consensus, partial.parts.voter),
-    ));
-    shukuzo_test_support::service::shutdown(partial.task_manager).await;
+    close(store, partial).await;
 }

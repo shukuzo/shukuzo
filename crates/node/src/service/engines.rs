@@ -1,6 +1,6 @@
 //! Aura and BABE engine selection, restoration and block import.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use parking_lot::Mutex;
@@ -26,15 +26,6 @@ use sp_runtime::traits::Header as _;
 use sp_storage::well_known_keys::CODE;
 
 use crate::service::{Client, ConsensusMode, Import, TransactionPool};
-
-/// Where the engines' published consensus selection comes from.
-#[derive(Clone, Copy)]
-pub(crate) enum Selection {
-    /// The verified state of a state import, which BABE restores.
-    Restored,
-    /// The best block the importer holds.
-    Imported,
-}
 
 /// The Aura and BABE verifiers and block imports of Subtensor's import queue.
 ///
@@ -64,13 +55,10 @@ struct Babe {
 /// BABE's verifiers and block imports. A peer's header chooses only which imported parent's state
 /// BABE's configuration is read from, so one is built per distinct configuration, keyed by its
 /// encoding, however many headers name it; the live chain's is restored from verified state or
-/// selected after import.
+/// selected after import, and every clone of the engines sees it.
+#[derive(Default)]
 struct Babes {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the live chain's engine is selected at its first BABE header, after the importer exists"
-    )]
-    chain: OnceLock<Arc<Babe>>,
+    chain: Mutex<Option<Arc<Babe>>>,
     built: Mutex<Built>,
 }
 
@@ -191,29 +179,6 @@ impl Engines {
         }
     }
 
-    /// The table the consensus reads these engines' counts from: theirs, under test.
-    pub(crate) fn shared_counts(&self) -> crate::Counted {
-        cfg_select! {
-            test => self.counts.clone(),
-            _ => {
-                let _ = (&self.counts,);
-            }
-        }
-    }
-
-    pub(crate) const fn importer(&self) -> &Import {
-        &self.grandpa
-    }
-
-    pub(crate) fn initial(
-        &mut self,
-        store: &Store,
-    ) -> Result<((H256, u32), Arc<ConsensusMode>), EngineError> {
-        let _import_guard = store.import_lock().read();
-        let info = self.client.info();
-        Ok(((info.best_hash, info.best_number), self.restore()?))
-    }
-
     fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, EngineError> {
         let info = self.client.info();
         if info.finalized_state.is_none() {
@@ -240,39 +205,37 @@ impl Engines {
         Ok(Some(authoring(config)?))
     }
 
-    fn restore(&mut self) -> Result<Arc<ConsensusMode>, EngineError> {
-        let Some(config) = self.babe_configuration()? else {
-            #[expect(clippy::disallowed_types, reason = "the empty cell of the `chain` field")]
-            let babe = Babes { chain: OnceLock::new(), built: Mutex::new(Built::default()) };
-            self.babe = Arc::new(babe);
-            return Ok(Arc::new(ConsensusMode::Aura));
+    /// Resets the live chain's BABE engine to the one the best block's verified state selects,
+    /// and returns that block's mode. `BabeApi_configuration` runs only here.
+    pub(crate) fn restore(&self, store: &Store) -> Result<Arc<ConsensusMode>, EngineError> {
+        let _import_guard = store.import_lock().read();
+        let chain = self.babe_configuration()?.map(|config| self.build(config)).transpose()?;
+        let selected = match &chain {
+            Some(babe) => {
+                self.count(crate::probe::Site::BabeChained, 1);
+                Arc::clone(&babe.state)
+            }
+            None => Arc::new(ConsensusMode::Aura),
         };
-        let (block_import, link) = sc_consensus_babe::block_import(
-            config.clone(),
-            self.grandpa.clone(),
-            Arc::clone(&self.client),
-        )
-        .map_err(Box::new)?;
-        let babe = Arc::new(Babe {
-            verifier: self.babe_verifier(config, &link),
-            block_import,
-            state: Arc::new(ConsensusMode::Babe(link)),
-        });
-        let selected = Arc::clone(&babe.state);
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the cell holds the engine restored from verified state"
-        )]
-        let chain = OnceLock::from(babe);
-        self.babe = Arc::new(Babes { chain, built: Mutex::new(Built::default()) });
-        self.count(crate::probe::Site::BabeChained, 1);
+        self.babe.built.lock().clear();
+        *self.babe.chain.lock() = chain;
         Ok(selected)
     }
 
-    fn selected(&self, previous: &Arc<ConsensusMode>) -> Result<Arc<ConsensusMode>, EngineError> {
-        if self.babe_configuration()?.is_some() {
+    /// The best block's mode, from its pre-runtime digest: BABE's live engine, which the import
+    /// or restoration that made a BABE block best selected, or Aura, `previous` when it was.
+    pub(crate) fn selected(
+        &self,
+        previous: &Arc<ConsensusMode>,
+    ) -> Result<Arc<ConsensusMode>, EngineError> {
+        let best = self.client.info().best_hash;
+        let Some(header) = self.client.header(best).map_err(Box::new)? else {
+            return Err(EngineError::UnknownHead { hash: best });
+        };
+        if is_babe_digest(&header) {
+            let chain = self.babe.chain.lock().clone();
             // reason: a successful BABE import or restoration selects its ordinary live engine.
-            let babe = self.babe.chain.get().expect("a successful import selected the BABE engine");
+            let babe = chain.expect("a successful import selected the BABE engine");
             return Ok(Arc::clone(&babe.state));
         }
         Ok(match previous.as_ref() {
@@ -281,38 +244,10 @@ impl Engines {
         })
     }
 
-    pub(crate) fn publish(
-        &mut self,
-        store: &Store,
-        best: &tokio::sync::watch::Sender<(H256, u32)>,
-        published: &tokio::sync::watch::Sender<Arc<ConsensusMode>>,
-        selection: Selection,
-    ) -> Result<(), shukuzo_store::StoreError> {
-        let _import_guard = store.import_lock().read();
-        let info = self.client.info();
-        let head = (info.best_hash, info.best_number);
-        // reason: a best block binds its state; closing cannot change its consensus selection.
-        if matches!(selection, Selection::Imported) && *best.borrow() == head {
-            return Ok(());
-        }
-        let previous = Arc::clone(&*published.borrow());
-        let selected = match selection {
-            Selection::Restored => self.restore().map_err(client_error)?,
-            Selection::Imported => self.selected(&previous).map_err(client_error)?,
-        };
-        if !Arc::ptr_eq(&selected, &previous) {
-            let _ = published.send_replace(selected);
-        }
-        let _ = best.send_if_modified(|announced| core::mem::replace(announced, head) != head);
-        Ok(())
-    }
-
     /// The engines of one warp target import: its received state is this call's input, so BABE's
     /// configuration and the preparation handoff read it, and BABE's import, built over this
     /// call's GRANDPA import, stays with the call.
     pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
-        #[expect(clippy::disallowed_types, reason = "the empty cell of the `chain` field")]
-        let babe = Arc::new(Babes { chain: OnceLock::new(), built: Mutex::new(Built::default()) });
         Self {
             client: Arc::clone(&self.client),
             executor: self.executor.clone(),
@@ -320,7 +255,7 @@ impl Engines {
             grandpa: self.grandpa.receiving(Arc::clone(&completed)),
             offchain_tx_pool_factory: self.offchain_tx_pool_factory.clone(),
             aura: Arc::clone(&self.aura),
-            babe,
+            babe: Arc::default(),
             received: Some(completed),
             counts: crate::Counted::default(),
         }
@@ -335,8 +270,9 @@ impl Engines {
     /// client has checked that state against the header. The configuration supplies only BABE's first `Epoch`; later ones come
     /// from headers and BABE's own auxiliary data.
     fn babe(&self, block: &BlockImportParams<Block>) -> Result<Arc<Babe>, EngineError> {
-        if let Some(babe) = self.babe.chain.get() {
-            return Ok(Arc::clone(babe));
+        let chain = self.babe.chain.lock().clone();
+        if let Some(babe) = chain {
+            return Ok(babe);
         }
         let config =
             if let StateAction::ApplyChanges(StorageChanges::Import(_)) = &block.state_action {
@@ -356,17 +292,7 @@ impl Engines {
         {
             return Ok(Arc::clone(babe));
         }
-        let (block_import, link) = sc_consensus_babe::block_import(
-            config.clone(),
-            self.grandpa.clone(),
-            Arc::clone(&self.client),
-        )
-        .map_err(Box::new)?;
-        let babe = Arc::new(Babe {
-            verifier: self.babe_verifier(config, &link),
-            block_import,
-            state: Arc::new(ConsensusMode::Babe(link)),
-        });
+        let babe = self.build(config)?;
         if block.with_state() {
             return Ok(babe);
         }
@@ -379,6 +305,21 @@ impl Engines {
             }
         };
         Ok(Arc::clone(kept))
+    }
+
+    /// BABE's verifier and block import under `config`, over these engines' GRANDPA import.
+    fn build(&self, config: BabeConfiguration) -> Result<Arc<Babe>, EngineError> {
+        let (block_import, link) = sc_consensus_babe::block_import(
+            config.clone(),
+            self.grandpa.clone(),
+            Arc::clone(&self.client),
+        )
+        .map_err(Box::new)?;
+        Ok(Arc::new(Babe {
+            verifier: self.babe_verifier(config, &link),
+            block_import,
+            state: Arc::new(ConsensusMode::Babe(link)),
+        }))
     }
 
     fn babe_verifier(
@@ -516,10 +457,11 @@ impl BlockImport<Block> for Engines {
             let imported = babe.block_import.import_block(block).await?;
             if matches!(imported, ImportResult::Imported(_)) {
                 // reason: only an imported block selects an engine for subsequent live imports.
-                let _ = self.babe.chain.get_or_init(|| {
+                let mut chain = self.babe.chain.lock();
+                if chain.is_none() {
                     self.count(crate::probe::Site::BabeChained, 1);
-                    babe
-                });
+                    *chain = Some(babe);
+                }
             }
             Ok(imported)
         } else {
@@ -536,8 +478,6 @@ pub(crate) fn live(
     grandpa: Import,
     pool: &Arc<TransactionPool>,
 ) -> Engines {
-    #[expect(clippy::disallowed_types, reason = "the empty cell of the `chain` field")]
-    let babe = Arc::new(Babes { chain: OnceLock::new(), built: Mutex::new(Built::default()) });
     Engines {
         client: Arc::clone(client),
         executor: store.chain().executor().clone(),
@@ -545,7 +485,7 @@ pub(crate) fn live(
         grandpa,
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(Arc::clone(pool)),
         aura: aura_verifier(client),
-        babe,
+        babe: Arc::default(),
         received: None,
         counts: crate::Counted::default(),
     }
@@ -579,4 +519,4 @@ fn aura_verifier(client: &Arc<Client>) -> Arc<dyn Verifier<Block>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

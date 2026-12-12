@@ -92,8 +92,8 @@ enum Synced {
     /// One of a flushed commit's two syncs of the state database.
     State,
     /// redb's sync of a database file it grew, making the length durable before a commit's
-    /// header names it (redb 4.2.0 `page_manager.rs:1584-1590`): the database's own, whatever
-    /// the transaction writes.
+    /// header names it (vendor/redb `TransactionalMemory::write_header`, the first header write
+    /// after growth): the database's own, whatever the transaction writes.
     Grown,
     /// A written file, by its path relative to the store's directory.
     File(PathBuf),

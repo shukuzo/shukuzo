@@ -8,6 +8,12 @@ use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
 use sp_core::Pair as _;
 
+/// The BABE engines `engines` built, and whether they selected the live chain's.
+pub(crate) fn constructions(engines: &super::Engines) -> (usize, bool) {
+    let counted = |site| engines.counts.counted(site);
+    (counted(crate::probe::Site::BabeBuilt), counted(crate::probe::Site::BabeChained) > 0)
+}
+
 /// Completing a span records its final partial range before releasing its execution slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn historical_worker_records_its_terminal_partial_range() {

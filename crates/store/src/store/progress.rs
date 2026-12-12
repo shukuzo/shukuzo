@@ -25,8 +25,8 @@ pub enum End {
     Failed(Arc<dyn error::Error + Send + Sync>),
     /// An orderly stop, by its cause.
     Stopping(Cause),
-    /// The live importers and GRANDPA stopped before the store recorded the configured hard
-    /// fork at `block` under set `set`. The next start continues under the declared set.
+    /// Import reached the configured hard fork at `block`, which declares set `set`. The next
+    /// start records it before any importer or voter exists and continues under that set.
     Crossed {
         /// The set recorded at the fork.
         set: u64,

@@ -104,10 +104,10 @@ async fn imports(service: &mut service::Service, header: &Header) {
 }
 
 /// The chain input's ordinary hard fork at block 2 declares set 7, of the authority from `NEXT`,
-/// where GRANDPA holds genesis's set: importing block 2 crosses it, the store finalizing it as
-/// its configured hash authenticates it, writing set 7 as GRANDPA's record and ending the run's
-/// progress, and the next start's GRANDPA refuses a later block's justification by the genesis set and finalizes one
-/// by set 7.
+/// where GRANDPA holds genesis's set: importing block 2 ends the run's progress, which refuses
+/// later blocks, and the next start crosses it, the store finalizing it as its configured hash
+/// authenticates it and writing set 7 as GRANDPA's record, and its GRANDPA refuses a later
+/// block's justification by the genesis set and finalizes one by set 7.
 #[test]
 fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
     run(async |[directory]| {
@@ -121,16 +121,25 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
         imports(&mut service, &first).await;
         assert_eq!(service.parts.client.info().finalized_number, 0);
         imports(&mut service, &second).await;
-        assert_eq!(service.parts.client.info().finalized_hash, second.hash());
-        let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
-        assert_eq!(record::grandpa_set(&bytes).unwrap(), (7, grandpa(&NEXT)));
         assert!(matches!(
             service.parts.backend.ended(),
             Some(shukuzo_store::End::Crossed { set: 7, block: 2 })
         ));
+        let refused = queue::import(
+            &mut service.task_manager,
+            &mut service.parts.import_queue,
+            BlockOrigin::NetworkBroadcast,
+            incoming(&[(third.clone(), None)]),
+        )
+        .await;
+        assert!(matches!(refused[..], [(Err(_), _)]), "{refused:?}");
+        assert_eq!(service.parts.client.info().finalized_number, 0);
         close(service).await;
         let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
         assert!(service.parts.backend.ended().is_none());
+        assert_eq!(service.parts.client.info().finalized_hash, second.hash());
+        let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+        assert_eq!(record::grandpa_set(&bytes).unwrap(), (7, grandpa(&NEXT)));
         imports(&mut service, &third).await;
         assert!(
             !justification(&mut service, &third, justify(&third, &SEED, 0)).await,
@@ -201,21 +210,22 @@ fn hard_fork_crossing_keeps_the_declared_set_with_a_queued_successor() {
             service.parts.backend.ended(),
             Some(shukuzo_store::End::Crossed { set: 7, block: 2 })
         ));
-        let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
-        assert_eq!(
-            record::grandpa_set(&bytes).unwrap(),
-            (7, grandpa(&NEXT)),
-            "the queued successor cannot replace the declared set"
-        );
         assert_eq!(processed.len(), 3);
         assert!(processed[0].0.is_ok(), "{processed:?}");
         assert!(processed[1].0.is_ok(), "{processed:?}");
         assert!(processed[2].0.is_err(), "{processed:?}");
         assert!(service.parts.client.header(third.hash()).unwrap().is_none());
         assert_eq!(service.parts.client.info().best_hash, second.hash());
+        assert_eq!(service.parts.client.info().finalized_number, 0);
         close(service).await;
 
         let (_, service) = open(directory.path(), &input, &["--sync=full"]);
+        let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+        assert_eq!(
+            record::grandpa_set(&bytes).unwrap(),
+            (7, grandpa(&NEXT)),
+            "the queued successor cannot replace the declared set"
+        );
         assert_eq!(service.parts.link.shared_authority_set().set_id(), 7);
         assert_eq!(service.parts.client.info().finalized_hash, second.hash());
         close(service).await;
@@ -253,7 +263,7 @@ fn held_hard_fork_waits_for_the_earlier_authority_enactment() {
         assert_eq!(service.parts.client.info().finalized_number, 0);
         assert!(service.parts.backend.ended().is_none());
         assert!(justification(&mut service, &first, justify(&first, &SEED, 0)).await);
-        assert_eq!(service.parts.client.info().finalized_hash, second.hash());
+        assert_eq!(service.parts.client.info().finalized_hash, first.hash());
         assert!(service.parts.client.header(third.hash()).unwrap().is_none());
         assert!(matches!(
             service.parts.backend.ended(),
@@ -385,7 +395,7 @@ fn finality_selection(queued: bool) {
             let (first, second, target) = if babe_best { (&b1, &b2, &a1) } else { (&a1, &a2, &b1) };
             let input = generated::document(&[(genesis().hash(), 0)]);
             let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
-            let mut publication = service.parts.consensus.state();
+            let publication = service.parts.consensus.state();
             if !babe_best {
                 imports(&mut service, target).await;
             }
@@ -420,33 +430,14 @@ fn finality_selection(queued: bool) {
             }
             assert_eq!(service.parts.client.info().best_hash, target.hash());
             assert_eq!(service.parts.client.info().finalized_hash, target.hash());
-            if queued {
-                assert_eq!(
-                    matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
-                    !babe_best,
-                    "the finality reply includes its consensus selection"
-                );
-            } else {
-                shukuzo_test_utils::wait::completed(
-                    "client finality publishes its selected best chain without another block",
-                    async {
-                        loop {
-                            let is_babe = matches!(
-                                publication.borrow_and_update().as_ref(),
-                                service::ConsensusMode::Babe(_)
-                            );
-                            if is_babe != babe_best {
-                                break;
-                            }
-                            publication.changed().await.unwrap();
-                        }
-                    },
-                )
-                .await;
-            }
             let successor =
                 if babe_best { aura(target, 5, Vec::new()) } else { babe(target, 5, Vec::new()) };
             imports(&mut service, &successor).await;
+            assert_eq!(
+                matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
+                !babe_best,
+                "the import after finality publishes the finalized chain's engine"
+            );
             assert!(justification(&mut service, &successor, justify(&successor, &SEED, 0)).await);
             close(service).await;
         });

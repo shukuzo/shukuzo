@@ -176,7 +176,7 @@ async fn import_queue_with_generated_state_call_flood() {
         partial.parts.client,
         partial.parts.import_queue,
         partial.parts.transaction_pool,
-        (partial.parts.link, partial.parts.serving, partial.parts.consensus, partial.parts.voter),
+        (partial.parts.link, partial.parts.serving, partial.parts.consensus),
         partial.parts.backend,
         partial.parts.keystore_container,
         store,

@@ -92,7 +92,6 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
                 link: _,
                 serving: _,
                 consensus: _,
-                voter: _,
                 head_executing: _,
             },
     } = shukuzo_node::service::new_partial(&config, Arc::clone(&store), built).unwrap();
