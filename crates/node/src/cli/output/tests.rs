@@ -84,11 +84,11 @@ async fn query_output_renders_as_designed() {
         table(&schema, batches).await,
         (
             [
-                String::from("block        hash                                                                  extrinsics    pallet"),
-                format!("9,285,402    0x8c1f{}20ab            41    System", "55".repeat(28)),
-                format!("9,285,403    0x1b9e{}c402            17    NULL", "55".repeat(28)),
-                format!("1,009,285,404    0x5d07{}e19a         1,029    SubtensorModule", "55".repeat(28)),
-                format!("        7    0x0001{}0002             0    Aura", "55".repeat(28)),
+                String::from("block      hash                                                                  extrinsics    pallet"),
+                format!("9285402    0x8c1f{}20ab            41    System", "55".repeat(28)),
+                format!("9285403    0x1b9e{}c402            17    NULL", "55".repeat(28)),
+                format!("1009285404    0x5d07{}e19a          1029    SubtensorModule", "55".repeat(28)),
+                format!("      7    0x0001{}0002             0    Aura", "55".repeat(28)),
                 String::new(),
             ]
             .join("\n"),

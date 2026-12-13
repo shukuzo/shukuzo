@@ -1,15 +1,10 @@
 use crate::cli::Format;
-use crate::cli::logging::grouped;
-use arrow::array::{Array, AsArray as _, RecordBatch, RecordBatchReader};
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::array::{Array as _, RecordBatch, RecordBatchReader};
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchWriter as _;
-use arrow::util::display::{ArrayFormatter, FormatOptions};
 use core::{error, fmt};
-use shukuzo_core::schema::ACCOUNT;
-use shukuzo_sql::export::Writer;
-use shukuzo_sql::status::SS58_FORMAT;
-use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
+use shukuzo_sql::export::{NULL, Text, Writer};
 use std::fs::File;
 use std::io;
 use std::io::Write;
@@ -139,9 +134,9 @@ async fn persist<T>(
 }
 
 /// Writes `batches` to `output` in `format` as they arrive, returning their schema and row count.
-/// A table has no borders, four spaces between columns, numbers right-aligned with thousands
-/// separators and full binary values; its columns are as wide as the header and the first
-/// batch's values, and a wider value of a later batch extends its own row.
+/// A table has no borders, four spaces between columns and each value's text, numbers
+/// right-aligned; its columns are as wide as the header and the first batch's values, and a
+/// wider value of a later batch extends its own row.
 pub(crate) async fn render<W: Write + Send + 'static>(
     output: W,
     format: Format,
@@ -149,7 +144,7 @@ pub(crate) async fn render<W: Write + Send + 'static>(
 ) -> Result<(SchemaRef, usize), OutputError> {
     let schema = batches.schema();
     let mut writer = match format {
-        Format::Table => Sink::Table { output, widths: None },
+        Format::Table => Sink::Table { output, text: Text::new(&schema)?, widths: None },
         Format::File(format) => Sink::File(Writer::new(output, Arc::clone(&schema), format)?),
     };
     let mut rows = 0;
@@ -180,9 +175,10 @@ pub(crate) async fn render<W: Write + Send + 'static>(
     Ok((schema, rows))
 }
 
-/// A table's output with its column widths once the first batch has fixed them, or a file writer.
+/// A table's output and text with its column widths once the first batch has fixed them, or a
+/// file writer.
 enum Sink<W: Write + Send> {
-    Table { output: W, widths: Option<Vec<usize>> },
+    Table { output: W, text: Text, widths: Option<Vec<usize>> },
     File(Writer<W>),
 }
 
@@ -194,19 +190,19 @@ fn write_batch<W: Write + Send>(
 ) -> Result<(), ArrowError> {
     let rows = batch.num_rows();
     match writer {
-        Sink::Table { output, widths } => {
-            let values = values(schema, batch)?;
-            let text = match widths {
+        Sink::Table { output, text, widths } => {
+            let values = values(text, schema, batch)?;
+            let table = match widths {
                 Some(widths) => lines(schema, &values, widths, rows),
                 None => {
                     let fitted = fit(schema, &values);
-                    let mut text = header(schema, &fitted);
-                    text.push_str(&lines(schema, &values, &fitted, rows));
+                    let mut table = header(schema, &fitted);
+                    table.push_str(&lines(schema, &values, &fitted, rows));
                     *widths = Some(fitted);
-                    text
+                    table
                 }
             };
-            output.write_all(text.as_bytes())?;
+            output.write_all(table.as_bytes())?;
         }
         Sink::File(writer) => writer.write(batch)?,
     }
@@ -216,7 +212,7 @@ fn write_batch<W: Write + Send>(
 /// Ends the output: a table with no batch still has its header.
 fn finish<W: Write + Send>(writer: Sink<W>, schema: &Schema) -> Result<(), ArrowError> {
     match writer {
-        Sink::Table { mut output, widths } => {
+        Sink::Table { mut output, text: _, widths } => {
             if widths.is_none() {
                 output.write_all(header(schema, &fit(schema, &[])).as_bytes())?;
             }
@@ -230,43 +226,29 @@ fn finish<W: Write + Send>(writer: Sink<W>, schema: &Schema) -> Result<(), Arrow
 /// Columns of a table are separated by this.
 const GAP: &str = "    ";
 
-/// `batch`'s values as shown, by column.
-fn values(schema: &Schema, batch: &RecordBatch) -> Result<Vec<Vec<String>>, ArrowError> {
-    let options = FormatOptions::default();
-    let format = schema.metadata().get(SS58_FORMAT).and_then(|number| number.parse::<u16>().ok());
-    let mut columns = Vec::new();
+/// `batch`'s values as shown, by column; a text equal to NULL is quoted apart from a NULL.
+fn values(
+    text: &Text,
+    schema: &Schema,
+    batch: &RecordBatch,
+) -> Result<Vec<Vec<String>>, ArrowError> {
+    let columns = text.columns(batch)?;
+    let mut values = Vec::with_capacity(columns.len());
     // reason: the batch and its reader share the same columns.
-    for (field, array) in schema.fields().iter().zip(batch.columns()) {
-        if field.data_type() == &DataType::FixedSizeBinary(32)
-            && field.metadata().contains_key(ACCOUNT)
-        {
-            let Some(format) = format else {
-                return Err(ArrowError::SchemaError(String::from(
-                    "account display requires properties.ss58Format in the chain specification",
-                )));
-            };
-            columns.push(accounts(array, Ss58AddressFormat::from(format))?);
-        } else {
-            let formatter = ArrayFormatter::try_new(array, &options)?;
-            columns.push((0..array.len()).map(|row| value(array, row, &formatter)).collect());
+    for (field, array) in schema.fields().iter().zip(&columns) {
+        let formatter = text.formatter(array.as_ref(), field)?;
+        let mut column = Vec::with_capacity(array.len());
+        for row in 0..array.len() {
+            let cell = formatter.value(row).try_to_string()?;
+            column.push(if array.data_type().is_string() && cell == NULL && array.is_valid(row) {
+                format!("\"{NULL}\"")
+            } else {
+                cell
+            });
         }
+        values.push(column);
     }
-    Ok(columns)
-}
-
-fn accounts(array: &dyn Array, format: Ss58AddressFormat) -> Result<Vec<String>, ArrowError> {
-    let values = array.as_fixed_size_binary();
-    let mut output = Vec::with_capacity(values.len());
-    for bytes in values.iter() {
-        let Some(bytes) = bytes else {
-            output.push(String::from("NULL"));
-            continue;
-        };
-        let account = AccountId32::try_from(bytes)
-            .map_err(|()| ArrowError::SchemaError(String::from("account width is 32 bytes")))?;
-        output.push(account.to_ss58check_with_version(format));
-    }
-    Ok(output)
+    Ok(values)
 }
 
 /// Each column's width: its name's, or its widest value's in `values`.
@@ -314,30 +296,6 @@ fn lines(schema: &Schema, values: &[Vec<String>], widths: &[usize], rows: usize)
         text.push_str(&line(cells, widths));
     }
     text
-}
-
-fn value(array: &dyn Array, row: usize, formatter: &ArrayFormatter<'_>) -> String {
-    if array.is_null(row) {
-        return String::from("NULL");
-    }
-    let text = format!("{}", formatter.value(row));
-    let data_type = array.data_type();
-    let binary = matches!(
-        data_type,
-        DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-            | DataType::FixedSizeBinary(_)
-    );
-    if data_type.is_integer() {
-        grouped(text)
-    } else if binary {
-        format!("0x{text}")
-    } else if data_type.is_string() && text == "NULL" {
-        String::from("\"NULL\"")
-    } else {
-        text
-    }
 }
 
 /// The footer of a table: its row count and the query's time.

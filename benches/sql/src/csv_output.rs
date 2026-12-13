@@ -10,7 +10,9 @@ use shukuzo_sql::export::Format;
 use std::io::Write;
 
 fn native<W: Write>(sink: W, schema: SchemaRef) -> arrow_csv::Writer<W> {
-    let mut writer = arrow_csv::WriterBuilder::new().build(sink);
+    let mut writer = arrow_csv::WriterBuilder::new()
+        .with_quote_style(arrow_csv::QuoteStyle::NonNumeric)
+        .build(sink);
     writer.write(&RecordBatch::new_empty(schema)).unwrap();
     writer
 }

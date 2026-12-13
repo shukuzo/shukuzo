@@ -76,12 +76,15 @@ fn exports_refuse_repeated_column_names_before_writing() {
         Field::new("duplicate", DataType::Int32, false),
         Field::new("duplicate", DataType::Boolean, false),
     ]));
-    for format in [Format::Csv, Format::Json, Format::Parquet] {
+    for format in [Format::Json, Format::Parquet] {
         let mut bytes = Vec::new();
         let error = Writer::new(&mut bytes, Arc::clone(&schema), format).unwrap_err();
         assert!(format!("{error}").contains("duplicate"), "{format:?}: {error}");
         assert!(bytes.is_empty(), "{format:?}");
     }
+    let mut bytes = Vec::new();
+    Writer::new(&mut bytes, schema, Format::Csv).unwrap().close().unwrap();
+    assert_eq!(bytes, b"\"duplicate\",\"duplicate\"\n");
 }
 
 #[test]

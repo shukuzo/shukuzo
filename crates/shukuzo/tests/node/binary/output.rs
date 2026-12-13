@@ -70,6 +70,43 @@ fn generated_chain()
     (directory, chain, base)
 }
 
+/// The table, CSV and JSON print the same text for each cell of one statement over the genesis
+/// block, through the node at `flight`: plain digits, `0x` and lowercase hex for every binary
+/// value, and NULL as the table's NULL, CSV's empty field and JSON's null.
+fn forms_print_one_text(flight: &str, genesis: &str) {
+    let sql = "SELECT number, hash, justification, named_struct('hash', parent_hash) AS parent FROM blocks";
+    let output = |format| {
+        let output = run(&["query", "--connect", flight, "--format", format, sql]);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let parent = format!("{{hash: 0x{}}}", "00".repeat(32));
+    let table = output("table");
+    let cells: Vec<Vec<&str>> = table
+        .lines()
+        .take(2)
+        .map(|line| line.split("    ").map(str::trim).filter(|cell| !cell.is_empty()).collect())
+        .collect();
+    assert_eq!(
+        cells,
+        [["number", "hash", "justification", "parent"], ["0", genesis, "NULL", parent.as_str()]]
+    );
+    assert_eq!(
+        output("csv"),
+        format!(
+            "\"number\",\"hash\",\"justification\",\"parent\"\n0,\"{genesis}\",,\"{parent}\"\n"
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output("json")).unwrap(),
+        serde_json::json!([{
+            "number": 0,
+            "hash": genesis,
+            "justification": null,
+            "parent": {"hash": format!("0x{}", "00".repeat(32))},
+        }])
+    );
+}
+
 /// The service command executes and answers JSON-RPC and SQL with runtime calls through the
 /// client's executor from one store, listening for P2P, JSON-RPC, Flight SQL and Prometheus alone.
 /// `shukuzo status` reads one published observation through JSON-RPC. While it runs, a second
@@ -187,6 +224,9 @@ fn node_starts_and_stops() {
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"blocks": 1}])
         );
+        if start == "first" {
+            forms_print_one_text(&flight, &genesis);
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "the test reports the time from start to every server answering, by the binary's clock."
@@ -651,7 +691,7 @@ async fn exports_persist_complete_queries() {
         assert!(returned.metadata().contains_key("shukuzo.status"));
         let bytes = fs::read(&destination).unwrap();
         if matches!(format, cli::Format::Table) {
-            assert_eq!(bytes, b"value\n18,446,744,073,709,551,615\n");
+            assert_eq!(bytes, b"value\n18446744073709551615\n");
         } else {
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(value[0]["value"], u64::MAX);
@@ -812,7 +852,10 @@ async fn export_releases_batches_before_reading_successors() {
 async fn refused_export_drops_unpolled_source() {
     let directory = shukuzo_test_utils::directory::scratch();
     let destination = directory.path().join("result");
-    let schema = Arc::new(Schema::new(vec![Field::new("bytes", DataType::Binary, true)]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("number", DataType::UInt32, true),
+        Field::new("number", DataType::UInt32, true),
+    ]));
     let (owner, dropped) = tokio::sync::oneshot::channel::<()>();
     let rows = core::iter::from_fn(move || -> Option<Result<RecordBatch, ArrowError>> {
         let _owner = &owner;
@@ -830,7 +873,7 @@ async fn refused_export_drops_unpolled_source() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("encode(expr, 'hex')")
+        .contains("duplicate object key")
     );
     assert!(
         tokio::time::timeout(wait::ANSWER, dropped)
@@ -896,7 +939,7 @@ async fn empty_exports_and_persistence_refusals_keep_their_contract() {
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
                 serde_json::json!([])
             ),
-            cli::Format::File(export::Format::Csv) => assert_eq!(bytes, b"value\n"),
+            cli::Format::File(export::Format::Csv) => assert_eq!(bytes, b"\"value\"\n"),
             cli::Format::File(export::Format::Parquet) => {
                 assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"))
             }

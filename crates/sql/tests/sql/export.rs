@@ -1,20 +1,20 @@
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    Decimal256Array, DictionaryArray, FixedSizeListArray, Float64Array, Int8Array, StringArray,
-    StructArray, TimestampMillisecondArray, UInt32Array, UInt64Array,
+    Array as _, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
+    Decimal256Array, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array,
+    Int8Array, ListArray, NullArray, StringArray, StringViewArray, StructArray,
+    TimestampMillisecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{
     DataType, Field, Int8Type, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode, i256,
 };
 use arrow::record_batch::{RecordBatch, RecordBatchWriter as _};
-use arrow::util::display::{ArrayFormatter, FormatOptions};
-use datafusion::execution::context::SessionContext;
 use frame_decode::storage::StorageInfo;
 use parity_scale_codec::Encode as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use scale_info::meta_type;
-use shukuzo_sql::export::{Format, Writer};
+use shukuzo_sql::export::{Format, Text, Writer};
 use shukuzo_store::schema::Storage;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -85,8 +85,8 @@ fn roundtrip(batch: &RecordBatch) {
     assert_eq!(concat_batches(&batch.schema(), &actual).unwrap(), *batch);
 }
 
-#[tokio::test]
-async fn exports_lossless() {
+#[test]
+fn exports_lossless() {
     let cases = [
         encoded(
             meta_type::<Option<Option<()>>>(),
@@ -114,15 +114,12 @@ async fn exports_lossless() {
     ];
     for batch in cases {
         roundtrip(&batch);
-        for format in [Format::Json, Format::Csv] {
-            let error = Writer::new(tempfile::tempfile().unwrap(), batch.schema(), format)
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("value") && error.contains("select scalar fields"), "{error}");
-        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes(write(&batch, Format::Json))).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), batch.num_rows(), "{json}");
+        let csv = String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap();
+        assert_eq!(csv.lines().count(), batch.num_rows() + 1, "{csv}");
     }
-    let context = SessionContext::new();
     let amount: ArrayRef = Arc::new(
         Decimal256Array::from(vec![
             Some(u128::MAX.to_string().parse::<i256>().unwrap()),
@@ -136,24 +133,17 @@ async fn exports_lossless() {
         Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), Some(&b""[..]), None]));
     let batch = RecordBatch::try_from_iter([("amount", amount), ("bytes", binary)]).unwrap();
     roundtrip(&batch);
-    let _ = context.register_batch("input", batch).unwrap();
-    let selected = context.sql("SELECT COALESCE(CAST(amount AS VARCHAR), 'null') AS amount, COALESCE(encode(bytes, 'hex'), 'null') AS bytes FROM input")
-        .await.unwrap().collect().await.unwrap();
-    let selected = concat_batches(&selected[0].schema(), &selected).unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes(write(&selected, Format::Json))).unwrap();
+    let (max, min) = (u128::MAX, i128::MIN);
     assert_eq!(
-        json,
-        serde_json::json!([
-            {"amount": u128::MAX.to_string(), "bytes": "00ff"},
-            {"amount": i128::MIN.to_string(), "bytes": ""},
-            {"amount": "null", "bytes": "null"},
-        ])
+        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
+        format!(
+            r#"[{{"amount":{max},"bytes":"0x00ff"}},{{"amount":{min},"bytes":"0x"}},{{"amount":null,"bytes":null}}]"#
+        )
     );
-    let csv = String::from_utf8(bytes(write(&selected, Format::Csv))).unwrap();
-    assert!(csv.contains(&u128::MAX.to_string()));
-    assert!(csv.contains(&i128::MIN.to_string()));
-    assert!(csv.contains(",00ff\n") && csv.ends_with("null,null\n"), "{csv}");
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        format!("\"amount\",\"bytes\"\n{max},\"0x00ff\"\n{min},\"0x\"\n,\n")
+    );
 }
 
 #[test]
@@ -204,19 +194,6 @@ fn export_refuses_unsupported_fields_before_writing() {
         assert!(shukuzo_core::error::report(&error).contains("nested.first"), "{error}");
         assert_eq!(file.seek(SeekFrom::End(0)).unwrap(), 0);
     }
-    for (kind, conversion) in [
-        (DataType::Binary, "encode(expr, 'hex')"),
-        (DataType::Duration(TimeUnit::Millisecond), "CAST(expr AS VARCHAR)"),
-    ] {
-        for format in [Format::Json, Format::Csv] {
-            let schema = Arc::new(Schema::new(vec![Field::new("first", kind.clone(), true)]));
-            let error = Writer::new(tempfile::tempfile().unwrap(), schema, format)
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains("export field first") && error.contains(conversion), "{error}");
-        }
-    }
     let duplicate = Arc::new(Schema::new(vec![
         Field::new("x", DataType::Int32, true),
         Field::new("x", DataType::Int32, true),
@@ -246,6 +223,157 @@ fn export_refuses_unsupported_fields_before_writing() {
 }
 
 #[test]
+fn text_forms_print_one_text_for_each_value() {
+    use shukuzo_core::schema::ACCOUNT;
+    use shukuzo_sql::status::SS58_FORMAT;
+    use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
+    use std::collections::HashMap;
+
+    let account = || HashMap::from([(String::from(ACCOUNT), String::from("true"))]);
+    let valid = || Some(NullBuffer::from(vec![true, false]));
+    let fixed = |size, value: &[u8]| -> ArrayRef {
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(value), None].into_iter(),
+                size,
+            )
+            .unwrap(),
+        )
+    };
+    let zero = [0_u8; 32];
+    let who = Field::new("who", DataType::FixedSizeBinary(32), true).with_metadata(account());
+    let nested_account: ArrayRef =
+        Arc::new(StructArray::try_new(vec![who].into(), vec![fixed(32, &zero)], valid()).unwrap());
+    let list: ArrayRef = Arc::new(
+        ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Binary, true)),
+            OffsetBuffer::from_lengths([2, 0]),
+            Arc::new(BinaryArray::from(vec![Some(&[1_u8][..]), None])),
+            valid(),
+        )
+        .unwrap(),
+    );
+    let array: ArrayRef = Arc::new(
+        FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::UInt8, true)),
+            2,
+            Arc::new(UInt8Array::from(vec![1, 2, 0, 0])),
+            valid(),
+        )
+        .unwrap(),
+    );
+    let variants: ArrayRef = Arc::new(
+        StructArray::try_new(
+            vec![
+                Field::new("some", DataType::UInt16, true),
+                Field::new("none", DataType::Null, true),
+            ]
+            .into(),
+            vec![Arc::new(UInt16Array::from(vec![Some(7), None])), Arc::new(NullArray::new(2))],
+            None,
+        )
+        .unwrap(),
+    );
+    let choice: ArrayRef = Arc::new(
+        StructArray::try_new(
+            vec![
+                Field::new("tag", DataType::UInt8, true),
+                Field::new("variants", variants.data_type().clone(), true),
+            ]
+            .into(),
+            vec![Arc::new(UInt8Array::from(vec![0, 0])), variants],
+            valid(),
+        )
+        .unwrap(),
+    );
+    let amount =
+        Decimal256Array::from(vec![Some(u128::MAX.to_string().parse::<i256>().unwrap()), None])
+            .with_precision_and_scale(39, 0)
+            .unwrap();
+    let columns: [(&str, ArrayRef); 17] = [
+        ("flag", Arc::new(BooleanArray::from(vec![Some(true), None]))),
+        ("text", Arc::new(StringArray::from(vec![Some(""), None]))),
+        ("view", Arc::new(StringViewArray::from_iter([Some("a,\"b\""), None]))),
+        ("small", Arc::new(Int8Array::from(vec![Some(-1), None]))),
+        ("large", Arc::new(UInt64Array::from(vec![Some(u64::MAX), None]))),
+        ("amount", Arc::new(amount)),
+        (
+            "time",
+            Arc::new(TimestampMillisecondArray::from(vec![Some(20), None]).with_timezone("UTC")),
+        ),
+        ("bytes", Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None]))),
+        ("view_bytes", Arc::new(BinaryViewArray::from_iter([Some(&b""[..]), None]))),
+        ("fixed", fixed(2, b"ab")),
+        ("hash", fixed(32, &[0x11; 32])),
+        ("account", fixed(32, &zero)),
+        ("nested_account", nested_account),
+        ("list", list),
+        ("array", array),
+        ("choice", choice),
+        ("unit", Arc::new(NullArray::new(2))),
+    ];
+    let names = columns.each_ref().map(|(name, _)| *name);
+    let fields: Vec<_> = columns
+        .iter()
+        .map(|(name, array)| {
+            let field = Field::new(*name, array.data_type().clone(), true);
+            if *name == "account" { field.with_metadata(account()) } else { field }
+        })
+        .collect();
+    let schema = Schema::new(fields)
+        .with_metadata(HashMap::from([(String::from(SS58_FORMAT), String::from("42"))]));
+    let batch =
+        RecordBatch::try_new(Arc::new(schema), columns.map(|(_, array)| array).to_vec()).unwrap();
+
+    let address = AccountId32::new(zero).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let hash = format!("0x{}", "11".repeat(32));
+    let raw = format!("0x{}", "00".repeat(32));
+    let nested = format!("{{who: {raw}}}");
+    let (large, max) = (u64::MAX, u128::MAX);
+    let (large_text, max_text) = (large.to_string(), max.to_string());
+    assert_eq!(
+        texts::<17>(&batch),
+        [
+            [
+                "true",
+                "",
+                "a,\"b\"",
+                "-1",
+                large_text.as_str(),
+                max_text.as_str(),
+                "1970-01-01T00:00:00.020Z",
+                "0x00ff",
+                "0x",
+                "0x6162",
+                hash.as_str(),
+                address.as_str(),
+                nested.as_str(),
+                "[0x01, NULL]",
+                "[1, 2]",
+                "{tag: 0, variants: {some: 7, none: NULL}}",
+                "NULL",
+            ],
+            ["NULL"; 17],
+        ]
+    );
+    let header = names.map(|name| format!("\"{name}\"")).join(",");
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        format!(
+            "{header}\ntrue,\"\",\"a,\"\"b\"\"\",-1,{large},{max},\"1970-01-01T00:00:00.020Z\",\"0x00ff\",\"0x\",\"0x6162\",\"{hash}\",\"{address}\",\"{nested}\",\"[0x01, NULL]\",\"[1, 2]\",\"{{tag: 0, variants: {{some: 7, none: NULL}}}}\",\n{}\n",
+            ",".repeat(16)
+        )
+    );
+    let nulls = names.map(|name| format!("\"{name}\":null")).join(",");
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
+        format!(
+            r#"[{{"flag":true,"text":"","view":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","view_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{raw}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
+        )
+    );
+}
+
+#[test]
 fn text_export_prints_decimals_and_times_as_the_table_does() {
     let quotient: ArrayRef = Arc::new(
         Decimal128Array::from(vec![70_000_000_000_000_000])
@@ -259,34 +387,51 @@ fn text_export_prints_decimals_and_times_as_the_table_does() {
     );
     let time: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![20]).with_timezone("UTC"));
     let day: ArrayRef = Arc::new(Date32Array::from(vec![1]));
+    let integer: ArrayRef = Arc::new(UInt64Array::from(vec![9_705_002]));
     let batch = RecordBatch::try_from_iter([
         ("quotient", quotient),
         ("wide", wide),
         ("time", time),
         ("day", day),
+        ("integer", integer),
     ])
     .unwrap();
-    // reason: the table form prints each value with this formatter and these options.
-    let options = FormatOptions::default();
-    let table: Vec<String> = batch
-        .columns()
-        .iter()
-        .map(|column| {
-            ArrayFormatter::try_new(column.as_ref(), &options).unwrap().value(0).to_string()
-        })
-        .collect();
-    assert_eq!(table, ["7.0000000000000000", "-1.500", "1970-01-01T00:00:00.020Z", "1970-01-02"]);
+    let table = texts::<5>(&batch);
+    assert_eq!(
+        table,
+        [["7.0000000000000000", "-1.500", "1970-01-01T00:00:00.020Z", "1970-01-02", "9705002"]]
+    );
+    let [quotient, wide, time, day, integer] = &table[0];
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
-        format!("quotient,wide,time,day\n{}\n", table.join(","))
-    );
-    assert_eq!(
-        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap().trim(),
         format!(
-            r#"[{{"quotient":{},"wide":{},"time":"{}","day":"{}"}}]"#,
-            table[0], table[1], table[2], table[3]
+            "\"quotient\",\"wide\",\"time\",\"day\",\"integer\"\n{quotient},{wide},\"{time}\",\"{day}\",{integer}\n"
         )
     );
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
+        format!(
+            r#"[{{"quotient":{quotient},"wide":{wide},"time":"{time}","day":"{day}","integer":{integer}}}]"#
+        )
+    );
+}
+
+/// The table's text of each value of `batch`, row by row.
+fn texts<const COLUMNS: usize>(batch: &RecordBatch) -> Vec<[String; COLUMNS]> {
+    let schema = batch.schema();
+    let text = Text::new(&schema).unwrap();
+    let columns = text.columns(batch).unwrap();
+    let formatters: Vec<_> = schema
+        .fields()
+        .iter()
+        .zip(&columns)
+        .map(|(field, array)| text.formatter(array.as_ref(), field).unwrap())
+        .collect();
+    (0..batch.num_rows())
+        .map(|row| {
+            core::array::from_fn(|column| formatters[column].value(row).try_to_string().unwrap())
+        })
+        .collect()
 }
 
 #[test]
@@ -311,9 +456,10 @@ fn text_export_preserves_selected_dictionary_values() {
     let mut writer =
         Writer::new(tempfile::tempfile().unwrap(), bad.schema(), Format::Json).unwrap();
     assert!(writer.write(&bad).unwrap_err().to_string().contains("nonfinite"));
-    let mut writer =
-        Writer::new(tempfile::tempfile().unwrap(), batch.schema(), Format::Csv).unwrap();
-    assert!(writer.write(&batch).unwrap_err().to_string().contains("CSV has a null at value"));
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        format!("\"value\",\"integer\"\n1.25,0\n,{}\n,1\n", u64::MAX)
+    );
     let values: ArrayRef = Arc::new(StringArray::from(vec![
         None,
         Some(""),
@@ -324,8 +470,10 @@ fn text_export_preserves_selected_dictionary_values() {
         DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![1, 2, 3]), values).unwrap();
     let dictionary: ArrayRef = Arc::new(dictionary);
     let batch = RecordBatch::try_from_iter([("value", dictionary)]).unwrap();
-    let csv = String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap();
-    assert!(csv.contains("null\n") && csv.contains("\"\u{d55c}\u{ae00},\"\"\n\""), "{csv}");
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        "\"value\"\n\"\"\n\"null\"\n\"\u{d55c}\u{ae00},\"\"\n\"\n"
+    );
     let inner: ArrayRef = Arc::new(
         DictionaryArray::<Int8Type>::try_new(
             Int8Array::from(vec![0, 1, 2]),
@@ -341,28 +489,10 @@ fn text_export_preserves_selected_dictionary_values() {
     let batch =
         RecordBatch::try_from_iter([("text", text), ("number", number), ("nested", nested)])
             .unwrap();
-    let schema = Arc::new(Schema::new(
-        batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| Field::new(field.name(), DataType::Utf8, false))
-            .collect::<Vec<_>>(),
-    ));
-    let actual = arrow_csv::ReaderBuilder::new(schema.clone())
-        .with_header(true)
-        .with_null_regex(r"\b\B".parse().unwrap())
-        .build(write(&batch, Format::Csv))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    let actual = concat_batches(&schema, &actual).unwrap();
-    let column = |index: usize| actual.column(index).as_string::<i32>();
-    assert_eq!(column(0), &StringArray::from(vec!["", "null", "\"quoted\",\n whitespace "]));
-    assert_eq!(column(1).value(0).parse::<f64>().unwrap().to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(column(1).value(1).parse::<f64>().unwrap(), f64::INFINITY);
-    assert!(column(1).value(2).parse::<f64>().unwrap().is_nan());
-    assert_eq!(column(2), &StringArray::from(vec!["1.5", "2.5", "1.5"]));
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        "\"text\",\"number\",\"nested\"\n\"\",-0.0,1.5\n\"null\",inf,2.5\n\"\"\"quoted\"\",\n whitespace \",NaN,1.5\n"
+    );
 }
 
 #[test]
@@ -434,14 +564,14 @@ fn export_parquet_preserves_accepted_types() {
         arrays.push(arrow::compute::cast(&binary, &kind).unwrap());
     }
     arrays.push(Arc::new(
-        arrow::array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
             [Some(&b"ab"[..]), None, Some(&b"cd"[..])].into_iter(),
             2,
         )
         .unwrap(),
     ));
     arrays.push(Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])));
-    arrays.push(Arc::new(arrow::array::NullArray::new(3)));
+    arrays.push(Arc::new(NullArray::new(3)));
     for values in arrays.clone() {
         let kind = values.data_type();
         if matches!(
@@ -464,12 +594,11 @@ fn export_parquet_preserves_accepted_types() {
             .unwrap(),
         ));
     }
-    let lists =
-        arrow::array::ListArray::from_iter_primitive::<arrow::datatypes::Int32Type, _, _>([
-            Some(vec![Some(7), None]),
-            None,
-            Some(Vec::new()),
-        ]);
+    let lists = ListArray::from_iter_primitive::<arrow::datatypes::Int32Type, _, _>([
+        Some(vec![Some(7), None]),
+        None,
+        Some(Vec::new()),
+    ]);
     let item = Arc::new(Field::new("item", DataType::Int32, true));
     for kind in [
         DataType::List(item.clone()),
@@ -579,8 +708,6 @@ fn export_parquet_is_compressed() {
 
 #[test]
 fn export_nested_fixed_arrays_round_trip() {
-    use arrow::buffer::NullBuffer;
-
     // reason: a U256 field under a nullable variant struct, the shape pyarrow 25 cannot read.
     let item = Arc::new(Field::new("item", DataType::UInt64, true));
     let fee = FixedSizeListArray::try_new(

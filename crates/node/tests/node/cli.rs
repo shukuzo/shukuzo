@@ -516,11 +516,9 @@ async fn query_commands_use_the_export_and_output_owners() {
             .unwrap(),
         (schema.clone(), 1)
     );
-    // reason: a table groups an integer's thousands.
+    // reason: a table prints an integer's plain digits.
     assert!(
-        String::from_utf8(std::fs::read(&path).unwrap())
-            .unwrap()
-            .contains("18,446,744,073,709,551,615")
+        String::from_utf8(std::fs::read(&path).unwrap()).unwrap().contains("18446744073709551615")
     );
     for format in ["table", "json", "csv"] {
         let Command::Query(query) = parse(&[
@@ -547,11 +545,7 @@ async fn query_commands_use_the_export_and_output_owners() {
             (schema.clone(), 1)
         );
         let bytes = bytes.lock().unwrap();
-        // reason: a table groups an integer's thousands.
-        let expected = match format {
-            "table" => "18,446,744,073,709,551,615".to_owned(),
-            _ => u64::MAX.to_string(),
-        };
-        assert!(String::from_utf8(bytes.clone()).unwrap().contains(&expected));
+        // reason: every form prints an integer's plain digits.
+        assert!(String::from_utf8(bytes.clone()).unwrap().contains("18446744073709551615"));
     }
 }
