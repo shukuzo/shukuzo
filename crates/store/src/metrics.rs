@@ -819,23 +819,23 @@ mod tests {
                 ("shukuzo_cache_bytes{cache=files}", 100 + 23),
             ],
         );
-        // reason: 32 entries of 64 KiB exceed one shard of the 64 MiB budget, so each shard
+        // reason: 128 entries of 64 KiB exceed one shard of the 64 MiB budget, so each shard
         // evicts; what remains is counted by reading it back.
         let node = |index: u8| {
             let mut hash = sp_core::H256::repeat_byte(1);
             hash.0[1] = index;
             hash
         };
-        for index in 0..32u8 {
+        for index in 0..128u8 {
             store.nodes().insert(&node(index), vec![7; LARGE]);
             store.core().cache.insert(&file, role, 0, LARGE as u32, u32::from(index), &[7; LARGE]);
         }
         let nodes =
-            (0..32u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
-        let files = (0..32u32)
+            (0..128u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
+        let files = (0..128u32)
             .filter(|crc| store.core().cache.get(&file, role, 0, LARGE as u32, *crc).is_some())
             .count() as u64;
-        assert!((1..32).contains(&nodes) && (1..32).contains(&files), "{nodes} {files}");
+        assert!((1..128).contains(&nodes) && (1..128).contains(&files), "{nodes} {files}");
         reads(
             &registry,
             &[

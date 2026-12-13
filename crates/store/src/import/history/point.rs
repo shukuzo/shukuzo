@@ -933,10 +933,11 @@ fn file_source(
     };
     // reason: the kept fences tell, with no reader, whether the region holds a key in the
     // cursor's bounds and whether its first key is after the cursor's bound.
-    let fenced = match opened.1.index().get().map(file::raw::paged::PageIndex::fences) {
+    let fenced = match opened.1.bounds().get().map(Option::as_ref) {
         None => false,
         Some(None) => return Ok(None),
-        Some(Some((first_key, last))) => {
+        Some(Some(bounds)) => {
+            let (first_key, last) = (&*bounds.first, &*bounds.last);
             let past = match from {
                 Bound::Excluded(_) => from_key >= last,
                 Bound::Included(_) | Bound::Unbounded => from_key > last,
@@ -1313,13 +1314,9 @@ impl Fenced {
     /// The source's first key, ordered before every version of that key.
     fn head(&self) -> Option<(&[u8], u32)> {
         let (_, region, _) = self.opening.as_ref()?;
-        // reason: a region is fenced only once its PageIndex is kept with a row.
-        let (first, _) = region
-            .index()
-            .get()
-            .and_then(file::raw::paged::PageIndex::fences)
-            .expect("a fenced region holds its fences");
-        Some((first, u32::MAX))
+        // reason: a region is fenced only once its bounds are kept with a row.
+        let bounds = region.bounds().get().and_then(Option::as_ref);
+        Some((&bounds.expect("a fenced region holds its fences").first, u32::MAX))
     }
 
     /// Opens the source's Keys walk from its first key.

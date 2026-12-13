@@ -43,15 +43,16 @@ impl CheckedFile {
     }
 }
 
-/// A region's checked descriptor and, once a reader has read it, its checked `PageIndex`, kept
-/// with the file's identity: the fences answer a key no page holds with no read and no reader.
+/// A region's checked descriptor and, once a reader has read its checked `PageIndex`, the
+/// region's key bounds, kept with the file's identity: they answer a key no page holds with no
+/// read and no reader.
 pub(crate) struct CheckedRegion {
     region: crate::file::packed::Region,
     #[expect(
         clippy::disallowed_types,
-        reason = "the first reader to need the index builds it; concurrent readers share that one"
+        reason = "the first reader of the index copies the bounds; concurrent readers share them"
     )]
-    index: std::sync::OnceLock<crate::file::raw::paged::PageIndex>,
+    bounds: std::sync::OnceLock<Option<crate::file::raw::paged::Bounds>>,
     /// The reader workspace of this region and what its reader holds between reads, computed by
     /// its first open.
     #[expect(
@@ -83,7 +84,7 @@ impl CheckedRegion {
     pub(crate) fn new(region: crate::file::packed::Region) -> Self {
         Self {
             region,
-            index: std::sync::OnceLock::new(),
+            bounds: std::sync::OnceLock::new(),
             workspace: std::sync::OnceLock::new(),
             dictionary: std::sync::OnceLock::new(),
             kept: AtomicBool::new(false),
@@ -94,9 +95,11 @@ impl CheckedRegion {
         &self.region
     }
 
-    #[expect(clippy::disallowed_types, reason = "the cell that the `index` field declares")]
-    pub(crate) const fn index(&self) -> &std::sync::OnceLock<crate::file::raw::paged::PageIndex> {
-        &self.index
+    #[expect(clippy::disallowed_types, reason = "the cell that the `bounds` field declares")]
+    pub(crate) const fn bounds(
+        &self,
+    ) -> &std::sync::OnceLock<Option<crate::file::raw::paged::Bounds>> {
+        &self.bounds
     }
 
     fn kept(&self) -> bool {
@@ -105,10 +108,12 @@ impl CheckedRegion {
         self.kept.load(Ordering::Acquire)
     }
 
-    /// Whether the kept fences place `key` on no page of this region; false until a reader has
+    /// Whether the kept bounds place `key` on no page of this region; false until a reader has
     /// read its `PageIndex`.
     pub(crate) fn excludes(&self, key: &[u8]) -> bool {
-        self.index.get().is_some_and(|index| index.excludes(key))
+        self.bounds
+            .get()
+            .is_some_and(|held| held.as_ref().is_none_or(|bounds| bounds.excludes(key)))
     }
 }
 

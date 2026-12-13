@@ -1,9 +1,21 @@
-use super::{ErrorKind, report};
+use super::{ErrorKind, joined, report};
 use crate::merkle::MerkleError;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::LayoutV1;
 use trie_db::NodeCodec as _;
+
+#[test]
+fn joined_omits_only_complete_cause_layers() {
+    for (outer, cause, expected) in [
+        ("transport", "port", "transport: port"),
+        ("port", "port", "port"),
+        ("open: port", "port", "open: port"),
+        ("open: bind: port", "bind: port", "open: bind: port"),
+    ] {
+        assert_eq!(joined([outer, cause].into_iter().map(String::from)), expected);
+    }
+}
 
 #[test]
 fn errors_stay_within_48_bytes() {

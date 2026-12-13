@@ -404,6 +404,23 @@ pub(crate) struct ArrayPageRow {
     pub first: u32,
 }
 
+/// A region's key bounds, between which every key of the region lies.
+#[derive(Debug)]
+pub(crate) struct Bounds {
+    /// The first page's fence.
+    pub first: Box<[u8]>,
+    /// The region's last key.
+    pub last: Box<[u8]>,
+}
+
+impl Bounds {
+    /// Whether the bounds place `key` on no page: before the first page's fence or past the
+    /// region's last key.
+    pub(crate) fn excludes(&self, key: &[u8]) -> bool {
+        key < &*self.first || key > &*self.last
+    }
+}
+
 /// A region's `PageIndex`, read from its checked bytes: fixed-width rows, the fences, then the
 /// region's last key, which bounds the fences above, so a key past it reaches no page.
 #[derive(Debug, Clone)]
@@ -664,16 +681,13 @@ impl PageIndex {
         Ok(())
     }
 
-    /// The first page's fence and the region's last key: every key of the region is between
-    /// them; `None` for a region with no row.
-    pub(crate) fn fences(&self) -> Option<(&[u8], &[u8])> {
-        if self.count != 0 { Some((self.owned_fence(0), self.last())) } else { None }
-    }
-
-    /// Whether the fences place `key` on no page: before the first page's fence or past the
-    /// region's last key.
-    pub(crate) fn excludes(&self, key: &[u8]) -> bool {
-        self.count == 0 || key > self.last() || key < self.owned_fence(0)
+    /// The region's key bounds, copied out of the index; `None` for a region with no row.
+    pub(crate) fn bounds(&self) -> Option<Bounds> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(Bounds { first: Box::from(self.owned_fence(0)), last: Box::from(self.last()) })
+        }
     }
 
     /// The first fenced page: the first, unless it holds the values of a long run.
@@ -1534,15 +1548,6 @@ enum Coding {
     Keyed,
 }
 
-/// What keeps a region's checked `PageIndex` once a reader has read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Keeping {
-    /// The store cache, shared with every reader.
-    Cache,
-    /// The checked region its file's identity keeps.
-    Identity,
-}
-
 /// Bytes of a file a reader checks against their CRC32C.
 #[derive(Clone, Copy)]
 struct Section {
@@ -1669,12 +1674,11 @@ fn section_of(descriptor: &Descriptor, base: u64, section: usize) -> Result<Sect
 
 /// The `PageIndex` bytes of `section`: the cache holds them checked against `descriptor`
 /// when they were read; ones read from the file are checked against their CRC32C and
-/// `descriptor` before the cache keeps them when `keeping` names it.
+/// `descriptor` before the cache keeps them.
 fn read_page_index(
     file: &crate::file::Input<'_>,
     cached: Option<&Cached>,
     section: &Section,
-    keeping: Keeping,
     reading: Reading<'_>,
     descriptor: &Descriptor,
 ) -> Result<Arc<[u8]>, StoreError> {
@@ -1696,9 +1700,7 @@ fn read_page_index(
         return Err(StoreError::ChecksumMismatch);
     }
     PageIndex::check(Arc::clone(&bytes), descriptor).map(drop)?;
-    if let Some(cached) = cached
-        && keeping == Keeping::Cache
-    {
+    if let Some(cached) = cached {
         let frame = Frame::Payload { bytes: Arc::clone(&bytes), runs: None };
         cached.cache.share(&cached.file, role, at, length32, crc, &frame);
     }
@@ -1742,9 +1744,8 @@ impl<'file> Pages<'file> {
         Self::opened(file, base, descriptor, dictionary, budget, cached, None)
     }
 
-    /// What opening the region at `base` that `descriptor` declares reads, taking the region's
-    /// `PageIndex` from `kept`, the checked region its file's identity keeps, once a reader has
-    /// read it there, and keeping the one this reader reads.
+    /// What opening the region at `base` that `descriptor` declares reads, keeping the region's
+    /// bounds on `kept`, the checked region its file's identity keeps.
     fn read_region(
         file: &crate::file::Input<'_>,
         base: u64,
@@ -1756,14 +1757,6 @@ impl<'file> Pages<'file> {
     ) -> Result<Opened, StoreError> {
         let mut charge = Workspace::bounded(budget);
         let mut reads = Reads::default();
-        // The reader holds a kept `PageIndex`, shared with the identity keeping it.
-        let held = match kept.and_then(|kept| kept.index().get()) {
-            Some(index) if descriptor.counts.rows != 0 => {
-                charge.hold(size(shared_bytes(descriptor.sections[INDEX].0)?)?)?;
-                Some(index.clone())
-            }
-            Some(_) | None => None,
-        };
         // The `ArrayIndex` offsets, cached or computed below, take a word per array page.
         let offsets = match descriptor.counts.array_pages {
             0 => 0,
@@ -1774,34 +1767,23 @@ impl<'file> Pages<'file> {
             let index =
                 PageIndex { first: descriptor.domain.first, count: 0, bytes: Arc::from([]) };
             if let Some(kept) = kept {
-                let _ = kept.index().get_or_init(|| index.clone());
+                let _ = kept.bounds().get_or_init(|| index.bounds());
             }
             return Ok(Opened { index, arrays: None, dictionary: None, reads });
         }
-        // An open takes a kept or cached `PageIndex` as checked, so it costs the same for
-        // every region however many pages it has.
-        let index = match held {
-            Some(index) => index,
-            None => {
-                let keeping = match kept {
-                    Some(_) => Keeping::Identity,
-                    None => Keeping::Cache,
-                };
-                let index = read_page_index(
-                    file,
-                    cached,
-                    &section_of(descriptor, base, INDEX)?,
-                    keeping,
-                    Reading { charge: &mut charge, reads: &mut reads },
-                    descriptor,
-                )?;
-                let index = PageIndex::checked(index, descriptor)?;
-                if let Some(kept) = kept {
-                    let _ = kept.index().get_or_init(|| index.clone());
-                }
-                index
-            }
-        };
+        // An open takes a cached `PageIndex` as checked, so it costs the same for every region
+        // however many pages it has.
+        let index = read_page_index(
+            file,
+            cached,
+            &section_of(descriptor, base, INDEX)?,
+            Reading { charge: &mut charge, reads: &mut reads },
+            descriptor,
+        )?;
+        let index = PageIndex::checked(index, descriptor)?;
+        if let Some(kept) = kept {
+            let _ = kept.bounds().get_or_init(|| index.bounds());
+        }
         let arrays = match descriptor.counts.array_pages {
             0 => None,
             _ => Some(read_array_index(
@@ -1830,9 +1812,8 @@ impl<'file> Pages<'file> {
         Ok(Opened { index, arrays, dictionary, reads })
     }
 
-    /// [`Pages::open`], taking the region's `PageIndex` from `kept`, the checked region its
-    /// file's identity keeps, once a reader has read it there, and keeping the one this reader
-    /// reads.
+    /// [`Pages::open`], keeping the region's bounds on `kept`, the checked region its file's
+    /// identity keeps.
     fn opened(
         file: crate::file::Input<'file>,
         base: u64,

@@ -48,23 +48,8 @@ pub(crate) struct SharedCache {
 
 impl SharedCache {
     pub(crate) fn new(capacity: u64, hasher: crate::SeedableRandomState) -> Self {
-        let count = crate::cache::CACHE_SHARDS;
-        let shards = u64::try_from(count).expect("the shard count fits in 64 bits");
-        let structs =
-            u64::try_from(count * size_of::<Shard>()).expect("the shards' structs fit in 64 bits");
-        let nodes = match capacity.checked_sub(structs) {
-            Some(capacity) => (0..shards)
-                .map(|index| {
-                    Mutex::new(LruMap::with_hasher(
-                        crate::cache::Bytes::new(
-                            capacity / shards + u64::from(index < capacity % shards),
-                        ),
-                        hasher,
-                    ))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let nodes =
+            crate::cache::shards(capacity, |limit| Mutex::new(LruMap::with_hasher(limit, hasher)));
         Self { hasher, nodes }
     }
 
@@ -91,19 +76,11 @@ impl SharedCache {
     }
 
     pub(crate) fn insert(&self, hash: &H256, value: Vec<u8>) {
-        if let Some(shard) = self.shard(hash) {
-            let mut shard = shard.lock();
-            if !shard.insert(*hash, value) {
-                // schnellru can refuse its first table allocation without calling on_removed.
-                let table = shard.memory_usage();
-                let payload = shard
-                    .iter()
-                    .map(|(_, cached)| {
-                        u64::try_from(cached.capacity()).expect("a capacity fits in 64 bits")
-                    })
-                    .sum();
-                shard.limiter_mut().reconcile(table, payload);
-            }
+        let Some(shard) = self.shard(hash) else { return };
+        let mut shard = shard.lock();
+        // A node's bytes are its hash's, so a resident node is only refreshed.
+        if shard.get(hash).is_none() {
+            crate::cache::admit(&mut shard, value.capacity(), *hash, || value);
         }
     }
 

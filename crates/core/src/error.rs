@@ -16,17 +16,20 @@ pub fn report(error: &(dyn core::error::Error + 'static)) -> String {
     joined(core::iter::successors(Some(error), |&layer| layer.source()).map(render))
 }
 
-/// Joins the texts of an error's layers, outermost first, leaving out one the text already ends
-/// with.
+/// Joins the layers outermost first, omitting a cause already shown as a complete layer.
 pub fn joined<Layers: Iterator<Item = String>>(layers: Layers) -> String {
+    const SEPARATOR: &str = ": ";
     let mut message = String::new();
     for text in layers {
-        if !message.ends_with(&text) {
-            if !message.is_empty() {
-                message.push_str(": ");
-            }
-            message.push_str(&text);
+        if let Some(prefix) = message.strip_suffix(&text)
+            && (prefix.is_empty() || prefix.ends_with(SEPARATOR))
+        {
+            continue;
         }
+        if !message.is_empty() {
+            message.push_str(SEPARATOR);
+        }
+        message.push_str(&text);
     }
     message
 }

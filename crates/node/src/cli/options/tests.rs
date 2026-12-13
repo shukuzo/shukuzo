@@ -9,7 +9,9 @@ use sc_network::config::SyncMode;
 use sc_service::config::{IpNetwork, RpcMethods};
 use shukuzo_store::pruning::Count;
 use sp_core::crypto::ExposeSecret as _;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt as _;
 
 fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
     let mut line = vec![OsString::from("shukuzo")];
@@ -415,11 +417,10 @@ fn query_reads_the_running_node() {
     );
     assert_eq!(
         misuse(&["query", "--connect", "localhost:8815", "SELECT 1"]),
-        Misuse::invalid(
-            "--connect",
-            OsStr::new("localhost:8815"),
-            "an HTTP Flight SQL URI without user information"
-        )
+        Misuse::Refused {
+            option: String::from("--connect"),
+            answer: "expected an HTTP Flight SQL URI without user information"
+        }
     );
     assert_eq!(
         misuse(&["query", "SELECT 1", "--format", "parquet"]),
@@ -429,6 +430,49 @@ fn query_reads_the_running_node() {
         misuse(&["query", "--format", "json"]),
         Misuse::Requires { option: "--format or --output", required: "SQL" }
     );
+}
+
+#[track_caller]
+fn assert_connect_value_absent(value: OsString) {
+    let mut inline = OsString::from("--connect=");
+    inline.push(&value);
+    for command in ["query", "status"] {
+        let separate =
+            parse(&["shukuzo".into(), command.into(), "--connect".into(), value.clone()])
+                .unwrap_err();
+        let attached = parse(&["shukuzo".into(), command.into(), inline.clone()]).unwrap_err();
+        let refusals =
+            format!("{separate}\n{:?}\n{attached}\n{:?}", separate.misuse, attached.misuse);
+        for part in ["name72", "secret83", "host94", "48261", "broken15", "\u{FFFD}", r"\xFF"] {
+            assert!(!refusals.contains(part), "{refusals}");
+        }
+    }
+}
+
+#[test]
+fn connect_refusals_never_repeat_the_value() {
+    for value in [
+        "http://name72:secret83@[broken15",
+        "http://name72:secret83@host94:48261",
+        "ws://host94:48261",
+    ] {
+        assert_connect_value_absent(OsString::from(value));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_refusals_keep_non_text_values_out_of_the_error() {
+    let raw = b"http://name72:secret83@host94:48261/\xFF";
+    assert_connect_value_absent(OsString::from_vec(raw.to_vec()));
+}
+
+#[cfg(unix)]
+#[test]
+fn other_non_text_options_remain_unexpected() {
+    let format = OsString::from_vec(b"--format=\xFF".to_vec());
+    let error = parse(&["shukuzo".into(), "query".into(), format.clone()]).unwrap_err();
+    assert_eq!(*error.misuse, Misuse::Unexpected(format));
 }
 
 #[test]

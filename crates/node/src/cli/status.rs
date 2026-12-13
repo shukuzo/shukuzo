@@ -8,7 +8,6 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use jsonrpsee::core::ClientError;
 use jsonrpsee::types::{Id, ResponsePayload};
-use std::ffi::OsStr;
 
 /// The largest JSON-RPC status response body the CLI client accepts.
 pub(crate) const REPLY_BYTES: usize = 64 * 1024;
@@ -44,23 +43,6 @@ pub struct Status {
 /// The local node's JSON-RPC URI, at its default port.
 pub fn default_uri() -> url::Url {
     url::Url::parse("http://127.0.0.1:9944").expect("the default JSON-RPC URI parses")
-}
-
-/// `uri` as `--connect` reads it: HTTP, without user information; `expected` names the endpoint.
-pub(crate) fn uri(
-    uri: url::Url,
-    expected: &'static str,
-) -> Result<url::Url, crate::cli::options::Misuse> {
-    if uri.scheme() != "http" || !uri.username().is_empty() || uri.password().is_some() {
-        // A refusal never repeats a password it was given.
-        let shown = [&uri[..url::Position::BeforeUsername], &uri[url::Position::BeforeHost..]];
-        return Err(crate::cli::options::Misuse::invalid(
-            "--connect",
-            OsStr::new(&shown.concat()),
-            expected,
-        ));
-    }
-    Ok(uri)
 }
 
 impl Status {

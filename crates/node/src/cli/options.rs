@@ -325,17 +325,6 @@ pub struct Invalid {
     pub expected: &'static str,
 }
 
-impl Misuse {
-    /// `value` given to `option`, which reads `expected`.
-    pub(crate) fn invalid(option: &str, value: &OsStr, expected: &'static str) -> Self {
-        Self::InvalidValue(Box::new(Invalid {
-            option: String::from(option),
-            value: value.to_os_string(),
-            expected,
-        }))
-    }
-}
-
 impl fmt::Display for Misuse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -402,7 +391,11 @@ impl<'arguments> Reader<'arguments> {
         value: &OsStr,
         expected: &'static str,
     ) -> UsageError {
-        self.misuse(Misuse::invalid(option, value, expected))
+        self.misuse(Misuse::InvalidValue(Box::new(Invalid {
+            option: String::from(option),
+            value: value.to_os_string(),
+            expected,
+        })))
     }
 
     /// Whether `argument` is an option, which ends the values before it.
@@ -422,6 +415,12 @@ impl<'arguments> Reader<'arguments> {
             return Ok(Some(Token::Positional(argument)));
         }
         let Some(text) = argument.to_str() else {
+            if argument.as_encoded_bytes().starts_with(b"--connect=") {
+                return Err(self.misuse(Misuse::Refused {
+                    option: String::from("--connect"),
+                    answer: "expected UTF-8 text",
+                }));
+            }
             return Err(self.misuse(Misuse::Unexpected(argument.clone())));
         };
         if let Some(long) = text.strip_prefix("--") {
@@ -1163,7 +1162,17 @@ impl Subcommand {
         match (kind, name) {
             (Kind::Query | Kind::Status, "connect") => {
                 let value = reader.value(&option, inline)?;
-                let uri = reader.parsed(&option, value, "a URI")?;
+                let uri = value.to_str().and_then(|text| url::Url::parse(text).ok());
+                let Some(uri) = uri.filter(|uri| {
+                    uri.scheme() == "http" && uri.username().is_empty() && uri.password().is_none()
+                }) else {
+                    let answer = if kind == Kind::Query {
+                        "expected an HTTP Flight SQL URI without user information"
+                    } else {
+                        "expected an HTTP JSON-RPC URI without user information"
+                    };
+                    return Err(reader.misuse(Misuse::Refused { option, answer }));
+                };
                 reader.once(&mut self.connect, &option, uri)?;
             }
             (Kind::Query, "format") => {
@@ -1209,8 +1218,7 @@ impl Subcommand {
             }
             Kind::Status => {
                 let uri = match self.connect {
-                    Some(uri) => status::uri(uri, "an HTTP JSON-RPC URI without user information")
-                        .map_err(|misuse| reader.misuse(misuse))?,
+                    Some(uri) => uri,
                     None => status::default_uri(),
                 };
                 Command::Status(status::Status { uri })
@@ -1242,8 +1250,7 @@ impl Subcommand {
             );
         }
         let uri = match self.connect {
-            Some(uri) => status::uri(uri, "an HTTP Flight SQL URI without user information")
-                .map_err(|misuse| reader.misuse(misuse))?,
+            Some(uri) => uri,
             None => query::default_uri(),
         };
         Ok(Command::Query(query::Query { uri, sql, format, output: self.output }))
