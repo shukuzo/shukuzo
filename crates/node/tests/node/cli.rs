@@ -2,15 +2,13 @@
 //! the service command and `import` request.
 
 use core::num::{NonZeroU32, NonZeroUsize};
+use std::ffi::OsString;
+
 use sc_network::config::SyncMode;
 use shukuzo_node::cli::options::{Decided, Misuse, Takes};
 use shukuzo_node::cli::pruning::{self, Existence, Mode, Retention};
 use shukuzo_node::cli::{self, Chain, Command, Interfaces, Metrics};
 use shukuzo_store::pruning::{Count, Pruning, Request};
-use std::ffi::OsString;
-use std::sync::Arc;
-
-const ANSWER: core::time::Duration = core::time::Duration::from_secs(10);
 
 /// The Finney boot node Subtensor's own scripts and guides name.
 const BOOTNODE: &str = "/dns/bootnode.finney.chain.opentensor.ai/tcp/30333/ws/p2p/12D3KooWRwbMb85RWnT8DSXSYMWQtuDwh4LJzndoRrTDotTR5gDC";
@@ -466,86 +464,5 @@ fn pruning_is_parsed_once() {
             matches!(*refused.misuse, Misuse::InvalidValue(_) | Misuse::Duplicate(_)),
             "{flags:?}: {refused}"
         );
-    }
-}
-
-struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Output {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn query_commands_use_the_export_and_output_owners() {
-    use arrow::array::{RecordBatchIterator, UInt64Array};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use arrow::record_batch::RecordBatch;
-
-    let schema = Arc::new(Schema::new_with_metadata(
-        vec![Field::new("value", DataType::UInt64, false)],
-        std::collections::HashMap::from([(
-            "shukuzo.status".into(),
-            "{\"source\":\"generated\"}".into(),
-        )]),
-    ));
-    let batch =
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(vec![u64::MAX]))])
-            .unwrap();
-    // reason: file formats persist through the export owner; a table is written only here.
-    let directory = shukuzo_test_utils::directory::scratch();
-    let path = directory.path().join("result");
-    let Command::Query(query) =
-        parse(&["shukuzo", "query", "SELECT 1", "--output", path.to_str().unwrap()])
-            .unwrap()
-            .command
-    else {
-        panic!("query");
-    };
-    std::fs::write(&path, b"previous").unwrap();
-    let reader = Box::new(RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()));
-    assert_eq!(
-        tokio::time::timeout(ANSWER, query.write(reader, Box::new(std::io::sink())))
-            .await
-            .unwrap()
-            .unwrap(),
-        (schema.clone(), 1)
-    );
-    // reason: a table prints an integer's plain digits.
-    assert!(
-        String::from_utf8(std::fs::read(&path).unwrap()).unwrap().contains("18446744073709551615")
-    );
-    for format in ["table", "json", "csv"] {
-        let Command::Query(query) = parse(&[
-            "shukuzo",
-            "query",
-            "--connect",
-            "http://localhost:8815",
-            "SELECT 1",
-            "--format",
-            format,
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!("query");
-        };
-        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reader = Box::new(RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()));
-        assert_eq!(
-            tokio::time::timeout(ANSWER, query.write(reader, Box::new(Output(bytes.clone()))))
-                .await
-                .unwrap()
-                .unwrap(),
-            (schema.clone(), 1)
-        );
-        let bytes = bytes.lock().unwrap();
-        // reason: every form prints an integer's plain digits.
-        assert!(String::from_utf8(bytes.clone()).unwrap().contains("18446744073709551615"));
     }
 }

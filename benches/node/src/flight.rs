@@ -9,7 +9,7 @@ use arrow_flight::{Action, CancelFlightInfoRequest, FlightInfo};
 use core::time::Duration;
 use futures::TryStreamExt as _;
 use prost::Message as _;
-use shukuzo_node::flight;
+use shukuzo_flight::flight;
 use shukuzo_sql::flight::{MAX_CONNECTIONS, Server};
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;

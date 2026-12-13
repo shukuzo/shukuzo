@@ -9,6 +9,7 @@ members = [
     "crates/store",
     "crates/sql",
     "crates/node",
+    "crates/flight",
     "benches/core",
     "benches/executor",
     "benches/store",
@@ -26,6 +27,7 @@ default-members = [
     "crates/store",
     "crates/sql",
     "crates/node",
+    "crates/flight",
     "crates/shukuzo",
 ]
 
@@ -244,6 +246,9 @@ opt-level = 0
 opt-level = 1
 
 [profile.release-test.package.shukuzo-node]
+opt-level = 0
+
+[profile.release-test.package.shukuzo-flight]
 opt-level = 0
 
 [profile.release-test.package.shukuzo]

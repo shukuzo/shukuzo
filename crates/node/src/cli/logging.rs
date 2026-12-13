@@ -76,7 +76,7 @@ impl error::Error for LoggingError {
     }
 }
 
-/// Installs the panic handler, the logger and the raised open-file limit.
+/// Installs the logger and raises the open-file limit.
 ///
 /// This is sc-cli's `CliConfiguration::init` (`config.rs:636-688`). sc-tracing's `LoggerBuilder`
 /// builds only its own format, so the subscriber is assembled here from its parts: an `EnvFilter`
@@ -90,12 +90,6 @@ pub fn init(
     rust_log: Option<&OsStr>,
     no_color: Option<&OsStr>,
 ) -> Result<(), LoggingError> {
-    #[expect(
-        clippy::disallowed_macros,
-        reason = "the version the panic report names is the package version, which only the manifest states"
-    )]
-    let version = env!("CARGO_PKG_VERSION");
-    shukuzo_sql::session::control::install_panic_handler(version);
     let mut filter = EnvFilter::default();
     let directives = DIRECTIVES
         .into_iter()
@@ -189,7 +183,7 @@ pub(crate) fn size(bytes: u64) -> String {
 }
 
 /// A duration as one token: `38 ms`, `0.9 s`, `5m43s`, `1h12m`.
-pub(crate) fn duration(milliseconds: u64) -> String {
+pub fn duration(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
     match seconds {
         0 if milliseconds < MILLISECONDS_BELOW => format!("{milliseconds} ms"),
@@ -203,7 +197,7 @@ pub(crate) fn duration(milliseconds: u64) -> String {
 }
 
 /// `count` of `noun`, plural but for one.
-pub(crate) fn counted(count: u64, noun: &str) -> String {
+pub fn counted(count: u64, noun: &str) -> String {
     match count {
         1 => format!("1 {noun}"),
         _ => format!("{} {noun}s", grouped(count)),

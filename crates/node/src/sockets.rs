@@ -13,27 +13,37 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
 pub const FIRST_REQUEST: Duration = Duration::from_secs(10);
-/// A Flight connection or a WebSocket session is pinged at this interval, so a vanished client
-/// releases its socket's place: Flight's when a ping is unanswered for `KEEPALIVE_TIMEOUT`, a
-/// WebSocket's under the SDK's inactivity rule.
-pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
+/// Interval between pings on a Flight connection or WebSocket session.
+///
+/// Flight releases the socket after `KEEPALIVE_TIMEOUT` without a pong. A WebSocket follows
+/// the SDK's inactivity rule.
+pub const KEEPALIVE: Duration = Duration::from_secs(30);
 /// Maximum wait for a keepalive pong, or for pending output to drain a byte.
-pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One listener's sockets: at most `limit` open, with input waits bounded by `timeout`.
-pub(crate) struct Sockets {
+pub struct Sockets {
     permits: Arc<Semaphore>,
     timeout: Duration,
 }
 
 impl Sockets {
-    pub(crate) fn new(limit: usize, timeout: Duration) -> Self {
+    /// Allows up to `limit` sockets, each with an input wait of `timeout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
+    pub fn new(limit: usize, timeout: Duration) -> Self {
         Self { permits: Arc::new(Semaphore::new(limit)), timeout }
     }
 
     /// The place of an accepted socket, unless the listener's limit is full; its first-request
     /// deadline runs from now.
-    pub(crate) fn admit(&self) -> Option<Socket> {
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime with time enabled.
+    pub fn admit(&self) -> Option<Socket> {
         // reason: the semaphore is never closed, so a refusal is the listener's limit, full.
         let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
         Some(Socket {
@@ -51,7 +61,7 @@ impl Sockets {
 }
 
 /// One accepted socket's place, released when it drops, and its current input deadline.
-pub(crate) struct Socket {
+pub struct Socket {
     /// Cleared by a complete request, armed when HTTP starts waiting for another one.
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     timeout: Duration,
@@ -64,7 +74,7 @@ impl Socket {
     }
 
     /// A complete request ends the socket's input wait.
-    pub(crate) fn requested(&mut self) {
+    pub fn requested(&mut self) {
         self.deadline = None;
     }
 
@@ -84,7 +94,7 @@ impl Socket {
     }
 
     /// Ready once the current input deadline passes; pending outside input waits.
-    pub(crate) fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
+    pub fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
         match &mut self.deadline {
             Some(deadline) => deadline.as_mut().poll(context),
             None => Poll::Pending,

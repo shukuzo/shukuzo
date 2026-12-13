@@ -1,0 +1,35 @@
+[package]
+name = "shukuzo-flight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+arrow-flight.workspace = true
+futures = { workspace = true, features = ["std"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+shukuzo-node = { path = "../node" }
+shukuzo-sql = { path = "../sql" }
+tokio = { workspace = true, features = ["net"] }
+tonic.workspace = true
+tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
+
+[dev-dependencies]
+bytes.workspace = true
+prost.workspace = true
+shukuzo-store = { path = "../store", features = ["testing"] }
+shukuzo-test-support.workspace = true
+shukuzo-test-utils.workspace = true
+sp-storage.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+
+[lints]
+workspace = true

@@ -13,7 +13,6 @@ pub mod output;
 pub mod proof;
 pub mod pruning;
 pub mod query;
-pub mod shell;
 pub mod status;
 pub mod stop;
 
@@ -846,8 +845,14 @@ fn rpc(run: &Run) -> RpcConfiguration {
 /// The output of `query`: a table on standard output, or rows in a file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
+    /// Plain text with aligned columns.
     Table,
-    File(shukuzo_sql::export::Format),
+    /// A JSON array of rows.
+    Json,
+    /// Comma-separated values.
+    Csv,
+    /// A Parquet file.
+    Parquet,
 }
 
 impl Format {
@@ -855,15 +860,15 @@ impl Format {
     pub fn named(text: &str) -> Option<Self> {
         Some(match text {
             "table" => Self::Table,
-            "json" => Self::File(shukuzo_sql::export::Format::Json),
-            "csv" => Self::File(shukuzo_sql::export::Format::Csv),
-            "parquet" => Self::File(shukuzo_sql::export::Format::Parquet),
+            "json" => Self::Json,
+            "csv" => Self::Csv,
+            "parquet" => Self::Parquet,
             _ => return None,
         })
     }
 }
 
-/// A command-line or shell value the node does not read.
+/// A command-line value the node does not read.
 #[derive(Debug)]
 pub enum ArgumentError {
     /// Bytes lack their `0x` prefix.
@@ -876,8 +881,6 @@ pub enum ArgumentError {
     Entry,
     /// A block is neither a number nor a 32-byte hash.
     Block,
-    /// A shell line names no command the shell takes.
-    Command,
 }
 
 impl fmt::Display for ArgumentError {
@@ -890,7 +893,6 @@ impl fmt::Display for ArgumentError {
                 "expected Pallet.Entry, a 0x-prefixed child key or a complete type path",
             ),
             Self::Block => f.write_str("expected a block number or 0x-prefixed 32-byte hash"),
-            Self::Command => write!(f, "Expected one of {}", shell::COMMANDS),
         }
     }
 }
@@ -899,7 +901,7 @@ impl error::Error for ArgumentError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Hex(source) => error::Error::source(source),
-            Self::Prefix | Self::Item | Self::Entry | Self::Block | Self::Command => None,
+            Self::Prefix | Self::Item | Self::Entry | Self::Block => None,
         }
     }
 }
@@ -926,7 +928,8 @@ pub(crate) fn entry(input: &str) -> Result<Entry, ArgumentError> {
     Ok(Entry::Index(path))
 }
 
-pub(crate) fn block(input: &str) -> Result<BlockId<Block>, ArgumentError> {
+/// Parses a block number or hash.
+pub fn block(input: &str) -> Result<BlockId<Block>, ArgumentError> {
     shukuzo_core::identifier::block_id(input).ok_or(ArgumentError::Block)
 }
 

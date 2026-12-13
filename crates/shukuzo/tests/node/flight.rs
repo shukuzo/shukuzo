@@ -30,8 +30,8 @@ use frame_metadata::v14;
 use futures::{FutureExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode;
 use prost::Message;
-use scale_info::{TypeInfo, meta_type};
-use shukuzo_node::flight;
+use scale_info::TypeInfo;
+use shukuzo_flight::flight;
 use shukuzo_sql::flight::{Connection, MAX_HANDLES, MAX_MESSAGE_BYTES, SLOTS, Server};
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
@@ -67,8 +67,8 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         "Packets",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity],
-            key: meta_type::<u32>(),
-            value: meta_type::<Packet>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<Packet>(),
         },
     );
     let mut state = BTreeMap::from([(CODE.to_vec(), runtime::metadata_code(1, 1, metadata))]);

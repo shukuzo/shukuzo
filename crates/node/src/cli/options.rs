@@ -1240,7 +1240,7 @@ impl Subcommand {
             return Err(reader.misuse(Misuse::Unexpected(extra)));
         }
         let format = self.format.unwrap_or(Format::Table);
-        if format == Format::File(shukuzo_sql::export::Format::Parquet) && self.output.is_none() {
+        if format == Format::Parquet && self.output.is_none() {
             return Err(reader
                 .misuse(Misuse::Requires { option: "--format parquet", required: "--output" }));
         }

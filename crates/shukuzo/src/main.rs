@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod allocator;
+mod output;
+mod shell;
 
 use arrow::array::{RecordBatchIterator, RecordBatchReader};
 use arrow::error::ArrowError;
@@ -25,8 +27,7 @@ use shukuzo_node::cli::proof::ProofError;
 use shukuzo_node::cli::pruning::Existence;
 use shukuzo_node::cli::query::Query;
 use shukuzo_node::cli::status::StatusError;
-use shukuzo_node::cli::stop::INTERRUPTED;
-use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, shell, stop};
+use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, stop};
 use shukuzo_node::listener::Presence;
 use shukuzo_node::service::OpenError;
 use shukuzo_node::{blocking, cli, listener, service};
@@ -112,6 +113,8 @@ enum CommandError {
     Store(Box<StoreError>),
     /// A Flight endpoint redirects to another location.
     UnsupportedRedirect,
+    /// The batches were not read or written.
+    Write(ArrowError),
 }
 
 impl fmt::Display for CommandError {
@@ -138,7 +141,6 @@ impl fmt::Display for CommandError {
             Self::Listen(source) => fmt::Display::fmt(source, f),
             Self::Logging(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatement(source) => fmt::Display::fmt(source, f),
-            Self::MalformedSchema(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatus(source) => fmt::Display::fmt(source, f),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
             Self::Open(source) => fmt::Display::fmt(source, f),
@@ -151,6 +153,9 @@ impl fmt::Display for CommandError {
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
+            // reason: an error carried through a batch reader is the failure itself.
+            Self::Write(ArrowError::ExternalError(carried)) => fmt::Display::fmt(carried, f),
+            Self::MalformedSchema(source) | Self::Write(source) => fmt::Display::fmt(source, f),
         }
     }
 }
@@ -174,7 +179,6 @@ impl error::Error for CommandError {
             Self::Listen(source) => error::Error::source(&**source),
             Self::Logging(source) => error::Error::source(source),
             Self::MalformedStatement(source) => error::Error::source(source),
-            Self::MalformedSchema(source) => error::Error::source(source),
             Self::MalformedStatus(source) => error::Error::source(source),
             Self::Open(source) => error::Error::source(source),
             Self::Output(source) => error::Error::source(source),
@@ -184,6 +188,8 @@ impl error::Error for CommandError {
             Self::Service(source) => error::Error::source(&**source),
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
+            Self::Write(ArrowError::ExternalError(carried)) => carried.source(),
+            Self::MalformedSchema(source) | Self::Write(source) => error::Error::source(source),
         }
     }
 }
@@ -203,12 +209,6 @@ impl From<OpenError> for CommandError {
 impl From<ReadlineError> for CommandError {
     fn from(source: ReadlineError) -> Self {
         Self::Edit(source)
-    }
-}
-
-impl From<ArrowError> for CommandError {
-    fn from(source: ArrowError) -> Self {
-        Self::MalformedSchema(source)
     }
 }
 
@@ -403,6 +403,7 @@ fn run(
         Ok(cli) => cli,
         Err(status) => return Ok(status),
     };
+    shukuzo_sql::session::control::install_panic_handler(cli::version());
     cli::logging::init(&cli.log, rust_log, no_color)?;
     if !cli.decided.is_empty() {
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
@@ -631,7 +632,7 @@ fn output<T: std::process::Termination>(
             // reason: dropping the runtime would wait for the interrupted command's blocking store
             // work, and the store recovers an abandoned operation as it recovers a killed process.
             runtime.shutdown_background();
-            Ok(ExitCode::from(INTERRUPTED))
+            Ok(ExitCode::from(stop::INTERRUPTED))
         }
     }
 }
@@ -789,7 +790,7 @@ fn spawn_flight(
                 .map(TcpListener::from_std)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(CommandError::from)?;
-            shukuzo_node::flight::serve(
+            shukuzo_flight::flight::serve(
                 listeners,
                 server,
                 shukuzo_node::sockets::FIRST_REQUEST,
@@ -966,7 +967,7 @@ async fn read(
     }
     let mut info = client.execute(String::from(sql), None).await?;
     let endpoints = core::mem::take(&mut info.endpoint);
-    let mut schema = info.clone().try_decode_schema()?;
+    let mut schema = info.clone().try_decode_schema().map_err(CommandError::MalformedSchema)?;
     // reason: a FlightInfo states result status once, as its application metadata.
     let _ = schema.metadata.insert(
         String::from(shukuzo_sql::status::STATUS),
@@ -1002,10 +1003,10 @@ async fn query_run(
     let batches = Box::pin(read(channel, sql, at)).await?;
     #[expect(
         clippy::disallowed_methods,
-        reason = "`Query::write` hands its writer to a render task that owns it, which a borrowed handle cannot be"
+        reason = "`output::query` hands its writer to a render task that owns it, which a borrowed handle cannot be"
     )]
     let owned = io::stdout();
-    let (schema, rows) = query.write(batches, Box::new(owned)).await?;
+    let (schema, rows) = output::query(query, batches, Box::new(owned)).await?;
     let status = schema
         .metadata()
         .get(shukuzo_sql::status::STATUS)
@@ -1019,7 +1020,7 @@ async fn query_run(
         let elapsed = started.elapsed();
         let millis = u64::try_from(elapsed.as_millis())
             .expect("a query time in milliseconds fits in 64 bits");
-        stdout.write_all(cli::output::footer(rows, millis).as_bytes())?;
+        stdout.write_all(output::footer(rows, millis).as_bytes())?;
     }
     Ok(())
 }
@@ -1040,7 +1041,13 @@ async fn shell_statement(
             Ok(command) => command,
             Err(error) => {
                 // reason: standard error is the last channel; a failed write has nowhere to be reported.
-                writeln!(stderr, "{error}").unwrap_or(());
+                match error {
+                    shell::ParseError::Block(source) => writeln!(stderr, "{source}"),
+                    shell::ParseError::Command => {
+                        writeln!(stderr, "Expected one of {}", shell::COMMANDS)
+                    }
+                }
+                .unwrap_or(());
                 return false;
             }
         };
@@ -1164,16 +1171,18 @@ mod tests {
 
     const ANSWER: Duration = Duration::from_secs(30);
 
-    /// The command line `arguments`, after the program name, as the node parses it.
-    fn parsed(arguments: &[&std::ffi::OsStr]) -> cli::Command {
-        let mut line = vec![OsString::from("shukuzo")];
-        line.extend(arguments.iter().map(|argument| argument.to_os_string()));
-        cli::options::parse(&line).unwrap().command
+    pub(crate) fn parse(arguments: &[&str]) -> cli::Cli {
+        let line = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        cli::options::parse(&line).unwrap_or_else(|error| panic!("{arguments:?}: {error}"))
     }
 
     /// The service command and its configuration of `arguments`.
     fn service_of(arguments: &[&std::ffi::OsStr]) -> (cli::Run, sc_service::Configuration) {
-        let cli::Command::Run(run) = parsed(arguments) else { panic!("the service command") };
+        let mut line = vec![OsString::from("shukuzo")];
+        line.extend(arguments.iter().map(|argument| argument.to_os_string()));
+        let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
+            panic!("the service command")
+        };
         let document = run.chain.document().unwrap();
         // reason: `configuration` sizes the executor's instances for the history slots of the
         // process's parallelism, as `main` passes it.
@@ -1617,13 +1626,11 @@ mod tests {
             shukuzo_core::error::report(&transport),
             "the node closed the connection before the answer ended."
         );
-        let stream = super::CommandError::Output(cli::output::OutputError::Write(
-            arrow::error::ArrowError::ExternalError(Box::new(super::CommandError::Flight(
-                arrow_flight::error::FlightError::Tonic(Box::new(tonic::Status::invalid_argument(
-                    "table 'missing' not found",
-                ))),
+        let stream = crate::CommandError::Write(arrow::error::ArrowError::ExternalError(Box::new(
+            crate::CommandError::Flight(arrow_flight::error::FlightError::Tonic(Box::new(
+                tonic::Status::invalid_argument("table 'missing' not found"),
             ))),
-        ));
+        )));
         assert_eq!(shukuzo_core::error::report(&stream), "table 'missing' not found");
     }
 }

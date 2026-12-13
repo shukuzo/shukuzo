@@ -1,18 +1,21 @@
-use crate::cli;
+//! Statements and backslash commands at the SQL prompt.
+
 use shukuzo_core::block::Block;
+use shukuzo_node::cli;
 use shukuzo_sql::sqlparser::dialect::GenericDialect;
 use shukuzo_sql::sqlparser::tokenizer::{Location, Token, Tokenizer, TokenizerError};
 use sp_runtime::generic::BlockId;
 
 /// The commands available at the SQL prompt.
-pub const COMMANDS: &str = "\\help, \\tables, \\schema NAME, \\at BLOCK, \\head, \\quit";
+pub(crate) const COMMANDS: &str = "\\help, \\tables, \\schema NAME, \\at BLOCK, \\head, \\quit";
 
 enum Scan<'input> {
     Found(Option<(&'input str, &'input str)>),
     Again(&'input str),
 }
 
-pub fn statement(mut input: &str) -> Result<Option<(&str, &str)>, TokenizerError> {
+pub(crate) fn statement(mut input: &str) -> Result<Option<(&str, &str)>, TokenizerError> {
+    // Bound: each rescan consumes comments or whitespace before a command.
     loop {
         match scan(input)? {
             Scan::Found(found) => return Ok(found),
@@ -94,7 +97,7 @@ fn byte(input: &str, location: Location) -> usize {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Command<'input> {
+pub(crate) enum Command<'input> {
     Help,
     Tables,
     Schema(&'input str),
@@ -103,8 +106,14 @@ pub enum Command<'input> {
     Quit,
 }
 
+#[derive(Debug)]
+pub(crate) enum ParseError {
+    Block(cli::ArgumentError),
+    Command,
+}
+
 impl<'input> Command<'input> {
-    pub fn parse(input: &'input str) -> Result<Self, cli::ArgumentError> {
+    pub(crate) fn parse(input: &'input str) -> Result<Self, ParseError> {
         let input = input.trim_ascii();
         let (command, rest) =
             input.split_once(|symbol: char| symbol.is_ascii_whitespace()).unwrap_or((input, ""));
@@ -116,10 +125,13 @@ impl<'input> Command<'input> {
             ("\\help", None) => Ok(Self::Help),
             ("\\tables", None) => Ok(Self::Tables),
             ("\\schema", Some(name)) => Ok(Self::Schema(name)),
-            ("\\at", Some(block)) => cli::block(block).map(Self::At),
+            ("\\at", Some(block)) => cli::block(block).map(Self::At).map_err(ParseError::Block),
             ("\\head", None) => Ok(Self::Head),
             ("\\quit", None) => Ok(Self::Quit),
-            _ => Err(cli::ArgumentError::Command),
+            _ => Err(ParseError::Command),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

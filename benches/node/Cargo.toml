@@ -41,6 +41,7 @@ serde_json = { workspace = true, features = ["preserve_order", "raw_value", "std
 shukuzo-allocator.workspace = true
 shukuzo-core = { path = "../../crates/core" }
 shukuzo-executor.workspace = true
+shukuzo-flight = { path = "../../crates/flight" }
 shukuzo-node = { path = "../../crates/node" }
 shukuzo-sql = { path = "../../crates/sql" }
 shukuzo-store = { path = "../../crates/store", features = ["testing"] }

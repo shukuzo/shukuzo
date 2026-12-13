@@ -1,3 +1,5 @@
+//! Flight SQL connections, request deadlines and HTTP/2 streams.
+
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
@@ -8,7 +10,8 @@ use arrow_flight::flight_service_server::FlightServiceServer;
 use futures::{StreamExt as _, stream};
 use http_body_util::BodyExt as _;
 use hyper::body::Body as _;
-use shukuzo_sql::flight::{Connection, MAX_CONNECTIONS, MAX_MESSAGE_BYTES, Server};
+use shukuzo_node::{listener, sockets};
+use shukuzo_sql::flight::{self, Connection, Server};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::body::Body;
@@ -21,9 +24,10 @@ const STREAMS: u32 = 64;
 
 /// Accepts the next connection on any of `listeners`, of which there is at least one.
 async fn accept(listeners: &[TcpListener]) -> TcpStream {
+    // Bound: each pass consumes one accepted connection.
     loop {
         let ((socket, _), ..) = futures::future::select_all(
-            listeners.iter().map(|listener| Box::pin(crate::listener::accept(listener))),
+            listeners.iter().map(|listener| Box::pin(listener::accept(listener))),
         )
         .await;
         // reason: tonic's own incoming sets this, and small request-response frames need it;
@@ -42,7 +46,7 @@ struct Socket {
     io: TcpStream,
     connection: Arc<Connection>,
     /// The socket's place and its first-request deadline.
-    socket: crate::sockets::Socket,
+    socket: sockets::Socket,
 }
 
 #[derive(Clone)]
@@ -89,7 +93,8 @@ impl Message {
 impl Requests {
     fn new(server: Server) -> Self {
         Self {
-            service: FlightServiceServer::new(server).max_decoding_message_size(MAX_MESSAGE_BYTES),
+            service: FlightServiceServer::new(server)
+                .max_decoding_message_size(flight::MAX_MESSAGE_BYTES),
         }
     }
 
@@ -177,6 +182,10 @@ impl Service<http::Request<Body>> for Requests {
 /// A connection without a complete gRPC message or completed response within `first_request`
 /// closes. At `age`, the HTTP/2 connection drains its active streams before closing. A
 /// disconnected socket drops prepared handles and unused tickets. Dropping `DoGet` drops its query.
+///
+/// # Errors
+///
+/// Returns the transport error if the server fails.
 pub async fn serve(
     listeners: Vec<TcpListener>,
     server: Server,
@@ -184,7 +193,7 @@ pub async fn serve(
     age: Duration,
     prepared_bytes: usize,
 ) -> Result<(), tonic::transport::Error> {
-    let sockets = Arc::new(crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request));
+    let sockets = Arc::new(sockets::Sockets::new(flight::MAX_CONNECTIONS, first_request));
     let incoming = stream::unfold(listeners, move |listeners| {
         let sockets = Arc::clone(&sockets);
         async move {
@@ -195,8 +204,8 @@ pub async fn serve(
     let builder =
         tonic::transport::Server::builder().max_connection_age(age).max_concurrent_streams(STREAMS);
     builder
-        .http2_keepalive_interval(Some(crate::sockets::KEEPALIVE))
-        .http2_keepalive_timeout(Some(crate::sockets::KEEPALIVE_TIMEOUT))
+        .http2_keepalive_interval(Some(sockets::KEEPALIVE))
+        .http2_keepalive_timeout(Some(sockets::KEEPALIVE_TIMEOUT))
         .add_service(Requests::new(server))
         .serve_with_incoming(incoming.boxed())
         .await
@@ -206,9 +215,10 @@ pub async fn serve(
 /// unread.
 async fn admitted(
     listeners: &[TcpListener],
-    sockets: &crate::sockets::Sockets,
+    sockets: &sockets::Sockets,
     prepared_bytes: usize,
 ) -> Socket {
+    // Bound: each pass consumes one accepted connection.
     loop {
         let io = accept(listeners).await;
         // reason: a held place bounds the memory held by prepared statements.
@@ -292,13 +302,41 @@ mod tests {
     use http_body_util::{BodyExt as _, Full, StreamBody};
     use hyper::body::Body as _;
     use prost::Message as _;
+    use shukuzo_node::sockets;
     use shukuzo_sql::flight::Server;
+    use shukuzo_store::Store;
+    use shukuzo_test_support::{runtime, spec};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
     use tonic::body::Body;
     use tonic::codegen::Service as _;
 
     use crate::flight::Requests;
+
+    fn store() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
+        let (chain, storage) = shukuzo_store::chain::Request::new(
+            &spec::small(&[spec::small_genesis()]),
+            &runtime::executor(),
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = shukuzo_store::testing::open(
+            directory.path(),
+            chain,
+            None,
+            shukuzo_store::sync::testing::observed,
+        );
+        let genesis = store
+            .authority_set()
+            .advance(core::slice::from_ref(store.chain().genesis()), None)
+            .unwrap()
+            .unwrap();
+        let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+        shukuzo_store::testing::bootstrap(&store, rows, &genesis);
+        (directory, store)
+    }
 
     async fn body(chunks: &[Bytes], trailers: Option<HeaderMap>) -> Body {
         let mut frames = Vec::new();
@@ -436,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_bodies_and_trailers_keep_the_flight_answers() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let head = Arc::new(shukuzo_sql::session::Head::new(store));
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
             Arc::clone(&head),
@@ -485,7 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn answered_streams_end_the_first_request_wait_without_reading_messages() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let head = Arc::new(shukuzo_sql::session::Head::new(store));
         let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
             Arc::clone(&head),
@@ -531,6 +569,8 @@ mod tests {
         }
     }
 
+    const ROWS: usize = 4096;
+    const WINDOW: u32 = 4096;
     const AGE: Duration = Duration::from_secs(600);
 
     async fn start(
@@ -638,13 +678,11 @@ mod tests {
 
     #[tokio::test]
     async fn connection_age_drains_a_query_already_in_flight() {
-        const ROWS: usize = 4096;
-        const WINDOW: u32 = 4096;
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let age = Duration::from_secs(5);
-        assert!(age < crate::sockets::KEEPALIVE);
-        let (address, task) = start(server, crate::sockets::FIRST_REQUEST, age).await;
+        assert!(age < sockets::KEEPALIVE);
+        let (address, task) = start(server, sockets::FIRST_REQUEST, age).await;
         let mut socket = open(address).await;
         // reason: SETTINGS_INITIAL_WINDOW_SIZE stalls DoGet until the client returns credit.
         let settings = [4_u16.to_be_bytes().as_slice(), &WINDOW.to_be_bytes()].concat();
@@ -756,7 +794,7 @@ mod tests {
     /// HTTP/2 ping exchanges do not complete a Flight request.
     #[tokio::test]
     async fn first_request_deadline_requires_a_complete_message() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let first_request = Duration::from_millis(500);
         let (address, task) = start(
             Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None),
@@ -796,7 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_complete_message_keeps_a_stream_open() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let (address, task) = start(
             Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None),
             Duration::from_millis(500),
@@ -834,7 +872,7 @@ mod tests {
 
     #[tokio::test]
     async fn answered_streams_keep_the_connection_for_a_later_request() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let descriptor =
             FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
@@ -883,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_request_keeps_its_connection_and_schema() {
-        let (_directory, store, _) = crate::tests::closing_store();
+        let (_directory, store) = store();
         let first_request = Duration::from_millis(500);
         let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
         let descriptor =
@@ -921,10 +959,8 @@ mod tests {
 
     #[tokio::test]
     async fn flight_connection_limit_holds_its_places() {
-        let sockets = crate::sockets::Sockets::new(
-            shukuzo_sql::flight::MAX_CONNECTIONS,
-            crate::sockets::FIRST_REQUEST,
-        );
+        let sockets =
+            sockets::Sockets::new(shukuzo_sql::flight::MAX_CONNECTIONS, sockets::FIRST_REQUEST);
         let mut held = (0..shukuzo_sql::flight::MAX_CONNECTIONS)
             .map(|_| sockets.admit().unwrap())
             .collect::<Vec<_>>();

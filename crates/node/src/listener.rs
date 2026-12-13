@@ -130,10 +130,11 @@ pub(crate) fn socket(address: &Multiaddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// The next connection on `listener`. A failure of one queued connection is skipped at once; any
-/// other failure, descriptor exhaustion among them, waits `ACCEPT_RETRY` and accepts again, so a
-/// server neither spins on a listener nor ends with it.
-pub(crate) async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+/// Accepts the next connection on `listener`.
+///
+/// Skips failed queued connections at once. Other failures, including descriptor exhaustion,
+/// delay the next attempt by `ACCEPT_RETRY`.
+pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         let waiting = match listener.accept().await {
             Ok(accepted) => return accepted,
