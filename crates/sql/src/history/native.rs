@@ -327,6 +327,19 @@ fn reserve(memory: &MemoryReservation, bytes: usize) -> core::result::Result<(),
     memory.try_resize(bytes).map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
 }
 
+fn require_writes(rows: &[Row], first: u32) -> Result<()> {
+    // The imported state writes every value at its own block.
+    if rows
+        .iter()
+        .any(|row| row.block < first || (row.block != first && row.write_block().is_none()))
+    {
+        return Err(DataFusionError::Execution(format!(
+            "storage row has no held write; writes are held from block {first}"
+        )));
+    }
+    Ok(())
+}
+
 struct PointRows<I> {
     index: usize,
     _charge: Charge,
@@ -363,12 +376,8 @@ impl<I: Iterator<Item = (Result<Vec<Row>, StoreError>, Reads)>> PointRows<I> {
             }
             // Authenticated winners keep tombstones until all older versions lose.
             rows.retain(|row| row.payload() != [0]);
-            if let Some(first) = self.first_write
-                && rows.iter().any(|row| row.write_block().is_none_or(|at| at < first))
-            {
-                return Err(DataFusionError::Execution(format!(
-                    "storage row has no held write; writes are held from block {first}"
-                )));
+            if let Some(first) = self.first_write {
+                require_writes(&rows, first)?;
             }
             if !rows.is_empty() {
                 return Ok(Some((self.index, rows)));
@@ -563,11 +572,12 @@ fn point_rows(
     let mut charge = crate::table::charge(memory)?;
     let first_write =
         if known_only && matches!(provenance, shukuzo_store::availability::Provenance::Reported) {
-            match (sources, history) {
-                (Some(sources), _) => Some(sources.first_write()),
-                (None, Some(history)) => history.first_write(block),
-                (None, None) => None,
-            }
+            let state = match (sources, history) {
+                (Some(sources), _) => sources.starting_state(),
+                (None, Some(history)) => history.starting_state(),
+                (None, None) => unreachable!("a point input proves or captures"),
+            };
+            Some(state.map_err(external("point"))?)
         } else {
             None
         };
@@ -608,4 +618,26 @@ fn point_rows(
         counters,
         active,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use shukuzo_store::file::raw::StorageRow as _;
+
+    use super::*;
+
+    #[test]
+    fn only_the_imported_snapshot_carries_its_own_write_block() {
+        let snapshot = |at| Row::new(b"key", at, b"value", 64).unwrap().seed();
+        require_writes(&[snapshot(4092)], 4092).unwrap();
+        let error = require_writes(&[snapshot(4093)], 4092).unwrap_err();
+        assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
+    }
+
+    #[test]
+    fn writes_before_the_imported_state_are_refused() {
+        let early = Row::new(b"key", 4091, b"value", 64).unwrap();
+        let error = require_writes(&[early], 4092).unwrap_err();
+        assert!(format!("{error}").contains("writes are held from block 4092"), "{error}");
+    }
 }

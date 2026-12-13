@@ -100,7 +100,7 @@ async fn and_entry_at_read_as_a_closed_block() {
         let (_directory, store) = stored(size);
         let mut session = session(&store, 64 << 20).await;
         for (name, head, closed) in [
-            ("Number", r#"SELECT * FROM "System"."Number""#.to_owned(), r#"SELECT * FROM "System"."Number" VERSION AS OF 4094"#.to_owned()),
+            ("Number", r#"SELECT block, hashed, value FROM "System"."Number""#.to_owned(), r#"SELECT block, hashed, value FROM "System"."Number" VERSION AS OF 4094"#.to_owned()),
             ("SubnetTAO count", r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO""#.to_owned(), r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094"#.to_owned()),
             ("entry_at", r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4096 ORDER BY key_0"#.to_owned(), r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094 ORDER BY key_0"#.to_owned()),
         ] {

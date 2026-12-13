@@ -94,13 +94,7 @@ fn head_read_merges_pending_writes() {
                 })
                 .collect::<BTreeMap<_, _>>(),
         ));
-        headers.push(Header {
-            number: u32::MAX - 1 + index as u32,
-            parent_hash: headers[index].hash(),
-            state_root: *sdk.root(),
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
-        });
+        headers.push(shukuzo_test_support::history::child(&headers[index], *sdk.root()));
     }
     let hard_forks = headers
         .iter()

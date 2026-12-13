@@ -8,7 +8,7 @@
 /// version from [`STORE_UPGRADED`] in place and refuses every other.
 ///
 /// It covers the chain database's layout, the records it keeps and the store identity.
-pub const STORE: u32 = 8;
+pub const STORE: u32 = 9;
 
 /// The oldest chain database version open upgrades to [`STORE`]. Version 3 recorded one head,
 /// both committed and finalized, where later versions record the finalized head apart; versions
@@ -21,7 +21,8 @@ pub const STORE: u32 = 8;
 /// and the range reaching the blocks closing has closed removes it, so a lookup derives a missing
 /// file at or above it as version 6 did and finds one below it damaged; versions 3 to 7 also wrote
 /// an index snapshot wherever the changes since the last one grew large, so the upgrade forgets
-/// every index file whose blocks the fill derives again, which derives them without.
+/// every index file whose blocks the fill derives again, which derives them without. Version 9
+/// derives slots from headers and records each runtime's slot duration at admission.
 pub(crate) const STORE_UPGRADED: u32 = 3;
 
 /// The first chain database version holding the declaration history.

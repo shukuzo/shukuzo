@@ -34,7 +34,7 @@ fn child(parent: &Header, state: &Entries, body: &[OpaqueExtrinsic]) -> Header {
             body.iter().map(Encode::encode).collect(),
             StateVersion::V0,
         ),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
     }
 }
 
@@ -1881,7 +1881,7 @@ fn apply<B: Backend<Block>>(
         parent_hash: parent.hash(),
         state_root: root,
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
     };
     operation.update_db_storage(transaction).unwrap();
     operation.update_storage(changes, children).unwrap();

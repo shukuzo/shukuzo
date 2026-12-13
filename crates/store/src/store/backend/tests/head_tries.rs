@@ -91,7 +91,7 @@ fn import(
         parent_hash: parent.hash(),
         state_root: root,
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: sp_runtime::generic::Digest::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
     };
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, header.parent_hash).unwrap();

@@ -327,6 +327,8 @@ pub(crate) struct Writes {
     pub database_syncs: Counter<U64>,
     pub history_bytes: Counter<U64>,
     pub history_syncs: Counter<U64>,
+    pub slot_bytes: Counter<U64>,
+    pub slot_syncs: Counter<U64>,
     pub directory_syncs: Counter<U64>,
 }
 
@@ -345,14 +347,14 @@ impl Writes {
         let bytes = CounterVec::new(
             Opts::new(
                 "shukuzo_written_bytes_total",
-                "Logical bytes [B] the store writes, by file: redb's page writes to its database, and each history file's bytes as it is synchronized",
+                "Logical bytes [B] the store writes, by file: redb's page writes to its database, slot writes and each history file's bytes as it is synchronized",
             ),
             &["file"],
         )?;
         let syncs = CounterVec::new(
             Opts::new(
                 "shukuzo_syncs_total",
-                "Synchronizations to stable storage, by file: the database, each history file, and each directory naming or removing files",
+                "Synchronizations to stable storage, by file: the database, the slot file, each history file, and each directory naming or removing files",
             ),
             &["file"],
         )?;
@@ -376,6 +378,8 @@ impl Writes {
             database_syncs: syncs.with_label_values(&["database"]),
             history_bytes: bytes.with_label_values(&["history"]),
             history_syncs: syncs.with_label_values(&["history"]),
+            slot_bytes: bytes.with_label_values(&["block-times"]),
+            slot_syncs: syncs.with_label_values(&["block-times"]),
             directory_syncs: syncs.with_label_values(&["directory"]),
             reads,
             bytes,

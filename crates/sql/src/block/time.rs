@@ -1,262 +1,297 @@
-use crate::error::external;
-use crate::relation::Span;
-use crate::session::control::StatementControl;
+//! The session's block clock. Compare instants in nanoseconds so a strict bound
+//! between two milliseconds never becomes a bound on the earlier millisecond.
 use core::ops::{Bound, RangeInclusive};
-use datafusion::common::{DataFusionError, Result};
-use parking_lot::Mutex;
-use shukuzo_core::memory::Charge;
-use shukuzo_store::{BlockTimeOrder, BlockTimes, Store, StoreError, code, import};
-use sp_core::traits::CallContext;
 use std::sync::Arc;
 
-/// Bounds the amount of materialized timestamp history per order-check read.
-const CHECK_WINDOW: u32 = 256;
+use arrow::array::{ArrayRef, AsArray as _, TimestampMillisecondBuilder};
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
+use datafusion::catalog::TableProvider;
+use datafusion::catalog::view::ViewTable;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::datasource;
+use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
+use datafusion::logical_expr::{
+    self, ColumnarValue, Expr, ExprSchemable as _, LogicalPlanBuilder, Volatility,
+};
+use shukuzo_store::{Clock, ReadView, StoreError};
 
-/// Extends the store's record of its block-time order through its finalized head.
-///
-/// The node's closing worker is the one caller; a statement reads the record and checks the
-/// blocks above it in memory. Refused only where the store cannot record the order.
-pub fn record_finalized_order(store: &Arc<Store>) -> Result<(), StoreError> {
-    // reason: times this node cannot read have no order to record, and the statement that asks
-    // for them reports why.
-    let Ok(Some(order)) = finalized_order(store) else { return Ok(()) };
-    store.record_block_time_order(order).map(drop)
+use crate::error::{self, SqlError};
+use crate::relation::Span;
+
+const BATCH: usize = 1024;
+const MILLIS: i128 = 1_000_000;
+
+pub(crate) fn literal(expr: &Expr) -> Option<i128> {
+    let Expr::Literal(value, _) = expr else { return None };
+    instant(value)
 }
 
-/// The store's record of its block-time order extended through its finalized head; none where
-/// the record already says it.
-fn finalized_order(store: &Arc<Store>) -> Result<Option<BlockTimeOrder>> {
-    let view = store.read_view();
-    let Some(head) = view.finalized(None).map_err(external("block times"))? else {
-        return Ok(None);
-    };
-    let end = head.header().number;
-    let BlockTimeOrder::Verified(last) =
-        store.block_time_order().map_err(external("block times"))?
-    else {
-        return Ok(None);
-    };
-    if last >= end {
-        return Ok(None);
+pub(crate) fn instant(value: &ScalarValue) -> Option<i128> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only timestamp scalars name instants")]
+    match value {
+        ScalarValue::TimestampSecond(Some(value), _) => Some(i128::from(*value) * 1_000_000_000),
+        ScalarValue::TimestampMillisecond(Some(value), _) => Some(i128::from(*value) * MILLIS),
+        ScalarValue::TimestampMicrosecond(Some(value), _) => Some(i128::from(*value) * 1000),
+        ScalarValue::TimestampNanosecond(Some(value), _) => Some(i128::from(*value)),
+        _ => None,
     }
-    // Block 0 has no time, and the time of `last` is the one the next block's must exceed.
-    let timed = last.max(1)..=end;
-    let blocks = view
-        .blocks(&head, timed.clone(), None, BlockTimes::Included)
-        .map_err(external("block times"))?;
-    blocks.require_timestamp_states(&timed).map_err(external("block times"))?;
-    let codes = view
-        .code_history(&head, last.saturating_sub(1)..=end, CallContext::Offchain, None)
-        .map_err(external("block times"))?;
-    let mut charge = codes.charge().map_err(external("block times"))?;
-    let order = verify(&blocks, &codes, last, end, || Ok(()), &mut charge)?;
-    if order == BlockTimeOrder::Verified(last) { Ok(None) } else { Ok(Some(order)) }
 }
 
-pub(crate) fn resolve(
-    order: BlockTimeOrder,
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    time: i64,
-    control: &StatementControl,
-) -> Result<u32> {
-    let head = *blocks.blocks().end();
-    if head < 2 {
-        return Err(outside(head));
+fn below(
+    written: &dyn core::fmt::Display,
+    column: &'static str,
+    from: u32,
+    first: u32,
+    end: u32,
+) -> DataFusionError {
+    DataFusionError::External(Box::new(SqlError::TimeBound {
+        written: format!("{written}").into_boxed_str(),
+        column,
+        from,
+        first,
+        last: end.min(from - 1),
+    }))
+}
+
+pub(crate) fn require(
+    clock: &Clock,
+    blocks: &RangeInclusive<u32>,
+    column: &'static str,
+) -> Result<()> {
+    let first = (*blocks.start()).max(1);
+    let from = *clock.blocks().start();
+    if first < from && first <= *blocks.end() {
+        return Err(below(&"timestamp", column, from, first, *blocks.end()));
     }
-    let mut charge = codes.charge().map_err(external("TIMESTAMP AS OF"))?;
-    admit_order(order, head)?;
-    blocks.require_timestamp_states(&(1..=head)).map_err(external("TIMESTAMP AS OF"))?;
-    let order = extended(order, blocks, codes, head, || control.check(), &mut charge)?;
-    admit_order(order, head)?;
-    if let BlockTimeOrder::Verified(last) = order
-        && last < head
-    {
-        // reason: `last` is below the session head.
-        return Err(missing(last + 1));
-    }
-    let after = first(blocks, codes, 1..=head, |at| at > time, control, &mut charge)?;
-    if after == 1 || after > head {
-        return Err(outside(head));
+    clock.require(blocks).map_err(error::external("timestamp"))
+}
+
+fn at(clock: &Clock, block: u32) -> Result<String> {
+    let ms = clock.at(block).map_err(error::external("timestamp"))?;
+    let Some(time) = chrono::DateTime::from_timestamp_millis(ms) else {
+        return Err(error::external("timestamp")(StoreError::TimeOverflow));
+    };
+    Ok(time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+}
+
+fn outside(clock: &Clock, head: u32, written: &dyn core::fmt::Display) -> Result<DataFusionError> {
+    let from = *clock.blocks().start();
+    let span = if from <= head {
+        Some(Box::new((from, at(clock, from)?, at(clock, head)?)))
+    } else {
+        None
+    };
+    Ok(DataFusionError::External(Box::new(SqlError::TimeRange {
+        written: format!("{written}").into_boxed_str(),
+        span,
+        head,
+    })))
+}
+
+/// AS OF alone chooses the last block at or before the requested instant.
+pub(crate) fn resolve(clock: &Clock, head: u32, time: i128, written: &str) -> Result<u32> {
+    let from = *clock.blocks().start();
+    let blocks = from..=head;
+    clock.require(&blocks).map_err(error::external("TIMESTAMP AS OF"))?;
+    let after = clock
+        .first(blocks, |at| i128::from(at) * MILLIS > time)
+        .map_err(error::external("TIMESTAMP AS OF"))?;
+    if after == from || after > head {
+        return Err(outside(clock, head, &written)?);
     }
     Ok(after - 1)
 }
 
-/// Whether `narrowed` selects exactly the blocks a time bound admits among those through `end`:
-/// the node keeps timestamp state from block 1 and their times strictly increase. `order` is the
-/// statement's one reading of the store's record; the blocks above it are checked in memory.
-pub(crate) fn covered(
-    order: &Mutex<BlockTimeOrder>,
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    end: u32,
-    control: &StatementControl,
-) -> Result<bool> {
-    if blocks.require_timestamp_states(&(1..=end)).is_err() {
-        return Ok(false);
-    }
-    let mut held = order.lock();
-    let mut charge = codes.charge().map_err(external("block times"))?;
-    *held = extended(*held, blocks, codes, end, || control.check(), &mut charge)?;
-    Ok(matches!(*held, BlockTimeOrder::Verified(last) if last >= end))
+#[derive(PartialEq, Eq)]
+pub(crate) struct Filter {
+    pub span: Span<i128>,
+    pub written: String,
 }
 
-/// The blocks of `range` whose time lies in `times`. The range stays whole where the node keeps
-/// no timestamp state from block 1 or the times do not strictly increase through its end, since
-/// no order holds there.
+fn cut<F: Fn(i128) -> bool>(clock: &Clock, range: RangeInclusive<u32>, test: F) -> Result<u32> {
+    clock.first(range, |ms| test(i128::from(ms) * MILLIS)).map_err(error::external("timestamp"))
+}
+
 pub(crate) fn narrowed(
-    order: &Mutex<BlockTimeOrder>,
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    range: RangeInclusive<u32>,
-    times: &Span<i64>,
-    control: &StatementControl,
+    clock: &Clock,
+    blocks: RangeInclusive<u32>,
+    times: &Span<i128>,
+    written: &dyn core::fmt::Display,
+    column: &'static str,
 ) -> Result<RangeInclusive<u32>> {
-    let end = *range.end();
-    if !covered(order, blocks, codes, end, control)? {
-        return Ok(range);
+    let from = *clock.blocks().start();
+    let end = *blocks.end();
+    if blocks.is_empty() || end == 0 {
+        return Ok(RangeInclusive::new(1, 0));
     }
-    let mut charge = codes.charge().map_err(external("block times"))?;
-    // Block 0 has no time.
-    let timed = (*range.start()).max(1)..=end;
+    let first = (*blocks.start()).max(1);
+    if first < from {
+        if from > end {
+            return Err(below(written, column, from, first, end));
+        }
+        let held = i128::from(clock.at(from).map_err(error::external("timestamp"))?) * MILLIS;
+        match times.low {
+            Bound::Included(value) | Bound::Excluded(value) if value >= held => {}
+            Bound::Included(_) | Bound::Excluded(_) | Bound::Unbounded => {
+                return Err(below(written, column, from, first, end));
+            }
+        }
+    }
+    let timed = first.max(from)..=end;
+    clock.require(&timed).map_err(error::external("timestamp"))?;
     let start = match times.low {
         Bound::Unbounded => *timed.start(),
-        Bound::Included(time) => {
-            first(blocks, codes, timed, |at| at >= time, control, &mut charge)?
-        }
-        Bound::Excluded(time) => first(blocks, codes, timed, |at| at > time, control, &mut charge)?,
+        Bound::Included(time) => cut(clock, timed, |at| at >= time)?,
+        Bound::Excluded(time) => cut(clock, timed, |at| at > time)?,
     };
-    // reason: `first` returns at most the block after `end`, a block the session holds.
     let after = match times.high {
         Bound::Unbounded => end + 1,
-        Bound::Included(time) => {
-            first(blocks, codes, start..=end, |at| at > time, control, &mut charge)?
-        }
-        Bound::Excluded(time) => {
-            first(blocks, codes, start..=end, |at| at >= time, control, &mut charge)?
-        }
+        Bound::Included(time) => cut(clock, start..=end, |at| at > time)?,
+        Bound::Excluded(time) => cut(clock, start..=end, |at| at >= time)?,
     };
-    // reason: `after` is at least `start`, which is at least 1.
     Ok(start..=after - 1)
 }
 
-/// `order` with its verified prefix extended through `end`.
-fn extended(
-    order: BlockTimeOrder,
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    end: u32,
-    check: impl Fn() -> Result<()>,
-    charge: &mut Charge,
-) -> Result<BlockTimeOrder> {
-    match order {
-        BlockTimeOrder::Verified(last) if last < end => {
-            verify(blocks, codes, last, end, check, charge)
+pub(crate) fn array<I: Iterator<Item = Option<u32>>>(
+    clock: &Clock,
+    count: usize,
+    blocks: I,
+) -> Result<ArrayRef, StoreError> {
+    let mut times = TimestampMillisecondBuilder::with_capacity(count);
+    let mut batch = [0; BATCH];
+    let mut used = 0;
+    for number in blocks {
+        if used == BATCH || number.is_none() {
+            clock
+                .gather(batch.get(..used).expect("the batch holds every filled slot"), |time| {
+                    times.append_option(time)
+                })?;
+            used = 0;
         }
-        BlockTimeOrder::Verified(_) | BlockTimeOrder::FirstBad(_) => Ok(order),
-    }
-}
-
-/// The first block of `range` whose time satisfies `after`, or the block after its end. The
-/// times of `range` strictly increase, so `after` holds from that block on.
-fn first(
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    range: RangeInclusive<u32>,
-    after: impl Fn(i64) -> bool,
-    control: &StatementControl,
-    charge: &mut Charge,
-) -> Result<u32> {
-    // reason: the session head ends `range`, and its successor fits a block number.
-    let (mut lower, mut upper) = (*range.start(), *range.end() + 1);
-    while lower < upper {
-        control.check()?;
-        let mid = lower.midpoint(upper);
-        if after(at(blocks, codes, mid, charge)?) {
-            upper = mid;
+        if let Some(block) = number {
+            *batch.get_mut(used).expect("a full batch was emitted") = block;
+            used += 1;
         } else {
-            // reason: `mid` is below `upper`.
-            lower = mid + 1;
+            times.append_null();
         }
     }
-    Ok(lower)
+    clock.gather(batch.get(..used).expect("the batch holds every filled slot"), |time| {
+        times.append_option(time)
+    })?;
+    Ok(Arc::new(times.finish().with_timezone("UTC")))
 }
 
-fn admit_order(order: BlockTimeOrder, head: u32) -> Result<()> {
-    if let BlockTimeOrder::FirstBad(right) = order
-        && right <= head
-    {
-        return Err(DataFusionError::Plan(format!(
-            "TIMESTAMP AS OF requires strictly increasing block times; blocks {} and {right} are out of order",
-            right - 1
-        )));
-    }
-    Ok(())
+fn insert<T>(fields: &mut Vec<T>, block: usize, timestamp: T) {
+    #[expect(clippy::disallowed_methods, reason = "the schema resolved block in this list")]
+    fields.insert(block + 1, timestamp);
 }
 
-fn outside(head: u32) -> DataFusionError {
-    DataFusionError::Plan(format!(
-        "TIMESTAMP AS OF requires a time at or after block 1 and before the session block {head}"
-    ))
+pub(crate) fn fields(schema: &SchemaRef) -> SchemaRef {
+    let mut fields = Vec::from(schema.fields().as_ref());
+    let block = schema.index_of("block").expect("a timed relation has a block");
+    insert(&mut fields, block, Arc::new(crate::block::BlocksColumn::Timestamp.field()));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-fn missing(block: u32) -> DataFusionError {
-    DataFusionError::Plan(format!("block times require a timestamp at block {block}"))
-}
-
-fn at(
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<i64> {
-    let mut window = charge.split(0);
-    let rows = super::timestamps(blocks, codes, block..=block, &mut window)
-        .map_err(external("block times"))?;
-    let Some(value) = rows.first().and_then(|row| row.value) else {
-        return Err(missing(block));
-    };
-    Ok(value)
-}
-
-/// The order of the times of blocks `1..=head`, whose first `last` strictly increase: the prefix
-/// through `head`, a shorter one that ends before a block with no time, or the first reversal.
-fn verify(
-    blocks: &import::Blocks,
-    codes: &code::Capture,
-    last: u32,
-    head: u32,
-    check: impl Fn() -> Result<()>,
-    charge: &mut Charge,
-) -> Result<BlockTimeOrder> {
-    let mut previous = if last == 0 { None } else { Some(at(blocks, codes, last, charge)?) };
-    let mut reached = last;
-    while reached < head {
-        check()?;
-        let end = reached.saturating_add(CHECK_WINDOW).min(head);
-        let mut window = charge.split(0);
-        // reason: `reached` is below `head`.
-        let rows = super::timestamps(blocks, codes, reached + 1..=end, &mut window)
-            .map_err(external("block times"))?;
-        for row in rows {
-            let block = *row.blocks.start();
-            // reason: `reached` is below `head`.
-            let Some(time) = row.value.filter(|_| block == reached + 1) else {
-                return Ok(BlockTimeOrder::Verified(reached));
+/// A projection lets the planner drop the gather entirely when time is unused.
+pub(crate) fn column(
+    table: Arc<dyn TableProvider>,
+    view: ReadView,
+    writes: Option<RangeInclusive<u32>>,
+) -> Result<ViewTable> {
+    let time = logical_expr::create_udf(
+        "slot_start",
+        vec![DataType::UInt32],
+        DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
+        Volatility::Immutable,
+        Arc::new(move |arguments| {
+            let arrays = ColumnarValue::values_to_arrays(arguments)?;
+            let [blocks] = arrays.as_slice() else {
+                return Err(DataFusionError::Internal(String::from("slot_start takes one block")));
             };
-            if previous.is_some_and(|previous| previous >= time) {
-                return Ok(BlockTimeOrder::FirstBad(block));
-            }
-            if row.blocks.start() != row.blocks.end() {
-                // reason: the run's end, a block the capture holds, is above `block`.
-                return Ok(BlockTimeOrder::FirstBad(block + 1));
-            }
-            previous = Some(time);
-            reached = block;
-        }
-        if reached < end {
-            return Ok(BlockTimeOrder::Verified(reached));
-        }
+            let numbers = blocks.as_primitive::<UInt32Type>();
+            let clock = view.clock().map_err(error::external("timestamp"))?;
+            let times = array(&clock, numbers.len(), numbers.iter())
+                .map_err(error::external("timestamp"))?;
+            Ok(ColumnarValue::Array(times))
+        }),
+    );
+    let mut input = LogicalPlanBuilder::scan("timed", datasource::provider_as_source(table), None)?;
+    if let Some(writes) = writes {
+        input = input.filter(
+            logical_expr::col("block")
+                .between(logical_expr::lit(*writes.start()), logical_expr::lit(*writes.end())),
+        )?;
     }
-    Ok(BlockTimeOrder::Verified(reached))
+    let mut fields: Vec<_> = input.schema().columns().into_iter().map(Expr::Column).collect();
+    let block = input
+        .schema()
+        .index_of_column_by_name(None, "block")
+        .expect("a timed relation has a block");
+    insert(&mut fields, block, time.call(vec![logical_expr::col("block")]).alias("timestamp"));
+    Ok(ViewTable::new(input.project(fields)?.build()?, None))
+}
+
+/// `DataFusion`'s cast simplifier can replace a widening timestamp cast on a column with
+/// a truncating cast on the literal. Keep the comparison in the bound's finer unit.
+#[derive(Debug)]
+pub(crate) struct Precision;
+
+impl Precision {
+    pub(crate) fn needed(expr: &Expr) -> bool {
+        matches!(expr, Expr::BinaryExpr(binary) if binary.op.supports_propagation())
+            || matches!(expr, Expr::Between(_))
+    }
+}
+
+fn finer(expr: &Expr, schema: &DFSchema) -> bool {
+    if let Expr::Literal(value, _) = expr {
+        return crate::arguments::time_value(value).is_some_and(|time| time % MILLIS != 0);
+    }
+    matches!(
+        expr.get_type(schema),
+        Ok(DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _))
+    )
+}
+
+fn widen(column: &mut Expr, bound: &Expr, schema: &DFSchema, config: &ConfigOptions) -> bool {
+    if !matches!(column, Expr::Column(_)) || !finer(bound, schema) {
+        return false;
+    }
+    if !matches!(column.get_type(schema), Ok(DataType::Timestamp(TimeUnit::Millisecond, _))) {
+        return false;
+    }
+    *column =
+        datafusion::functions::datetime::to_timestamp_nanos(config).call(vec![column.clone()]);
+    true
+}
+
+impl FunctionRewrite for Precision {
+    fn name(&self) -> &str {
+        "timestamp_comparisons"
+    }
+
+    fn rewrite(
+        &self,
+        mut expr: Expr,
+        schema: &DFSchema,
+        config: &ConfigOptions,
+    ) -> Result<Transformed<Expr>> {
+        if let Expr::BinaryExpr(binary) = &mut expr
+            && binary.op.supports_propagation()
+            && (widen(&mut binary.left, &binary.right, schema, config)
+                || widen(&mut binary.right, &binary.left, schema, config))
+        {
+            return Ok(Transformed::yes(expr));
+        }
+        if let Expr::Between(range) = &mut expr
+            && (widen(&mut range.expr, &range.low, schema, config)
+                || widen(&mut range.expr, &range.high, schema, config))
+        {
+            return Ok(Transformed::yes(expr));
+        }
+        Ok(Transformed::no(expr))
+    }
 }

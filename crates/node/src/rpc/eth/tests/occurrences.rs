@@ -31,7 +31,11 @@ fn scan(
         let header = row.unwrap().0.header;
         assert_eq!(header.number, range.start() + header_count);
         header_count += 1;
-        let [DigestItem::Consensus(engine, encoded)] = header.digest.logs.as_slice() else {
+        let [
+            DigestItem::PreRuntime(sp_consensus_aura::AURA_ENGINE_ID, _),
+            DigestItem::Consensus(engine, encoded),
+        ] = header.digest.logs.as_slice()
+        else {
             panic!("expected one Ethereum consensus digest");
         };
         assert_eq!(*engine, *b"fron");

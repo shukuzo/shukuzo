@@ -1055,6 +1055,7 @@ fn history_sites_survive_power_loss() {
             ("crates/store/src/close.rs", 2),
             ("crates/store/src/store.rs", 4),
             ("crates/store/src/store/admission.rs", 1),
+            ("crates/store/src/store/block_times.rs", 1),
             ("crates/store/src/store/view.rs", 1),
         ]),
         "the native history workload must reach every current production synchronization site",
@@ -1094,7 +1095,7 @@ fn range_headers(chain: &Signed, last: u32) -> Vec<Header> {
             parent_hash: parent.hash(),
             state_root: parent.state_root,
             extrinsics_root: parent.extrinsics_root,
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
         });
     }
     headers
@@ -1468,9 +1469,20 @@ fn finality_and_revision_publications_are_atomic() {
         drop(capturing);
         let calls = power.calls();
         let sites = sites.lock();
-        assert_eq!(sites.len(), 1, "finality batch synchronization sites: {sites:?}");
-        assert!(sites.keys().all(|(path, _, _)| *path == "crates/store/src/store.rs"));
-        assert!(calls >= 2, "two-phase finality batch synchronization: {sites:?}");
+        // A justification alone leaves the head and its slot prefix unchanged.
+        assert_eq!(
+            sites.len(),
+            1 + usize::from(!append),
+            "finality batch synchronization sites: {sites:?}"
+        );
+        for ((path, _, _), count) in sites.iter() {
+            if !append && *path == "crates/store/src/store/block_times.rs" {
+                assert_eq!(*count, 1);
+            } else {
+                assert_eq!(*path, "crates/store/src/store.rs");
+                assert!(*count >= 2, "two-phase finality batch synchronization: {sites:?}");
+            }
+        }
         assert_eq!(checked.load(Ordering::SeqCst), calls);
         assert_eq!(project(&store), *after);
         let completed = image(&power.disk, 8 * SITE_SEED);

@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, Value as _};
 use serde_json::{Value, json};
-use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
 use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, genesis};
 use shukuzo_test_utils::allocations::Counting;
@@ -135,10 +134,10 @@ fn store_refuses_unknown_version() {
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 9).unwrap();
+        let _ = write.open_table(METADATA).unwrap().insert(0, 10).unwrap();
         write.commit().unwrap();
     }
-    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(9), opens: shukuzo_store::format::STORE }));
+    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(10), opens: shukuzo_store::format::STORE }));
     assert!(refused(open(&path)));
     assert!(refused(Store::open_existing(
         &path,
@@ -509,9 +508,8 @@ fn hard_fork_above_head_adopted_at_open() {
     let directory = shukuzo_test_utils::directory::scratch();
     let original = input();
     let store = bootstrap(directory.path(), &original);
-    let mut next: Header = store.chain().genesis().clone();
-    next.number = 1;
-    next.parent_hash = store.chain().genesis().hash();
+    let genesis = store.chain().genesis();
+    let next = shukuzo_test_support::history::child(genesis, genesis.state_root);
     let identity = store.chain().identity(0);
     let previous_provenance = store.chain().hard_forks();
     drop(store);
@@ -620,10 +618,6 @@ fn interpretation_changes_refused_before_recovery() {
     fs::write(pending.join("sentinel"), b"pending bytes").unwrap();
     let orphan = directory.path().join("a".repeat(64));
     fs::write(&orphan, b"unreferenced bytes").unwrap();
-    let mut timestamp = original.clone();
-    timestamp["shukuzo"]["timestamp"] =
-        json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]);
-    let mut edits = vec![(timestamp, Some(ChainInput::Timestamp))];
     let mut changed = original.clone();
     changed["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
     let top = changed["genesis"]["raw"]["top"]
@@ -639,7 +633,9 @@ fn interpretation_changes_refused_before_recovery() {
         .collect();
     genesis.state_root = BlakeTwo256::trie_root(top, StateVersion::V1);
     changed["shukuzo"]["hardForks"][0]["block"][0] = json!(genesis.hash());
-    edits.push((changed, None));
+    let mut fork = original.clone();
+    fork["shukuzo"]["hardForks"][0]["authorities"][0][1] = json!(2);
+    let edits = [(fork, Some(ChainInput::HardFork { block: 0 })), (changed, None)];
     for (edited, changed) in edits {
         let error = open_input(directory.path(), &edited).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Request);
@@ -739,7 +735,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let metadata = main.open_table(METADATA).unwrap();
     let flat = metadata.get(14).unwrap().unwrap().value();
     assert_eq!(u32::as_bytes(&flat), [1, 0, 0, 0]);
-    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 8);
+    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 9);
     let versions = TableDefinition::<u8, u32>::new("state_metadata");
     assert_eq!(state.open_table(versions).unwrap().get(0).unwrap().unwrap().value(), 3);
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");
@@ -784,6 +780,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "resume",
             "runtime-metadata/1",
             "runtimes/2",
+            "slot-durations/1",
             "store_identity",
         ]
     );

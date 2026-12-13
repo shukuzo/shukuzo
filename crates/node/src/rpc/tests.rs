@@ -2546,7 +2546,7 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
                     Vec::new(),
                     sp_storage::StateVersion::V0,
                 ),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
             };
             operation.update_db_storage(transaction).unwrap();
             operation.update_storage(changes, vec![(child_id.clone(), child_changes)]).unwrap();

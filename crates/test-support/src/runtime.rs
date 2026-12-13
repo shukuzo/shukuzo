@@ -435,12 +435,28 @@ pub fn metadata_code(
     system_version: u8,
     metadata: RuntimeMetadataPrefixed,
 ) -> Vec<u8> {
+    timed_code(spec_version, system_version, metadata, 1000)
+}
+
+/// A runtime declaring the duration of its Aura slots in milliseconds.
+pub fn timed_code(
+    spec_version: u32,
+    system_version: u8,
+    metadata: RuntimeMetadataPrefixed,
+    duration: u64,
+) -> Vec<u8> {
     module(&[
         (
             "Core_version",
-            version("generated", spec_version, system_version, &[("Core", 4), ("Metadata", 1)])
-                .encode(),
+            version(
+                "generated",
+                spec_version,
+                system_version,
+                &[("Core", 4), ("Metadata", 1), ("AuraApi", 1)],
+            )
+            .encode(),
         ),
         ("Metadata_metadata", metadata.encode().encode()),
+        ("AuraApi_slot_duration", duration.encode()),
     ])
 }

@@ -51,7 +51,7 @@ pub(crate) fn child(store: &Store, parent: &Header, branch: u8) -> Header {
         parent_hash: parent.hash(),
         state_root: root,
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(number)),
     };
     let children = vec![(info.storage_key().to_vec(), main.clone())];
     let mut operation = store.begin_operation().unwrap();

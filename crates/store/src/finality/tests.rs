@@ -312,7 +312,7 @@ pub(crate) fn history(
         let mut header = headers.last().unwrap().clone();
         header.parent_hash = header.hash();
         header.number = number;
-        header.digest = Digest::default();
+        header.digest = shukuzo_test_support::history::digest(u64::from(number));
         let log = match number {
             4077 => Some(ConsensusLog::ScheduledChange(change(1, 5))),
             4084 => Some(ConsensusLog::ForcedChange(4082, change(2, 4))),
@@ -851,7 +851,7 @@ fn chain_with_change(
         let mut header = headers.last().unwrap().clone();
         header.parent_hash = header.hash();
         header.number = number;
-        header.digest = Digest::default();
+        header.digest = shukuzo_test_support::history::digest(u64::from(number));
         if number == 3 {
             header.digest.push(DigestItem::Consensus(
                 GRANDPA_ENGINE_ID,
@@ -1671,7 +1671,7 @@ fn closed_point_headers_read_their_payloads() {
     assert_eq!(header.hash(), expected.hash());
     assert_eq!(proof.as_deref(), expected.justification());
     assert_eq!(encoded, expected.header().encode());
-    assert_eq!(header.digest.logs, []);
+    assert_eq!(header.digest, shukuzo_test_support::history::digest(4090));
     assert!(proof.is_none());
 }
 

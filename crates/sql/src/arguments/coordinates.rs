@@ -3,11 +3,10 @@
 //! A predicate can restrict an input before it is read only when the SQL scope resolves the
 //! coordinate and the intervening operators allow the restriction.
 
-use crate::arguments::{
-    Arguments, BoundEnd, Call, Source, intersect_block, relation_name, reverse_comparison,
-};
-use crate::session::Depth;
-use core::ops::RangeInclusive;
+use core::ops::{self, RangeInclusive};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use datafusion::common::Result;
 use datafusion::sql::sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query,
@@ -15,8 +14,12 @@ use datafusion::sql::sqlparser::ast::{
     WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::tokenizer::Location;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+
+use crate::arguments::{
+    Arguments, BoundEnd, Call, Source, intersect_block, relation_name, reverse_comparison,
+};
+use crate::relation::Span;
+use crate::session::Depth;
 
 #[derive(Default)]
 pub(crate) struct Coordinates {
@@ -33,8 +36,13 @@ struct Origin {
 
 pub(crate) struct Bound {
     origin: Origin,
-    blocks: RangeInclusive<u32>,
+    extent: Extent,
     end: BoundEnd,
+}
+
+enum Extent {
+    Blocks(RangeInclusive<u32>),
+    Times(Box<crate::block::time::Filter>),
 }
 
 pub(crate) type Output = Vec<Coordinate>;
@@ -54,27 +62,40 @@ enum Qualifier<'sql> {
 pub(crate) struct Coordinate {
     name: Cow<'static, str>,
     position: usize,
+    time: bool,
     location: Location,
     definitions: Vec<usize>,
 }
 
-const _: () = assert!(size_of::<Bound>() == 56);
-const _: () = assert!(size_of::<Input<'_>>() == 48);
-const _: () = assert!(size_of::<Coordinate>() == 72);
+const _: () = assert!(size_of::<Bound>() == 64, "a coordinate bound occupies 64 bytes");
+const _: () = assert!(size_of::<Input<'_>>() == 48, "a coordinate input occupies 48 bytes");
+const _: () = assert!(size_of::<Coordinate>() == 80, "a coordinate occupies 80 bytes");
 
 impl Coordinates {
-    pub(crate) fn cte(&mut self, location: Location, definition: usize) {
-        let _ = self.uses.insert(location, definition);
-        *self.counts.entry(definition).or_insert(0) += 1;
+    pub(crate) fn projection(&self, query: &Query, calls: &[Call]) -> Option<Output> {
+        if query.limit_clause.is_some() || query.fetch.is_some() || !query.pipe_operators.is_empty()
+        {
+            return None;
+        }
+        let SetExpr::Select(select) = query.body.as_ref() else { return None };
+        let [from] = select.from.as_slice() else { return None };
+        if !from.joins.is_empty() || !transparent(select) {
+            return None;
+        }
+        let source = self.factor(&from.relation, calls);
+        if source.columns.is_empty() {
+            return None;
+        }
+        project(select, source)
     }
 
     pub(crate) fn is_cte(&self, location: Location) -> bool {
         self.uses.contains_key(&location)
     }
 
-    /// The CTE definition each authored relation name resolves to.
-    pub(crate) fn into_ctes(self) -> BTreeMap<Location, usize> {
-        self.uses
+    pub(crate) fn cte(&mut self, location: Location, definition: usize) {
+        let _ = self.uses.insert(location, definition);
+        *self.counts.entry(definition).or_insert(0) += 1;
     }
 
     pub(crate) fn define(&mut self, identity: usize, output: Option<Output>, aliases: &[String]) {
@@ -99,43 +120,47 @@ impl Coordinates {
     }
 
     pub(crate) fn apply(&mut self, calls: &mut [Call]) {
-        for Bound { origin, blocks, end } in core::mem::take(&mut self.bounds) {
+        for Bound { origin, extent, end } in core::mem::take(&mut self.bounds) {
             if origin.definitions.iter().any(|id| self.counts.get(id) != Some(&1)) {
                 continue;
             }
-            if let Some(call) =
+            let Some(call) =
                 calls.iter_mut().find(|call| call.locations.contains(&origin.location))
-            {
-                let next = match &call.block_bounds {
-                    Some(previous) => intersect(previous, &blocks),
-                    None => blocks,
-                };
-                call.block_bounds = Some(next);
-                if end == BoundEnd::Explicit
-                    && let Source::Bodies { name: _, end: call_end }
-                    | Source::Blocks { name: _, end: call_end } = &mut call.source
-                {
-                    *call_end = end;
+            else {
+                continue;
+            };
+            match extent {
+                Extent::Blocks(blocks) => {
+                    call.block_bounds = Some(match &call.block_bounds {
+                        Some(previous) => intersect(previous, &blocks),
+                        None => blocks,
+                    });
                 }
+                Extent::Times(times) => {
+                    call.times = Some(match call.times.take() {
+                        Some(mut previous) => {
+                            previous.span = previous.span.intersect(times.span);
+                            previous.written.push_str(" AND ");
+                            previous.written.push_str(&times.written);
+                            previous
+                        }
+                        None => times,
+                    });
+                    continue;
+                }
+            }
+            if end == BoundEnd::Explicit
+                && let Source::Bodies { name: _, end: call_end }
+                | Source::Blocks { name: _, end: call_end } = &mut call.source
+            {
+                *call_end = end;
             }
         }
     }
 
-    pub(crate) fn projection(&self, query: &Query, calls: &[Call]) -> Option<Output> {
-        if query.limit_clause.is_some() || query.fetch.is_some() || !query.pipe_operators.is_empty()
-        {
-            return None;
-        }
-        let SetExpr::Select(select) = query.body.as_ref() else { return None };
-        let [from] = select.from.as_slice() else { return None };
-        if !from.joins.is_empty() || !transparent(select) {
-            return None;
-        }
-        let source = self.factor(&from.relation, calls);
-        if source.columns.is_empty() {
-            return None;
-        }
-        project(select, source)
+    /// The CTE definition each authored relation name resolves to.
+    pub(crate) fn into_ctes(self) -> BTreeMap<Location, usize> {
+        self.uses
     }
 
     fn factor<'sql>(&self, factor: &'sql TableFactor, calls: &[Call]) -> Input<'sql> {
@@ -181,30 +206,51 @@ impl<'sql> Input<'sql> {
 }
 
 fn direct(location: Location, calls: &[Call]) -> Output {
-    let name =
-        calls.iter().find(|call| call.locations.contains(&location)).and_then(coordinate_name);
-    if let Some(name) = name {
-        vec![Coordinate {
+    let Some(call) = calls.iter().find(|call| call.locations.contains(&location)) else {
+        return Vec::new();
+    };
+    let Some(key) = coordinate_name(call) else { return Vec::new() };
+    // Storage keys precede the write block. Their arity is known only at declaration.
+    let (number, time) = match &call.source {
+        Source::Point { name: _, block: _ } => (usize::MAX, usize::MAX),
+        Source::Function { name, values: _ }
+            if name == "table_changes" || name == "table_versions" =>
+        {
+            (usize::MAX, usize::MAX)
+        }
+        Source::Blocks { name: _, end: _ } => (0, 7),
+        Source::Bodies { name: _, end: _ } | Source::Function { name: _, values: _ } => (0, 1),
+    };
+    [(key, number), ("timestamp", time)]
+        .into_iter()
+        .map(|(name, position)| Coordinate {
             name: Cow::Borrowed(name),
-            position: 0,
+            position,
+            time: name == "timestamp",
             location,
             definitions: Vec::new(),
-        }]
-    } else {
-        Vec::new()
-    }
+        })
+        .collect()
 }
 
 fn coordinate_name(call: &Call) -> Option<&'static str> {
     match &call.source {
-        Source::Bodies { name: _, end: _ } => Some("block"),
+        Source::Bodies { name: _, end: _ } | Source::Point { name: _, block: _ } => Some("block"),
         Source::Blocks { name: _, end: _ } => Some("number"),
         Source::Function { name, values: _ }
-            if matches!(name.as_str(), "runtime_call" | "view_function") =>
+            if matches!(
+                name.as_str(),
+                "runtime_call"
+                    | "view_function"
+                    | "table_changes"
+                    | "index"
+                    | "events"
+                    | "table_versions"
+            ) =>
         {
             Some("block")
         }
-        Source::Function { name: _, values: _ } | Source::Point { name: _, block: _ } => None,
+        Source::Function { name: _, values: _ } => None,
     }
 }
 
@@ -311,6 +357,18 @@ fn constraint(
     match clause {
         Expr::Between { expr, negated: false, low, high } => {
             let Some(column) = locate(expr, inputs, sides) else { return Ok(None) };
+            if column.time {
+                let (Some(first), Some(last)) =
+                    (instant(arguments, low)?, instant(arguments, high)?)
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(column.timed(
+                    clause,
+                    Span { low: ops::Bound::Included(first), high: ops::Bound::Included(last) },
+                    BoundEnd::Explicit,
+                )));
+            }
             let first = arguments.bound(low)?;
             let last = arguments.bound(high)?;
             if first.is_some() || last.is_some() {
@@ -328,6 +386,18 @@ fn constraint(
             } else {
                 return Ok(None);
             };
+            if column.time {
+                let Some(time) = instant(arguments, constant)? else { return Ok(None) };
+                let (low, high) = match operator {
+                    BinaryOperator::Eq => (ops::Bound::Included(time), ops::Bound::Included(time)),
+                    BinaryOperator::Gt => (ops::Bound::Excluded(time), ops::Bound::Unbounded),
+                    BinaryOperator::GtEq => (ops::Bound::Included(time), ops::Bound::Unbounded),
+                    BinaryOperator::Lt => (ops::Bound::Unbounded, ops::Bound::Excluded(time)),
+                    BinaryOperator::LtEq => (ops::Bound::Unbounded, ops::Bound::Included(time)),
+                    _ => unreachable!("ordered comparisons only"),
+                };
+                return Ok(Some(column.timed(clause, Span { low, high }, upper(&operator))));
+            }
             if let Some(value) = arguments.bound(constant)? {
                 return Ok(Some(
                     column.bound(intersect_block(0..=u32::MAX, &operator, value), upper(&operator)),
@@ -337,6 +407,20 @@ fn constraint(
         _ => {}
     }
     Ok(None)
+}
+
+fn literal(value: &Expr) -> bool {
+    matches!(value, Expr::Value(_) | Expr::TypedString(_))
+}
+
+fn instant(arguments: &Arguments<'_>, expression: &Expr) -> Result<Option<i128>> {
+    let conversion = matches!(expression, Expr::Function(function)
+        if crate::arguments::scalar_args(function).is_some_and(|args| matches!(args.as_slice(), [Expr::Value(_)])));
+    let cast = matches!(expression, Expr::Cast { kind: _, expr, data_type: _, array: _, format: _ } if literal(expr));
+    if !conversion && !literal(expression) && !cast {
+        return Ok(None);
+    }
+    Ok(crate::arguments::time_value(&arguments.scalar(expression)?))
 }
 
 impl Coordinate {
@@ -353,7 +437,18 @@ impl Coordinate {
     fn bound(&self, blocks: RangeInclusive<u32>, end: BoundEnd) -> Bound {
         Bound {
             origin: Origin { location: self.location, definitions: self.definitions.clone() },
-            blocks,
+            extent: Extent::Blocks(blocks),
+            end,
+        }
+    }
+
+    fn timed(&self, clause: &Expr, span: Span<i128>, end: BoundEnd) -> Bound {
+        Bound {
+            origin: Origin { location: self.location, definitions: self.definitions.clone() },
+            extent: Extent::Times(Box::new(crate::block::time::Filter {
+                span,
+                written: format!("{clause}"),
+            })),
             end,
         }
     }

@@ -1111,7 +1111,7 @@ pub(crate) mod tests {
                 parent_hash: parent.hash(),
                 state_root: root,
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
             };
             crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
                 .unwrap();
@@ -1840,14 +1840,8 @@ pub(crate) mod tests {
         ];
         let mut next = sdk.clone();
         next.insert(vec![(None, delta.clone())], version);
-        let target = Header {
-            number: parent.number + 1,
-            parent_hash: parent.hash(),
-            state_root: *next.root(),
-            ..parent.clone()
-        };
-        let end =
-            Header { number: target.number + 1, parent_hash: target.hash(), ..target.clone() };
+        let target = shukuzo_test_support::history::child(&parent, *next.root());
+        let end = shukuzo_test_support::history::child(&target, target.state_root);
         let store = open(
             directory.path(),
             &[
@@ -2038,7 +2032,7 @@ pub(crate) mod tests {
                 parent_hash: headers.last().map_or(H256::zero(), Header::hash),
                 state_root: *sdk.root(),
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(headers.len() as u32 + BLOCKS_PER_FILE - 2)),
             });
         }
         let directory = shukuzo_test_utils::directory::scratch();
@@ -2368,7 +2362,7 @@ pub(crate) mod tests {
                 parent_hash: headers.last().map_or(H256::zero(), Header::hash),
                 state_root: *sdk.root(),
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(headers.len() as u32 + 1)),
             });
         }
         let unfinalized = |index: usize, version| {
@@ -2773,12 +2767,7 @@ pub(crate) mod tests {
             writes.iter().map(|(key, _)| (key.clone(), None)).collect::<StorageCollection>();
         let mut next = sdk.clone();
         next.insert([(Some(child.clone()), removed.clone())], StateVersion::V1);
-        let header = Header {
-            number: chain.headers[0].number + 1,
-            parent_hash: chain.headers[0].hash(),
-            state_root: *next.root(),
-            ..chain.headers[0].clone()
-        };
+        let header = shukuzo_test_support::history::child(&chain.headers[0], *next.root());
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
         crate::store::tests::update_storage(
@@ -3976,7 +3965,7 @@ pub(crate) mod tests {
                             Vec::new(),
                             StateVersion::V1,
                         ),
-                        digest: Default::default(),
+                        digest: shukuzo_test_support::history::digest(u64::from(number)),
                     });
                 }
                 (bootstrap, headers, deltas, present)
@@ -4206,7 +4195,7 @@ pub(crate) mod tests {
                 parent_hash: headers.last().unwrap().hash(),
                 state_root: *sdk.root(),
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(number)),
             });
         }
 
@@ -4367,7 +4356,7 @@ pub(crate) mod tests {
                 parent_hash: headers.last().unwrap().hash(),
                 state_root: *sdk.root(),
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(number)),
             });
         }
         assert!(

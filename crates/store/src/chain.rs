@@ -1,10 +1,8 @@
-use crate::chain::extension::Extension;
-use crate::finality::AuthoritySet;
-use crate::runtime::Code;
-use crate::store::CHAIN;
-use crate::{ChainInput, StoreError};
 use core::fmt;
 use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use parity_scale_codec::{Decode, Encode};
 use redb::{ReadableTable as _, WriteTransaction};
 use sc_client_api::{BadBlocks, ForkBlocks};
@@ -16,8 +14,6 @@ use serde_json::value::RawValue;
 use shukuzo_core::block::Header;
 use shukuzo_executor::Executor;
 use sp_consensus_grandpa::AuthorityList;
-use std::sync::Arc;
-
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
@@ -27,9 +23,13 @@ use sp_storage::{
     ChildInfo, StateVersion, Storage, StorageChild, StorageData, StorageKey, StorageMap,
 };
 use sp_trie::TrieConfiguration as _;
-use std::collections::{BTreeMap, BTreeSet};
 
-/// The chain input's Shukuzo extension: hard forks and timestamp binding.
+use crate::chain::extension::Extension;
+use crate::finality::AuthoritySet;
+use crate::runtime::Code;
+use crate::store::CHAIN;
+use crate::{ChainInput, StoreError};
+
 pub mod extension;
 
 #[cfg(test)]
@@ -149,13 +149,11 @@ impl GrandpaWarpSyncCheckpoint {
 }
 
 /// Shukuzo's extension, absent from an SDK chain spec such as Subtensor's, which then declares
-/// genesis at set 0 followed by its trusted checkpoint and no timestamp.
+/// genesis at set 0 followed by its trusted checkpoint.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Declaration {
     hard_forks: Vec<AuthoritySetHardFork>,
-    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
-    timestamp: Option<(H256, TypeDefPrimitive)>,
     /// The file range length a new store takes, absent for `DEFAULT_BLOCKS_PER_FILE`.
     #[serde(default)]
     blocks_per_file: Option<NonZeroU32>,
@@ -260,20 +258,7 @@ const CODE_HASH_BYTES: usize = 32;
 pub struct Persisted {
     blocks_per_file: NonZeroU32,
     genesis: H256,
-    inputs: extension::Inputs<Vec<AuthoritySetHardFork>, TypeDefPrimitive>,
-    substitutes: Vec<(u32, u32, [u8; CODE_HASH_BYTES])>,
-    checkpoint: Option<(H256, u32)>,
-}
-
-/// The inputs a chain database of a version before [`crate::format::INPUTS`] keeps, in the order
-/// its binary encoded them, which held index alias groups as well.
-#[derive(Decode)]
-struct BeforeInputs {
-    blocks_per_file: NonZeroU32,
-    genesis: H256,
-    hard_forks: Vec<AuthoritySetHardFork>,
-    timestamp: Option<extension::Binding<TypeDefPrimitive>>,
-    _index_aliases: Vec<BTreeSet<Path<PortableForm>>>,
+    inputs: Vec<AuthoritySetHardFork>,
     substitutes: Vec<(u32, u32, [u8; CODE_HASH_BYTES])>,
     checkpoint: Option<(H256, u32)>,
 }
@@ -288,17 +273,14 @@ impl Persisted {
     /// The inputs a chain database of `version` keeps as `bytes`; [`Chain::write`] keeps them in
     /// this binary's encoding once the node's open upgrades the store.
     pub(crate) fn read(bytes: &[u8], version: u32) -> Result<Self, StoreError> {
-        let stored = if version < crate::format::INPUTS {
-            let BeforeInputs {
-                blocks_per_file,
-                genesis,
-                hard_forks,
-                timestamp,
-                _index_aliases: _,
-                substitutes,
-                checkpoint,
-            } = shukuzo_core::scale::decode_all(bytes)?;
-            let inputs = extension::Inputs { hard_forks, timestamp };
+        let stored = if version < crate::format::STORE {
+            let mut rest = bytes;
+            let (blocks_per_file, genesis, inputs) = Decode::decode(&mut rest)?;
+            let _ = Option::<(shukuzo_core::merkle::Entry, TypeDefPrimitive)>::decode(&mut rest)?;
+            if version < crate::format::INPUTS {
+                let _ = Vec::<BTreeSet<Path<PortableForm>>>::decode(&mut rest)?;
+            }
+            let (substitutes, checkpoint) = shukuzo_core::scale::decode_all(rest)?;
             Self { blocks_per_file, genesis, inputs, substitutes, checkpoint }
         } else {
             shukuzo_core::scale::decode_all(bytes)?
@@ -433,9 +415,9 @@ fn hard_fork_extension(
     stored: Option<&Persisted>,
 ) -> Result<Extension, StoreError> {
     let undeclared = declared.is_none();
-    let (mut hard_forks, timestamp) = match declared {
-        Some(fields) => (fields.hard_forks, fields.timestamp),
-        None => (Vec::new(), None),
+    let mut hard_forks = match declared {
+        Some(fields) => fields.hard_forks,
+        None => Vec::new(),
     };
     // reason: an SDK chain spec without the extension starts GRANDPA at genesis with the set
     // its genesis state holds, which the SDK client reads through `GrandpaApi` at genesis
@@ -445,7 +427,7 @@ fn hard_fork_extension(
         // reason: a store keeps the set its genesis code answered, at the fork whose block names
         // this genesis, and the SDK client likewise asks genesis only before it persists the set
         // (`sc_consensus_grandpa::aux_schema::load_persistent`).
-        let authorities = match stored.and_then(|stored| stored.inputs.hard_forks.first()) {
+        let authorities = match stored.and_then(|stored| stored.inputs.first()) {
             Some(fork) if fork.block == (*genesis_hash, 0) => fork.authorities.clone(),
             _ => {
                 crate::probe::count(crate::probe::Site::GenesisAuthoritiesCalled, 1);
@@ -475,7 +457,7 @@ fn hard_fork_extension(
         )]
         hard_forks.insert(at, checkpoint);
     }
-    Ok(Extension::new(hard_forks, timestamp.map(|(key, primitive)| (key.0, primitive))))
+    Ok(Extension::new(hard_forks))
 }
 
 impl Request {
@@ -563,17 +545,11 @@ impl Request {
         stored: Persisted,
         at: u32,
     ) -> Result<(NonZeroU32, bool), StoreError> {
-        let Persisted {
-            blocks_per_file,
-            genesis,
-            inputs: extension::Inputs { hard_forks: mut forks, timestamp },
-            mut substitutes,
-            checkpoint,
-        } = stored;
+        let Persisted { blocks_per_file, genesis, inputs: mut forks, mut substitutes, checkpoint } =
+            stored;
         self.check_file_range(blocks_per_file)?;
         let changed = checkpoint != self.checkpoint;
-        let extension::Inputs { hard_forks: configured, timestamp: configured_timestamp } =
-            self.extension.inputs(at);
+        let configured = self.extension.inputs(at);
         forks.retain(|fork| fork.block.1 <= at);
         substitutes.retain(|(_, from, _)| *from <= at);
         let removed = checkpoint
@@ -592,11 +568,6 @@ impl Request {
                 substitutes.iter().map(code_substitute),
                 self.substitute_hashes(at).iter().map(code_substitute),
             ),
-            if timestamp.encode() == configured_timestamp.encode() {
-                None
-            } else {
-                Some(ChainInput::Timestamp)
-            },
         ];
         if let Some(input) = edits.into_iter().flatten().min_by_key(|input| input.start()) {
             return Err(StoreError::ChainSpecMismatch { input, used: at });
@@ -635,6 +606,11 @@ const fn code_substitute(
 }
 
 impl<N> Spec<N> {
+    /// The identity of the hard-fork list this chain input states.
+    pub fn hard_forks(&self) -> H256 {
+        self.extension.hash()
+    }
+
     /// Genesis and inputs used to interpret history through the supplied finalized height.
     pub fn identity(&self, at: u32) -> (H256, H256) {
         (
@@ -784,11 +760,6 @@ impl<N> Spec<N> {
     pub fn first_hard_fork(&self) -> (H256, u32) {
         // reason: AuthoritySet::new refused an empty hard-fork list.
         self.extension.hard_forks().first().expect("the hard-fork list is not empty").block
-    }
-
-    /// The identity of the hard-fork list this chain input states.
-    pub fn hard_forks(&self) -> H256 {
-        BlakeTwo256::hash_of(&self.extension.hard_forks())
     }
 }
 

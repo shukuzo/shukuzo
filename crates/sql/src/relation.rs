@@ -1,13 +1,15 @@
-use crate::runtime;
-use crate::session::Depth;
-use arrow::datatypes::SchemaRef;
 use core::cmp::{max_by, min_by};
 use core::ops::Bound;
-use datafusion::common::Column;
+
+use arrow::datatypes::SchemaRef;
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::{Expr, Operator};
 
+use crate::runtime;
+use crate::session::Depth;
+
 /// The lower and upper bound of a column span.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Span<T> {
     pub low: Bound<T>,
     pub high: Bound<T>,
@@ -21,18 +23,18 @@ pub(crate) enum Exact {
 }
 
 impl<T: Ord> Span<T> {
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        Self {
+            low: max_by(self.low, other.low, |left, right| low_key(left).cmp(&low_key(right))),
+            high: min_by(self.high, other.high, |left, right| high_key(left).cmp(&high_key(right))),
+        }
+    }
+
     fn point(value: T) -> Self
     where
         T: Clone,
     {
         Self { low: Bound::Included(value.clone()), high: Bound::Included(value) }
-    }
-
-    fn intersect(self, other: Self) -> Self {
-        Self {
-            low: max_by(self.low, other.low, |left, right| low_key(left).cmp(&low_key(right))),
-            high: min_by(self.high, other.high, |left, right| high_key(left).cmp(&high_key(right))),
-        }
     }
 
     fn hull(self, other: Self) -> Self {
@@ -43,19 +45,24 @@ impl<T: Ord> Span<T> {
     }
 }
 
-/// The column and comparison with the remaining operand, in column-first order.
-fn comparison(expr: &BinaryExpr) -> Option<(&Column, Operator, &Expr)> {
-    if let Expr::Column(column) = expr.left.as_ref() {
-        Some((column, expr.op, expr.right.as_ref()))
-    } else if let Expr::Column(column) = expr.right.as_ref() {
-        Some((column, expr.op.swap()?, expr.left.as_ref()))
+/// The comparison in column-first order, including the precision rewrite for time.
+fn comparison<'filter>(expr: &'filter BinaryExpr, name: &str) -> Option<(Operator, &'filter Expr)> {
+    if column(&expr.left, name) {
+        Some((expr.op, &expr.right))
+    } else if column(&expr.right, name) {
+        Some((expr.op.swap()?, &expr.left))
     } else {
         None
     }
 }
 
-/// Whether `expr` is the column `name`.
 fn column(expr: &Expr, name: &str) -> bool {
+    if name == "timestamp"
+        && let Expr::ScalarFunction(function) = expr
+        && function.name() == "to_timestamp_nanos"
+    {
+        return matches!(function.args.as_slice(), [Expr::Column(column)] if column.name == name);
+    }
     matches!(expr, Expr::Column(column) if column.name == name)
 }
 
@@ -83,10 +90,7 @@ pub(crate) fn span<'filter, T: Ord + Clone>(
             Some((left.hull(right), Exact::Hull))
         }
         Expr::BinaryExpr(expr) => {
-            let (column, op, value) = comparison(expr)?;
-            if column.name != name {
-                return None;
-            }
+            let (op, value) = comparison(expr, name)?;
             let value = literal(value)?;
             let (low, high) = match op {
                 Operator::Eq => (Bound::Included(value.clone()), Bound::Included(value)),

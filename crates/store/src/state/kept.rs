@@ -3196,7 +3196,7 @@ pub(crate) mod tests {
                 Vec::new(),
                 sp_runtime::StateVersion::V0,
             ),
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
         };
         crate::store::tests::import(store, &header, changes, Vec::new(), NewBlockState::Best)
             .unwrap();
@@ -3566,19 +3566,7 @@ pub(crate) mod tests {
                 }
             })
             .count();
-        let merkle = Kind::Chain(file::Chain::Merkle);
-        let timestamps = store
-            .core()
-            .published
-            .load()
-            .published
-            .catalogue
-            .range(&merkle, ..=4094)
-            .filter(|(_, kept)| *kept.record().range.blocks().end() >= 1)
-            .count();
-        let timestamp_files =
-            if store.chain().extension().timestamp().is_some() { timestamps } else { 0 };
-        assert!(bodies + selected + timestamp_files > 0);
+        assert!(bodies + selected > 0);
         let captured = store.blocks(&head, 1..=4094, None).unwrap();
         assert_eq!(crate::probe::tests::counted(Site::IdentityShared), clones);
         assert_eq!(owners(&store), owned);

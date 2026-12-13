@@ -109,7 +109,7 @@ pub fn code() -> Vec<u8> {
             (local.get $len))
         (func (export "Core_initialize_block") (param $input i32) (param $len i32) (result i64)
             (call $log (i32.const 2) (i64.const {initialize}) (i64.const {initialize}))
-            (if (i32.ne (local.get $len) (i32.const 98)) (then unreachable))
+            (if (i32.ne (local.get $len) (i32.const 112)) (then unreachable))
             (call $set (i64.const {header}) (call $pack (local.get $input) (local.get $len)))
             (call $set (i64.const {body}) (i64.const {empty}))
             i64.const {empty})
@@ -157,7 +157,7 @@ pub fn code() -> Vec<u8> {
             (call $copy (i32.const 4129) (local.get $root) (i32.const 32))
             (local.set $root (call $ordered (call $pack (i32.const 8192) (local.get $body_len)) (i32.const 0)))
             (call $copy (i32.const 4161) (local.get $root) (i32.const 32))
-            (call $pack (i32.const 4096) (i32.const 98)))
+            (call $pack (i32.const 4096) (i32.const 112)))
         (func (export "Core_execute_block") (param i32 i32) (result i64)
             (call $log (i32.const 2) (i64.const {execute}) (i64.const {execute}))
             unreachable)"#

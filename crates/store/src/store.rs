@@ -5,9 +5,9 @@ mod read_view;
 pub(crate) mod unsupported;
 pub use admission::Admission;
 pub(crate) use admission::Roots;
-pub use block_times::BlockTimeOrder;
+pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
-pub use read_view::{BlockTimes, ReadView};
+pub use read_view::ReadView;
 pub use unsupported::Unsupported;
 pub(crate) use unsupported::lacking;
 pub(crate) mod counts;
@@ -762,6 +762,7 @@ pub(crate) struct Committed {
     pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>>,
     /// The opening boundary derived from this publication's metadata and files.
     pub history_start: OnceLock<Option<close::HistoryStart>>,
+    pub clock: OnceLock<Arc<Clock>>,
     pub code: HeadCode,
     /// Never reused: each attempted commit consumes one, as does each opened publication.
     pub commit: u64,
@@ -781,6 +782,10 @@ impl Drop for Committed {
 }
 
 impl Committed {
+    pub(crate) fn starting_state(&self) -> Result<u32, StoreError> {
+        metadata(self.metadata()?, HISTORY_HEAD)
+    }
+
     /// The one constructor, so every publication counts itself among `publications` until it
     /// drops.
     #[expect(
@@ -831,6 +836,7 @@ impl Committed {
             metadata: OnceLock::new(),
             identities: OnceLock::new(),
             history_start: OnceLock::new(),
+            clock: OnceLock::new(),
             code: *code,
             commit,
             source_charge: None,
@@ -1330,6 +1336,7 @@ impl Db {
 /// no further Store/Core lock; internal resource-account locks are outside this classification.
 #[clippy::has_significant_drop]
 pub(crate) struct Core {
+    pub slots: block_times::Slots,
     pub hasher: crate::SeedableRandomState,
     pub chain: Arc<Chain>,
     /// After files when nested. Serializes the first computation of an availability slot's
@@ -1606,6 +1613,12 @@ impl Core {
         let code = written_code(&write, &next)?;
         let flushed = match durability {
             Durability::Flushed => {
+                // reason: the writing lock orders this load with every commit of the head.
+                if let Some(previous) = self.published.load().published.committed
+                    && (self.unflushed.load(Ordering::SeqCst) || next.committed != Some(previous))
+                {
+                    self.slots.sync(&self.writes);
+                }
                 crate::sync::commit(write, &self.writes)?;
                 true
             }
@@ -2080,6 +2093,8 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
     if version < crate::format::STORE {
         let _ = held.names.insert(String::from(MERKLE.name()));
         let _ = held.names.insert(String::from(crate::unfinalized::STAGED.name()));
+    } else {
+        open_required(held, runtime::DURATIONS)?;
     }
     if version >= crate::format::DECLARED {
         open_required(held, code::declared::DECLARATIONS)?;
@@ -2091,6 +2106,7 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
             code::history::IDENTITIES.name(),
             HeapPages::TABLE.name(),
             runtime::PREPARED.name(),
+            runtime::DURATIONS.name(),
             runtime::METADATA_IDENTITIES.name(),
             crate::ethereum::OCCURRENCES.name(),
         ],
@@ -2117,6 +2133,7 @@ fn initialize(
     let write = db.begin_write()?;
     let created = &write;
     chain_tables!(created, create);
+    create(created, runtime::DURATIONS)?;
     create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
     let _ = write.open_table(CATALOGUE_REVISION)?.insert((), 0)?;
@@ -2323,10 +2340,13 @@ pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
     let _ = write.delete_table(MERKLE)?;
     let _ = write.delete_table(crate::unfinalized::STAGED)?;
+    create(&write, runtime::DURATIONS)?;
     {
         let mut metadata = write.open_table(METADATA)?;
+        if self::metadata(&metadata, 0)? < crate::format::INPUTS {
+            let _ = metadata.insert(UNFILLED, 0)?;
+        }
         let _ = metadata.insert(0, crate::format::STORE)?;
-        let _ = metadata.insert(UNFILLED, 0)?;
     }
     Ok(write)
 }
@@ -2398,6 +2418,7 @@ fn open_database(
     // reason: a creation that published its state is finished only once the pair and the request
     // are known good, and its state's name is durable before the main is named beside it.
     if staged {
+        block_times::create(directory)?;
         crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
         let destination = self::database(directory);
@@ -2596,6 +2617,7 @@ fn create_database(
     // reason: the staged main name must be recoverable before the companion can be published.
     crate::sync::directory(writes.effects, &pending);
     writes.directory_syncs.inc();
+    block_times::create(directory)?;
     let state = view::create(directory, &builder(state_cache), &randomness.identity, writes)?;
     // reason: keep the staged name until the published name is durable. The next open can
     // identify the synchronized companion even if the published main name was interrupted.
@@ -2647,7 +2669,8 @@ pub(crate) fn regular(
 /// Opens the leaf without following a link or waiting on a pipe.
 pub(crate) fn open_leaf(path: &Path, access: OFlags) -> Result<Option<fs::File>, StoreError> {
     let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+    match rustix::fs::open(path, flags, mode) {
         Ok(descriptor) => Ok(Some(fs::File::from(descriptor))),
         Err(rustix::io::Errno::LOOP) => Ok(None),
         Err(error) => Err(crate::error::access(path)(std::io::Error::from(error))),
@@ -2819,6 +2842,7 @@ pub(crate) fn begin(
     let _ = metadata.insert(FIRST, first)?;
     let _ = metadata.insert(COMPLETE, number)?;
     let _ = metadata.insert(HISTORY_HEAD, number)?;
+    let _ = metadata.insert(block_times::CRC, 0)?;
     let _ = metadata.remove(VALIDATED)?;
     let _ = metadata.insert(LOWEST, number)?;
     let _ = metadata.insert(SNAPSHOT, number)?;
@@ -3875,6 +3899,7 @@ impl Store {
             &publications,
         )?;
         let core = Arc::new(Core {
+            slots: block_times::Slots::open(&directory, &db, read, &writes)?,
             hasher,
             chain: Arc::clone(chain),
             db: Arc::clone(&db),
@@ -5033,6 +5058,9 @@ impl Store {
         {
             let mut numbers = write.open_table(KEY_LOOKUP)?;
             let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
+            if !finalized.is_empty() && self.core.published.load().published.committed.is_some() {
+                self.core.slots.append(&write, finalized, &self.core.writes)?;
+            }
             for block in finalized {
                 crate::ethereum::record(&mut occurrences, block.header(), None)?;
                 let _ = numbers.insert(block.hash().0, block.header().number)?;
@@ -5661,20 +5689,6 @@ impl Store {
         ReadView::new(self)
     }
 
-    /// Reads the last committed timestamp check from this store's metadata.
-    pub fn block_time_order(&self) -> Result<BlockTimeOrder, StoreError> {
-        BlockTimeOrder::read(self)
-    }
-
-    /// Extends the checked prefix or records its first reversal. The caller verified the
-    /// finalized timestamps against a single captured view.
-    pub fn record_block_time_order(
-        &self,
-        checked: BlockTimeOrder,
-    ) -> Result<BlockTimeOrder, StoreError> {
-        BlockTimeOrder::record(self, checked).map_err(|error| self.core.failed(error))
-    }
-
     /// Captures kept block sources without reading file payloads.
     pub fn blocks(
         self: &Arc<Self>,
@@ -5682,7 +5696,7 @@ impl Store {
         blocks: RangeInclusive<u32>,
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<import::Blocks, StoreError> {
-        self.read_view().blocks(head, blocks, query, BlockTimes::configured(self.chain()))
+        self.read_view().blocks(head, blocks, query)
     }
 
     /// Captures authenticated code-history facts without compiling code.
@@ -5705,7 +5719,7 @@ impl Store {
         inputs: &[import::Requested],
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<import::History, StoreError> {
-        self.read_view().history(head, inputs, query, BlockTimes::configured(self.chain()))
+        self.read_view().history(head, inputs, query)
     }
 
     /// The connected ranges of retained writes through the finalized block.
@@ -5751,10 +5765,12 @@ impl Store {
         }
         let mut next = self.core.facts();
         let write = upgraded(self.core.db.writer()?)?;
-        forget_index_files(&write, &mut next)?;
-        if self.chain().write(&write)? || from < crate::format::DECLARED {
-            code::declared::fold(&write, self)?;
+        if from < crate::format::INPUTS {
+            forget_index_files(&write, &mut next)?;
         }
+        block_times::upgrade(self, &write)?;
+        let _ = self.chain().write(&write)?;
+        code::declared::fold(&write, self)?;
         self.commit_flushed(write, next)
     }
 

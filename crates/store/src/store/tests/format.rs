@@ -54,9 +54,9 @@ fn downgrade(path: &Path, version: u32) {
     }
     let _ = write.open_table(MERKLE).unwrap().insert(b"a".as_slice(), b"b".as_slice()).unwrap();
     let _ = write.open_table(METADATA).unwrap().insert(0, version).unwrap();
-    if version < crate::format::INPUTS {
-        crate::testing::of_earlier_inputs(&write, &[]);
-    }
+    crate::testing::of_earlier_inputs(&write, &[]);
+    let _ = write.open_table(METADATA).unwrap().insert(16, 3).unwrap();
+    std::fs::remove_file(path.join("block-times")).unwrap();
     write.commit().unwrap();
 }
 
@@ -84,7 +84,32 @@ fn finalized_at(version: u32, committed: Head) -> Head {
     if version == crate::format::STORE_UPGRADED { None } else { committed }
 }
 
-/// A version 3 to 7 chain database opens as the current version with one logged line: version
+#[test]
+fn open_refuses_a_changed_slot_in_the_committed_prefix() {
+    let mut chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    written(&mut chain, directory.path());
+    let path = directory.path().join("block-times");
+    let mut slots = std::fs::read(&path).unwrap();
+    slots[8] ^= 1;
+    std::fs::write(&path, &slots).unwrap();
+    let result = crate::Store::open(
+        directory.path(),
+        chain.chain(),
+        Some(crate::pruning::Pruning::default()),
+        crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            effects: crate::sync::testing::observed,
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    );
+    assert!(matches!(result, Err(crate::StoreError::RecordMismatch)));
+    assert_eq!(std::fs::read(&path).unwrap(), slots);
+}
+
+/// A version 3 to 8 chain database opens as the current version with one logged line: version
 /// 3's finalized head is the head it committed, recorded before the store loads, and the Merkle
 /// table versions 3 and 4 kept is deleted. The upgrade writes the chain database alone and leaves
 /// the state database as it is.
@@ -100,6 +125,15 @@ fn an_earlier_store_opens_upgraded() {
         assert!(!merkle);
         let current = (Some(crate::format::STORE), committed, committed, false);
         let earlier = finalized_at(version, committed);
+        let slots = directory.path().join("block-times");
+        let fresh = std::fs::read(&slots).unwrap();
+        assert_eq!(
+            fresh,
+            chain.headers[1..]
+                .iter()
+                .flat_map(|header| u64::from(header.number).to_le_bytes())
+                .collect::<Vec<_>>()
+        );
         let row = chain_row(directory.path());
         downgrade(directory.path(), version);
         assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
@@ -120,6 +154,7 @@ fn an_earlier_store_opens_upgraded() {
             "the chain database's upgrade changed the state database"
         );
         assert_eq!(recorded(directory.path()), current);
+        std::fs::write(&slots, &fresh).unwrap();
         downgrade(directory.path(), version);
         let (store, lines) = crate::store::tests::logged(|| {
             chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default())
@@ -131,6 +166,7 @@ fn an_earlier_store_opens_upgraded() {
                 crate::format::STORE
             )]
         );
+        assert_eq!(std::fs::read(&slots).unwrap(), fresh);
         let head = store.head();
         assert_eq!(store.finalized_head(), head);
         let restored = store.authority_set();
@@ -158,6 +194,7 @@ fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
         let (_, committed, _, _) = recorded(directory.path());
         downgrade(directory.path(), version);
         killed(directory.path(), version);
+        std::fs::write(directory.path().join("block-times"), [0; 13]).unwrap();
         assert_eq!(recorded(directory.path()), (Some(version), committed, committed, true));
         drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
         assert_eq!(

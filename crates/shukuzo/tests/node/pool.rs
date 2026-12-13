@@ -106,7 +106,8 @@ impl Node {
     async fn include(&mut self, extrinsic: OpaqueExtrinsic) -> H256 {
         let info = self.client.info();
         let parent = info.best_hash;
-        let timestamp = u64::from(info.best_number + 1) * 6000;
+        let slot = u64::from(info.best_number + 1);
+        let timestamp = slot * 6000;
         let data = sp_timestamp::InherentDataProvider::new(timestamp.into())
             .create_inherent_data()
             .await
@@ -115,6 +116,7 @@ impl Node {
             .on_parent_block(parent)
             .fetch_parent_block_number(&*self.client)
             .unwrap()
+            .with_inherent_digests(history::digest(slot))
             .build()
             .unwrap();
         for inherent in builder.create_inherents(data).unwrap() {
@@ -516,6 +518,7 @@ fn pool_notifications_exist_before_import_and_finality_tasks_run() {
         .on_parent_block(parent)
         .fetch_parent_block_number(&*partial.parts.client)
         .unwrap()
+        .with_inherent_digests(history::digest(1))
         .build()
         .unwrap()
         .build()

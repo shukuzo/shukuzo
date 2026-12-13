@@ -41,7 +41,7 @@ fn finney_vectors_fold() {
         <(u64, AuthorityList)>::decode_all(&mut decode("grandpaAuthoritySet").as_slice()).unwrap();
     assert_eq!(signing_set, expected["signing_set_id"].as_u64().unwrap());
     let mut document = source.clone();
-    document["shukuzo"] = json!({"hardForks": [], "timestamp": null});
+    document["shukuzo"] = json!({"hardForks": []});
     let (chain, _) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
         &executor(),

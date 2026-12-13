@@ -1,6 +1,4 @@
 use crate::history::tests;
-use crate::history::tests::{code, count};
-use crate::session::control::StatementControl;
 use crate::session::{Head, Session};
 use crate::{block, runtime};
 use arrow::array::{
@@ -34,6 +32,9 @@ use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+const PAYLOAD: usize = 128 << 10;
+const MAX_QUERY_BYTES: usize = 1 << 20;
 
 #[tokio::test]
 async fn runtime_names_use_native_lookup() {
@@ -224,7 +225,7 @@ fn inventory(
 
 #[tokio::test]
 async fn runtime_columns_are_lazy_and_captured() {
-    let old = code(Vec::new());
+    let old = tests::code(Vec::new());
     let invalid = failing();
     let states = [
         BTreeMap::from([(CODE.to_vec(), old.clone())]),
@@ -278,9 +279,12 @@ async fn runtime_columns_are_lazy_and_captured() {
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
     let _ = context.register_table("captured", Arc::new(captured)).unwrap();
     let _ = context.register_table("history", Arc::new(history)).unwrap();
-    assert_eq!(count(&context, "SELECT count(*) FROM captured WHERE spec_version=1").await, 1);
-    assert_eq!(count(&context, "SELECT count(*) FROM history").await, 1);
-    assert_eq!(count(&context, "SELECT count(*) FROM history WHERE context='state' AND new_runtime=true AND from_block=0 AND to_block=1").await, 1);
+    assert_eq!(
+        tests::count(&context, "SELECT count(*) FROM captured WHERE spec_version=1").await,
+        1
+    );
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM history").await, 1);
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM history WHERE context='state' AND new_runtime=true AND from_block=0 AND to_block=1").await, 1);
     for sql in [
         "SELECT code_hash FROM runtimes",
         "SELECT code_hash AS a, code_hash AS b FROM runtimes",
@@ -296,7 +300,7 @@ async fn runtime_columns_are_lazy_and_captured() {
         hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(count(&context, "SELECT count(*) FROM runtimes").await, 2);
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes").await, 2);
     let rows = collect(
         &context,
         &format!(
@@ -334,8 +338,8 @@ async fn runtime_columns_are_lazy_and_captured() {
 
 #[tokio::test]
 async fn runtime_history_preserves_sources_and_intervals() {
-    let old = code(Vec::new());
-    let new = code(vec![v14::PalletMetadata {
+    let old = tests::code(Vec::new());
+    let new = tests::code(vec![v14::PalletMetadata {
         name: "Next",
         storage: None,
         calls: None,
@@ -407,13 +411,13 @@ async fn runtime_history_preserves_sources_and_intervals() {
         hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
 }
 
 #[tokio::test]
 async fn runtime_history_preserves_substitutes() {
     for distinct in [false, true] {
-        let old = code(Vec::new());
+        let old = tests::code(Vec::new());
         let mut substitute = old.clone();
         if distinct {
             substitute.extend([0, 2, 1, b'x']);
@@ -479,8 +483,8 @@ async fn runtime_history_preserves_substitutes() {
         )
         .unwrap();
         assert_eq!(rows, expected);
-        assert_eq!(count(&context, &format!("SELECT count(*) FROM runs WHERE source='substitute' AND substitute_from_block=2 AND new_runtime={distinct}")).await, 2);
-        assert_eq!(count(&context, "SELECT count(*) FROM runs WHERE (source IS DISTINCT FROM 'substitute') AND substitute_specification IS NULL AND substitute_from_block IS NULL").await, 3);
+        assert_eq!(tests::count(&context, &format!("SELECT count(*) FROM runs WHERE source='substitute' AND substitute_from_block=2 AND new_runtime={distinct}")).await, 2);
+        assert_eq!(tests::count(&context, "SELECT count(*) FROM runs WHERE (source IS DISTINCT FROM 'substitute') AND substitute_specification IS NULL AND substitute_from_block IS NULL").await, 3);
         let row = collect(
             &context,
             "SELECT DISTINCT code_hash, substitute_specification FROM runs WHERE source='substitute'",
@@ -492,8 +496,14 @@ async fn runtime_history_preserves_substitutes() {
         {
             assert_eq!(row.column(column).as_fixed_size_binary().value(0), expected.as_bytes());
         }
-        assert_eq!(count(&context, "SELECT count(*) FROM initial WHERE spec_version=2").await, 1);
-        assert_eq!(count(&context, "SELECT count(*) FROM initial").await, 2 + i64::from(distinct));
+        assert_eq!(
+            tests::count(&context, "SELECT count(*) FROM initial WHERE spec_version=2").await,
+            1
+        );
+        assert_eq!(
+            tests::count(&context, "SELECT count(*) FROM initial").await,
+            2 + i64::from(distinct)
+        );
         let expected = collect(&context, "SELECT * FROM runs ORDER BY context, from_block").await;
         let expected_runtimes = collect(&context, "SELECT * FROM initial ORDER BY code_hash").await;
         let mut known = vec![old_hash, substitute_hash, BlakeTwo256::hash(&future)];
@@ -522,9 +532,7 @@ async fn runtime_history_preserves_substitutes() {
 /// `runtimes` names more code than the query can hold, reading none of it.
 #[tokio::test]
 async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
-    const PAYLOAD: usize = 128 << 10;
-    const MAX_QUERY_BYTES: usize = 1 << 20;
-    let mut padded = code(Vec::new());
+    let mut padded = tests::code(Vec::new());
     // A Wasm custom section named p holds 128 KiB. The encoded section length includes its name.
     padded.extend([0, 0x82, 0x80, 8, 1, b'p']);
     padded.resize(padded.len() + PAYLOAD, 0);
@@ -559,7 +567,8 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         let allocated = calls.bytes;
         assert!(allocated < PAYLOAD as u64, "pass {pass} listing allocated {allocated} bytes");
         if pass == 1 {
-            assert_eq!(calls.allocations, 101, "capture and hashes pass {pass}");
+            // The header digest log and its payload each allocate once.
+            assert_eq!(calls.allocations, 103, "capture and hashes pass {pass}");
         }
         assert_eq!(held.len(), states.len(), "pass {pass}");
         drop(held);
@@ -609,7 +618,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
 
 #[tokio::test]
 async fn sql_relations_use_configured_batch_size() {
-    let original = code(Vec::new());
+    let original = tests::code(Vec::new());
     let states: Vec<_> = (0..8_u8)
         .map(|version| {
             let mut code = original.clone();
@@ -629,12 +638,7 @@ async fn sql_relations_use_configured_batch_size() {
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
             (
                 Arc::new(
-                    block::table(
-                        &tests::prepared(&store, &session.tables().head),
-                        0..=7,
-                        &Arc::new(StatementControl::default()),
-                    )
-                    .unwrap(),
+                    block::table(&tests::prepared(&store, &session.tables().head), 0..=7).unwrap(),
                 ),
                 1,
             ),
@@ -730,7 +734,7 @@ async fn sql_relations_use_configured_batch_size() {
 /// identity `runtimes/2` keeps for it are read without reading, hashing or deriving its bytes.
 #[tokio::test]
 async fn functions_read_prepared_code_by_hash() {
-    let original = code(Vec::new());
+    let original = tests::code(Vec::new());
     let states = [BTreeMap::from([(CODE.to_vec(), original.clone())])];
     let (_directory, store, _headers, _authority, _document) =
         setup(&states, json!({}), json!({}), 0);
@@ -773,7 +777,7 @@ async fn functions_read_prepared_code_by_hash() {
 /// one lookup of `runtimes/2`, for code it holds and for code it derives from its kept bytes.
 #[tokio::test]
 async fn take_one_store_call() {
-    let prepared = code(Vec::new());
+    let prepared = tests::code(Vec::new());
     let derived = metadata_code(2, 1, shukuzo_test_support::runtime::pallets_metadata(Vec::new()));
     let states = [
         BTreeMap::from([(CODE.to_vec(), prepared.clone())]),

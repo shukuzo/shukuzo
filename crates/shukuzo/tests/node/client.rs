@@ -975,7 +975,7 @@ fn upgrade(
         parent_hash: genesis.hash(),
         state_root: BlakeTwo256::trie_root(vec![(CODE.to_vec(), second.to_vec())], version),
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), version),
-        digest: Default::default(),
+        digest: history::digest(1),
     };
     let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
     let document = spec::document("upgrade", [(CODE.to_vec(), first.to_vec())], &forks);
@@ -1059,7 +1059,7 @@ fn upgrade_image() -> &'static Upgrade {
             parent_hash: genesis.hash(),
             state_root: *root,
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), *version),
-            digest: Default::default(),
+            digest: history::digest(1),
         };
         let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
         let document =
@@ -1392,8 +1392,12 @@ async fn runtime_call_set_follows_upgrades() {
         format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)");
     let fields = query(&store, &client, &format!("DESCRIBE {call}")).await.unwrap();
     assert_eq!(text(&fields, 0), "block");
-    assert_eq!(fields.num_rows(), 2);
-    assert_eq!(arrow::util::display::array_value_to_string(fields.column(0), 1).unwrap(), "value");
+    assert_eq!(fields.num_rows(), 3);
+    assert_eq!(
+        arrow::util::display::array_value_to_string(fields.column(0), 1).unwrap(),
+        "timestamp"
+    );
+    assert_eq!(arrow::util::display::array_value_to_string(fields.column(0), 2).unwrap(), "value");
     let _ = query(&store, &client, &format!("EXPLAIN {call}")).await.unwrap();
 }
 
@@ -1426,7 +1430,7 @@ async fn calls_pin_their_block() {
                 version,
             ),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), version),
-            digest: Default::default(),
+            digest: history::digest(u64::from(parent.number) + 1),
         });
     }
     let forks: Vec<_> =
@@ -2753,11 +2757,12 @@ fn series_code(
                     "generated",
                     spec,
                     1,
-                    &[("Core", 4), ("Metadata", 1), ("Example", 1)],
+                    &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
                 )
                 .encode(),
             ),
             ("Metadata_metadata", metadata.encode().encode()),
+            ("AuraApi_slot_duration", 1000_u64.encode()),
         ],
         &[("Example_read", call.0, call.1)],
     )
@@ -2869,7 +2874,11 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         .unwrap();
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 2);
-    let values = rows.column(1).as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
+    let times =
+        rows.column(1).as_any().downcast_ref::<arrow::array::TimestampMillisecondArray>().unwrap();
+    assert!(times.is_null(0));
+    assert_eq!(times.value(1), 1000);
+    let values = rows.column(2).as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
     assert_eq!(values.column_names(), ["added", "shared", "earlier"]);
     assert_eq!(
         values.column(1).as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().values(),
@@ -3035,7 +3044,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     let error = session()
         .await
         .execute(
-            "SELECT * FROM runtime_call('Example', 'read', block_start => 0) WHERE value = 0",
+            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) WHERE value = 0",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -3049,7 +3058,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     let reader = session()
         .await
         .execute(
-            "SELECT * FROM runtime_call('Example', 'read', block => 2)",
+            "SELECT block, value FROM runtime_call('Example', 'read', block => 2)",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -3112,7 +3121,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     let reader = session()
         .await
         .execute(
-            "SELECT * FROM runtime_call('Example', 'read', block_start => 0) WHERE block > 2",
+            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) WHERE block > 2",
             ParamValues::List(Vec::new()),
         )
         .await

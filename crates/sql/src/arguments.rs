@@ -104,22 +104,26 @@ const CALLS: [Function; 2] = [
         name: "runtime_call",
         positional: &[parameter("api", TEXT), parameter("method", TEXT), CALL_ARGUMENTS],
         named: &CALL_BLOCKS,
-        text: "Calls a method of a runtime API and returns block and its typed value: at the session block, at block => n, or at every block from block_start through block_end, both inclusive.",
+        text: "Calls a method of a runtime API and returns block, timestamp and its typed value: at the session block, at block => n or timestamp => t, or at every block from block_start through block_end, both inclusive.",
         example: "runtime_call('SubnetInfoRuntimeApi', 'get_dynamic_info', 13, block => 8870600)",
     },
     Function {
         name: "view_function",
         positional: &[parameter("pallet", TEXT), parameter("name", TEXT), CALL_ARGUMENTS],
         named: &CALL_BLOCKS,
-        text: "Calls a view function of a pallet and returns block and its typed value: at the session block, at block => n, or at every block from block_start through block_end, both inclusive.",
+        text: "Calls a view function of a pallet and returns block, timestamp and its typed value: at the session block, at block => n or timestamp => t, or at every block from block_start through block_end, both inclusive.",
         example: "view_function('Proxy', 'is_superset', 'NonTransfer', 'Staking')",
     },
 ];
 
 const CALL_ARGUMENTS: Parameter = Parameter { name: "arguments", kind: ANY, variadic: true };
 
-const CALL_BLOCKS: [Parameter; 3] =
-    [parameter("block", BLOCK), parameter("block_start", BLOCK), parameter("block_end", BLOCK)];
+const CALL_BLOCKS: [Parameter; 4] = [
+    parameter("block", BLOCK),
+    parameter("block_start", BLOCK),
+    parameter("block_end", BLOCK),
+    parameter("timestamp", "Timestamp"),
+];
 
 /// The node's scalar functions, which the engine binds and the catalogue describes.
 const SCALARS: [Function; 3] = [
@@ -165,14 +169,17 @@ pub(crate) fn described(executed: &'static [Function]) -> impl Iterator<Item = &
     FUNCTIONS.iter().chain(executed).chain(SCALARS.iter())
 }
 
+type Clock<'call> = dyn Fn() -> Result<Arc<shukuzo_store::Clock>> + Sync + 'call;
+
 /// Binds authored table-function calls before any source is chosen.
 pub(crate) struct Arguments<'call> {
+    clock: &'call Clock<'call>,
     state: &'call SessionState,
     executor: Option<&'call Arc<Executor>>,
     values: &'call ParamValues,
     parameters: HashMap<String, ScalarAndMetadata>,
     calls: Calls,
-    unversioned: BTreeMap<TableReference, BTreeSet<Location>>,
+    head: u32,
     coordinates: coordinates::Coordinates,
     variants: Variants,
     projected_variants: BTreeMap<Location, Vec<String>>,
@@ -184,7 +191,7 @@ pub(crate) type Calls = Vec<Call>;
 pub(crate) struct Bindings {
     pub calls: Calls,
     pub parameters: HashMap<String, ScalarAndMetadata>,
-    pub versions_only: BTreeSet<TableReference>,
+    pub points_by_location: BTreeSet<TableReference>,
     pub variants: Variants,
 }
 
@@ -221,12 +228,15 @@ pub(crate) struct Call {
     pub signer: Option<ScalarValue>,
     pub columns: Columns,
     pub block_bounds: Option<RangeInclusive<u32>>,
+    pub times: Option<Box<crate::block::time::Filter>>,
 }
 
 impl Call {
     fn same_binding(&self, other: &Self) -> bool {
         let hints = self.keys == other.keys && self.signer == other.signer;
-        self.source == other.source && hints && self.block_bounds == other.block_bounds
+        let range = self.block_bounds == other.block_bounds && self.times == other.times;
+        let source = self.source == other.source && self.columns.aliases == other.columns.aliases;
+        source && hints && range
     }
 }
 
@@ -239,23 +249,16 @@ pub(crate) enum BoundEnd {
 #[derive(PartialEq)]
 pub(crate) enum Source {
     Function { name: String, values: Vec<ScalarValue> },
-    Point { name: TableReference, block: Option<Version> },
+    Point { name: TableReference, block: Option<u32> },
     Bodies { name: TableReference, end: BoundEnd },
     Blocks { name: TableReference, end: BoundEnd },
-}
-
-/// An authored point version, bound before a storage declaration is resolved.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Version {
-    Number(u32),
-    Milliseconds(i64),
 }
 
 /// Column names used in the source's written SELECT and its ordering.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Columns {
     paths: Option<BTreeSet<Vec<String>>>,
-    aliases: usize,
+    aliases: Vec<String>,
 }
 
 impl Columns {
@@ -279,7 +282,7 @@ impl Columns {
         paths
     }
 
-    /// Whether a body occurrence reads this top-level column.
+    /// Whether the source reads this top-level column.
     pub(crate) fn uses_root(&self, column: &str) -> bool {
         self.paths.as_ref().is_none_or(|paths| {
             paths.iter().any(|path| path.first().is_some_and(|name| name == column))
@@ -299,12 +302,16 @@ impl Columns {
         selected
     }
 
-    pub(crate) const fn body_aliases(&self) -> usize {
-        self.aliases
+    pub(crate) const fn alias_count(&self) -> usize {
+        self.aliases.len()
+    }
+
+    pub(crate) fn uses_time(&self, position: usize) -> bool {
+        let root = self.aliases.get(position).map(String::as_str).unwrap_or("timestamp");
+        self.uses_root(root)
     }
 
     fn include(&mut self, other: Self) {
-        self.aliases = self.aliases.max(other.aliases);
         let Some(other) = other.paths else {
             self.paths = None;
             return;
@@ -320,7 +327,7 @@ impl Columns {
         }
         let mut named = ColumnNames::default();
         let _ = select.visit(&mut named);
-        Self { paths: Some(named.paths), aliases: 0 }
+        Self { paths: Some(named.paths), aliases: Vec::new() }
     }
 
     fn source(
@@ -352,12 +359,13 @@ impl Columns {
             .cloned()
             .map(canonical)
             .collect();
-        Self { paths: Some(named), aliases: 0 }
+        Self { paths: Some(named), aliases: Vec::new() }
     }
 }
 
-pub(crate) const EXTRINSIC_COLUMNS: [&str; 12] = [
+pub(crate) const EXTRINSIC_COLUMNS: [&str; 13] = [
     "block",
+    "timestamp",
     "index",
     "preamble",
     "address",
@@ -371,38 +379,56 @@ pub(crate) const EXTRINSIC_COLUMNS: [&str; 12] = [
     "tip",
 ];
 
-fn body_path(
+fn source_path(
     path: Vec<String>,
-    table: &TableReference,
+    source: &Source,
     alias: Option<&TableAlias>,
     catalog: &datafusion::common::config::CatalogOptions,
 ) -> Vec<String> {
+    let (db, namespace, relation) = match source {
+        Source::Blocks { name, end: _ }
+        | Source::Point { name, block: _ }
+        | Source::Bodies { name, end: _ } => (name.catalog(), name.schema(), name.table()),
+        Source::Function { name, values: _ } => (None, None, name.as_str()),
+    };
     let prefix = match (alias, path.as_slice()) {
         (Some(alias), [first, _, ..]) if *first == alias.name.value => 1,
         (None, [first, schema, name, _, ..])
-            if first == table.catalog().unwrap_or(&catalog.default_catalog)
-                && schema == table.schema().unwrap_or(&catalog.default_schema)
-                && name == table.table() =>
+            if first == db.unwrap_or(&catalog.default_catalog)
+                && schema == namespace.unwrap_or(&catalog.default_schema)
+                && name == relation =>
         {
             3
         }
         (None, [schema, name, _, ..])
-            if schema == table.schema().unwrap_or(&catalog.default_schema)
-                && name == table.table() =>
+            if schema == namespace.unwrap_or(&catalog.default_schema) && name == relation =>
         {
             2
         }
-        (None, [name, _, ..]) if name == table.table() => 1,
+        (None, [name, _, ..]) if name == relation => 1,
         _ => 0,
     };
     let mut path = if prefix == 0 { path } else { path.into_iter().skip(prefix).collect() };
     if let Some(alias) = alias
         && let Some(first) = path.first_mut()
         && let Some(at) = alias.columns.iter().position(|column| column.name.value == *first)
-        && let Some(native) = EXTRINSIC_COLUMNS.get(at)
     {
-        first.clear();
-        first.push_str(native);
+        match source {
+            Source::Blocks { name: _, end: _ } => {
+                if let Some(field) = crate::block::fields().fields().get(at) {
+                    first.clone_from(field.name());
+                }
+            }
+            Source::Bodies { name, end: _ } if name.table() == "extrinsics" => {
+                if let Some(native) = EXTRINSIC_COLUMNS.get(at) {
+                    first.clear();
+                    first.push_str(native);
+                }
+            }
+            Source::Bodies { name: _, end: _ }
+            | Source::Function { name: _, values: _ }
+            | Source::Point { name: _, block: _ } => {}
+        }
     }
     path
 }
@@ -435,6 +461,23 @@ impl ast::Visitor for ColumnNames {
         self.nested = self.nested.saturating_sub(1);
         ControlFlow::Continue(())
     }
+}
+
+pub(crate) fn time_value(value: &ScalarValue) -> Option<i128> {
+    if let ScalarValue::Utf8(Some(text))
+    | ScalarValue::LargeUtf8(Some(text))
+    | ScalarValue::Utf8View(Some(text)) = value
+    {
+        let time = match text.parse::<chrono::NaiveDate>() {
+            Ok(date) => date.and_time(chrono::NaiveTime::MIN).and_utc(),
+            Err(_) => chrono::DateTime::parse_from_rfc3339(text).ok()?.to_utc(),
+        };
+        return Some(
+            i128::from(time.timestamp()) * 1_000_000_000
+                + i128::from(time.timestamp_subsec_nanos()),
+        );
+    }
+    crate::block::time::instant(value)
 }
 
 fn invalid_time_version(expression: &ast::Expr) -> DataFusionError {
@@ -477,14 +520,17 @@ impl<'call> Arguments<'call> {
         state: &'call SessionState,
         executor: Option<&'call Arc<Executor>>,
         parameters: &'call ParamValues,
+        head: u32,
+        clock: &'call Clock<'call>,
     ) -> Self {
         Self {
+            clock,
             state,
             executor,
             values: parameters,
             parameters: HashMap::default(),
             calls: Vec::new(),
-            unversioned: BTreeMap::new(),
+            head,
             coordinates: coordinates::Coordinates::default(),
             variants: Variants::default(),
             projected_variants: BTreeMap::new(),
@@ -493,19 +539,14 @@ impl<'call> Arguments<'call> {
 
     pub(crate) fn finish(mut self) -> Bindings {
         self.coordinates.apply(&mut self.calls);
-        let versions_only = self
+        let points_by_location = self
             .calls
             .iter()
             .filter_map(|call| match &call.source {
-                Source::Point { name, block: _ }
-                    if self.unversioned.get(name).is_none_or(BTreeSet::is_empty) =>
-                {
-                    Some(name.clone())
-                }
+                Source::Point { name, block: _ } => Some(name.clone()),
                 Source::Function { name: _, values: _ }
                 | Source::Bodies { name: _, end: _ }
-                | Source::Blocks { name: _, end: _ }
-                | Source::Point { name: _, block: _ } => None,
+                | Source::Blocks { name: _, end: _ } => None,
             })
             .collect();
         let mut calls: Calls = Vec::with_capacity(self.calls.len());
@@ -519,7 +560,7 @@ impl<'call> Arguments<'call> {
         }
         let variants =
             Variants { members: self.variants.members, ctes: self.coordinates.into_ctes() };
-        Bindings { calls, parameters: self.parameters, versions_only, variants }
+        Bindings { calls, parameters: self.parameters, points_by_location, variants }
     }
 
     pub(crate) fn expression(&mut self, expression: &ast::Expr) -> Result<()> {
@@ -550,21 +591,22 @@ impl<'call> Arguments<'call> {
         let _ = self.variants.members.insert(location, VariantUse { path: members });
     }
 
-    fn version(&mut self, source: &TableName<'_>, version: &TableVersion) -> Result<()> {
-        let name = source.name;
-        let location = name.span().start;
-        let reference = object_name_to_table_reference(name.clone(), false)?;
+    fn point(&self, reference: &TableReference) -> bool {
         let catalog = &self.state.config_options().catalog;
-        if source.arguments
-            || reference
-                .catalog()
-                .is_some_and(|catalog_name| catalog_name != catalog.default_catalog)
-            || reference.schema().is_none_or(|schema_name| {
-                schema_name == catalog.default_schema || schema_name == "information_schema"
-            })
-        {
+        reference.catalog().is_none_or(|name| name == catalog.default_catalog)
+            && reference
+                .schema()
+                .is_some_and(|name| name != catalog.default_schema && name != "information_schema")
+    }
+
+    fn version(&mut self, table: &TableName<'_>, version: &TableVersion) -> Result<()> {
+        let relation = table.name;
+        let location = relation.span().start;
+        let reference = object_name_to_table_reference(relation.clone(), false)?;
+        let fixed = self.fixed_coordinate(&reference);
+        if table.arguments || (fixed.is_none() && !self.point(&reference)) {
             return Err(DataFusionError::Plan(format!(
-                "unsupported table version on {name}: only storage entries take versions"
+                "unsupported table version on {relation}: this relation has no block coordinate"
             )));
         }
         #[expect(
@@ -572,26 +614,49 @@ impl<'call> Arguments<'call> {
             reason = "only two parser versions are SQL storage versions"
         )]
         let block = match version {
-            TableVersion::VersionAsOf(expression) => self.block_version(name, expression)?,
+            TableVersion::VersionAsOf(expression) => self.block_version(relation, expression)?,
             TableVersion::TimestampAsOf(expression) => self.time_version(expression)?,
             _ => {
                 return Err(DataFusionError::Plan(format!(
-                    "unsupported table version on {name}: {version}"
+                    "unsupported table version on {relation}: {version}"
                 )));
             }
         };
+        let (source, bounds) = if let Some(fixed) = fixed {
+            let head = self.head;
+            if block > head {
+                return Err(DataFusionError::External(Box::new(
+                    crate::error::SqlError::VersionTooLarge {
+                        relation: format!("{reference}"),
+                        block,
+                        head,
+                    },
+                )));
+            }
+            let history = match fixed {
+                Source::Blocks { name, end: _ } => Source::Blocks { name, end: BoundEnd::Explicit },
+                Source::Bodies { name, end: _ } => Source::Bodies { name, end: BoundEnd::Explicit },
+                Source::Function { name: _, values: _ } | Source::Point { name: _, block: _ } => {
+                    unreachable!("only fixed relations have fixed coordinates")
+                }
+            };
+            (history, Some(0..=block))
+        } else {
+            (Source::Point { name: reference, block: Some(block) }, None)
+        };
         self.calls.push(Call {
             locations: vec![location],
-            source: Source::Point { name: reference, block: Some(block) },
+            source,
             keys: Vec::new(),
             signer: None,
             columns: Columns::default(),
-            block_bounds: None,
+            block_bounds: bounds,
+            times: None,
         });
         Ok(())
     }
 
-    fn block_version(&self, name: &ObjectName, expression: &ast::Expr) -> Result<Version> {
+    fn block_version(&self, name: &ObjectName, expression: &ast::Expr) -> Result<u32> {
         if !matches!(
             expression,
             ast::Expr::Value(ValueWithSpan {
@@ -604,10 +669,10 @@ impl<'call> Arguments<'call> {
             )));
         }
         let value = constant(self.plan(expression)?)?;
-        Ok(Version::Number(block_number(&value)?))
+        block_number(&value)
     }
 
-    fn time_version(&self, expression: &ast::Expr) -> Result<Version> {
+    fn time_version(&self, expression: &ast::Expr) -> Result<u32> {
         let allowed = matches!(
             expression,
             ast::Expr::Value(ValueWithSpan {
@@ -621,33 +686,15 @@ impl<'call> Arguments<'call> {
         if !allowed {
             return Err(invalid_time_version(expression));
         }
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "these are the only scalar types admitted as timestamps"
-        )]
-        let milliseconds = match self.scalar(expression)? {
-            ScalarValue::Utf8(Some(text))
-            | ScalarValue::LargeUtf8(Some(text))
-            | ScalarValue::Utf8View(Some(text)) => Some(match text.parse::<chrono::NaiveDate>() {
-                // reason: a date is its first instant in UTC.
-                Ok(date) => date.and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis(),
-                Err(_) => {
-                    let Ok(time) = chrono::DateTime::parse_from_rfc3339(&text) else {
-                        return Err(invalid_time_version(expression));
-                    };
-                    time.timestamp_millis()
-                }
-            }),
-            ScalarValue::TimestampSecond(Some(value), _) => value.checked_mul(1_000),
-            ScalarValue::TimestampMillisecond(Some(value), _) => Some(value),
-            ScalarValue::TimestampMicrosecond(Some(value), _) => value.checked_div_euclid(1_000),
-            ScalarValue::TimestampNanosecond(Some(value), _) => value.checked_div_euclid(1_000_000),
-            _ => None,
-        };
-        let Some(milliseconds) = milliseconds else {
+        self.at_time(expression, "TIMESTAMP AS OF")
+    }
+
+    fn at_time(&self, expression: &ast::Expr, written: &str) -> Result<u32> {
+        let Some(instant) = time_value(&self.scalar(expression)?) else {
             return Err(invalid_time_version(expression));
         };
-        Ok(Version::Milliseconds(milliseconds))
+        let clock = (self.clock)()?;
+        crate::block::time::resolve(&clock, self.head, instant, &format!("{written} {expression}"))
     }
 
     pub(crate) fn table(&mut self, relation: &TableFactor) -> Result<()> {
@@ -664,7 +711,12 @@ impl<'call> Arguments<'call> {
                     return Ok(());
                 }
                 let reference = object_name_to_table_reference(name.clone(), false)?;
-                if let Some(source) = self.fixed_coordinate(&reference) {
+                let source = if self.point(&reference) {
+                    Some(Source::Point { name: reference, block: None })
+                } else {
+                    self.fixed_coordinate(&reference)
+                };
+                if let Some(source) = source {
                     self.calls.push(Call {
                         locations: vec![location],
                         source,
@@ -672,13 +724,8 @@ impl<'call> Arguments<'call> {
                         signer: None,
                         columns: Columns::default(),
                         block_bounds: None,
+                        times: None,
                     });
-                } else {
-                    let _ = self
-                        .unversioned
-                        .entry(reference)
-                        .or_insert(BTreeSet::new())
-                        .insert(location);
                 }
             }
             return Ok(());
@@ -710,6 +757,7 @@ impl<'call> Arguments<'call> {
             signer: None,
             columns: Columns::default(),
             block_bounds: None,
+            times: None,
         });
         Ok(())
     }
@@ -787,7 +835,7 @@ impl<'call> Arguments<'call> {
             return Ok(());
         }
         for table in select_sources(select) {
-            self.seek(table, &equality)?;
+            self.seek(table, &equality);
         }
         Ok(())
     }
@@ -802,34 +850,17 @@ impl<'call> Arguments<'call> {
             else {
                 continue;
             };
-            let coordinate = match &call.source {
-                Source::Bodies { name: reference, end: _ } => Some(reference),
-                Source::Blocks { name: reference, end: _ }
-                    if alias.is_none_or(|alias| alias.columns.is_empty()) =>
-                {
-                    Some(reference)
-                }
-                Source::Function { name: _, values: _ }
-                    if alias.is_none_or(|alias| alias.columns.is_empty()) =>
-                {
-                    None
-                }
-                Source::Blocks { name: _, end: _ }
-                | Source::Function { name: _, values: _ }
-                | Source::Point { name: _, block: _ } => continue,
-            };
             let written = written.get_or_insert_with(|| Columns::read(select));
             let sources = sources.get_or_insert_with(|| {
                 column_sources(select).filter_map(qualifier).collect::<Vec<_>>()
             });
             let catalog = &self.state.config_options().catalog;
-            call.columns =
-                written.source(select, qualifier(table), sources, |path| match coordinate {
-                    Some(body) => body_path(path, body, alias, catalog),
-                    None => path,
-                });
-            if matches!(call.source, Source::Bodies { name: _, end: _ }) {
-                call.columns.aliases = alias.map(|alias| alias.columns.len()).unwrap_or(0);
+            call.columns = written.source(select, qualifier(table), sources, |path| {
+                source_path(path, &call.source, alias, catalog)
+            });
+            if let Some(alias) = alias {
+                call.columns.aliases =
+                    alias.columns.iter().map(|column| column.name.value.clone()).collect();
             }
         }
     }
@@ -871,33 +902,23 @@ impl<'call> Arguments<'call> {
                 let owner = qualifier(item);
                 let paths =
                     names.paths.iter().filter(|path| belongs(path, owner, &sources)).cloned();
-                if let Source::Bodies { name: reference, end: _ }
-                | Source::Blocks { name: reference, end: _ } = &call.source
-                {
-                    let catalog = &self.state.config_options().catalog;
-                    previous.extend(paths.map(|path| body_path(path, reference, alias, catalog)));
-                } else {
-                    previous.extend(paths);
-                }
+                let catalog = &self.state.config_options().catalog;
+                previous.extend(paths.map(|path| source_path(path, &call.source, alias, catalog)));
             }
         }
     }
 
-    fn seek(
-        &mut self,
-        table: &TableFactor,
-        equality: &[(&[ast::Ident], ScalarValue)],
-    ) -> Result<()> {
-        let (name, alias, bare) =
-            if let Some(TableName { name, alias, arguments, version }) = named_table(table) {
-                (name, alias, !arguments && version.is_none())
+    fn seek(&mut self, table: &TableFactor, equality: &[(&[ast::Ident], ScalarValue)]) {
+        let (name, alias) =
+            if let Some(TableName { name, alias, arguments: _, version: _ }) = named_table(table) {
+                (name, alias)
             } else if let Some((name, _, alias)) = table_function(table) {
-                (name, alias, false)
+                (name, alias)
             } else {
-                return Ok(());
+                return;
             };
         if alias.is_some_and(|alias| !alias.columns.is_empty()) {
-            return Ok(());
+            return;
         }
         let location = name.span().start;
         if let Some(call) = self.calls.iter_mut().find(|call| call.locations.contains(&location))
@@ -908,7 +929,7 @@ impl<'call> Arguments<'call> {
                 .iter()
                 .find(|(column, _)| signer_name(name, alias, column))
                 .map(|(_, value)| value.clone());
-            return Ok(());
+            return;
         }
         let keys: Vec<_> = equality
             .iter()
@@ -917,37 +938,16 @@ impl<'call> Arguments<'call> {
             })
             .collect();
         if keys.is_empty() {
-            return Ok(());
+            return;
         }
-        if let Some(call) = self.calls.iter_mut().find(|call| call.locations.contains(&location)) {
-            if !matches!(
+        if let Some(call) = self.calls.iter_mut().find(|call| call.locations.contains(&location))
+            && !matches!(
                 call.source,
                 Source::Bodies { name: _, end: _ } | Source::Blocks { name: _, end: _ }
-            ) {
-                call.keys = keys;
-            }
-        } else if bare {
-            let name = object_name_to_table_reference(name.clone(), false)?;
-            let catalog = &self.state.config_options().catalog;
-            if name.catalog().is_none_or(|name| name == catalog.default_catalog)
-                && name.schema().is_some_and(|name| {
-                    name != catalog.default_schema && name != "information_schema"
-                })
-            {
-                if let Some(unversioned) = self.unversioned.get_mut(&name) {
-                    let _ = unversioned.remove(&location);
-                }
-                self.calls.push(Call {
-                    locations: vec![location],
-                    source: Source::Point { name, block: None },
-                    keys,
-                    signer: None,
-                    columns: Columns::default(),
-                    block_bounds: None,
-                });
-            }
+            )
+        {
+            call.keys = keys;
         }
-        Ok(())
     }
 
     /// `value` folded as far as it folds before capture.
@@ -984,7 +984,9 @@ impl<'call> Arguments<'call> {
                     arg: FunctionArgExpr::Expr(expr),
                     operator: FunctionArgOperator::RightArrow,
                 } if !names.is_empty() => {
-                    let position = names.iter().position(|candidate| candidate.name == arg.value);
+                    let time = call && arg.value == "timestamp";
+                    let parameter = if time { "block" } else { &arg.value };
+                    let position = names.iter().position(|candidate| candidate.name == parameter);
                     let Some(position) = position else {
                         return Err(DataFusionError::Plan(format!(
                             "unknown argument {arg} for {name}"
@@ -995,7 +997,12 @@ impl<'call> Arguments<'call> {
                             "repeated argument {arg} for {name}"
                         )));
                     }
-                    let _ = named.insert(position, self.plan(expr)?);
+                    let value = if time {
+                        datafusion::logical_expr::lit(self.at_time(expr, "timestamp =>")?)
+                    } else {
+                        self.plan(expr)?
+                    };
+                    let _ = named.insert(position, value);
                 }
                 _ => {
                     return Err(DataFusionError::Plan(format!(
@@ -1030,7 +1037,7 @@ impl<'call> Arguments<'call> {
     ) -> Result<Vec<ScalarValue>> {
         let mut values = simplified(self.state, positional)?;
         for (position, Parameter { name: argument, kind: _, variadic: _ }) in
-            CALL_BLOCKS.iter().enumerate()
+            CALL_BLOCKS.iter().take_while(|argument| argument.name != "timestamp").enumerate()
         {
             let block =
                 match named.remove(&position) {

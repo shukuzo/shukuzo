@@ -21,6 +21,17 @@ pub fn noise(seed: u32, bytes: usize) -> Vec<u8> {
         .collect()
 }
 
+/// The consensus digest of a generated header. Genesis has no slot.
+pub fn digest(slot: u64) -> sp_runtime::Digest {
+    let mut digest = sp_runtime::Digest::default();
+    if slot != 0 {
+        digest.push(<sp_runtime::DigestItem as sp_consensus_aura::digests::CompatibleDigestItem<
+            sp_consensus_aura::sr25519::AuthoritySignature,
+        >>::aura_pre_digest(slot.into()));
+    }
+    digest
+}
+
 /// Block `number` over `parent`, whose state root is `state_root`.
 pub fn header(number: u32, parent: H256, state_root: H256) -> Header {
     Header {
@@ -28,7 +39,7 @@ pub fn header(number: u32, parent: H256, state_root: H256) -> Header {
         parent_hash: parent,
         state_root,
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::<Vec<u8>>::new(), StateVersion::V1),
-        digest: Default::default(),
+        digest: digest(u64::from(number)),
     }
 }
 
@@ -53,12 +64,13 @@ pub fn headers(
         .into_iter()
         .enumerate()
         .map(|(index, (state_root, extrinsics_root))| {
+            let number = first + index as u32;
             let header = Header {
-                number: first + index as u32,
+                number,
                 parent_hash: parent,
                 state_root,
                 extrinsics_root,
-                digest: Default::default(),
+                digest: digest(u64::from(number)),
             };
             parent = header.hash();
             header

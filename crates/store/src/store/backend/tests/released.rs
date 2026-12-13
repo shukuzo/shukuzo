@@ -42,7 +42,7 @@ fn child(store: &Store, parent: &Header, main: StorageCollection, leaf: NewBlock
         parent_hash: parent.hash(),
         state_root: root,
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-        digest: sp_runtime::generic::Digest::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
     };
     super::import(store, &header, main, Vec::new(), leaf).unwrap();
     header

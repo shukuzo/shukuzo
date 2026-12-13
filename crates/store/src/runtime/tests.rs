@@ -92,6 +92,8 @@ fn aura_slot_duration_persists_before_sharing() {
     let read = store.core().db.begin_read().unwrap();
     let table = read.open_table(crate::runtime::PREPARED).unwrap();
     let row = table.get(code.hash()).unwrap().unwrap();
+    let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
+    assert!(durations.get(code.hash()).unwrap().is_none());
     assert_eq!(row.value(), facts.encode());
     assert_ne!(row.value(), before);
 }
@@ -168,6 +170,8 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let read = store.core().db.begin_read().unwrap();
     let table = read.open_table(super::PREPARED).unwrap();
     let row = table.get(code.hash()).unwrap().unwrap();
+    let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
+    assert!(durations.get(code.hash()).unwrap().is_none());
     let persisted = Prepared::decode(row.value()).unwrap();
     assert!(persisted.metadata().is_some());
     let response = &persisted.core;
@@ -628,15 +632,10 @@ fn schema_owner_does_not_validate_unrequested_storage() {
         value,
     };
     runtime.pallets[0].storage.as_mut().unwrap().entries.push(clock);
-    let binding = (
-        frame_decode::storage::encode_storage_key_prefix("Physical", "Clock"),
-        scale_info::TypeDefPrimitive::U32,
-    );
     let metadata = Metadata::new(&parity_scale_codec::Encode::encode(&input)).unwrap();
     let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
     let _ = facts.types().select(&[("value", value_id)]).unwrap();
     assert_eq!(metadata.events(), None);
-    assert_eq!(metadata.timestamp(&binding).unwrap(), scale_info::TypeDefPrimitive::U32);
     for _ in 0..2 {
         let error = facts.pallets().err().unwrap();
         assert!(
@@ -644,10 +643,6 @@ fn schema_owner_does_not_validate_unrequested_storage() {
             "{error}"
         );
         assert_eq!(facts.metadata().events(), None);
-        assert_eq!(
-            facts.metadata().timestamp(&binding).unwrap(),
-            scale_info::TypeDefPrimitive::U32
-        );
     }
     let _ = facts.types().select(&[("value", value_id)]).unwrap();
 }

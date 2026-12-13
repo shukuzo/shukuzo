@@ -307,14 +307,14 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     let stranger = sp_consensus_babe::AuthorityPair::from_seed(&[9; 32]);
     for slot in 1..=4_u64 {
         let mut header = history::child(&genesis, genesis.state_root);
-        header.digest.push(sp_runtime::DigestItem::PreRuntime(
+        header.digest.logs[0] = sp_runtime::DigestItem::PreRuntime(
             sp_consensus_babe::BABE_ENGINE_ID,
             PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
                 authority_index: 0,
                 slot: slot.into(),
             })
             .encode(),
-        ));
+        );
         header.digest.push(sp_runtime::DigestItem::Seal(
             sp_consensus_babe::BABE_ENGINE_ID,
             stranger.sign(header.hash().as_ref()).encode(),
@@ -335,14 +335,14 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     }
 
     let mut header = history::child(&genesis, genesis.state_root);
-    header.digest.push(sp_runtime::DigestItem::PreRuntime(
+    header.digest.logs[0] = sp_runtime::DigestItem::PreRuntime(
         sp_consensus_babe::BABE_ENGINE_ID,
         PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
             authority_index: 0,
             slot: 3_u64.into(),
         })
         .encode(),
-    ));
+    );
     header.digest.push(sp_runtime::DigestItem::Consensus(
         sp_consensus_babe::BABE_ENGINE_ID,
         sp_consensus_babe::ConsensusLog::NextEpochData(

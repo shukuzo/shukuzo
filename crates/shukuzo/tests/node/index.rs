@@ -296,10 +296,10 @@ pub(crate) async fn index_answers_the_recorded_insertion(
     assert!(
         answer.iter().any(|batch| {
             let blocks = batch.column(0).as_primitive::<UInt32Type>();
-            let pallets = batch.column(1).as_string_view();
-            let entries = batch.column(2).as_string_view();
-            let keys = batch.column(3).as_binary_view();
-            let present = batch.column(4).as_boolean();
+            let pallets = batch.column(2).as_string_view();
+            let entries = batch.column(3).as_string_view();
+            let keys = batch.column(4).as_binary_view();
+            let present = batch.column(5).as_boolean();
             (0..batch.num_rows()).any(|row| {
                 blocks.value(row) == 8_870_584
                     && pallets.value(row) == "System"

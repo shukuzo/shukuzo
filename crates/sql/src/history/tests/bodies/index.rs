@@ -116,7 +116,7 @@ async fn arguments_use_indexed_key_domains() {
     assert_eq!(tests::rows(&mut session, &text).await, found);
     assert_eq!(found.num_rows(), 2);
     assert_eq!(
-        found.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        found.column(3).as_string_view().iter().collect::<Vec<_>>(),
         [Some("First"), Some("Second")]
     );
 
@@ -709,7 +709,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     .await;
     let pairs = |rows: &arrow::record_batch::RecordBatch| {
         let blocks = rows.column(0).as_primitive::<UInt32Type>().values().to_vec();
-        let indices = rows.column(1).as_primitive::<UInt32Type>().values().to_vec();
+        let indices = rows.column(2).as_primitive::<UInt32Type>().values().to_vec();
         blocks.into_iter().zip(indices).collect::<Vec<_>>()
     };
     let posted: BTreeSet<_> = pairs(&keyed).into_iter().collect();
@@ -1087,7 +1087,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
         "SELECT * FROM events WHERE block BETWEEN 0 AND 3 AND index IN (0, 2) ORDER BY block, index",
     ).await;
     assert_eq!(indexed, ordinary);
-    assert_eq!(indexed.column(1).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
+    assert_eq!(indexed.column(2).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
     let empty =
         tests::rows(&mut session, &format!("SELECT * FROM events('{path}', '{account}', 3, 3)"))
             .await;
@@ -1099,20 +1099,20 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     .await;
     assert_eq!(
         keys.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
-        ["block", "pallet", "entry", "key", "present"]
+        ["block", "timestamp", "pallet", "entry", "key", "present"]
     );
     assert_eq!(keys.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 1]);
-    assert_eq!(keys.column(1).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
+    assert_eq!(keys.column(2).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
     assert_eq!(
-        keys.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        keys.column(3).as_string_view().iter().collect::<Vec<_>>(),
         [Some("First"), Some("First"), Some("Second")]
     );
     assert_eq!(
-        keys.column(3).as_binary_view().iter().collect::<Vec<_>>(),
+        keys.column(4).as_binary_view().iter().collect::<Vec<_>>(),
         [Some(first.as_slice()), Some(first.as_slice()), Some(second.as_slice())]
     );
     assert_eq!(
-        keys.column(4).as_boolean().iter().collect::<Vec<_>>(),
+        keys.column(5).as_boolean().iter().collect::<Vec<_>>(),
         [Some(true), Some(false), Some(true)]
     );
 }

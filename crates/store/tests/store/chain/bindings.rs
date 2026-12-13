@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -5,20 +7,12 @@ use scale_info::{TypeDef, TypeDefPrimitive};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::{Code, Metadata};
-use shukuzo_store::schema::timestamp;
 use shukuzo_store::{ErrorKind, Store, StoreError};
-use shukuzo_test_support::runtime::executor;
-use shukuzo_test_utils::vectors::protected;
-use std::collections::BTreeMap;
-
-fn binding() -> ([u8; 32], TypeDefPrimitive) {
-    (encode_storage_key_prefix("Timestamp", "Now"), TypeDefPrimitive::U64)
-}
 
 fn recorded_metadata() -> v14::RuntimeMetadataV14 {
     static METADATA: std::sync::LazyLock<v14::RuntimeMetadataV14> =
         std::sync::LazyLock::new(|| {
-            let bytes = protected(
+            let bytes = shukuzo_test_utils::vectors::protected(
                 "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.metadata",
             );
             let RuntimeMetadata::V14(metadata) =
@@ -67,10 +61,6 @@ fn event_types(metadata: &v14::RuntimeMetadataV14) -> (usize, usize, u32, u32, u
 
 fn prepare(metadata: RuntimeMetadata) -> Result<Metadata, StoreError> {
     Metadata::new(&RuntimeMetadataPrefixed(frame_metadata::META_RESERVED, metadata).encode())
-}
-
-fn prepare_timestamp(metadata: &RuntimeMetadata) -> Result<TypeDefPrimitive, StoreError> {
-    timestamp::prepare(metadata, &binding())
 }
 
 fn metadata_v15(metadata: v14::RuntimeMetadataV14) -> RuntimeMetadata {
@@ -123,52 +113,31 @@ fn metadata_v15(metadata: v14::RuntimeMetadataV14) -> RuntimeMetadata {
 fn event_entry_selected_by_shape() {
     let expected =
         Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
-    let executor = executor();
+    let executor = shukuzo_test_support::runtime::executor();
     // These include Finney and Asset Hub runtime metadata without creating a parachain Store.
-    for (name, has_timestamp) in [
-        ("47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f", true),
-        ("739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77", true),
-        ("62631e64fcf53d18e4064adea71a556aeff18519d8c8a5d71711e1e1b3ab2fcc", false),
-        ("1465b45cc42bd7347a5d792092abfff3fbea88d0624679534a0dc3abe8c37175", true),
+    for name in [
+        "47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f",
+        "739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77",
+        "62631e64fcf53d18e4064adea71a556aeff18519d8c8a5d71711e1e1b3ab2fcc",
+        "1465b45cc42bd7347a5d792092abfff3fbea88d0624679534a0dc3abe8c37175",
     ] {
-        let bytes = protected(format!("runtime/{name}.blob"));
+        let bytes = shukuzo_test_utils::vectors::protected(format!("runtime/{name}.blob"));
         let metadata = Code::new(&bytes, &executor).unwrap().metadata().unwrap();
         assert_eq!(metadata.events(), Some(&expected), "runtime {name}");
-        if has_timestamp {
-            assert_eq!(
-                timestamp::prepare(&metadata.original().1, &binding()).unwrap(),
-                TypeDefPrimitive::U64
-            );
-        } else {
-            assert!(
-                matches!(prepare_timestamp(&metadata.original().1), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
-            );
-        }
     }
     let (_, metadata) = crate::support::finney_metadata();
     assert_eq!(metadata.original().1.version(), 16);
     assert_eq!(metadata.events(), Some(&expected));
-    assert_eq!(
-        timestamp::prepare(&metadata.original().1, &binding()).unwrap(),
-        TypeDefPrimitive::U64
-    );
     let metadata = prepare(metadata_v15(recorded_metadata())).unwrap();
     assert_eq!(metadata.events(), Some(&expected));
-    assert_eq!(
-        timestamp::prepare(&metadata.original().1, &binding()).unwrap(),
-        TypeDefPrimitive::U64
-    );
     for name in [
         "37a9655b95082a5bf9e7edcbdb0c4d2972bae0b5cc58bdebdc7c41b64fca20fe",
         "e93ca5a470e38164262c423d5d5338c09bc63d8d0f495e874f4ba0eeeca5fb3b",
     ] {
-        let bytes = protected(format!("runtime/{name}.metadata"));
+        let bytes = shukuzo_test_utils::vectors::protected(format!("runtime/{name}.metadata"));
         let metadata =
             prepare(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap().1).unwrap();
         assert_eq!(metadata.events(), None);
-        assert!(
-            matches!(prepare_timestamp(&metadata.original().1), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
-        );
     }
 }
 
@@ -318,45 +287,6 @@ fn event_selection_requires_scale_shape_and_outer_enum() {
 }
 
 #[test]
-fn timestamp_binding_requires_one_plain_primitive() {
-    let original = recorded_metadata();
-    let pallet =
-        original.pallets.iter().position(|candidate| candidate.name == "Timestamp").unwrap();
-    for case in 0..5 {
-        let mut metadata = original.clone();
-        let storage = metadata.pallets[pallet].storage.as_mut().unwrap();
-        match case {
-            0 => storage.entries.clear(),
-            1 => storage.entries.push(storage.entries[0].clone()),
-            2 => storage.entries[0].ty = v14::StorageEntryType::Plain(0.into()),
-            3 => storage.entries[0].name = "Other".into(),
-            4 => {
-                storage.entries[0].ty = v14::StorageEntryType::Map {
-                    hashers: vec![v14::StorageHasher::Identity],
-                    key: 0.into(),
-                    value: 0.into(),
-                }
-            }
-            _ => unreachable!(),
-        }
-        let cached = prepare(RuntimeMetadata::V14(metadata.clone())).unwrap();
-        assert!(
-            matches!(cached.timestamp(&binding()), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
-        );
-        assert!(
-            matches!(prepare_timestamp(&RuntimeMetadata::V14(metadata)), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata)),
-            "case {case}"
-        );
-    }
-    let mut invalid = original;
-    invalid.pallets[pallet].storage.as_mut().unwrap().entries[0].ty =
-        v14::StorageEntryType::Plain(u32::MAX.into());
-    assert!(
-        matches!(prepare_timestamp(&RuntimeMetadata::V14(invalid)), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnknownType { id: u32::MAX }))
-    );
-}
-
-#[test]
 fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
     let original = recorded_metadata();
     let (.., event, _) = event_types(&original);
@@ -442,11 +372,6 @@ fn declaration_projections_preserve_independent_error_boundaries() {
     let metadata = prepare(RuntimeMetadata::V14(raw.clone())).unwrap();
     let event = Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
     assert_eq!(metadata.events(), Some(&event));
-    assert_eq!(
-        timestamp::prepare(&metadata.original().1, &binding()).unwrap(),
-        TypeDefPrimitive::U64
-    );
-    assert_eq!(metadata.timestamp(&binding()).unwrap(), TypeDefPrimitive::U64);
     let error = shukuzo_store::schema::pallets(&metadata.original().1).err().unwrap();
     assert!(
         matches!(&error, StoreError::ReadMetadata(source) if matches!(**source, frame_decode::storage::StorageInfoError::StorageTypeNotFound { id, entry_name: _, pallet_name: _ } if id == u32::MAX)),
@@ -455,10 +380,6 @@ fn declaration_projections_preserve_independent_error_boundaries() {
     let (system, events, ..) = event_types(&raw);
     raw.pallets[system].storage.as_mut().unwrap().entries[events].ty =
         v14::StorageEntryType::Plain(u32::MAX.into());
-    assert_eq!(
-        timestamp::prepare(&RuntimeMetadata::V14(raw.clone()), &binding()).unwrap(),
-        TypeDefPrimitive::U64
-    );
     assert!(
         matches!(prepare(RuntimeMetadata::V14(raw)), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnknownType { id: u32::MAX }))
     );

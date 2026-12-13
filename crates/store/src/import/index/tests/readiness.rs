@@ -1155,7 +1155,7 @@ fn a_reader_leaves_the_store_byte_identical() {
     let _ = crate::store::tests::legacy_index_records(directory.path());
     let before = crate::store::tests::tree(directory.path());
     let store = crate::store::tests::reader(directory.path(), chain).unwrap();
-    let _ = store.block_time_order().unwrap();
+    let _ = store.read_view().clock().unwrap();
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();

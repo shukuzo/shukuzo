@@ -103,8 +103,7 @@ fn closed() -> Closed {
         "name": "generated", "id": "generated", "bootNodes": [],
         "genesis": {"raw": {"top": top, "childrenDefault": {"0x6368696c64": {"0x": "0x", "0x6b6579": format!("0x{}", hex::encode([3;80]))}}}},
         "shukuzo": {
-            "hardForks": [{"setId": 9, "block": [H256::zero(),1], "authorities": [[first_key.public(),1]], "lastFinalized": null}],
-            "timestamp": null
+            "hardForks": [{"setId": 9, "block": [H256::zero(),1], "authorities": [[first_key.public(),1]], "lastFinalized": null}]
         }
     });
     let executor = executor();
@@ -134,7 +133,7 @@ fn closed() -> Closed {
             parent_hash: parent.hash(),
             state_root: *sdk.root(),
             extrinsics_root: parent.extrinsics_root,
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(number)),
         };
         headers.push(header);
         // reason: the rows are exact, so each block carries its child's new root.

@@ -14,6 +14,7 @@ use sc_transaction_pool_api::{
 use shukuzo_core::block::Block;
 use shukuzo_node::service;
 use shukuzo_test_support::generated::development;
+use shukuzo_test_support::history;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -89,6 +90,7 @@ async fn build(partial: &mut service::Service, value: u32, timestamp: u64) -> Bu
         .on_parent_block(parent)
         .fetch_parent_block_number(&*partial.parts.client)
         .unwrap()
+        .with_inherent_digests(history::digest(timestamp / 6000))
         .build()
         .unwrap();
     assert_eq!(builder.extrinsic_inclusion_mode(), ExtrinsicInclusionMode::AllExtrinsics);

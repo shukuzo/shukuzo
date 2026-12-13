@@ -176,10 +176,8 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
         &[(pair.public(), 0)],
     )
     .unwrap();
-    target.digest.push(sp_runtime::DigestItem::PreRuntime(
-        sp_consensus_babe::BABE_ENGINE_ID,
-        digest.encode(),
-    ));
+    target.digest.logs[0] =
+        sp_runtime::DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, digest.encode());
     target.digest.push(sp_runtime::DigestItem::Seal(
         sp_consensus_babe::BABE_ENGINE_ID,
         pair.sign(target.hash().as_ref()).encode(),

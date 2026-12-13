@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub(crate) const RELATIONS: [(&str, &str); 6] = [
     (
         "blocks",
-        "One row per block through the session block: number, hash, parent_hash, timestamp, the roots, header, body and justification. History; bounds on number read only their blocks.",
+        "One row per block through the session block: number, hash, parent_hash, timestamp, the roots, header, body and justification. Bounds on number or timestamp read only their blocks.",
     ),
     (
         "chains",
@@ -33,11 +33,11 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "events",
-        "One row per event: block, index, extrinsic_index, phase, event and topics. History; bounds on block are inclusive and default to genesis through the session block, and a statement reads every block of its range or is refused.",
+        "One row per event: block, timestamp, index, extrinsic_index, phase, event and topics. History; bounds on block are inclusive and default to genesis through the session block, and a statement reads every block of its range or is refused.",
     ),
     (
         "extrinsics",
-        "One row per extrinsic: block, index, preamble, address, signature, call, extensions, signed_account, success, error, fee and tip. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
+        "One row per extrinsic: block, timestamp, index, preamble, address, signature, call, extensions, signed_account, success, error, fee and tip. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
     ),
     (
         "runtime_history",

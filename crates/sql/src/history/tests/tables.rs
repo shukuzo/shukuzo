@@ -13,6 +13,7 @@ use datafusion::execution::memory_pool::{
 };
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use scale_info::{MetaType, TypeInfo, meta_type};
 use serde_json::json;
 use shukuzo_store::file::{self, Kind};
@@ -485,14 +486,10 @@ async fn typed_points_report_the_selected_version() {
     );
     let mut session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
-        ("Visible.Value", [(0, 0, 37), (1, 4094, 11), (2, 4095, 2)]),
-        ("Visible.Value VERSION AS OF 4095", [(0, 0, 37), (1, 4094, 11), (2, 4095, 2)]),
-        ("Visible.Value VERSION AS OF 4094", [(0, 0, 37), (1, 4094, 11), (2, 0, 1)]),
+        ("Visible.Value", [(0, 4092, 37), (1, 4094, 11), (2, 4095, 2)]),
+        ("Visible.Value VERSION AS OF 4095", [(0, 4092, 37), (1, 4094, 11), (2, 4095, 2)]),
+        ("Visible.Value VERSION AS OF 4094", [(0, 4092, 37), (1, 4094, 11), (2, 4092, 1)]),
     ] {
-        let sql = format!("SELECT key_0, block, value FROM {relation} WHERE key_0 = 0");
-        let plan = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap().0;
-        let error = DataFrame::new(session.state().clone(), plan).collect().await.unwrap_err();
-        assert!(error.to_string().contains("writes are held from block 4093"), "{error}");
         let sql = format!("SELECT key_0, value FROM {relation} ORDER BY key_0");
         let batch = tests::rows(&mut session, &sql).await;
         let values: Vec<_> = (0..batch.num_rows())
@@ -501,7 +498,7 @@ async fn typed_points_report_the_selected_version() {
             })
             .collect();
         assert_eq!(values, expected.map(|(key, _, value)| [key, value]), "{relation}");
-        for (key, block, value) in expected.into_iter().filter(|(_, block, _)| *block != 0) {
+        for (key, block, value) in expected {
             let sql = format!("SELECT key_0, block, value FROM {relation} WHERE key_0 = {key}");
             assert_eq!(points(&mut session, &sql).await, [(key, block, value)]);
         }
@@ -1394,7 +1391,7 @@ async fn table_columns_do_not_read_history() {
             columns,
             ["Value"]
                 .into_iter()
-                .flat_map(|table| ["block", "hashed", "value"]
+                .flat_map(|table| ["block", "timestamp", "hashed", "value"]
                     .map(|column| (table.to_owned(), column.to_owned())))
                 .collect::<Vec<_>>()
         );
@@ -1408,7 +1405,9 @@ async fn table_columns_do_not_read_history() {
             .await
             .unwrap();
         let owners = Arc::strong_count(&store);
-        for sql in [r#"SELECT * FROM "Visible"."Value""#, "SELECT body FROM blocks"] {
+        for sql in
+            [r#"SELECT * FROM "Visible"."Value" WHERE block >= 4095"#, "SELECT body FROM blocks"]
+        {
             let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
             let result = server
                 .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -1442,14 +1441,14 @@ async fn table_columns_do_not_read_history() {
         {
             assert_eq!(
                 tests::rows(&mut session, sql).await.num_rows(),
-                if sql.contains("SELECT") { 1 } else { 3 },
+                if sql.contains("SELECT") { 1 } else { 4 },
                 "{sql}"
             );
         }
         for sql in [
-            r#"SELECT * FROM "Visible"."Value" LIMIT 0"#,
-            "SELECT * FROM Visible.Value WHERE false",
-            r#"WITH selected AS (SELECT * FROM "Visible"."Value") SELECT count(*) FROM selected"#,
+            r#"SELECT * FROM "Visible"."Value" WHERE block >= 4095 LIMIT 0"#,
+            "SELECT * FROM Visible.Value WHERE block >= 4095 AND false",
+            r#"WITH selected AS (SELECT * FROM "Visible"."Value" WHERE block >= 4095) SELECT count(*) FROM selected"#,
             r#"SELECT 1 WHERE EXISTS (SELECT 1 FROM "Visible"."Value")"#,
             "SELECT (SELECT count(*) FROM Visible.Value) AS total",
         ] {
@@ -1653,8 +1652,8 @@ async fn empty_declared_entry_is_absent() {
         assert_eq!(rows, []);
     }
     for sql in [
-        r#"SELECT * FROM "Visible"."Empty""#.to_owned(),
-        r#"SELECT * FROM "Visible"."Empty" VERSION AS OF 4094"#.to_owned(),
+        r#"SELECT block, hashed, value FROM "Visible"."Empty""#.to_owned(),
+        r#"SELECT block, hashed, value FROM "Visible"."Empty" VERSION AS OF 4094"#.to_owned(),
         "SELECT * FROM table_changes('Visible.Empty', 4094, 4095)".to_owned(),
     ] {
         for suffix in ["", " LIMIT 0"] {
@@ -2025,7 +2024,11 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         assert_eq!(store.first_history_point().unwrap(), 4093);
         let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
-            .prepare("SELECT * FROM Visible.Value", ParamValues::List(Vec::new()), false)
+            .prepare(
+                "SELECT block, hashed, value FROM Visible.Value",
+                ParamValues::List(Vec::new()),
+                false,
+            )
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
@@ -2098,31 +2101,16 @@ async fn open_table_changes_read_the_first_history_point() {
 /// readable in the same process exactly as a restart over the same store reads them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_tables_follow_state_import() {
-    use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-    use shukuzo_core::block::Header;
-    use shukuzo_store::Store;
-    use sp_runtime::traits::{BlakeTwo256, Hash as _};
-    use sp_storage::StateVersion;
-    use sp_trie::{LayoutV1, TrieConfiguration as _};
-
     let code = code(vec![pallet("Visible", meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let states = [7_u32, 8].map(|value| {
         BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())])
     });
-    let mut headers: Vec<Header> = Vec::new();
-    for (index, state) in states.iter().enumerate() {
-        headers.push(Header {
-            number: 4092 + index as u32,
-            parent_hash: match headers.last() {
-                Some(parent) => parent.hash(),
-                None => sp_core::H256::zero(),
-            },
-            state_root: LayoutV1::<BlakeTwo256>::trie_root(state),
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-            digest: Default::default(),
-        });
-    }
+    let headers = shukuzo_test_support::history::chain(
+        4092,
+        sp_core::H256::zero(),
+        states.iter().map(<sp_trie::LayoutV1<sp_runtime::traits::BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root),
+    );
     // reason: every block's hard fork restates the one set, so the store's fold finalizes each
     // under the set its configured hard fork declares without a justification.
     let hard_forks: Vec<_> = headers
@@ -2153,7 +2141,7 @@ async fn head_tables_follow_state_import() {
     let _ = operation
         .reset_storage(
             sp_storage::Storage { top: states[0].clone(), children_default: Default::default() },
-            StateVersion::V1,
+            sp_storage::StateVersion::V1,
         )
         .unwrap();
     operation.set_block_data(headers[0].clone(), None, None, None, NewBlockState::Final).unwrap();
@@ -2166,7 +2154,7 @@ async fn head_tables_follow_state_import() {
         .unwrap();
     store.commit_operation(operation).unwrap();
     store.close_all().unwrap();
-    let read = async |store: &Arc<Store>| {
+    let read = async |store: &Arc<shukuzo_store::Store>| {
         let mut session = tests::session(store, 64 << 20).await;
         let rows = tests::rows(&mut session, r#"SELECT value FROM "Visible"."Value""#).await;
         (0..rows.num_rows())

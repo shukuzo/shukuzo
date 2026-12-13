@@ -1702,13 +1702,10 @@ async fn discovery_filters_names_before_building_fields() {
     assert!(columns.try_next().await.unwrap().is_none());
     drop(columns);
     let columns = result;
-    assert_eq!(
-        columns.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
-        [Some("Good"), Some("Good"), Some("Good")]
-    );
+    assert_eq!(columns.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("Good"); 4]);
     assert_eq!(
         columns.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
-        [Some("block"), Some("hashed"), Some("value")]
+        [Some("block"), Some("timestamp"), Some("hashed"), Some("value")]
     );
 
     let server = Server::new(head, 64 << 20, None);

@@ -259,7 +259,7 @@ async fn columns_match_application_phase_and_preserve_the_typed_error() {
     assert_eq!(rows.column(3).as_fixed_size_binary().value(1), [9, 1, 2, 3]);
     let aliased = tests::rows(
         &mut session,
-        "SELECT e.amount FROM extrinsics AS e(height, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094 ORDER BY e.ordinal",
+        "SELECT e.amount FROM extrinsics AS e(height, instant, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094 ORDER BY e.ordinal",
     ).await;
     let max = i256::from_parts(u128::MAX, 0);
     assert_eq!(aliased.column(0).as_primitive::<Decimal256Type>().value(1), max);
@@ -383,8 +383,8 @@ async fn bodies_need_no_event_record() {
         "SELECT call.name FROM extrinsics WHERE block = 4094",
         "SELECT fee.index FROM extrinsics AS fee WHERE fee.block = 4094",
         "SELECT e.index FROM (extrinsics AS e CROSS JOIN (SELECT 1 AS fee) f) WHERE e.block = 4094 ORDER BY e.index",
-        "SELECT e.fee FROM extrinsics AS e(height, fee, pre, addr, sig, c, ext, signer) WHERE e.height = 4094",
-        "SELECT e.ordinal FROM extrinsics AS e(height, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094",
+        "SELECT e.fee FROM extrinsics AS e(height, instant, fee, pre, addr, sig, c, ext, signer) WHERE e.height = 4094",
+        "SELECT e.ordinal FROM extrinsics AS e(height, instant, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094",
     ] {
         assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 1);
     }
@@ -660,7 +660,7 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
     let store = Arc::clone(&session.tables().store);
     let names = tests::rows(
         &mut session,
-        "SELECT column_name, is_nullable, data_type FROM information_schema.columns          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' AND ordinal_position >= 8          ORDER BY ordinal_position",
+        "SELECT column_name, is_nullable, data_type FROM information_schema.columns          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' AND ordinal_position >= 9          ORDER BY ordinal_position",
     ).await;
     let connection = Arc::new(crate::flight::Connection::new(16 << 20));
     let server = crate::flight::Server::new(Arc::new(Head::new(store)), 64 << 20, None);
@@ -697,7 +697,7 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
     let discovered =
         Schema::try_from(SchemaResult { schema: prost::bytes::Bytes::copy_from_slice(schema) })
             .unwrap();
-    let expected = &described.fields()[8..];
+    let expected = &described.fields()[9..];
     assert_eq!(
         (
             names.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(),
@@ -705,7 +705,7 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
         ),
         (vec!["success", "error", "fee", "tip"], described.fields().len())
     );
-    assert_eq!(&discovered.fields()[8..], expected);
+    assert_eq!(&discovered.fields()[9..], expected);
     assert_eq!(
         names.column(1).as_string::<i32>().iter().flatten().collect::<Vec<_>>(),
         ["NO", "YES", "YES", "YES"]

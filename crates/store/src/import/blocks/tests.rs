@@ -1,30 +1,22 @@
-use crate::block::BLOCKS;
-use crate::chain::Request;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use parity_scale_codec::Encode;
+use shukuzo_core::block::Header;
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_test_support::spec;
+use shukuzo_test_utils::directory::{self, Scratch};
+use sp_runtime::OpaqueExtrinsic;
+use sp_storage::StateVersion;
+
 use crate::chain::tests::chain;
 use crate::finality::Finalized;
 use crate::import::{Direction, HeaderProof};
 use crate::pruning::Pruning;
 use crate::store::RESUME;
 use crate::{ErrorKind, Store, StoreError};
-use parity_scale_codec::Encode;
-use scale_info::TypeDefPrimitive;
-use serde_json::json;
-use shukuzo_core::block::Header;
-use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_test_support::spec;
-use shukuzo_test_utils::directory::{Scratch, scratch};
-use sp_storage::StateVersion;
 
-use sp_core::H256;
-use sp_runtime::OpaqueExtrinsic;
-use sp_runtime::traits::BlakeTwo256;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use trie_db::node::Value;
-use trie_db::{NibbleSlice, NodeCodec as _};
-
-fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) {
+fn setup(end: u32) -> (Scratch, Arc<Store>, Finalized) {
     let genesis = chain(&[spec::small_genesis()]).genesis().clone();
     let mut header = genesis.clone();
     let headers = (1..=end)
@@ -36,23 +28,9 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
         .collect::<Vec<_>>();
     let forks = [spec::fork(0, (header.hash(), end))];
     let chain = chain(&forks);
-    let chain = if let Some(key) = timestamp {
-        let mut document: serde_json::Value = serde_json::from_slice(&spec::small(&forks)).unwrap();
-        document["shukuzo"]["timestamp"] = json!([key, TypeDefPrimitive::U64]);
-        Request::new(
-            &serde_json::to_vec(&document).unwrap(),
-            &shukuzo_test_support::runtime::executor(),
-            core::num::NonZeroU32::new(32),
-            None,
-        )
-        .unwrap()
-        .0
-    } else {
-        chain
-    };
     let finalized =
         chain.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let directory = scratch();
+    let directory = directory::scratch();
     let store = Store::open(
         directory.path(),
         chain,
@@ -69,7 +47,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
     let write = store.core().db.begin_write().unwrap();
     for header in &headers {
         let _ = write
-            .open_table(BLOCKS)
+            .open_table(crate::block::BLOCKS)
             .unwrap()
             .insert(
                 crate::block::Key { number: header.number, hash: header.hash().0 },
@@ -92,7 +70,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
 
 #[test]
 fn captured_headers_decode_after_releasing_catalogue() {
-    let (_directory, store, head) = setup(None, 1);
+    let (_directory, store, head) = setup(1);
     let _ = block_file(&store, 1..=1, None);
     let admissions = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&admissions);
@@ -119,7 +97,7 @@ fn captured_headers_decode_after_releasing_catalogue() {
 
 #[test]
 fn captured_headers_keep_their_original_identity() {
-    let (_directory, store, head) = setup(None, 1);
+    let (_directory, store, head) = setup(1);
     let header = head.header().clone();
     let captured = store.blocks(&head, 0..=1, None).unwrap();
     let mut reverse = captured.headers(0..=1, Direction::Reverse, HeaderProof::Held, None);
@@ -129,10 +107,10 @@ fn captured_headers_keep_their_original_identity() {
     assert_eq!((row.header.number, held.bytes() > 0), (0, true));
     assert!(reverse.next().is_none());
     let mut different = header.clone();
-    different.state_root = H256::repeat_byte(9);
+    different.state_root = sp_core::H256::repeat_byte(9);
     let write = store.core().db.begin_write().unwrap();
     let _ = write
-        .open_table(BLOCKS)
+        .open_table(crate::block::BLOCKS)
         .unwrap()
         .insert(
             crate::block::Key { number: 1, hash: header.hash().0 },
@@ -155,7 +133,7 @@ fn captured_headers_keep_their_original_identity() {
     assert!(matches!(error, StoreError::RecordMismatch), "{error}");
     let write = store.core().db.begin_write().unwrap();
     let _ = write
-        .open_table(BLOCKS)
+        .open_table(crate::block::BLOCKS)
         .unwrap()
         .remove(crate::block::Key { number: 1, hash: header.hash().0 })
         .unwrap();
@@ -168,7 +146,7 @@ fn captured_headers_keep_their_original_identity() {
 fn captured_bodies_survive_replacement_of_open_rows() {
     let budget = Arc::new(Budget::new(32 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
-    let (_directory, store, head) = setup(None, 1);
+    let (_directory, store, head) = setup(1);
     let header = head.header().clone();
     let put = |header: &Header, body: Option<&[u8]>| {
         let write = store.core().db.begin_write().unwrap();
@@ -179,7 +157,7 @@ fn captured_bodies_survive_replacement_of_open_rows() {
             (version, extrinsics.encode())
         });
         {
-            let mut blocks = write.open_table(BLOCKS).unwrap();
+            let mut blocks = write.open_table(crate::block::BLOCKS).unwrap();
             let mut bodies = write.open_table(crate::block::BODIES).unwrap();
             crate::block::remove(
                 &mut blocks,
@@ -222,7 +200,7 @@ fn captured_bodies_survive_replacement_of_open_rows() {
         assert_eq!(bodies, expected);
     }
     let mut different = header.clone();
-    different.state_root = H256::repeat_byte(9);
+    different.state_root = sp_core::H256::repeat_byte(9);
     put(&different, Some(&encoded));
     let error = store.blocks(&head, 1..=1, None).err().unwrap();
     assert!(matches!(error, StoreError::RecordMismatch), "{error}");
@@ -239,197 +217,8 @@ fn captured_bodies_survive_replacement_of_open_rows() {
 }
 
 #[test]
-fn captured_timestamps_keep_their_flat_merkle_rows() {
-    let budget = Arc::new(Budget::new(32 << 20).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let key = H256::repeat_byte(7);
-    let (_directory, store, head) = setup(Some(key), 1);
-    let header = head.header().clone();
-    let encoded = 5_u64.encode();
-    let node = sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(
-        NibbleSlice::new(key.as_bytes()).right_iter(),
-        64,
-        Value::Inline(&encoded),
-    );
-    let put = |key: &[u8], value: Option<StorageBytes<&[u8]>>| {
-        let write = store.core().db.begin_write().unwrap();
-        let _ = write
-            .open_table(RESUME)
-            .unwrap()
-            .insert(0, (1, header.hash().to_fixed_bytes()))
-            .unwrap();
-        write.commit().unwrap();
-        let mut published = store.core().facts();
-        published.drained_merkle = shukuzo_core::merkle::MerkleValues::new(
-            value
-                .into_iter()
-                .map(|value| shukuzo_core::merkle::Row {
-                    entry: Entry::of(key).into_owned(),
-                    value: value.into_owned(),
-                })
-                .collect(),
-        )
-        .unwrap();
-        published.held = crate::state::held::tests::over(1);
-        published.committed = Some(crate::store::CommittedHead::new(1, &header.hash()));
-        store.core().install(store.core().opened(published).unwrap());
-    };
-    put(key.as_bytes(), Some(StorageBytes::inline(&node)));
-    let captured = store.blocks(&head, 0..=1, None).unwrap();
-    let expected = vec![(0..=0, None), (1..=1, Some(StorageBytes::inline(encoded.clone())))];
-    assert_eq!(
-        captured.timestamp_values(key.as_fixed_bytes(), captured.blocks(), &mut charge).unwrap(),
-        expected
-    );
-    put(key.as_bytes(), None);
-    assert_eq!(
-        captured.timestamp_values(key.as_fixed_bytes(), captured.blocks(), &mut charge).unwrap(),
-        expected
-    );
-    assert!(
-        store
-            .blocks(&head, 0..=1, None)
-            .unwrap()
-            .timestamp_values(key.as_fixed_bytes(), 0..=1, &mut charge)
-            .unwrap()
-            .iter()
-            .all(|(_, value)| value.is_none())
-    );
-
-    let mut different = header.clone();
-    different.state_root = H256::repeat_byte(9);
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write
-        .open_table(BLOCKS)
-        .unwrap()
-        .insert(
-            crate::block::Key { number: 1, hash: header.hash().0 },
-            crate::block::Row {
-                header: different.encode().as_slice(),
-                body: None,
-                proofs: None,
-                revision: 0,
-            },
-        )
-        .unwrap();
-    store.commit_unfinalized(write).unwrap();
-    let error = store.blocks(&head, 0..=1, None).err().unwrap();
-    assert!(matches!(error, StoreError::RecordMismatch), "{error}");
-}
-
-#[test]
-fn timestamps_keep_canonical_parent_values_and_apply_suffix_deltas() {
-    let key = [0x10; 32];
-    let neighbor = [0x20; 32];
-    let one = 1u64.encode();
-    let two = 2u64.encode();
-    let hash = [9; 32];
-    let leaf = |key: &[u8], depth, value| {
-        let partial = NibbleSlice::new_offset(key, depth);
-        sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(partial.right_iter(), partial.len(), value)
-    };
-    let rows = BTreeMap::from([
-        (
-            1,
-            BTreeMap::from([
-                (key.to_vec(), Some(StorageBytes::inline(leaf(&key, 1, Value::Inline(&one))))),
-                (
-                    neighbor.to_vec(),
-                    Some(StorageBytes::inline(leaf(&neighbor, 1, Value::Inline(&one)))),
-                ),
-            ]),
-        ),
-        (2, BTreeMap::from([(neighbor.to_vec(), None)])),
-        (
-            3,
-            BTreeMap::from([(
-                key.to_vec(),
-                Some(StorageBytes::inline(leaf(&key, 64, Value::Inline(&two)))),
-            )]),
-        ),
-        (4, BTreeMap::from([(key.to_vec(), None)])),
-        (
-            5,
-            BTreeMap::from([(
-                key.to_vec(),
-                Some(StorageBytes::inline(leaf(&key, 64, Value::Node(&hash)))),
-            )]),
-        ),
-    ]);
-    let mut output = BTreeMap::new();
-    crate::import::blocks::fold_timestamps(rows, &key, &mut output, &mut Charge::default())
-        .unwrap();
-    assert_eq!(
-        output,
-        BTreeMap::from([
-            (1, Some(StorageBytes::inline(one.clone()))),
-            (2, Some(StorageBytes::inline(one))),
-            (3, Some(StorageBytes::inline(two))),
-            (4, None),
-            (5, Some(StorageBytes::hashed(hash.to_vec()))),
-        ])
-    );
-}
-
-#[test]
-fn kept_timestamps_fit_without_materializing_unrelated_merkle_rows() {
-    let key = H256::repeat_byte(0x17);
-    let (_directory, store, head) = setup(Some(key), 4);
-    let mut publication = store.core().facts();
-    publication.held = crate::state::held::tests::over(4);
-    publication.complete = Some(1);
-    store.core().install(store.core().opened(publication).unwrap());
-
-    let leaf = |node_key: &[u8], depth, value: u64| {
-        let partial = NibbleSlice::new_offset(node_key, depth);
-        sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(
-            partial.right_iter(),
-            partial.len(),
-            Value::Inline(&value.encode()),
-        )
-    };
-    let row = |row_key: &[u8], block, node: Option<&[u8]>| {
-        crate::file::raw::storage(
-            row_key,
-            block,
-            node.map(StorageBytes::inline),
-            crate::file::READ_BYTES,
-        )
-        .unwrap()
-    };
-    let mut rows = Vec::new();
-    for number in 0..8192_u16 {
-        let mut unrelated = [0x16; 32];
-        let [high, low] = number.to_be_bytes();
-        unrelated[1] = high;
-        unrelated[2] = low;
-        rows.push(row(&unrelated, 1, Some(&leaf(&unrelated, 6, u64::from(number)))));
-    }
-    rows.push(row(key.as_bytes(), 1, Some(&leaf(key.as_bytes(), 2, 10))));
-    rows.push(row(key.as_bytes(), 3, Some(&leaf(key.as_bytes(), 64, 20))));
-    rows.push(row(&[0x20; 32], 1, Some(&leaf(&[0x20; 32], 1, 30))));
-    crate::close::tests::snapshot(
-        &store,
-        crate::file::Kind::Chain(crate::file::Chain::Merkle),
-        crate::file::Range::Changes(2..=4),
-        rows,
-    );
-
-    let budget = Arc::new(Budget::new(4 << 20).unwrap());
-    let captured = store.blocks(&head, 2..=3, Some(&budget)).unwrap();
-    let mut charge = budget.charge(0).unwrap();
-    assert_eq!(
-        captured.timestamp_values(key.as_fixed_bytes(), 2..=3, &mut charge).unwrap(),
-        vec![
-            (2..=2, Some(StorageBytes::inline(10_u64.encode()))),
-            (3..=3, Some(StorageBytes::inline(20_u64.encode()))),
-        ]
-    );
-}
-
-#[test]
 fn body_batches_stop_before_the_following_open_body() {
-    let directory = scratch();
+    let directory = directory::scratch();
     let store = crate::close::tests::open(directory.path(), &[spec::small_genesis()]);
     crate::close::tests::seed(&store);
     let head = store.finalized(None).unwrap().unwrap();
@@ -457,7 +246,7 @@ fn body_batches_stop_before_the_following_open_body() {
 
 #[test]
 fn body_batch_reads_bodies_in_either_order() {
-    let directory = scratch();
+    let directory = directory::scratch();
     let store = crate::close::tests::open(directory.path(), &[spec::small_genesis()]);
     crate::close::tests::seed(&store);
     let head = store.finalized(None).unwrap().unwrap();
@@ -526,7 +315,7 @@ fn body_output_admission_refusals_preserve_their_cause() {
     use sc_client_api::backend::NewBlockState;
 
     let chain = Signed::new();
-    let directory = scratch();
+    let directory = directory::scratch();
     let store = chain.open(directory.path(), None);
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 17].encode()).unwrap()];
     let expected = body.iter().map(Encode::encode).collect::<Vec<_>>();
@@ -593,7 +382,7 @@ fn body_output_admission_refusals_preserve_their_cause() {
 }
 
 fn native_headers(missing: Option<u32>) -> (Scratch, Arc<Store>, Finalized, usize, crate::File) {
-    let (directory, store, head) = setup(None, 4);
+    let (directory, store, head) = setup(4);
     let (file, bytes) = block_file(&store, 1..=4, missing);
     (directory, store, head, bytes, file)
 }
@@ -606,7 +395,7 @@ fn block_file(
     missing: Option<u32>,
 ) -> (crate::File, usize) {
     let published = store.core().published.load_full();
-    let table = published.read.open_table(BLOCKS).unwrap();
+    let table = published.read.open_table(crate::block::BLOCKS).unwrap();
     let mut rows = Vec::new();
     for number in blocks.clone() {
         if missing == Some(number) {
@@ -652,7 +441,7 @@ fn block_file(
 #[test]
 fn header_walks_hold_each_block_file_they_cross() {
     let walked = |walks: &[(core::ops::RangeInclusive<u32>, Direction)]| {
-        let (_directory, store, head) = setup(None, 10);
+        let (_directory, store, head) = setup(10);
         for blocks in [1..=4, 5..=8] {
             let _ = block_file(&store, blocks, None);
         }

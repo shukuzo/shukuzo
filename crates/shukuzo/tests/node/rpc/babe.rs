@@ -141,7 +141,7 @@ impl Started {
         let pair = sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED);
         let digest = claim(&self.configuration);
         let mut header = history::child(&self.genesis, self.genesis.state_root);
-        header.digest.push(DigestItem::PreRuntime(BABE_ENGINE_ID, digest.encode()));
+        header.digest.logs[0] = DigestItem::PreRuntime(BABE_ENGINE_ID, digest.encode());
         header.digest.push(DigestItem::Consensus(
             BABE_ENGINE_ID,
             ConsensusLog::NextEpochData(NextEpochDescriptor {

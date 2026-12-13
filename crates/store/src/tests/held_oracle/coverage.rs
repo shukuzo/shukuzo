@@ -15,7 +15,7 @@ use shukuzo_core::merkle::StorageBytes;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator as _};
 use sp_storage::{ChildInfo, StateVersion};
 
@@ -154,15 +154,9 @@ impl ChainFixture {
         let expected_root = next_model.root(version);
         assert_eq!(store_changes.transaction_storage_root, expected_root);
 
-        let header = Header {
-            number: parent_number + 1,
-            parent_hash,
-            state_root: expected_root,
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: sp_runtime::generic::Digest {
-                logs: vec![sp_runtime::DigestItem::Other(id.to_le_bytes().to_vec())],
-            },
-        };
+        let mut header =
+            shukuzo_test_support::history::header(parent_number + 1, parent_hash, expected_root);
+        header.digest.push(sp_runtime::DigestItem::Other(id.to_le_bytes().to_vec()));
         let hash = header.hash();
         let leaf = if is_best { NewBlockState::Best } else { NewBlockState::Normal };
 

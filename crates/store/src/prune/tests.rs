@@ -157,6 +157,7 @@ fn seed(store: &Store) {
         .unwrap();
     }
     let _ = write.open_table(RESUME).unwrap().insert(0, (8196, header(8196).hash().0)).unwrap();
+    crate::store::tests::seed_slots(store, &write, 0..=finalized.header().number);
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (8196, 0)).unwrap();
     // reason: the store records a `:code` write's identity where it authenticates the write; every
     // seeded header has the seeded state, so its code runs from the first block.
@@ -211,9 +212,9 @@ fn filled(store: &Arc<Store>) {
     let write = store.core().db.begin_write().unwrap();
     {
         let mut metadata = write.open_table(crate::store::METADATA).unwrap();
-        let _ = metadata.insert(crate::store::HISTORY_HEAD, 4000).unwrap();
         crate::store::write_metadata(&mut metadata, crate::store::COMPLETE, Some(4000)).unwrap();
     }
+    crate::store::tests::seed_slots(store, &write, 4000..=8196);
     store.commit_flushed(write, store.core().facts()).unwrap();
     for key in [b"a".as_slice(), CODE] {
         let entry = Entry::Main(Entry::of(key).into_owned());
@@ -879,9 +880,9 @@ fn a_replay_snapshot_advances_the_public_floor_only_once() {
 fn snapshot_at_4000(store: &Store) -> Kind {
     let write = store.core().db.begin_write().unwrap();
     let mut metadata = write.open_table(crate::store::METADATA).unwrap();
-    let _ = metadata.insert(crate::store::HISTORY_HEAD, 4000).unwrap();
     crate::store::write_metadata(&mut metadata, crate::store::COMPLETE, Some(4000)).unwrap();
     drop(metadata);
+    crate::store::tests::seed_slots(store, &write, 4000..=4001);
     for number in [4001, 4002] {
         let header = header(number);
         crate::block::insert(
@@ -1845,19 +1846,24 @@ fn runtime_facts_follow_the_kept_code_identities() {
         let version = runtime::version("pruned", 1, 1, &[("Core", 4)]);
         let calls = Vec::<((String, Vec<u8>), Vec<u8>)>::new();
         let row = ((version, None::<Vec<u8>>, calls), None::<Vec<u8>>).encode();
+        let duration = crate::code::declared::Duration::None.encode();
+        let mut durations = write.open_table(crate::runtime::DURATIONS).unwrap();
         let mut facts = write.open_table(crate::runtime::PREPARED).unwrap();
         for hash in [removed, kept, own] {
             let _ = facts.insert(hash, row.as_slice()).unwrap();
+            let _ = durations.insert(hash, duration.as_slice()).unwrap();
         }
     }
     store.commit_flushed(write, store.core().facts()).unwrap();
     let _ = store.prune().unwrap();
     let read = store.core().db.begin_read().unwrap();
-    let facts = read.open_table(crate::runtime::PREPARED).unwrap();
-    let held: Vec<_> = facts.iter().unwrap().map(|row| row.unwrap().0.value()).collect();
     let mut expected = vec![kept, own];
     expected.sort_unstable();
-    assert_eq!(held, expected);
+    for table in [crate::runtime::PREPARED, crate::runtime::DURATIONS] {
+        let rows = read.open_table(table).unwrap();
+        let held: Vec<_> = rows.iter().unwrap().map(|row| row.unwrap().0.value()).collect();
+        assert_eq!(held, expected);
+    }
 }
 
 /// Removing storage with unchanged code history still collects facts whose code no kept block,

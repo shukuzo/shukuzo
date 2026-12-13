@@ -1,7 +1,4 @@
-use crate::history::tests;
-use crate::history::tests::runtimes::{append, setup};
-use crate::history::tests::{blocks, code};
-use crate::session::control::StatementControl;
+use crate::history::tests::{self, runtimes};
 use crate::session::{Head, Session};
 use crate::{block, table};
 use arrow::array::{Array as _, AsArray as _, UInt32Array};
@@ -15,12 +12,17 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
-use scale_info::meta_type;
 use serde_json::json;
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+
+const BATCH: u32 = 128;
+const BATCHES: u32 = 3;
+const LAST: u32 = BATCHES * BATCH;
+const FILE: u32 = 32;
+const FILES: u32 = 3;
 
 #[derive(Debug)]
 struct Pool {
@@ -93,14 +95,18 @@ impl MemoryPool for Pool {
 async fn block_limit_completes_with_bounded_batches() {
     // reason: one batch more than the consumer's and the in-flight one together, so the scan
     // releases a batch before it constructs the next.
-    const BATCH: u32 = 128;
-    const BATCHES: u32 = 3;
-    const LAST: u32 = BATCHES * BATCH;
-    let states = vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); LAST as usize + 1];
+    let states =
+        vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); LAST as usize + 1];
     let (_directory, store, headers, mut authority, _document) =
-        tests::runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, 2048);
+        runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, 2048);
     for index in 1..states.len() {
-        append(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+        );
     }
     let session = tests::session(&store, 64 << 20).await;
     let prepared = tests::prepared(&store, &session.tables().head);
@@ -119,12 +125,7 @@ async fn block_limit_completes_with_bounded_batches() {
             .build(),
     );
     let _ = context
-        .register_table(
-            "blocks",
-            Arc::new(
-                block::table(&prepared, 1..=LAST, &Arc::new(StatementControl::default())).unwrap(),
-            ),
-        )
+        .register_table("blocks", Arc::new(block::table(&prepared, 1..=LAST).unwrap()))
         .unwrap();
     let rows =
         context.sql("SELECT number FROM blocks LIMIT 1").await.unwrap().collect().await.unwrap();
@@ -193,14 +194,20 @@ async fn block_limit_completes_with_bounded_batches() {
 /// once per batch that reads it: neither its reservation nor its store reads grow per header.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn header_scans_grow_per_batch_and_file() {
-    const FILE: u32 = 32;
-    const FILES: u32 = 3;
-    let states =
-        vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); ((FILES + 2) * FILE) as usize];
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
+        ((FILES + 2) * FILE) as usize
+    ];
     let (_directory, store, headers, mut authority, _document) =
-        tests::runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, FILE);
+        runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, FILE);
     for index in 1..states.len() {
-        append(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+        );
     }
     let scanned = FILE..=(FILES + 1) * FILE - 1;
     assert!(*store.unclosed().unwrap().unwrap().start() > *scanned.end());
@@ -225,8 +232,7 @@ async fn header_scans_grow_per_batch_and_file() {
             )
             .build(),
     );
-    let blocks =
-        block::table(&prepared, scanned.clone(), &Arc::new(StatementControl::default())).unwrap();
+    let blocks = block::table(&prepared, scanned.clone()).unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     pool.grows.lock().clear();
     let batches =
@@ -246,7 +252,7 @@ async fn header_scans_grow_per_batch_and_file() {
 #[tokio::test]
 async fn block_chunks_preserve_bodies_and_timestamps() {
     for typed in [false, true] {
-        let (_directory, store, proven, bodies) = blocks::closed_bodies(typed, [17]);
+        let (_directory, store, proven, bodies) = tests::blocks::closed_bodies(typed, [17]);
         let session = Session::new(
             &Head::new(Arc::clone(&store)),
             proven.blocks().last().unwrap().clone(),
@@ -258,7 +264,7 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
                 .with_config(session.state().config().clone().with_batch_size(1))
                 .build(),
         );
-        blocks::register(&context, &session, "blocks", 4093..=4095);
+        tests::blocks::register(&context, &session, "blocks", 4093..=4095);
         let batches =
             context.sql("SELECT number, body FROM blocks").await.unwrap().collect().await.unwrap();
         assert_eq!(batches.len(), 3);
@@ -297,7 +303,7 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
                 .is_empty()
         );
     }
-    let (runtime, extension, key) = blocks::timestamp_code(meta_type::<u64>());
+    let (runtime, key) = tests::blocks::timestamp_code(10);
     let times = [10_u64, 20, 5];
     let states = times
         .iter()
@@ -306,10 +312,16 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
         })
         .collect::<Vec<_>>();
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, json!({}), extension, 4093);
+        runtimes::setup(&states, json!({}), json!({}), 4093);
     assert_eq!(tests::close(&store), Some(4093..=4093));
     for index in 1..states.len() {
-        append(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+        );
     }
     assert_eq!(tests::close(&store), Some(4094..=4095));
     let session = tests::session(&store, 64 << 20).await;
@@ -318,7 +330,7 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
             .with_config(session.state().config().clone().with_batch_size(1))
             .build(),
     );
-    blocks::register(&context, &session, "blocks", 4093..=4095);
+    tests::blocks::register(&context, &session, "blocks", 4093..=4095);
     let batches =
         context.sql("SELECT number, timestamp FROM blocks").await.unwrap().collect().await.unwrap();
     assert_eq!(batches.len(), 3);
@@ -327,21 +339,9 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
         assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), 4093 + index as u32);
         assert_eq!(
             batch.column(1).as_primitive::<TimestampMillisecondType>().value(0),
-            i64::try_from(times[index]).unwrap()
+            10 * (4093 + index as i64)
         );
     }
-    let captured =
-        session.tables().store.blocks(&session.tables().head, 4093..=4095, None).unwrap();
-    // reason: a timestamp request names kept states, so one past them is refused.
-    let error = captured
-        .timestamps_for_key(
-            &store.chain().extension().timestamp().unwrap().0,
-            4095..=4096,
-            &mut shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(error, shukuzo_store::StoreError::MissingHistory { block: 4096 }),
-        "{error:?}"
-    );
+    let error = store.read_view().clock().unwrap().require(&(4095..=4096)).unwrap_err();
+    assert!(matches!(error, shukuzo_store::StoreError::MissingCode { block: 4096 }), "{error:?}");
 }

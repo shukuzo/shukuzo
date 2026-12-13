@@ -27,13 +27,14 @@ pub(crate) async fn statement(
     state: &mut SessionState,
     statement: Statement,
     prepared: PreparedStatement,
-    versions_only: BTreeSet<TableReference>,
+    points_by_location: BTreeSet<TableReference>,
     executor: Option<&Arc<Executor>>,
 ) -> Result<LogicalPlan> {
     // reason: the engine first fetches one provider by name. The relation hook still
     // selects the prepared provider of each authored occurrence.
     let body = prepared.calls.iter().find(|call| call.body).and_then(|call| call.table.as_ref());
-    let overrides = !prepared.relations.is_empty() || !versions_only.is_empty() || body.is_some();
+    let overrides =
+        !prepared.relations.is_empty() || !points_by_location.is_empty() || body.is_some();
     let base = if !overrides && prepared.catalogs.is_empty() {
         None
     } else {
@@ -44,7 +45,7 @@ pub(crate) async fn statement(
         let config = &options.catalog;
         let mut catalogs = prepared.catalogs;
         let mut hidden = BTreeSet::new();
-        for name in versions_only {
+        for name in points_by_location {
             let name = name.resolve(&config.default_catalog, &config.default_schema);
             if !catalogs.contains_key(&name.catalog)
                 && let Some(catalog) = base.catalog(&name.catalog)

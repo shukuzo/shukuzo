@@ -294,7 +294,8 @@ async fn absent_values_keep_field_metadata_in_the_schema() {
     let (_directory, store, _, _document) = closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
-        let sql = format!("SELECT * FROM Visible.Empty VERSION AS OF 4094{suffix}");
+        let sql =
+            format!("SELECT block, hashed, value FROM Visible.Empty VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), rows);
         let fields = batch.schema();

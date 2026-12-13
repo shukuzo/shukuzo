@@ -482,7 +482,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
     assert_eq!(answer(&session, control).await.0, expected);
     let mut failures = Vec::new();
     for sql in [
-        "SELECT count(*) AS n FROM extrinsics AS e(height, block, p, a, s, c, x, signer) WHERE e.height = 8870600 AND e.block = 0",
+        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, p, a, s, c, x, signer) WHERE e.height = 8870600 AND e.block = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN extrinsics b WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN (extrinsics b CROSS JOIN (SELECT 1 AS pad) k) WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
         "WITH x AS (SELECT block AS height, index FROM extrinsics) SELECT count(*) AS n FROM x WHERE height = 8870600 AND index = 0",

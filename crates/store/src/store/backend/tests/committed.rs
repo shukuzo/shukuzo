@@ -7,9 +7,8 @@
 //! head; a revert stops at the committed head.
 
 use crate::finality::record::{DelayKind, Node, PendingChange, Record};
-use crate::store::backend::tests::{Signed, finalize, import, settle};
-use crate::unfinalized::UNFINALIZED_BLOCKS;
-use crate::{BelowCommitted, BlockTimes, End, ImportHold, Store, StoreError};
+use crate::store::backend::tests::{self, Signed};
+use crate::{BelowCommitted, End, ImportHold, Store, StoreError, unfinalized};
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
 use parity_scale_codec::Encode as _;
@@ -32,7 +31,7 @@ pub(crate) fn past_the_bound(
     digest: &[DigestItem],
 ) -> (Arc<Store>, Vec<Header>) {
     let mut headers = vec![chain.headers[0].clone()];
-    for index in 0..=UNFINALIZED_BLOCKS {
+    for index in 0..=unfinalized::UNFINALIZED_BLOCKS {
         let parent = headers.last().unwrap();
         let (mut header, changes) = chain.child(
             &store,
@@ -43,7 +42,7 @@ pub(crate) fn past_the_bound(
         if index == 0 {
             header.digest.logs.extend_from_slice(digest);
         }
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
         headers.push(header);
     }
     (store, headers)
@@ -93,14 +92,14 @@ fn heads_apart_survive_reopen_and_finality_below_the_committed_head() {
 
     let reopened = chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default());
     assert_eq!((reopened.head(), reopened.finalized_head()), (committed, Some(at(&headers[0]))));
-    assert_eq!(reopened.tree.read().len(), UNFINALIZED_BLOCKS - 1);
+    assert_eq!(reopened.tree.read().len(), unfinalized::UNFINALIZED_BLOCKS - 1);
     assert_eq!(
         sp_blockchain::HeaderBackend::info(&*reopened).best_hash,
         headers.last().unwrap().hash()
     );
-    finalize(&reopened, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    tests::finalize(&reopened, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
     assert_eq!((reopened.head(), reopened.finalized_head()), (committed, Some(at(&headers[1]))));
-    finalize(&reopened, &[&headers[2], &headers[3]], chain.justify(&headers[3]), Vec::new())
+    tests::finalize(&reopened, &[&headers[2], &headers[3]], chain.justify(&headers[3]), Vec::new())
         .unwrap();
     let last = Some(at(&headers[3]));
     assert_eq!((reopened.head(), reopened.finalized_head()), (last, last));
@@ -124,7 +123,8 @@ fn a_block_branching_below_the_committed_head_is_refused() {
         committed: headers[2].number,
     };
     assert_eq!(store.below_committed(&branch.parent_hash, branch.number).unwrap(), Some(refused));
-    let error = import(&store, &branch, changes, Vec::new(), NewBlockState::Normal).unwrap_err();
+    let error =
+        tests::import(&store, &branch, changes, Vec::new(), NewBlockState::Normal).unwrap_err();
     assert!(through_client(&error, &StoreError::BranchBelowCommitted(refused)), "{error:?}");
     assert!(
         matches!(holding.borrow().as_ref(), Some(ImportHold::Branch(held)) if *held == refused)
@@ -133,23 +133,23 @@ fn a_block_branching_below_the_committed_head_is_refused() {
     let parent = headers.last().unwrap();
     let (header, extending) =
         chain.child(&store, parent, (b"committed", Vec::from(parent.number.to_le_bytes())), &[]);
-    import(&store, &header, extending, Vec::new(), NewBlockState::Best).unwrap();
+    tests::import(&store, &header, extending, Vec::new(), NewBlockState::Best).unwrap();
     headers.push(header);
     assert!(holding.borrow().is_none());
 
-    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    tests::finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
     assert_eq!(
         (store.head(), store.finalized_head()),
         (Some(at(&headers[2])), Some(at(&headers[1])))
     );
     let (displaced, beside) = chain.child(&store, &headers[0], (b"branch", vec![2]), &[]);
-    import(&store, &displaced, beside, Vec::new(), NewBlockState::Normal).unwrap();
+    tests::import(&store, &displaced, beside, Vec::new(), NewBlockState::Normal).unwrap();
     assert!(store.tree.read().unfinalized(&displaced.hash()).is_none());
     assert!(holding.borrow().is_none());
 
     let (_, again) = chain.child(&store, &headers[1], (b"branch", vec![1]), &[]);
     let at_finalized =
-        import(&store, &branch, again, Vec::new(), NewBlockState::Normal).unwrap_err();
+        tests::import(&store, &branch, again, Vec::new(), NewBlockState::Normal).unwrap_err();
     assert!(
         through_client(&at_finalized, &StoreError::BranchBelowCommitted(refused)),
         "{at_finalized:?}"
@@ -167,7 +167,7 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
     let store = chain.open(directory.path(), None);
     let mut headers = vec![chain.headers[0].clone()];
     let mut fork = None;
-    for index in 0..=UNFINALIZED_BLOCKS {
+    for index in 0..=unfinalized::UNFINALIZED_BLOCKS {
         let parent = headers.last().unwrap();
         let (header, changes) = chain.child(
             &store,
@@ -175,12 +175,13 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
             (b"committed", Vec::from(parent.number.to_le_bytes())),
             &[],
         );
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
         headers.push(header);
         if index == 0 {
             let (branch, branch_changes) =
                 chain.child(&store, &headers[1], (b"fork", vec![1]), &[]);
-            import(&store, &branch, branch_changes, Vec::new(), NewBlockState::Normal).unwrap();
+            tests::import(&store, &branch, branch_changes, Vec::new(), NewBlockState::Normal)
+                .unwrap();
             fork = Some(branch);
         }
     }
@@ -193,7 +194,7 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
         Some(&fork)
     );
 
-    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    tests::finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
     assert!(sp_blockchain::Backend::leaves(&*store).unwrap().contains(&fork.hash()));
     let displaced = sp_blockchain::Backend::displaced_leaves_after_finalizing(
         &*store,
@@ -202,7 +203,7 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
     )
     .unwrap();
     assert_eq!(displaced.displaced_leaves, [(fork.number, fork.hash())]);
-    finalize(&store, &[&headers[2]], chain.justify(&headers[2]), Vec::new()).unwrap();
+    tests::finalize(&store, &[&headers[2]], chain.justify(&headers[2]), Vec::new()).unwrap();
     assert!(!sp_blockchain::Backend::leaves(&*store).unwrap().contains(&fork.hash()));
     assert_eq!(store.finalized_head(), Some(at(&headers[2])));
 }
@@ -224,9 +225,13 @@ fn an_undeclared_forced_change_ends_the_store_at_finality() {
     let signal = DigestItem::Consensus(GRANDPA_ENGINE_ID, forced.encode());
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[signal]);
     let heads = (store.head(), store.finalized_head());
-    let error =
-        finalize(&store, &[&headers[1], &headers[2]], chain.justify(&headers[2]), Vec::new())
-            .unwrap_err();
+    let error = tests::finalize(
+        &store,
+        &[&headers[1], &headers[2]],
+        chain.justify(&headers[2]),
+        Vec::new(),
+    )
+    .unwrap_err();
     let missing = StoreError::MissingHardFork { block: headers[1].number };
     assert!(through_client(&error, &missing), "{error:?}");
     let Some(End::Failed(ended)) = store.ended() else {
@@ -403,7 +408,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let first = Some(at(&chain.headers[0]));
-    let length = UNFINALIZED_BLOCKS / 2 + 3;
+    let length = unfinalized::UNFINALIZED_BLOCKS / 2 + 3;
     let mut branches = Vec::new();
     for (key, leaf) in [(&b"best"[..], NewBlockState::Best), (&b"other"[..], NewBlockState::Normal)]
     {
@@ -412,7 +417,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
             let parent = branch.last().unwrap();
             let (header, changes) =
                 chain.child(&store, parent, (key, Vec::from(parent.number.to_le_bytes())), &[]);
-            import(&store, &header, changes, Vec::new(), leaf).unwrap();
+            tests::import(&store, &header, changes, Vec::new(), leaf).unwrap();
             branch.push(header);
         }
         branches.push(branch);
@@ -434,7 +439,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
     assert_eq!((store.head(), store.finalized_head()), (Some(at(tip)), Some(at(tip))));
     let (header, changes) =
         chain.child(&store, tip, (b"other", Vec::from(tip.number.to_le_bytes())), &[]);
-    import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+    tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
     assert_eq!(sp_blockchain::HeaderBackend::info(&*store).best_hash, header.hash());
 }
 
@@ -447,8 +452,8 @@ fn a_stall_past_blocks_pruning_keeps_the_finalized_body() {
     let pruning = crate::pruning::Pruning { states: None, blocks: Some(NonZeroU32::MIN) };
     let (store, mut headers) =
         past_the_bound(&chain, chain.open_pruned(directory.path(), pruning), &[]);
-    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
-    settle(&store).unwrap();
+    tests::finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    tests::settle(&store).unwrap();
     for _ in 0_u32..2 {
         let parent = headers.last().unwrap();
         let (header, changes) = chain.child(
@@ -457,10 +462,10 @@ fn a_stall_past_blocks_pruning_keeps_the_finalized_body() {
             (b"committed", Vec::from(parent.number.to_le_bytes())),
             &[],
         );
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
         headers.push(header);
     }
-    settle(&store).unwrap();
+    tests::settle(&store).unwrap();
     assert_eq!(store.head().map(|(number, _)| number), Some(2 * chain.blocks_per_file - 1));
     assert_eq!(store.finalized_head(), Some(at(&headers[1])));
     let finalized = headers[1].hash();
@@ -477,8 +482,8 @@ fn a_file_the_bound_commit_closes_serves_reads_through_the_finalized_head() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
-    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
-    settle(&store).unwrap();
+    tests::finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    tests::settle(&store).unwrap();
     let (finalized, committed) = (headers[1].number, headers[2].number);
     assert_eq!(committed, chain.blocks_per_file - 1);
     assert_eq!(store.head(), Some(at(&headers[2])));
@@ -494,7 +499,7 @@ fn a_file_the_bound_commit_closes_serves_reads_through_the_finalized_head() {
             crate::import::Requested { entries: entries.clone(), blocks: blocks.clone() };
         // reason: a capture clamps its blocks at the head it reads at, and the reads it serves
         // refuse what lies above.
-        let history = view.history(&head, &[requested], None, BlockTimes::Omitted).unwrap();
+        let history = view.history(&head, &[requested], None).unwrap();
         assert_eq!(
             refused_at(history.require(&entries, blocks.clone(), None)),
             refused,

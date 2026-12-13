@@ -1,21 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_consensus_grandpa::AuthoritySetHardFork;
-use scale_info::TypeDefPrimitive;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_test_utils::vectors::protected;
-
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ChainInput, ErrorKind, Store, StoreError};
+use shukuzo_store::{ErrorKind, Store, StoreError};
 use shukuzo_test_support::runtime::{executor, module, version};
 use sp_consensus_grandpa::AuthorityList;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
-use sp_storage::{ChildInfo, StateVersion, StorageData, StorageKey, TRIE_VALUE_NODE_THRESHOLD};
-use std::collections::{BTreeMap, BTreeSet};
+use sp_storage::{ChildInfo, StateVersion, StorageData, StorageKey};
 
 fn extension() -> Value {
     json!({
@@ -25,7 +23,6 @@ fn extension() -> Value {
             "authorities": [[ed25519::Public::from_raw([8; 32]), 1]],
             "lastFinalized": null
         }],
-        "timestamp": [H256::repeat_byte(2), "u64"]
     })
 }
 
@@ -77,8 +74,13 @@ fn imports_are_chain_bound() {
     let mut stores = Vec::new();
     let mut documents = Vec::new();
     let mut directories = Vec::new();
-    let source: Value = serde_json::from_slice(&protected("chain/finney/source.json")).unwrap();
-    let expected: Value = serde_json::from_slice(&protected("chain/finney/expected.json")).unwrap();
+    let source: Value =
+        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"))
+            .unwrap();
+    let expected: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+        "chain/finney/expected.json",
+    ))
+    .unwrap();
     for variant in 0..2 {
         let mut genesis: Header = serde_json::from_value(expected["genesis"].clone()).unwrap();
         let mut input = source.clone();
@@ -112,7 +114,7 @@ fn imports_are_chain_bound() {
         }
         let hashed = |value: &[u8]| {
             chain.code().version().state_version() == StateVersion::V1
-                && value.len() >= TRIE_VALUE_NODE_THRESHOLD as usize
+                && value.len() >= sp_storage::TRIE_VALUE_NODE_THRESHOLD as usize
         };
         let mut rows = storage
             .top
@@ -190,11 +192,6 @@ fn imports_are_chain_bound() {
     assert!(
         matches!(open(&documents[1]), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::ChainMismatch { genesis } if genesis == stored.genesis_hash()))
     );
-    let mut changed: Value = serde_json::from_slice(&documents[0]).unwrap();
-    changed["shukuzo"]["timestamp"] = Value::Null;
-    assert!(
-        matches!(open(&serde_json::to_vec(&changed).unwrap()), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::ChainSpecMismatch { input: ChainInput::Timestamp, used: 0 }))
-    );
     assert_eq!(std::fs::read(pending.join("preserve")).unwrap(), b"pending bytes");
     let mut whitespace = documents[0].clone();
     whitespace.push(b'\n');
@@ -231,13 +228,16 @@ fn genesis_matches_sdk() {
     use sp_runtime::BuildStorage as _;
 
     for name in ["finney", "asset-hub"] {
-        let expected: Value =
-            serde_json::from_slice(&protected(format!("chain/{name}/expected.json"))).unwrap();
+        let expected: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+            format!("chain/{name}/expected.json"),
+        ))
+        .unwrap();
         let fork = (7, H256::repeat_byte(7));
         let bad = H256::repeat_byte(9);
         let (bytes, declared) = {
             let mut input: Value = {
-                let bytes = protected(format!("chain/{name}/source.json"));
+                let bytes =
+                    shukuzo_test_utils::vectors::protected(format!("chain/{name}/source.json"));
                 assert_eq!(
                     hex::encode(sp_crypto_hashing::sha2_256(&bytes)),
                     expected["source_sha256"]
@@ -308,9 +308,9 @@ fn bootstrap_rows_equal_sdk_pairs() {
             "0x6368696c64": {"0x": "0x", "0x6b6579": "0x"}, "0x656d707479": {}
         });
         for len in [
-            TRIE_VALUE_NODE_THRESHOLD - 1,
-            TRIE_VALUE_NODE_THRESHOLD,
-            TRIE_VALUE_NODE_THRESHOLD + 1,
+            sp_storage::TRIE_VALUE_NODE_THRESHOLD - 1,
+            sp_storage::TRIE_VALUE_NODE_THRESHOLD,
+            sp_storage::TRIE_VALUE_NODE_THRESHOLD + 1,
         ] {
             let key = format!("0x{}", hex::encode([len as u8]));
             let value = json!(format!("0x{}", hex::encode(vec![len as u8; len as usize])));
@@ -365,8 +365,8 @@ fn assert_bootstrap_rows(
         args.child_info = child.clone();
         for row in backend.pairs(args).unwrap() {
             let (key, value) = row.unwrap();
-            let hashed =
-                version == StateVersion::V1 && value.len() >= TRIE_VALUE_NODE_THRESHOLD as usize;
+            let hashed = version == StateVersion::V1
+                && value.len() >= sp_storage::TRIE_VALUE_NODE_THRESHOLD as usize;
             expected.push(shukuzo_store::Row {
                 child: child.clone(),
                 key,
@@ -431,13 +431,10 @@ fn extension_identity_is_typed_and_document_identity_is_exact() {
             authorities: vec![(ed25519::Public::from_raw([8; 32]).into(), 1)],
             last_finalized: None,
         }];
-    let fields = (
-        forks
-            .iter()
-            .map(|fork| (fork.set_id, fork.block, &fork.authorities, fork.last_finalized))
-            .collect::<Vec<_>>(),
-        Some((Entry::Main(Entry::of(&[2; 32]).into_owned()), TypeDefPrimitive::U64)),
-    );
+    let fields = forks
+        .iter()
+        .map(|fork| (fork.set_id, fork.block, &fork.authorities, fork.last_finalized))
+        .collect::<Vec<_>>();
     assert_eq!(from_compact.extension().hash(), BlakeTwo256::hash(&fields.encode()));
     assert_eq!(from_compact.extension().hard_forks().len(), forks.len());
     for (actual, expected) in from_compact.extension().hard_forks().iter().zip(&forks) {
@@ -446,12 +443,6 @@ fn extension_identity_is_typed_and_document_identity_is_exact() {
             (expected.set_id, expected.block, &expected.authorities, expected.last_finalized)
         );
     }
-    let mut changed = input.clone();
-    changed["shukuzo"]["timestamp"] = Value::Null;
-    let changed = new(&serde_json::to_vec(&changed).unwrap()).unwrap().0;
-    assert_eq!(from_compact.genesis(), changed.genesis());
-    assert_ne!(from_compact.extension().hash(), changed.extension().hash());
-    assert!(changed.extension().timestamp().is_none());
 }
 
 /// An unknown chain-document key refuses naming it rather than loading without its declaration.
@@ -516,7 +507,7 @@ fn chain_input_refuses_invalid_boundaries() {
         );
     }
     {
-        let field = "timestamp";
+        let field = "hardForks";
         let mut malformed = input.clone();
         let _ = malformed["shukuzo"].as_object_mut().unwrap().remove(field);
         let error = new(&serde_json::to_vec(&malformed).unwrap()).err().unwrap();
@@ -540,7 +531,7 @@ fn chain_input_refuses_invalid_boundaries() {
     misspelt["shukuzo"]["hardForkz"] = misspelt["shukuzo"]["hardForks"].take();
     let _ = misspelt["shukuzo"].as_object_mut().unwrap().remove("hardForks");
     assert!(
-        matches!(new(&serde_json::to_vec(&misspelt).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().starts_with("unknown field `hardForkz`, expected one of `hardForks`, `timestamp`, `blocksPerFile`")))
+        matches!(new(&serde_json::to_vec(&misspelt).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().starts_with("unknown field `hardForkz`, expected `hardForks` or `blocksPerFile`")))
     );
 
     assert!(
@@ -609,11 +600,13 @@ mod bindings;
 /// and equal the legacy `:grandpa_authorities` value that genesis storage holds, 20 voters.
 #[test]
 fn finney_chain_spec_starts_at_genesis_set_then_its_checkpoint() {
-    let source = protected("chain/finney/source.json");
+    let source = shukuzo_test_utils::vectors::protected("chain/finney/source.json");
     let input: Value = serde_json::from_slice(&source).unwrap();
     assert!(input.get("shukuzo").is_none());
-    let checkpoint: Value =
-        serde_json::from_slice(&protected("chain/finney/checkpoint.json")).unwrap();
+    let checkpoint: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+        "chain/finney/checkpoint.json",
+    ))
+    .unwrap();
     let (chain, storage) = new(&source).unwrap();
     let [genesis, trusted] = chain.extension().hard_forks() else {
         panic!("genesis and the checkpoint")
@@ -650,9 +643,13 @@ fn finney_chain_spec_starts_at_genesis_set_then_its_checkpoint() {
 
 #[test]
 fn chain_input_states_checkpoint_once() {
-    let checkpoint: Value =
-        serde_json::from_slice(&protected("chain/finney/checkpoint.json")).unwrap();
-    let mut input: Value = serde_json::from_slice(&protected("chain/finney/source.json")).unwrap();
+    let checkpoint: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+        "chain/finney/checkpoint.json",
+    ))
+    .unwrap();
+    let mut input: Value =
+        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"))
+            .unwrap();
     input["shukuzo"] = extension();
     input["shukuzo"]["hardForks"] = json!([]);
     let stated = input["grandpaWarpSyncCheckpoint"].clone();

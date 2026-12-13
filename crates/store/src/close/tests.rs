@@ -550,6 +550,7 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
 fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header) {
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(RESUME).unwrap().insert(0, (number, header.hash().0)).unwrap();
+    crate::store::tests::seed_slots(store, &write, 28..=header.number);
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (number, 0)).unwrap();
     let mut facts = store.core().facts();
     facts.drained_merkle = merkle(rows);
@@ -1485,7 +1486,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
             parent_hash: headers.last().map_or(sp_core::H256::zero(), Header::hash),
             state_root: merkle(&state_rows(value)).root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(30 + index as u32)),
         });
     }
     let forks: Vec<_> = headers
@@ -2120,7 +2121,7 @@ fn close_behind_finality_every(
                 )
                 .0,
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(block)),
         };
         drop(state);
         let mut operation = store.begin_operation().unwrap();
@@ -3059,7 +3060,7 @@ fn historical_values_survive_two_file_ranges() {
             parent_hash: parent.hash(),
             state_root: *sdk.root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(number)),
         };
         let finalized = authorities
             .advance(core::slice::from_ref(&header), Some(&chain.justify(&header)))

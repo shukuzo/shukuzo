@@ -27,29 +27,10 @@ pub(crate) enum SqlError {
     InvalidRange,
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
-    /// The timestamp at `block` is not an integer Unix millisecond timestamp.
-    InvalidTimestamp {
-        /// The block whose timestamp is rejected.
-        block: u32,
-    },
     /// A `TIMESTAMP AS OF` argument is not a time.
     MalformedTime {
         /// The argument as the statement wrote it.
         written: String,
-    },
-    /// The timestamp's SCALE bytes do not decode.
-    MalformedTimestamp {
-        /// The block whose timestamp is rejected.
-        block: u32,
-        /// The SCALE decoder's failure.
-        error: parity_scale_codec::Error,
-    },
-    /// The executing runtime's timestamp declaration could not be read.
-    TimestampSource {
-        /// The first block whose declaration could not be read.
-        block: u32,
-        /// The metadata reader's failure.
-        error: Box<StoreError>,
     },
     /// The requested history lies past the imported head `head`.
     MissingHistory {
@@ -70,6 +51,28 @@ pub(crate) enum SqlError {
     StatementTooLong {
         /// The statement's bytes.
         bytes: usize,
+    },
+    /// A scan would need a runtime before the first executing code this store holds.
+    TimeBound {
+        /// The requested projection or predicate.
+        written: Box<str>,
+        /// The relation's block column.
+        column: &'static str,
+        /// The first timed block.
+        from: u32,
+        /// The untimed part of the scan.
+        first: u32,
+        /// The last untimed block in the scan.
+        last: u32,
+    },
+    /// The requested time lies outside the timed blocks of this session.
+    TimeRange {
+        /// What the statement wrote.
+        written: Box<str>,
+        /// The first and last timed blocks, if any.
+        span: Option<Box<(u32, String, String)>>,
+        /// The session's block.
+        head: u32,
     },
     /// The statement holds more tokens than a statement may.
     TooManyTokens {
@@ -106,12 +109,11 @@ impl SqlError {
             | Self::StatementTooLong { bytes: _ }
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
             Self::InvalidArrays(source) => core_kind(source.kind()),
-            Self::InvalidRange
-            | Self::InvalidTimestamp { block: _ }
-            | Self::MalformedTimestamp { block: _, error: _ } => ErrorKind::Source,
+            Self::InvalidRange => ErrorKind::Source,
             Self::MalformedTime { written: _ }
+            | Self::TimeRange { written: _, span: _, head: _ }
+            | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
-            Self::TimestampSource { block: _, error } => error.kind(),
             Self::InvalidSchema(source) => core_kind(source.kind()),
             Self::MissingHistory { head: _ } => ErrorKind::Unavailable,
             Self::PinBlock(source) => {
@@ -134,20 +136,24 @@ impl fmt::Display for SqlError {
             Self::InvalidArrays(_) => f.write_str("call inputs do not encode"),
             Self::InvalidRange => f.write_str("availability requires a nonempty block range"),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
-            Self::InvalidTimestamp { block } => write!(
-                f,
-                "timestamp at block {block}: value is not an integer Unix millisecond timestamp representable as Int64"
-            ),
             Self::MalformedTime { written } => write!(
                 f,
                 "TIMESTAMP AS OF {written}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
             ),
-            Self::MalformedTimestamp { block, error: _ } => {
-                write!(f, "timestamp at block {block} does not decode")
-            }
-            Self::TimestampSource { block, error: _ } => {
-                write!(f, "timestamp declaration at block {block} could not be read")
-            }
+            Self::TimeBound { written, column, from, first, last } => write!(
+                f,
+                "{written}: this node holds the runtime from block {from}. Blocks {first}..={last} are headers whose time it cannot state. Write WHERE {column} >= {from}, or select the columns without timestamp."
+            ),
+            Self::TimeRange { written, span, head } => match span.as_deref() {
+                Some((from, first, last)) => write!(
+                    f,
+                    "{written}: this node keeps blocks from {first} (block {from}) to {last} (block {head})."
+                ),
+                None => write!(
+                    f,
+                    "{written}: this node holds no timed block through the session block {head}."
+                ),
+            },
             Self::MissingHistory { head } => {
                 write!(f, "requested history exceeds imported head {head}")
             }
@@ -179,20 +185,19 @@ impl error::Error for SqlError {
             Self::BuildBatch(source) => Some(source),
             Self::InvalidArrays(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
-            Self::MalformedTimestamp { block: _, error } => Some(error),
-            Self::TimestampSource { block: _, error } => Some(error.as_ref()),
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
             Self::Reserve(source) => Some(source.as_ref()),
             Self::CountOverflow
             | Self::InvalidRange
-            | Self::InvalidTimestamp { block: _ }
             | Self::MalformedTime { written: _ }
             | Self::MissingHistory { head: _ }
             | Self::OutOfMemory
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::TooManyTokens { tokens: _ }
+            | Self::TimeRange { written: _, span: _, head: _ }
+            | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => None,
         }
     }

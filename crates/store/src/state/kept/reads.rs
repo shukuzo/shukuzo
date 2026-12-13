@@ -113,7 +113,7 @@ pub(crate) mod tests {
                 parent_hash: headers.last().unwrap().hash(),
                 state_root: *sdk.root(),
                 extrinsics_root: headers[0].extrinsics_root,
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(number)),
             });
             states.push(sdk.clone());
             deltas.push(delta);

@@ -1116,7 +1116,22 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     )
     .unwrap();
     assert_eq!(crate::store::tests::derived(&store)[prepared], Vec::<String>::new());
-    let _ = store.runtime(&code).unwrap().metadata().unwrap();
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.blocks(), 4092..=4095);
+    assert_eq!(clock.at(4092).unwrap(), 4_092_000);
+    let runtime = store.runtime(&code).unwrap();
+    let _ = runtime.metadata().unwrap();
+    let metadata_only = crate::store::tests::derived(&store);
+    // Admission owns the duration, even for a runtime already prepared by an RPC.
+    {
+        let _writing = store.core().writing.lock();
+        let write = store.core().db.begin_write().unwrap();
+        write.open_table(crate::runtime::DURATIONS).unwrap().retain(|_, _| false).unwrap();
+        crate::code::declared::admit(&write, &store, 4091, || Ok(Some(code.as_slice()))).unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+    }
+    assert_eq!(crate::store::tests::derived(&store), metadata_only);
+    assert_eq!(runtime.aura_slot_duration().unwrap().as_millis(), 1000);
     assert_eq!(kept(&store), kept_before);
     assert_eq!(served(&store), served_before);
     assert_eq!(crate::store::tests::derived(&store), derived_before);

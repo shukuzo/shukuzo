@@ -77,7 +77,10 @@ async fn versions_bind_to_their_authored_sources() {
         assert_eq!(row.column(column).as_primitive::<UInt32Type>().value(0), expected);
     }
     for (sql, diagnostic) in [
-        ("SELECT * FROM Left VERSION AS OF 4094", "only storage entries take versions"),
+        (
+            "SELECT * FROM Left VERSION AS OF 4094",
+            "unsupported table version on Left: this relation has no block coordinate",
+        ),
         (
             r#"SELECT * FROM "Measure"."Missing" VERSION AS OF 4094"#,
             "no runtime of the chain declares the storage entry Measure.Missing",
@@ -147,7 +150,11 @@ async fn an_absent_version_exposes_its_value_metadata() {
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
     let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(&mut session, "SELECT * FROM Measure.Left VERSION AS OF 4095").await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, hashed, value FROM Measure.Left VERSION AS OF 4095",
+    )
+    .await;
     assert_eq!(rows.num_rows(), 0);
     let schema = rows.schema();
     let value = schema.field_with_name("value").unwrap();

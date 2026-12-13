@@ -2745,7 +2745,9 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
 fn response_scale_headers_bound_digest_allocation() {
     let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
     let items = maximum / size_of::<sp_runtime::DigestItem>() + 1;
-    let mut encoded = shukuzo_test_support::history::header(1, H256::zero(), H256::zero()).encode();
+    let mut header = shukuzo_test_support::history::header(1, H256::zero(), H256::zero());
+    header.digest.logs.clear();
+    let mut encoded = header.encode();
     assert_eq!(encoded.pop(), Some(0));
     encoded.extend(Encode::encode(&Compact(items as u32)));
     let item = sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode();

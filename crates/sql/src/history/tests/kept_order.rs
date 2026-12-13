@@ -1,7 +1,5 @@
-use crate::history::tests::runtimes::{append, collect, setup};
-use crate::history::tests::{code, context, fields, prepared, session, statement, store};
-use crate::session::control::StatementControl;
-use crate::{block, history};
+use crate::block;
+use crate::history::tests::{self, runtimes};
 use arrow::array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, UInt32Array};
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
 use datafusion::catalog::MemTable;
@@ -14,17 +12,17 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn kept_history_ordered_limits_match_full_scan() {
-    let (_directory, store, _, _) = store(16, None);
-    let session = session(&store, 64 << 20).await;
+    let (_directory, store, _, _) = tests::store(16, None);
+    let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::tests::table(
-        &statement(&session, [entry.clone()]),
+    let (_, table) = tests::table(
+        &tests::statement(&session, [entry.clone()]),
         entry.clone(),
         4093..=4095,
-        fields(session.tables(), entry, 4093..=4095),
+        tests::fields(session.tables(), entry, 4093..=4095),
     )
     .unwrap();
-    let context = context(&session);
+    let context = tests::context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     let full = context.sql("SELECT * FROM rows").await.unwrap();
     let reference = MemTable::try_new(
@@ -37,8 +35,10 @@ async fn kept_history_ordered_limits_match_full_scan() {
         ["GROUP BY block ORDER BY block", "WHERE block >= 4094 GROUP BY block ORDER BY block DESC"]
     {
         assert_eq!(
-            collect(&context, &format!("SELECT block, count(*) FROM rows {suffix}")).await,
-            collect(&context, &format!("SELECT block, count(*) FROM reference {suffix}")).await
+            runtimes::collect(&context, &format!("SELECT block, count(*) FROM rows {suffix}"))
+                .await,
+            runtimes::collect(&context, &format!("SELECT block, count(*) FROM reference {suffix}"))
+                .await
         );
     }
     for direction in ["ASC", "DESC"] {
@@ -51,9 +51,11 @@ async fn kept_history_ordered_limits_match_full_scan() {
                 "block = 4094 OR block = 4095",
             ] {
                 let suffix = format!("WHERE {predicate} ORDER BY block {direction} LIMIT {count}");
-                let actual = collect(&context, &format!("SELECT block FROM rows {suffix}")).await;
+                let actual =
+                    runtimes::collect(&context, &format!("SELECT block FROM rows {suffix}")).await;
                 let expected =
-                    collect(&context, &format!("SELECT block FROM reference {suffix}")).await;
+                    runtimes::collect(&context, &format!("SELECT block FROM reference {suffix}"))
+                        .await;
                 assert_eq!(actual, expected);
             }
         }
@@ -62,8 +64,9 @@ async fn kept_history_ordered_limits_match_full_scan() {
         let sql = format!(
             "SELECT block FROM (SELECT block FROM rows ORDER BY block {inner} LIMIT 19 OFFSET 1) ORDER BY block {outer}"
         );
-        let actual = collect(&context, &sql).await;
-        let expected = collect(&context, &sql.replace("FROM rows", "FROM reference")).await;
+        let actual = runtimes::collect(&context, &sql).await;
+        let expected =
+            runtimes::collect(&context, &sql.replace("FROM rows", "FROM reference")).await;
         assert_eq!(actual, expected, "{sql}");
     }
     for direction in ["ASC", "DESC"] {
@@ -81,17 +84,17 @@ async fn kept_history_ordered_limits_match_full_scan() {
 /// of the same rows does, in either direction and under any limit.
 #[tokio::test]
 async fn kept_history_orders_the_rows_an_inner_limit_kept() {
-    let (_directory, store, _, _) = store(16, None);
-    let session = session(&store, 64 << 20).await;
+    let (_directory, store, _, _) = tests::store(16, None);
+    let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::tests::table(
-        &statement(&session, [entry.clone()]),
+    let (_, table) = tests::table(
+        &tests::statement(&session, [entry.clone()]),
         entry.clone(),
         4093..=4095,
-        fields(session.tables(), entry, 4093..=4095),
+        tests::fields(session.tables(), entry, 4093..=4095),
     )
     .unwrap();
-    let context = context(&session);
+    let context = tests::context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     let full = context.sql("SELECT * FROM rows").await.unwrap();
     let reference = MemTable::try_new(
@@ -138,19 +141,21 @@ async fn kept_history_orders_the_rows_an_inner_limit_kept() {
         }
     }
     for (sql, outer) in statements {
-        let expected = collect(&context, &sql.replace("FROM rows", "FROM reference")).await;
+        let expected =
+            runtimes::collect(&context, &sql.replace("FROM rows", "FROM reference")).await;
         let (sql, expected) = match outer {
             Some(order) => {
                 let kept = MemTable::try_new(expected.schema(), vec![vec![expected]]).unwrap();
                 let _ = context.register_table("kept", Arc::new(kept)).unwrap();
                 let expected =
-                    collect(&context, &format!("SELECT * FROM kept ORDER BY {order}")).await;
+                    runtimes::collect(&context, &format!("SELECT * FROM kept ORDER BY {order}"))
+                        .await;
                 let _ = context.deregister_table("kept").unwrap();
                 (format!("SELECT * FROM ({sql}) ORDER BY {order}"), expected)
             }
             None => (sql, expected),
         };
-        assert_eq!(collect(&context, &sql).await, expected, "{sql}");
+        assert_eq!(runtimes::collect(&context, &sql).await, expected, "{sql}");
     }
 }
 
@@ -163,7 +168,8 @@ async fn ordered_offsets(context: &SessionContext, table: &str, columns: [&str; 
     for direction in ["DESC", "ASC"] {
         for keys in [1, 2] {
             let projection = columns[..keys].join(", ");
-            let input = collect(context, &format!("SELECT {projection} FROM {table}")).await;
+            let input =
+                runtimes::collect(context, &format!("SELECT {projection} FROM {table}")).await;
             let options = SortOptions { descending: direction == "DESC", nulls_first: false };
             let sort_columns = input
                 .columns()
@@ -201,12 +207,16 @@ async fn ordered_offsets(context: &SessionContext, table: &str, columns: [&str; 
                             "SELECT * FROM (SELECT * FROM ({inner}) ORDER BY {order}) ORDER BY {order}"
                         ),
                     ] {
-                        assert_eq!(collect(context, &sql).await, expected, "{sql}");
+                        assert_eq!(runtimes::collect(context, &sql).await, expected, "{sql}");
                     }
                     let sql = format!(
                         "SELECT * FROM (SELECT * FROM ({inner}) ORDER BY {order} LIMIT 2 OFFSET 1) ORDER BY {order}"
                     );
-                    assert_eq!(collect(context, &sql).await, slice(&expected, 1, 2), "{sql}");
+                    assert_eq!(
+                        runtimes::collect(context, &sql).await,
+                        slice(&expected, 1, 2),
+                        "{sql}"
+                    );
                 }
             }
         }
@@ -215,9 +225,9 @@ async fn ordered_offsets(context: &SessionContext, table: &str, columns: [&str; 
 
 #[tokio::test]
 async fn offsets_over_memory_match_sorted_slices() {
-    let (_directory, store, _, _) = store(0, None);
-    let session = session(&store, 64 << 20).await;
-    let context = context(&session);
+    let (_directory, store, _, _) = tests::store(0, None);
+    let session = tests::session(&store, 64 << 20).await;
+    let context = tests::context(&session);
     let block: ArrayRef = Arc::new(UInt32Array::from(vec![4, 1, 9, 2, 10, 6, 8, 3, 5, 7]));
     let suffix: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3, 1, 2, 3, 1, 2, 3, 1]));
     let batch = RecordBatch::try_from_iter([("block", block), ("suffix", suffix)]).unwrap();
@@ -252,7 +262,7 @@ async fn offsets_over_memory_match_sorted_slices() {
             "SELECT * FROM (SELECT block FROM t GROUP BY block ORDER BY block LIMIT 3 OFFSET 5) ORDER BY block",
             "SELECT x FROM (SELECT block AS x FROM t ORDER BY x LIMIT 3 OFFSET 5) ORDER BY x",
         ] {
-            let actual = collect(&context, sql).await;
+            let actual = runtimes::collect(&context, sql).await;
             let expected = RecordBatch::try_new(
                 actual.schema(),
                 vec![Arc::new(UInt32Array::from(vec![6, 7, 8]))],
@@ -261,7 +271,7 @@ async fn offsets_over_memory_match_sorted_slices() {
             assert_eq!(actual, expected, "{sql}");
         }
         let sql = "SELECT block, count(*) AS n, sum(block) AS total FROM (SELECT block FROM t UNION ALL SELECT block FROM t ORDER BY block LIMIT 20) GROUP BY block ORDER BY block LIMIT 3";
-        let actual = collect(&context, sql).await;
+        let actual = runtimes::collect(&context, sql).await;
         let expected = RecordBatch::try_new(
             actual.schema(),
             vec![
@@ -280,36 +290,38 @@ async fn offsets_over_memory_match_sorted_slices() {
 
 #[tokio::test]
 async fn offsets_over_history_match_sorted_slices() {
-    let (_directory, store, _, _) = store(16, None);
-    let session = session(&store, 64 << 20).await;
+    let (_directory, store, _, _) = tests::store(16, None);
+    let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::tests::table(
-        &statement(&session, [entry.clone()]),
+    let (_, table) = tests::table(
+        &tests::statement(&session, [entry.clone()]),
         entry.clone(),
         4093..=4095,
-        fields(session.tables(), entry, 4093..=4095),
+        tests::fields(session.tables(), entry, 4093..=4095),
     )
     .unwrap();
-    let context = context(&session);
+    let context = tests::context(&session);
     let _ = context.register_table("t", Arc::new(table)).unwrap();
     ordered_offsets(&context, "t", ["block", "suffix"]).await;
 }
 
 #[tokio::test]
 async fn offsets_over_blocks_match_sorted_slices() {
-    let states = vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); 6];
-    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 6];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, json!({}), json!({}), 0);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
-    let session = session(&store, 64 << 20).await;
-    let table = block::table(
-        &prepared(&store, &session.tables().head),
-        0..=5,
-        &Arc::new(StatementControl::default()),
-    )
-    .unwrap();
-    let context = context(&session);
+    let session = tests::session(&store, 64 << 20).await;
+    let table = block::table(&tests::prepared(&store, &session.tables().head), 0..=5).unwrap();
+    let context = tests::context(&session);
     let _ = context.register_table("t", Arc::new(table)).unwrap();
     ordered_offsets(&context, "t", ["number", "header"]).await;
 }

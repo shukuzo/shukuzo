@@ -34,6 +34,7 @@ fn counted(registry: &Registry) -> Counts {
 fn synchronized(mut counts: Counts) -> Counts {
     let _ = counts.remove(&("bytes", "database".to_owned()));
     let _ = counts.remove(&("bytes", "state".to_owned()));
+    let _ = counts.remove(&("bytes", "block-times".to_owned()));
     counts
 }
 
@@ -63,6 +64,8 @@ impl Observed {
                 "database"
             } else if path.file_name() == Some(crate::store::view::FILE.as_ref()) {
                 "state"
+            } else if path.file_name() == Some("block-times".as_ref()) {
+                "block-times"
             } else {
                 "history"
             };
@@ -78,7 +81,7 @@ impl Observed {
     /// The observed counts, each file's synchronizations and the history bytes present.
     fn counts(&self) -> Counts {
         let mut counts = self.counts.lock().clone();
-        for file in ["database", "state", "history", "directory"] {
+        for file in ["database", "state", "history", "directory", "block-times"] {
             let _ = counts.entry(("syncs", file.to_owned())).or_default();
         }
         let _ = counts.entry(("bytes", "history".to_owned())).or_default();
@@ -125,7 +128,9 @@ fn are_counted_where_their_files_are_written() {
     chain.bootstrap(&store);
     let bootstrapped = counted(&registry);
     assert_eq!(synchronized(bootstrapped.clone()), observed.counts());
-    assert!(bootstrapped.values().all(|count| *count > 0), "{bootstrapped:?}");
+    for ((_, file), count) in &bootstrapped {
+        assert_eq!(*count == 0, file == "block-times", "{bootstrapped:?}");
+    }
     let bootstrap = chain.headers[0].number;
     assert_eq!(store.core.published.load().published.drained(), bootstrap);
     assert_eq!(drained(&store), f64::from(bootstrap));
@@ -143,6 +148,7 @@ fn are_counted_where_their_files_are_written() {
     }
     assert_eq!(headers.len(), 2);
     let finalized = counted(&registry);
+    assert_eq!(finalized[&("bytes", "block-times".to_owned())], 16);
     assert_eq!(synchronized(finalized.clone()), observed.counts());
     let unchanged = |key: (&'static str, &str)| {
         let key = (key.0, key.1.to_owned());

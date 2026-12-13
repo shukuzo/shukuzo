@@ -83,8 +83,6 @@ pub enum ChainInput {
         /// The first block whose state selects the substitute.
         from: u32,
     },
-    /// The shukuzo section's timestamp binding.
-    Timestamp,
 }
 
 impl ChainInput {
@@ -94,7 +92,6 @@ impl ChainInput {
             Self::HardFork { block } | Self::CodeSubstitute { spec_version: _, from: block } => {
                 block
             }
-            Self::Timestamp => 0,
         }
     }
 }
@@ -106,7 +103,6 @@ impl fmt::Display for ChainInput {
             Self::CodeSubstitute { spec_version, from } => {
                 write!(f, "the code substitute for spec_version {spec_version} from block {from}")
             }
-            Self::Timestamp => f.write_str("shukuzo.timestamp"),
         }
     }
 }
@@ -460,6 +456,27 @@ pub enum StoreError {
         /// The block number.
         block: u32,
     },
+    /// The executing code declares no unique slot duration.
+    MissingDuration {
+        /// The first requested block executed by this code.
+        block: u32,
+        /// The executing code's hash.
+        hash: H256,
+        /// The differing Aura and BABE durations, or neither declared one.
+        conflict: Option<Box<(u64, u64)>>,
+    },
+    /// A run has no executing code to declare its duration.
+    MissingTimeCode {
+        /// First requested block in the run.
+        first: u32,
+        /// Last requested block in the run.
+        last: u32,
+    },
+    /// A forward header has no consensus slot.
+    MissingSlot {
+        /// The block number.
+        block: u32,
+    },
     /// The store keeps no history at `block`.
     MissingHistory {
         /// The block number.
@@ -564,6 +581,13 @@ pub enum StoreError {
     SizeOverflow,
     /// A BABE epoch's end slot does not fit 64 bits.
     SlotOverflow,
+    /// The first slot start after a duration decrease precedes its predecessor.
+    TimeInversion {
+        /// The first block at the shorter duration.
+        block: u32,
+    },
+    /// The slot start exceeds the timestamp type.
+    TimeOverflow,
     /// The state root of `block` is `found`, another than its header's.
     StateRootMismatch {
         /// The block number.
@@ -909,6 +933,7 @@ impl StoreError {
             | Self::ParseChainSpec(_)
             | Self::ProofRangeMismatch
             | Self::ReadMetadata(_)
+            | Self::TimeOverflow
             | Self::SlotOverflow
             | Self::StateRootMismatch { block: _, found: _ }
             | Self::TrainDictionary(_)
@@ -928,6 +953,10 @@ impl StoreError {
             | Self::MissingCode { block: _ }
             | Self::MissingHead
             | Self::MissingHeader { block: _ }
+            | Self::MissingTimeCode { first: _, last: _ }
+            | Self::TimeInversion { block: _ }
+            | Self::MissingSlot { block: _ }
+            | Self::MissingDuration { block: _, hash: _, conflict: _ }
             | Self::MissingHistory { block: _ }
             | Self::MissingMetadata { block: _ }
             | Self::MissingParentState { block: _ }
@@ -1201,6 +1230,16 @@ impl StoreError {
                 crate::store::unsupported::grouped(*block)
             ),
             Self::MissingHead => out.write_str("store holds no head"),
+            Self::MissingDuration { block, hash, conflict } => {
+                write!(out, "at block {block} code {hash:#x} ")?;
+                match conflict.as_deref() {
+                    Some((aura, babe)) => write!(out, "declared slot durations {aura} (Aura) and {babe} (BABE)"),
+                    None => out.write_str("has no usable slot duration (none)"),
+                }
+            }
+            Self::MissingTimeCode { first, last } => write!(out, "no runtime code for blocks {first}..={last}"),
+            Self::TimeInversion { block } => write!(out, "slot start at block {block} precedes block {}", block - 1),
+            Self::MissingSlot { block } => write!(out, "no consensus slot at block {block}"),
             Self::MissingHeader { block } => write!(out, "no header is kept at block {block}"),
             Self::MissingHistory { block } => write!(
                 out,
@@ -1270,6 +1309,7 @@ impl StoreError {
             Self::RecordMismatch => out.write_str("database records disagree"),
             Self::RegisterMetrics(_) => out.write_str("metric is not registered"),
             Self::SizeOverflow => out.write_str("size overflows"),
+            Self::TimeOverflow => out.write_str("the slot start exceeds the timestamp range"),
             Self::SlotOverflow => out.write_str("epoch end slot overflows"),
             Self::StateRootMismatch { block, found } => {
                 write!(out, "state root at block {block} is {found:#x}, another than its header's")
@@ -1509,6 +1549,10 @@ impl error::Error for StoreError {
             | Self::MissingHardFork { block: _ }
             | Self::MissingHead
             | Self::MissingHeader { block: _ }
+            | Self::MissingTimeCode { first: _, last: _ }
+            | Self::TimeInversion { block: _ }
+            | Self::MissingSlot { block: _ }
+            | Self::MissingDuration { block: _, hash: _, conflict: _ }
             | Self::MissingHistory { block: _ }
             | Self::MissingJustification { block: _ }
             | Self::MissingMetadata { block: _ }
@@ -1533,6 +1577,7 @@ impl error::Error for StoreError {
             | Self::RebuiltRootMismatch { block: _, roots: _ }
             | Self::RecordMismatch
             | Self::SizeOverflow
+            | Self::TimeOverflow
             | Self::SlotOverflow
             | Self::StateRootMismatch { block: _, found: _ }
             | Self::StoreBusy

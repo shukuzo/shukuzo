@@ -108,7 +108,7 @@ pub(crate) fn import_storage_at(
         StateVersion::V1,
     );
     let mut header = history::child(parent, root);
-    header.digest.logs = logs;
+    header.digest.logs.extend(logs);
     operation.update_db_storage(transaction).unwrap();
     operation.update_storage(changes, Vec::new()).unwrap();
     operation

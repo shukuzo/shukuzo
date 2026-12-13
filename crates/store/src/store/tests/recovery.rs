@@ -1242,6 +1242,8 @@ mod tests {
         let facts = read.open_table(crate::runtime::PREPARED).unwrap();
         let hash = runtime_facts_hash();
         let row = facts.get(hash).unwrap().unwrap();
+        let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
+        assert!(durations.get(hash).unwrap().is_none());
         #[expect(clippy::type_complexity, reason = "the persisted exact runtime call facts")]
         let ((version, selected, calls), _aura): (
             (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),

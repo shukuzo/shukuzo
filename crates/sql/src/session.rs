@@ -429,10 +429,14 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     }
     let analyzer = state.analyzer().get_or_insert_default();
     let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
-        Vec::with_capacity(analyzer.rules.len() + 2);
+        Vec::with_capacity(analyzer.rules.len() + 3);
     // Account IN operands must be comparable before native coercion. Checked operators use its
     // resulting types and must reach the optimizer before it simplifies their expressions.
     rules.push(Arc::new(planner::Rewrite::new(comparisons, ss58::Comparisons::needed)));
+    rules.push(Arc::new(planner::Rewrite::new(
+        Arc::new(crate::block::time::Precision),
+        crate::block::time::Precision::needed,
+    )));
     rules.append(&mut analyzer.rules);
     rules.push(Arc::new(planner::Rewrite::new(
         Arc::new(arithmetic::Checked),
@@ -764,15 +768,18 @@ impl Session {
         let mut statement = statement(&self.state, sql)?;
         let declarations = relations == Relations::Declared || describes(&statement);
         let executor = self.executor.as_ref();
+        let head = self.tables.head.header().number;
         let (control, mut bindings) = planning::Planning::controlled_statement(
             &statement,
             self.control(),
-            Some(arguments::Arguments::new(&self.state, executor, &parameters)),
+            Some(arguments::Arguments::new(&self.state, executor, &parameters, head, &|| {
+                view.clock().map_err(crate::error::external("timestamp"))
+            })),
         )?;
         let mut references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
-        references.retain(|name| !bindings.versions_only.contains(name));
+        references.retain(|name| !bindings.points_by_location.contains(name));
         if declarations {
             references.retain(|name| needs_declared_relation(name, catalog));
             bindings.calls.retain(|call| {
@@ -813,7 +820,7 @@ impl Session {
             &mut self.state,
             statement,
             providers,
-            bindings.versions_only,
+            bindings.points_by_location,
             executor,
         )
         .await;

@@ -45,12 +45,8 @@ async fn historical_worker_records_its_terminal_partial_range() {
     );
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
-    for number in 1u64..=2 {
+    for _ in 1..=2 {
         let mut header = history::child(headers.last().unwrap(), headers[0].state_root);
-        header.digest.push(sp_runtime::DigestItem::PreRuntime(
-            sp_consensus_aura::AURA_ENGINE_ID,
-            parity_scale_codec::Encode::encode(&number),
-        ));
         header.digest.push(sp_runtime::DigestItem::Seal(
             sp_consensus_aura::AURA_ENGINE_ID,
             parity_scale_codec::Encode::encode(&signer.sign(header.hash().as_bytes())),

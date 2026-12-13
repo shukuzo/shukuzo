@@ -35,7 +35,7 @@ fn expected(node: &Native, hash: H256) -> Value {
 pub(crate) fn append(node: &Native, logs: Vec<DigestItem>) -> Header {
     let parent = node.client.header(node.client.info().best_hash).unwrap().unwrap();
     let mut header = history::child(&parent, parent.state_root);
-    header.digest.logs = logs;
+    header.digest.logs.extend(logs);
     let mut operation = node.store.begin_operation().unwrap();
     node.store.begin_state_operation(&mut operation, parent.hash()).unwrap();
     operation.update_storage(Vec::new(), Vec::new()).unwrap();

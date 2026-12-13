@@ -65,7 +65,7 @@ impl Rows<Held> {
         let held = view.declarations(kind, pallet, member).map_err(external("declarations"))?;
         let mut rows = Vec::with_capacity(held.len().saturating_add(1));
         if held.first().is_none_or(|(state, _)| *state > 0) {
-            rows.push((0, Held::Untyped));
+            rows.push((0, Held::Untyped(None)));
         }
         rows.extend(held.into_iter().take_while(|(state, _)| *state <= through));
         Ok(Self(rows))
@@ -110,7 +110,7 @@ impl Declared {
     ) -> Result<Self> {
         let held = match name.schema() {
             Some(pallet) => Rows::read(view, Kind::Storage, pallet, name.table(), head)?,
-            None => Rows(vec![(0, Held::Untyped)]),
+            None => Rows(vec![(0, Held::Untyped(None))]),
         };
         let mut rows = Vec::with_capacity(held.0.len());
         for (state, row) in held.0 {

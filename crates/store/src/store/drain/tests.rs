@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, TableHandle as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use sp_storage::{ChildInfo, StateVersion};
@@ -134,8 +134,6 @@ fn drain_preserves_every_main_and_child_native_version() {
 /// history, alias or commitments table records them.
 #[test]
 fn unmerged_segments_preserve_selected_history() {
-    use shukuzo_core::block::Header;
-
     let interval = crate::store::SEGMENT_BLOCKS;
     let blocks_per_file = 8 * interval;
     let prefix = [0x1D; 32];
@@ -208,13 +206,7 @@ fn unmerged_segments_preserve_selected_history() {
             changed.push((Some(child.clone()), children.clone()));
         }
         sdk.insert(changed, StateVersion::V1);
-        let header = Header {
-            number,
-            parent_hash: parent.hash(),
-            state_root: *sdk.root(),
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
-        };
+        let header = shukuzo_test_support::history::header(number, parent.hash(), *sdk.root());
         let finalized = authorities
             .advance(core::slice::from_ref(&header), Some(&chain.justify(&header)))
             .unwrap()
@@ -485,23 +477,13 @@ impl History {
                 .chain(children.iter().map(|(child, rows)| (Some(child.clone()), rows.clone()))),
             StateVersion::V1,
         );
-        let header = shukuzo_core::block::Header {
-            number: parent.number + 1,
-            parent_hash: parent.hash(),
-            state_root: *self.sdk.root(),
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: sp_runtime::Digest {
-                logs: logs
-                    .iter()
-                    .map(|log| {
-                        sp_runtime::DigestItem::Consensus(
-                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                            log.encode(),
-                        )
-                    })
-                    .collect(),
-            },
-        };
+        let mut header = shukuzo_test_support::history::child(&parent, *self.sdk.root());
+        for log in logs {
+            header.digest.push(sp_runtime::DigestItem::Consensus(
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                log.encode(),
+            ));
+        }
         self.states.push((header.clone(), self.sdk.clone()));
         header
     }

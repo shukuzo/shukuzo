@@ -89,8 +89,7 @@ fn shape(synced: &[Synced]) -> Vec<Synced> {
         .collect()
 }
 
-/// A finality batch is one flushed commit of the chain database whatever its length: two syncs,
-/// and no sync of a file or directory.
+/// A finality batch syncs the slots once before the two chain database syncs.
 #[test]
 fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
     for blocks in [1, SEGMENT_BLOCKS, 2 * SEGMENT_BLOCKS] {
@@ -113,11 +112,16 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
         let route: Vec<_> = headers[1..].iter().collect();
         finalize(&store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
         drop(observing);
-        let finality = core::mem::take(&mut *synced.lock());
+        let mut finality = core::mem::take(&mut *synced.lock());
+        finality.retain(|sync| *sync != Synced::Grown);
         // The first makes the batch's header slot durable, the second makes it the primary one:
         // without it, recovery loses the batch's finalized blocks, bodies, changes,
         // justifications and authority set, and the finalized number regresses.
-        assert_eq!(shape(&finality), [Synced::Chain, Synced::Chain], "finalizing {blocks} blocks");
+        assert_eq!(
+            finality,
+            [Synced::File("block-times".into()), Synced::Chain, Synced::Chain],
+            "finalizing {blocks} blocks"
+        );
         assert_eq!(store.core().writes.flushed.get(), flushed + 1);
     }
 }

@@ -78,12 +78,8 @@ fn bootstrap_is_first_snapshot() {
         .0;
         let mut header = chain.genesis().clone();
         header.number = number;
-        let mut next = header.clone();
-        next.number += 1;
-        next.parent_hash = header.hash();
-        let mut last = next.clone();
-        last.number += 1;
-        last.parent_hash = next.hash();
+        let next = shukuzo_test_support::history::child(&header, header.state_root);
+        let last = shukuzo_test_support::history::child(&next, next.state_root);
         spec::extension(
             &mut document,
             &[

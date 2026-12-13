@@ -12,7 +12,9 @@ use shukuzo_store::ErrorKind;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_test_support::levels::logged_calls;
 use sp_core::traits::CallContext;
+use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys;
+use sp_trie::TrieConfiguration as _;
 
 use crate::code;
 
@@ -183,6 +185,10 @@ fn executed_substitute_owns_persisted_facts() {
         read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2")).unwrap();
     assert!(table.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     let row = table.get(selected.code().hash()).unwrap().unwrap();
+    let durations =
+        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations/1")).unwrap();
+    assert!(durations.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
+    assert_eq!(durations.get(selected.code().hash()).unwrap().unwrap().value(), [1]);
     #[expect(clippy::type_complexity, reason = "the persisted runtime fact inventory")]
     let ((_, typed, responses), aura): (
         (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
@@ -328,13 +334,21 @@ fn aura_slot_duration_uses_the_executed_substitute() {
     let original = aura_counting(ORIGINAL, 1, &6000_u64.encode(), false);
     let substitute = aura_counting(EXECUTED, 1, &12000_u64.encode(), false);
     assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 0));
-    let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())])];
-    let (_directory, store, _, authority, _) =
-        code::history(&states, 0, json!({"0": format!("0x{}", hex::encode(&substitute))}));
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())]);
+    let (directory, store, headers, mut authority, document) = code::history(
+        &[state.clone(), state.clone()],
+        0,
+        json!({"0": format!("0x{}", hex::encode(&substitute))}),
+    );
     let selected = store.code_at(authority.head().unwrap(), CallContext::Offchain).unwrap();
     assert_eq!(selected.substitute(), Some(0));
     assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&substitute));
     assert_eq!(selected.code().aura_slot_duration().unwrap().as_millis(), 12000);
+    code::advance(&store, &mut authority, &headers[1], &state, &state);
+    drop(selected);
+    drop(store);
+    let reopened = code::written::open(directory.path(), &document);
+    assert_eq!(reopened.read_view().clock().unwrap().at(1).unwrap(), 12000);
     assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 1));
 }
 
@@ -345,6 +359,7 @@ fn aura_slot_duration_does_not_memoize_malformed_results() {
         assert_eq!(logged_calls(target), 0);
         let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
         let (_directory, store, _, _, _) = code::history(&states, 0, json!({}));
+        assert_eq!(logged_calls(target), 1, "admission asks once");
         let code = store.runtime(&blob).unwrap();
         for _ in 0..2 {
             assert_matches!(
@@ -352,6 +367,219 @@ fn aura_slot_duration_does_not_memoize_malformed_results() {
                 Err(ref error) if error.kind() == ErrorKind::Source
             );
         }
-        assert_eq!(logged_calls(target), 2, "malformed Aura results are never memoized");
+        assert_eq!(logged_calls(target), 3, "malformed Aura results are never memoized");
+    }
+}
+
+#[test]
+fn slot_starts_use_the_executing_codes_duration() {
+    assert_eq!((logged_calls("old_slots"), logged_calls("new_slots")), (0, 0));
+    let old = aura_counting("old_slots", 1, &6000_u64.encode(), false);
+    let new = aura_counting("new_slots", 2, &12000_u64.encode(), false);
+    let states = [old.clone(), old, new.clone(), new]
+        .map(|blob| BTreeMap::from([(well_known_keys::CODE.to_vec(), blob)]));
+    let mut headers = shukuzo_test_support::history::chain(
+        0,
+        sp_core::H256::zero(),
+        states.iter().map(sp_trie::LayoutV1::<BlakeTwo256>::trie_root),
+    );
+    headers[3].digest = sp_runtime::Digest {
+        logs: vec![sp_runtime::DigestItem::PreRuntime(
+            sp_consensus_babe::BABE_ENGINE_ID,
+            sp_consensus_babe::digests::PreDigest::SecondaryPlain(
+                sp_consensus_babe::digests::SecondaryPlainPreDigest {
+                    authority_index: 0,
+                    slot: 5_u64.into(),
+                },
+            )
+            .encode(),
+        )],
+    };
+    let mut missing = shukuzo_test_support::history::child(&headers[3], headers[3].state_root);
+    missing.digest = sp_runtime::Digest::default();
+    headers.push(missing);
+    let (directory, store, headers, mut authority, document) = code::history_from_headers(
+        &states,
+        headers,
+        json!({}),
+        |_| shukuzo_store::pruning::Pruning::default(),
+        code::hard_forks,
+    );
+    let genesis = store.read_view().clock().unwrap();
+    for index in 1..states.len() {
+        code::advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+    }
+    assert!(genesis.blocks().is_empty());
+    assert_matches!(genesis.at(1), Err(shukuzo_store::StoreError::MissingCode { block: 1 }));
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.blocks(), 1..=3);
+    let mut times = Vec::new();
+    clock.gather(&[0, 1, 2, 3, 2, 2, 1], |time| times.push(time)).unwrap();
+    assert_eq!(
+        times,
+        [None, Some(6000), Some(12000), Some(60000), Some(12000), Some(12000), Some(6000)]
+    );
+    assert_eq!(clock.first(clock.blocks(), |time| time > 12000).unwrap(), 3);
+    let finalized = authority.advance(&headers[4..], None).unwrap().unwrap();
+    assert_matches!(
+        shukuzo_store::testing::commit_empty(&store, &finalized),
+        Err(shukuzo_store::StoreError::MissingSlot { block: 4 })
+    );
+    assert_eq!(store.head().unwrap().0, 3);
+    let path = directory.path().join("block-times");
+    let bytes = [1_u64, 2, 5].map(u64::to_le_bytes).concat();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(store);
+    // A crash after the next slot reached disk but before the head transaction committed.
+    std::fs::write(&path, [&bytes[..], &6_u64.to_le_bytes()].concat()).unwrap();
+    let opened = code::written::open(directory.path(), &document);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(opened.read_view().clock().unwrap().at(3).unwrap(), 60000);
+    assert_eq!((logged_calls("old_slots"), logged_calls("new_slots")), (1, 1));
+}
+
+#[test]
+fn a_window_starts_with_the_imported_states_successor() {
+    let code = aura_counting("window_slots", 1, &6000_u64.encode(), false);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let (directory, store, headers, mut authority, _) =
+        code::history(&[state.clone(), state.clone()], 8, json!({}));
+    let path = directory.path().join("block-times");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    code::advance(&store, &mut authority, &headers[1], &state, &state);
+    assert_eq!(std::fs::read(&path).unwrap(), 9_u64.to_le_bytes());
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.blocks(), 9..=9);
+    assert_matches!(
+        clock.require(&(8..=9)),
+        Err(shukuzo_store::StoreError::MissingCode { block: 8 })
+    );
+    assert_eq!(clock.at(9).unwrap(), 54000);
+}
+
+#[test]
+fn the_duration_refusal_keeps_both_declarations_in_engine_order() {
+    for (blob, expected) in [
+        (
+            shukuzo_test_support::generated::aura_counting(1, 12000, "different_slots", None),
+            Some((12000, 6000)),
+        ),
+        (aura_counting("no_slots", 1, &0_u64.encode(), false), None),
+    ] {
+        let code = sp_crypto_hashing::blake2_256(&blob);
+        let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), blob)]);
+        let (_directory, store, headers, mut authority, _) =
+            code::history(&[state.clone(), state.clone()], 0, json!({}));
+        code::advance(&store, &mut authority, &headers[1], &state, &state);
+        let clock = store.read_view().clock().unwrap();
+        assert_matches!(clock.require(&(1..=1)), Err(shukuzo_store::StoreError::MissingDuration { block: 1, hash, conflict }) if hash.0 == code && conflict.as_deref().copied() == expected);
+    }
+}
+
+fn untyped(spec: u32, duration: u64) -> Vec<u8> {
+    shukuzo_test_support::runtime::module(&[
+        (
+            "Core_version",
+            shukuzo_test_support::runtime::version(
+                "untyped",
+                spec,
+                1,
+                &[("Core", 4), ("AuraApi", 1)],
+            )
+            .encode(),
+        ),
+        ("AuraApi_slot_duration", duration.encode()),
+    ])
+}
+
+#[test]
+fn a_duration_decrease_must_keep_the_slot_starts_in_order() {
+    let old = untyped(1, 12000);
+    let new = untyped(2, 6000);
+    let states = [old.clone(), old, new.clone(), new.clone(), new]
+        .map(|blob| BTreeMap::from([(well_known_keys::CODE.to_vec(), blob)]));
+    for third in [3_u64, 5] {
+        let mut headers = shukuzo_test_support::history::chain(
+            0,
+            sp_core::H256::zero(),
+            states.iter().map(sp_trie::LayoutV1::<BlakeTwo256>::trie_root),
+        );
+        headers[3].digest = shukuzo_test_support::history::digest(third);
+        headers[4].parent_hash = headers[3].hash();
+        headers[4].digest = shukuzo_test_support::history::digest(third + 1);
+        let (directory, store, headers, mut authority, document) = code::history_from_headers(
+            &states,
+            headers,
+            json!({}),
+            |_| shukuzo_store::pruning::Pruning::default(),
+            code::hard_forks,
+        );
+        for index in 1..states.len() {
+            code::advance(
+                &store,
+                &mut authority,
+                &headers[index],
+                &states[index - 1],
+                &states[index],
+            );
+        }
+        drop(store);
+        let store = code::written::open(directory.path(), &document);
+        let clock = store.read_view().clock().unwrap();
+        assert_eq!(clock.at(2).unwrap(), 24000);
+        assert_eq!(clock.at(3).unwrap(), i64::try_from(third).unwrap() * 6000);
+        let found = clock.first(1..=4, |at| at >= 20000);
+        if third == 3 {
+            let error = found.unwrap_err().to_string();
+            assert!(error.contains("block 3") && error.contains("block 2"), "{error}");
+            assert_eq!(clock.first(3..=4, |at| at >= 20000).unwrap(), 4);
+        } else {
+            assert_eq!(found.unwrap(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_advertised_engine_must_answer_in_its_version() {
+    let valid = |slot_duration| {
+        sp_consensus_babe::BabeConfiguration {
+            slot_duration,
+            epoch_length: 10,
+            c: (1, 4),
+            authorities: Vec::new(),
+            randomness: [0; 32],
+            allowed_slots: sp_consensus_babe::AllowedSlots::PrimarySlots,
+        }
+        .encode()
+    };
+    for (api, response, expected) in
+        [(2, vec![1], None), (3, valid(6000), None), (2, valid(0), Some(6000))]
+    {
+        let code = shukuzo_test_support::runtime::module(&[
+            (
+                "Core_version",
+                shukuzo_test_support::runtime::version(
+                    "engines",
+                    1,
+                    1,
+                    &[("Core", 4), ("AuraApi", 1), ("BabeApi", api)],
+                )
+                .encode(),
+            ),
+            ("AuraApi_slot_duration", 6000_u64.encode()),
+            ("BabeApi_configuration", response),
+        ]);
+        let hash = sp_crypto_hashing::blake2_256(&code);
+        let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+        let (_directory, store, headers, mut authority, _) =
+            code::history(&[state.clone(), state.clone()], 0, json!({}));
+        code::advance(&store, &mut authority, &headers[1], &state, &state);
+        let time = store.read_view().clock().unwrap().at(1);
+        match expected {
+            Some(ms) => assert_eq!(time.unwrap(), ms),
+            None => {
+                assert_matches!(time,Err(shukuzo_store::StoreError::MissingDuration{block:1, hash:code,conflict:None}) if code.0==hash)
+            }
+        }
     }
 }

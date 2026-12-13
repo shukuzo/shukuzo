@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use sc_executor::read_embedded_version;
 use sc_executor_common::runtime_blob::RuntimeBlob;
-use scale_info::{PortableRegistry, TypeDefPrimitive};
+use scale_info::PortableRegistry;
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
 use shukuzo_core::extrinsic::table::Table;
-use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_core::merkle::Entry;
 use shukuzo_executor::Executor;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{H256, OpaqueMetadata};
@@ -22,6 +22,7 @@ use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
 use crate::chain::Spec;
+use crate::code::declared::Duration;
 use crate::schema::{Pallet, Storage};
 use crate::{Store, StoreError};
 
@@ -83,60 +84,6 @@ impl Metadata {
     /// The storage entry holding the runtime's events, where its metadata declares one.
     pub fn events(&self) -> Option<&Entry> {
         self.events.as_ref()
-    }
-
-    /// Validates this runtime's timestamp binding using its shared storage declarations.
-    pub fn timestamp(
-        &self,
-        binding: &([u8; DIGEST_BYTES], TypeDefPrimitive),
-    ) -> Result<TypeDefPrimitive, StoreError> {
-        let Some(declared) = &self.declarations else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        // reason: declarations exist only for portable metadata.
-        let types = shukuzo_core::schema::registry(&self.original.0.1)
-            .expect("portable metadata has a registry");
-        crate::schema::timestamp::select(
-            types,
-            declared.entries().iter().map(|(entry, plain)| (entry, *plain)),
-            &binding.0,
-            Some(&binding.1),
-        )
-    }
-
-    /// The storage key and primitive declared for Timestamp.Now, where it exists.
-    pub fn block_time(&self) -> Result<Option<([u8; DIGEST_BYTES], TypeDefPrimitive)>, StoreError> {
-        let Some(declared) = &self.declarations else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let Ok(pallets) = declared.pallets() else { return Err(StoreError::UnsupportedMetadata) };
-        let Some((_, timestamp, _)) = pallets
-            .iter()
-            .filter(|pallet| pallet.name() == "Timestamp")
-            .flat_map(|pallet| pallet.entries())
-            .find(|(name, _, _)| *name == "Now")
-        else {
-            return Ok(None);
-        };
-        let Entry::Main(Key::Prefix(key)) = timestamp else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        // reason: declarations exist only for portable metadata.
-        let types = shukuzo_core::schema::registry(&self.original.0.1)
-            .expect("portable metadata has a registry");
-        let primitive = crate::schema::timestamp::select(
-            types,
-            declared.entries().iter().map(|(entry, plain)| (entry, *plain)),
-            key,
-            None,
-        )?;
-        if matches!(
-            primitive,
-            TypeDefPrimitive::Bool | TypeDefPrimitive::Char | TypeDefPrimitive::Str
-        ) {
-            return Err(StoreError::UnsupportedMetadata);
-        }
-        Ok(Some((*key, primitive)))
     }
 
     /// The metadata the runtime declared.
@@ -255,6 +202,10 @@ const RUNTIMES: u32 = 16;
 /// promises a metadata API. Bump the table suffix whenever its row encoding changes.
 pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> =
     TableDefinition::new("runtimes/2");
+
+/// Admission records the consensus outcome by executed code hash, even for untyped code.
+pub(crate) const DURATIONS: TableDefinition<'_, [u8; 32], &[u8]> =
+    TableDefinition::new("slot-durations/1");
 
 /// The codes recording each metadata identity, ordered by identity and then code hash. Bump the
 /// suffix when its layout changes.
@@ -747,7 +698,9 @@ pub(crate) fn follow_code(write: &redb::WriteTransaction, store: &Store) -> Resu
             let _ = kept.insert(hash);
         }
     }
-    write.open_table(PREPARED)?.retain(|hash, _| kept.contains(&hash))?;
+    for table in [PREPARED, DURATIONS] {
+        write.open_table(table)?.retain(|hash, _| kept.contains(&hash))?;
+    }
     write.open_table(METADATA_IDENTITIES)?.retain(|(_, hash), ()| kept.contains(&hash))?;
     Ok(())
 }
@@ -1140,8 +1093,7 @@ impl Cache {
     }
 
     /// The facts `runtimes/2` holds of the code `hash` in `write`, and beside them the code
-    /// itself, read from `blob`, where they lack its metadata. `None` without a row and without
-    /// a blob.
+    /// itself, read from `blob` until admission records its duration. `None` without a row or blob.
     #[expect(
         clippy::disallowed_types,
         reason = "code that only derives its facts is attached to no store"
@@ -1152,17 +1104,14 @@ impl Cache {
         hash: &[u8; DIGEST_BYTES],
         blob: impl FnOnce() -> Result<Option<B>, StoreError>,
     ) -> Result<Option<Admitted>, StoreError> {
+        let recorded = write.open_table(DURATIONS)?.get(*hash)?.is_some();
         let held = {
             let table = write.open_table(PREPARED)?;
             let row = table.get(*hash)?;
             row.map(|row| Prepared::decode(row.value())).transpose()?.map(Arc::new)
         };
-        if let Some(facts) = held.as_ref().filter(|facts| facts.metadata().is_some()) {
-            return Ok(Some(Admitted { facts: Arc::clone(facts), code: None }));
-        }
-        let Some(blob) = blob()? else {
-            return Ok(held.map(|facts| Admitted { facts, code: None }));
-        };
+        let blob = if recorded { None } else { blob()? };
+        let Some(blob) = blob else { return Ok(held.map(|facts| Admitted { facts, code: None })) };
         let code = Code::authenticated(blob.as_ref(), hash, held, &self.executor, Weak::new())?;
         Ok(Some(Admitted { facts: code.record()?, code: Some(code) }))
     }
@@ -1177,19 +1126,28 @@ impl Cache {
     ) -> Result<Arc<Prepared>, StoreError> {
         let Admitted { facts: held, code } = admitted;
         let Some(code) = code else { return Ok(held) };
-        // reason: a runtime that does not answer for its metadata still executes its blocks, so
-        // its code is recorded and its typed reads are refused.
-        let Ok(facts) = code.prepared(|| Ok(OFFCHAIN)) else { return Ok(held) };
-        if let Some((metadata, selected)) = facts.typed.get() {
-            let encoded = facts.encode_responses(
-                &facts.responses(),
-                Some(selected.as_slice()),
-                facts.aura.get(),
-            );
-            write_recording(write, &code.hash, &encoded, Some(&metadata.original.1))?;
-            let _ = self.preparations.lock().insert(code.hash, Arc::clone(&facts));
+        let outcome = code.duration().encode();
+        let _ = write.open_table(DURATIONS)?.insert(code.hash, outcome.as_slice())?;
+        if held.metadata().is_some() {
+            return Ok(held);
         }
-        Ok(facts)
+        // reason: a runtime without readable metadata still declares its consensus duration.
+        let typed = code.prepared(|| Ok(OFFCHAIN)).ok().and_then(|_| held.typed.get());
+        let encoded = held.encode_responses(
+            &held.responses(),
+            typed.map(|(_, selected)| selected.as_slice()),
+            held.aura.get(),
+        );
+        write_recording(
+            write,
+            &code.hash,
+            &encoded,
+            typed.map(|(metadata, _)| &metadata.original.1),
+        )?;
+        let mut preparations = self.preparations.lock();
+        trim(&mut preparations, 0, idle_preparation);
+        let _ = preparations.insert(code.hash, Arc::clone(&held));
+        Ok(held)
     }
 
     /// Prepares the runtime `blob`, named `identity`, under `heap_pages`, as every call of it
@@ -1312,6 +1270,41 @@ impl Code {
     /// The runtime's version.
     pub fn version(&self) -> &RuntimeVersion {
         &self.version
+    }
+
+    fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
+        let bytes = self.call(&OFFCHAIN, "BabeApi_configuration", &[])?;
+        Ok(shukuzo_core::scale::decode_all(&bytes)?)
+    }
+
+    fn duration(&self) -> Duration {
+        let aura = match self.version.api_version(&sp_crypto_hashing::blake2_64(b"AuraApi")) {
+            None => None,
+            Some(1) => Some(self.aura_slot_duration().map(|duration| duration.as_millis())),
+            Some(_) => return Duration::None,
+        };
+        let babe = match self.version.api_version(&sp_crypto_hashing::blake2_64(b"BabeApi")) {
+            None => None,
+            Some(1) => Some(
+                self.configuration::<sp_consensus_babe::BabeConfigurationV1>()
+                    .map(|config| config.slot_duration),
+            ),
+            Some(2) => Some(
+                self.configuration::<sp_consensus_babe::BabeConfiguration>()
+                    .map(|config| config.slot_duration),
+            ),
+            Some(_) => return Duration::None,
+        };
+        let (Ok(aura), Ok(babe)) = (aura.transpose(), babe.transpose()) else {
+            return Duration::None;
+        };
+        match (aura.filter(|value| *value != 0), babe.filter(|value| *value != 0)) {
+            (Some(left), Some(right)) if left != right => {
+                Duration::Differ { aura: left, babe: right }
+            }
+            (Some(value), _) | (None, Some(value)) => Duration::Declared(value),
+            (None, None) => Duration::None,
+        }
     }
 
     /// The supported Aura runtime derives this value from its code's timestamp constants.

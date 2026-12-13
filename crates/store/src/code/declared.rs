@@ -22,6 +22,14 @@ use crate::code::history::{self, CodeHash, HASH_LEN};
 use crate::runtime::{Cache, Facts, Prepared};
 use crate::{Store, StoreError, code};
 
+/// The consensus slot duration the selected code declares, or why it has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode)]
+pub(crate) enum Duration {
+    Declared(u64),
+    None,
+    Differ { aura: u64, babe: u64 },
+}
+
 /// The declaration history: for each name, a row at every source state from which the selected
 /// runtime declares it otherwise than the runtime before, so a reader of the name loads one
 /// runtime per declaration and none per upgrade. The key is the name's kind and pallet, then
@@ -91,10 +99,6 @@ impl Kind {
 
 /// One row of the declaration history: what holds for a name from the row's state on.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a reader decodes the few rows of one name, and a box would allocate for each"
-)]
 pub enum Held {
     /// The runtimes from this state on answer for their metadata.
     Typed {
@@ -108,7 +112,7 @@ pub enum Held {
         retained: Vec<[u8; HASH_LEN]>,
     },
     /// The runtime selected from this state has no metadata this node reads.
-    Untyped,
+    Untyped(Option<[u8; code::HASH_BYTES]>),
 }
 
 impl Held {
@@ -142,9 +146,22 @@ impl Name {
 #[derive(Default)]
 struct History {
     names: BTreeMap<Name, BTreeMap<u32, Step>>,
-    /// The code selected from each state where it changes; `None` where its runtime has no
-    /// metadata this node reads.
-    selected: BTreeMap<u32, Option<[u8; HASH_LEN]>>,
+    selected: BTreeMap<u32, Selected<[u8; code::HASH_BYTES]>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selected<T> {
+    Typed(T),
+    Untyped(Option<[u8; code::HASH_BYTES]>),
+}
+
+impl<T> Selected<T> {
+    fn typed(self) -> Option<T> {
+        match self {
+            Self::Typed(value) => Some(value),
+            Self::Untyped(_) => None,
+        }
+    }
 }
 
 /// One runtime's declarations: the selected code and its facts.
@@ -233,6 +250,17 @@ impl Declaring {
         let facts =
             runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).ok().flatten()?;
         if facts.pallets().is_ok() { Some(Self { code: *code, facts }) } else { None }
+    }
+
+    fn select(
+        runtimes: &Cache,
+        hash: &[u8; code::HASH_BYTES],
+        prepared: &Prepared,
+    ) -> Selected<Self> {
+        match Self::of(runtimes, hash, prepared) {
+            Some(runtime) => Selected::Typed(runtime),
+            None => Selected::Untyped(Some(*hash)),
+        }
     }
 
     /// The form of every name the runtime declares.
@@ -345,13 +373,14 @@ impl History {
             let ((tag, pallet), (member, block)) = key.value();
             let kind = Kind::of(tag)?;
             match shukuzo_core::scale::decode_all(value.value())? {
-                Held::Untyped => {
-                    let _ = history.selected.insert(block, None);
+                Held::Untyped(code) => {
+                    let _ = history.selected.insert(block, Selected::Untyped(code));
                 }
                 Held::Typed { declared, retained: _ }
                     if kind == Kind::Storage && pallet.is_empty() =>
                 {
-                    let _ = history.selected.insert(block, declared.map(|(_, code)| code));
+                    let (_, code) = declared.ok_or(StoreError::MissingRecord)?;
+                    let _ = history.selected.insert(block, Selected::Typed(code));
                 }
                 Held::Typed { declared, retained: _ } => {
                     let name = Name::new(kind, pallet, member);
@@ -368,12 +397,12 @@ impl History {
             distinct(steps, &None);
         }
         self.names.retain(|_, steps| !steps.is_empty());
-        distinct(&mut self.selected, &None);
+        distinct(&mut self.selected, &Selected::Untyped(None));
     }
 
     /// The code selected at state `at`, where its runtime answers for its metadata.
-    fn code_at(&self, at: u32) -> Option<[u8; HASH_LEN]> {
-        in_force(&self.selected, at).copied().flatten()
+    fn code_at(&self, at: u32) -> Option<[u8; code::HASH_BYTES]> {
+        in_force(&self.selected, at).copied().and_then(Selected::typed)
     }
 
     /// The first state at or after `from` whose runtime answers for its metadata.
@@ -381,7 +410,10 @@ impl History {
         if self.code_at(from).is_some() {
             return Some(from);
         }
-        self.selected.iter().find(|(at, code)| **at > from && code.is_some()).map(|(at, _)| *at)
+        self.selected
+            .iter()
+            .find(|(at, code)| **at > from && matches!(code, Selected::Typed(_)))
+            .map(|(at, _)| *at)
     }
 
     /// The last state at or before `at` whose runtime answers for its metadata.
@@ -389,8 +421,10 @@ impl History {
         if self.code_at(at).is_some() {
             return Some(at);
         }
-        let (unknown, _) = self.selected.iter().take_while(|(block, _)| **block <= at).last()?;
-        unknown.checked_sub(1)
+        self.selected
+            .range(..=at)
+            .rev()
+            .find_map(|(block, selected)| selected.typed().map(|_| *block))
     }
 
     /// Forgets what was decided for the states from `first` to `last`, to the end without one.
@@ -406,13 +440,18 @@ impl History {
         &mut self,
         at: u32,
         earlier: &mut Option<Declaring>,
-        declaring: Option<Declaring>,
+        declaring: Selected<Declaring>,
     ) -> Result<(), StoreError> {
-        let _ = self.selected.insert(at, declaring.as_ref().map(|selected| selected.code));
-        if let Some(selected) = declaring {
-            self.decide(at, earlier.as_ref(), &selected)?;
-            *earlier = Some(selected);
-        }
+        let code = match declaring {
+            Selected::Typed(selected) => {
+                self.decide(at, earlier.as_ref(), &selected)?;
+                let code = selected.code;
+                *earlier = Some(selected);
+                Selected::Typed(code)
+            }
+            Selected::Untyped(code) => Selected::Untyped(code),
+        };
+        let _ = self.selected.insert(at, code);
         Ok(())
     }
 
@@ -506,10 +545,10 @@ impl History {
         }
         for (block, selected) in &self.selected {
             let held = match selected {
-                Some(code) => {
+                Selected::Typed(code) => {
                     Held::Typed { declared: Some(([0; HASH_LEN], *code)), retained: Vec::new() }
                 }
-                None => Held::Untyped,
+                Selected::Untyped(code) => Held::Untyped(*code),
             };
             let _ = rows.insert((Name::new(Kind::Storage, "", ""), *block), held);
         }
@@ -548,41 +587,40 @@ impl History {
 
 /// The runtimes of the code that `identity` names from state `block`, each with the state it is
 /// selected from, below `until`: the recorded code, replaced where the chain's substitute names
-/// its spec (see `code::replaced`). `None` is a runtime without
-/// metadata this node reads; the metadata a selected code lacks in `runtimes/2` is derived from
+/// its spec (see `code::replaced`). The metadata a selected code lacks in `runtimes/2` is derived from
 /// its blob and recorded in `write`.
-fn boundaries<B: AsRef<[u8]>>(
+fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     write: &WriteTransaction,
     store: &Store,
     recorded: &(u32, Option<H256>),
     until: Option<u32>,
-    blob: impl FnOnce() -> Result<Option<B>, StoreError>,
-) -> Result<Vec<(u32, Option<Declaring>)>, StoreError> {
+    blob: F,
+) -> Result<Vec<(u32, Selected<Declaring>)>, StoreError> {
     let (block, identity) = *recorded;
     let runtimes = store.runtimes();
-    let Some(hash) = identity else { return Ok(vec![(block, None)]) };
+    let Some(hash) = identity else { return Ok(vec![(block, Selected::Untyped(None))]) };
     let Some(admitted) = runtimes.admitted(write, &hash.0, blob)? else {
-        return Ok(vec![(block, None)]);
+        return Ok(vec![(block, Selected::Untyped(None))]);
     };
     let replacement = code::replaced(store.chain(), u32::MAX, admitted.version().spec_version)
         .filter(|(from, _)| until.is_none_or(|until| *from < until));
     let Some((from, replacement)) = replacement else {
         let prepared = runtimes.declared(write, admitted)?;
-        return Ok(vec![(block, Declaring::of(runtimes, &hash.0, &prepared))]);
+        return Ok(vec![(block, Declaring::select(runtimes, &hash.0, &prepared))]);
     };
     let substitute =
         runtimes.admitted(write, &replacement.hash(), || Ok(Some(replacement.blob())))?;
     let replaced = match substitute {
         Some(substitute) => {
             let prepared = runtimes.declared(write, substitute)?;
-            Declaring::of(runtimes, &replacement.hash(), &prepared)
+            Declaring::select(runtimes, &replacement.hash(), &prepared)
         }
-        None => None,
+        None => return Err(StoreError::MissingRecord),
     };
     // reason: a code replaced from its first state declares nothing, so only its version is read.
     Ok(if from > block {
         let prepared = runtimes.declared(write, admitted)?;
-        vec![(block, Declaring::of(runtimes, &hash.0, &prepared)), (from, replaced)]
+        vec![(block, Declaring::select(runtimes, &hash.0, &prepared)), (from, replaced)]
     } else {
         vec![(block, replaced)]
     })
@@ -646,7 +684,8 @@ pub(crate) fn admit<B: AsRef<[u8]>>(
     let mut history = History::load(&table)?;
     // reason: the code after this one keeps what it is; only what its first runtime is decided
     // against changes.
-    let resumed = next.map(|later| (later, history.code_at(later)));
+    let resumed =
+        next.and_then(|later| in_force(&history.selected, later).map(|code| (later, *code)));
     let after = next.and_then(|later| history.first_known(later));
     let before = block.checked_sub(1).and_then(|at| history.last_known(at));
     let earlier = runtime(write, runtimes, before.and_then(|at| history.code_at(at)).as_ref())?;
@@ -721,11 +760,9 @@ pub(crate) fn read(
         let (key, value) = row?;
         let _ = names.insert(key.value().1.1, shukuzo_core::scale::decode_all(value.value())?);
     }
-    let runtime = (Kind::Storage.tag(), "");
-    for row in table.range((runtime, ("", 0))..=(runtime, ("", u32::MAX)))? {
-        let (key, value) = row?;
-        let held: Held = shukuzo_core::scale::decode_all(value.value())?;
-        let _ = known.insert(key.value().1.1, held != Held::Untyped);
+    for row in selections(table)? {
+        let (at, held) = row?;
+        let _ = known.insert(at, matches!(held, Held::Typed { declared: _, retained: _ }));
     }
     let changes: BTreeSet<u32> = names.keys().chain(known.keys()).copied().collect();
     let mut rows: Vec<(u32, Held)> = Vec::new();
@@ -733,11 +770,34 @@ pub(crate) fn read(
         let held = if in_force(&known, at).copied().unwrap_or(false) {
             in_force(&names, at).cloned().unwrap_or(Held::UNDECLARED)
         } else {
-            Held::Untyped
+            Held::Untyped(None)
         };
-        if rows.last().map(|(_, last)| last).unwrap_or(&Held::Untyped) != &held {
+        if rows.last().map(|(_, last)| last).unwrap_or(&Held::Untyped(None)) != &held {
             rows.push((at, held));
         }
     }
     Ok(rows)
+}
+
+type SelectionRow<'row> = Result<
+    (
+        redb::AccessGuard<'row, ((u8, &'static str), (&'static str, u32))>,
+        redb::AccessGuard<'row, &'static [u8]>,
+    ),
+    redb::StorageError,
+>;
+
+fn selection(row: SelectionRow<'_>) -> Result<(u32, Held), StoreError> {
+    let (key, value) = row?;
+    Ok((key.value().1.1, shukuzo_core::scale::decode_all(value.value())?))
+}
+
+/// The empty storage name records the execution choice, including codes without metadata.
+pub(crate) fn selections<
+    R: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &R,
+) -> Result<impl Iterator<Item = Result<(u32, Held), StoreError>>, StoreError> {
+    let runtime = (Kind::Storage.tag(), "");
+    Ok(table.range((runtime, ("", 0))..=(runtime, ("", u32::MAX)))?.map(selection))
 }

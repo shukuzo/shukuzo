@@ -27,8 +27,6 @@ const RAW_COLUMNS: usize = 4;
 pub(crate) mod events;
 /// Independently retained Arrow output.
 pub mod output;
-/// The block timestamp's primitive type, checked against runtime metadata.
-pub mod timestamp;
 
 /// Metadata allocated when Arrow casts ordinary binary/string arrays to views. Payload,
 /// validity and list-offset buffers remain shared with the source arrays.

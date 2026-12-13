@@ -146,8 +146,7 @@ fn blocks_per_file_requires_whole_open_files() {
     }
 }
 
-/// The identity encoding of the chain inputs is the SDK's hard fork, field by field, then the
-/// timestamp binding.
+/// The identity encoding of the chain inputs is the SDK's hard fork, field by field.
 #[test]
 fn chain_inputs_keep_their_identity_bytes() {
     let fork = crate::chain::AuthoritySetHardFork {
@@ -156,7 +155,7 @@ fn chain_inputs_keep_their_identity_bytes() {
         authorities: vec![(sp_core::ed25519::Public::from_raw([8; 32]).into(), 1)],
         last_finalized: Some(5),
     };
-    let extension = crate::chain::extension::Extension::new(vec![fork], None);
+    let extension = crate::chain::extension::Extension::new(vec![fork]);
     let expected = [
         "04",
         "0300000000000000",
@@ -166,14 +165,13 @@ fn chain_inputs_keep_their_identity_bytes() {
         &"08".repeat(32),
         "0100000000000000",
         "0105000000",
-        "00",
     ]
     .concat();
     assert_eq!(
         hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(u32::MAX))),
         expected
     );
-    assert_eq!(hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(99))), "0000");
+    assert_eq!(hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(99))), "00");
 }
 
 /// A store's first startup asks the genesis code for the genesis authorities, as the SDK client

@@ -36,7 +36,7 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         extrinsics_root: input.genesis().extrinsics_root,
         digest: Default::default(),
     };
-    let second = Header { number: 101, parent_hash: first.hash(), ..first.clone() };
+    let second = shukuzo_test_support::history::child(&first, first.state_root);
     let forks: Vec<_> = [&first, &second]
         .into_iter()
         .enumerate()

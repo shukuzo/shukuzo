@@ -1,21 +1,18 @@
 use core::fmt;
 use core::num::NonZeroUsize;
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use shukuzo_core::merkle::{Entry, StorageBytes, descendant_depths};
+use shukuzo_core::merkle::Entry;
 use sp_core::H256;
-use sp_runtime::traits::BlakeTwo256;
-use trie_db::NodeCodec as _;
-use trie_db::node::{Node, Value};
 
+use crate::StoreError;
 use crate::file::{self, Kind, Storage};
 use crate::finality::{self, Finalized};
 use crate::import::Direction;
 use crate::pin::Pin;
-use crate::{BlockTimes, StoreError};
 
 mod extrinsics;
 #[cfg(test)]
@@ -32,7 +29,6 @@ pub struct Blocks {
     hold: crate::store::Hold,
     headers: HeaderSources,
     bodies: Option<BodySources>,
-    timestamps: Option<TimestampSources>,
     appended: u64,
     _charge: shukuzo_core::memory::Charge,
 }
@@ -124,53 +120,6 @@ impl BodySources {
     }
 }
 
-/// Timestamp reads keep only the overlapping Merkle files and the flat base and writes.
-struct TimestampSources {
-    files: crate::store::Catalogue,
-    flat: Option<FlatMerkle>,
-    kept: Vec<RangeInclusive<u32>>,
-}
-
-type TimestampRows = BTreeMap<u32, BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>>;
-
-struct FlatMerkle {
-    from: u32,
-    merkle: shukuzo_core::merkle::MerkleValues,
-    writes: Vec<Arc<crate::state::Lineage>>,
-}
-
-impl TimestampSources {
-    fn capture(
-        published: &crate::store::Committed,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Self, StoreError> {
-        let facts = &published.published;
-        let kind = Kind::Chain(file::Chain::Merkle);
-        let files = facts.catalogue.blocks(&[kind], blocks);
-        charge.grow(files.slice_bytes()?)?;
-        let from = facts.drained();
-        let flat = if from <= *blocks.end() {
-            let mut writes = Vec::new();
-            for (_, range, source) in &published.sources {
-                if *range.start() > *blocks.end() {
-                    break;
-                }
-                if *range.end() > from {
-                    charge.reserve(&mut writes, 1)?;
-                    writes.push(Arc::clone(source));
-                }
-            }
-            Some(FlatMerkle { from, merkle: facts.drained_merkle.clone(), writes })
-        } else {
-            None
-        };
-        let kept = facts.states(*blocks.end());
-        charge.grow(kept.capacity() * size_of::<RangeInclusive<u32>>())?;
-        Ok(Self { files, flat, kept })
-    }
-}
-
 /// A directional part of a body read, either a gap or a kept range and its first block.
 type BodySelection = ControlFlow<RangeInclusive<u32>, (RangeInclusive<u32>, u32)>;
 
@@ -185,15 +134,6 @@ struct BodyWalk<'walk> {
     max_blocks: usize,
     /// The byte target, which the last body may cross.
     max_bytes: usize,
-}
-
-/// Whether a timestamp row is the first of its fold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Position {
-    /// The first row, whose key depth is read from its neighbours.
-    First,
-    /// A later row, whose key sits at full depth.
-    Later,
 }
 
 impl fmt::Debug for Blocks {
@@ -633,199 +573,6 @@ impl Blocks {
         }
         Ok(None)
     }
-
-    /// Refuses any gap in the captured post-states that supply timestamps.
-    pub fn require_timestamp_states(&self, states: &RangeInclusive<u32>) -> Result<(), StoreError> {
-        let Some(sources) = &self.timestamps else {
-            return Err(StoreError::MissingHistory { block: *states.start() });
-        };
-        crate::store::require_kept(&sources.kept, states)
-    }
-
-    /// The captured intervals over which the declared timestamp key holds a value.
-    #[expect(
-        clippy::type_complexity,
-        reason = "timestamp intervals keep optional inline or hashed bytes"
-    )]
-    pub fn timestamps_for_key(
-        &self,
-        key: &[u8; size_of::<H256>()],
-        states: RangeInclusive<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
-        self.require_timestamp_states(&states)?;
-        self.timestamp_values(key, states, admit)
-    }
-
-    #[expect(
-        clippy::type_complexity,
-        reason = "timestamp intervals keep optional inline or hashed bytes"
-    )]
-    fn timestamp_values(
-        &self,
-        key: &[u8; size_of::<H256>()],
-        states: RangeInclusive<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
-        let states =
-            (*states.start()).max(*self.blocks.start())..=(*states.end()).min(*self.blocks.end());
-        if states.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(sources) = &self.timestamps else {
-            return Err(StoreError::MissingHistory { block: *states.start() });
-        };
-        finality::admission(
-            admit,
-            crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-        )?;
-        let mut values = BTreeMap::from([(0, None)]);
-        let through = self.timestamp_files(&states, &sources.files, key, admit, &mut values)?;
-        if let Some(flat) = &sources.flat {
-            Self::timestamp_flat(&states, flat, key.as_slice(), through, admit, &mut values)?;
-        }
-        timestamp_intervals(&states, values, admit)
-    }
-
-    /// Folds the timestamp values of the merkle files overlapping `states` into `values`,
-    /// returning the last block they cover.
-    fn timestamp_files(
-        &self,
-        states: &RangeInclusive<u32>,
-        files: &crate::store::Catalogue,
-        key: &[u8],
-        admit: &mut shukuzo_core::memory::Charge,
-        values: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    ) -> Result<Option<u32>, StoreError> {
-        let mut through: Option<u32> = None;
-        let kind = Kind::Chain(file::Chain::Merkle);
-        for (_, record) in files {
-            let file::Domain { first, last } = file::domain(&kind, &record.record().range);
-            let range = first..=last;
-            if *range.start() > *states.end() || range.end() < states.start() {
-                continue;
-            }
-            let pin = record.held(&self.chain.genesis_hash(), &kind);
-            if let Some(after) =
-                through.filter(|end| *range.start() <= *end).and_then(|end| end.checked_add(1))
-            {
-                let _ = values.remove(&after);
-            }
-            if !values.contains_key(range.start()) {
-                finality::admission(
-                    admit,
-                    crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-                )?;
-            }
-            let _ = values.insert(*range.start(), None);
-            through = through.max(Some(*range.end()));
-            if let Some(after) = through.and_then(|end| end.checked_add(1)) {
-                if !values.contains_key(&after) {
-                    finality::admission(
-                        admit,
-                        crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-                    )?;
-                }
-                let _ = values.insert(after, None);
-            }
-            let selected =
-                (*range.start()).max(*states.start())..=(*range.end()).min(*states.end());
-            read_timestamps(&pin, *range.start(), selected, key, values, admit)?;
-        }
-        Ok(through)
-    }
-
-    /// Folds the timestamp values of the flat tables, read at the drained point and rolled
-    /// forward through `states`, into `values`.
-    fn timestamp_flat(
-        states: &RangeInclusive<u32>,
-        flat: &FlatMerkle,
-        key: &[u8],
-        through: Option<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-        values: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    ) -> Result<(), StoreError> {
-        let from = flat.from;
-        if from <= *states.end() {
-            // reason: the key's depth at the drained point follows from its two neighbours alone.
-            let elements = flat.merkle.elements();
-            let at = elements.partition_point(|element| element.key() < key);
-            let found = elements.get(at).filter(|element| element.key() == key);
-            let before = at.checked_sub(1).and_then(|before| elements.get(before));
-            let next = elements.get(at + usize::from(found.is_some()));
-            let mut parent = BTreeMap::new();
-            for element in found.into_iter().chain(before).chain(next) {
-                parent_node(&mut parent, element.key(), &element.value(), admit)?;
-            }
-            finality::admission(
-                admit,
-                crate::availability::tree_bytes::<(
-                    u32,
-                    BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
-                )>(1)?,
-            )?;
-            let mut rows = TimestampRows::from([(from, parent)]);
-            flat.changes_through(key, *states.end(), &mut rows, admit)?;
-            if let Some(after) = through
-                .filter(|end| from <= end.saturating_add(1))
-                .and_then(|end| end.checked_add(1))
-            {
-                let _ = values.remove(&after);
-            }
-            if !values.contains_key(&from) {
-                finality::admission(
-                    admit,
-                    crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-                )?;
-            }
-            let _ = values.insert(from, None);
-            fold_timestamps(rows, key, values, admit)?;
-        }
-        Ok(())
-    }
-}
-
-impl FlatMerkle {
-    /// Adds the selected timestamp writes after the base, through `end`.
-    fn changes_through(
-        &self,
-        key: &[u8],
-        end: u32,
-        rows: &mut TimestampRows,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        for source in &self.writes {
-            for changes in source.changes() {
-                let number = changes.number();
-                if number <= self.from {
-                    continue;
-                }
-                if number > end {
-                    return Ok(());
-                }
-                let Some(row) = crate::generation::merkle_written(changes, key) else { continue };
-                let value = row.value;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "a deletion has no value bytes to keep"
-                )]
-                finality::admission(
-                    admit,
-                    key.len()
-                        + value.map_or(0, |value| value.bytes.len())
-                        + crate::availability::tree_bytes::<(
-                            Vec<u8>,
-                            Option<StorageBytes<Vec<u8>>>,
-                        )>(2)?,
-                )?;
-                let _ = rows
-                    .entry(number)
-                    .or_insert(BTreeMap::new())
-                    .insert(Vec::from(key), value.map(StorageBytes::into_owned));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Captures the headers, body sources and appended proof count of `published` under `hold`.
@@ -835,7 +582,6 @@ pub(crate) fn capture_view(
     blocks: RangeInclusive<u32>,
     hold: crate::store::Hold,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    block_times: BlockTimes,
 ) -> Result<Blocks, StoreError> {
     let head_number = head.header().number;
     crate::availability::requested(&blocks, head)?;
@@ -853,10 +599,6 @@ pub(crate) fn capture_view(
     } else {
         None
     };
-    let timestamps = match block_times {
-        BlockTimes::Included => Some(TimestampSources::capture(published, &blocks, &mut charge)?),
-        BlockTimes::Omitted => None,
-    };
     let headers = HeaderSources::capture(published, &blocks, &mut charge)?;
     Ok(Blocks {
         at: (head_number, head.hash()),
@@ -868,7 +610,6 @@ pub(crate) fn capture_view(
         hold: hold.captured(),
         headers,
         bodies,
-        timestamps,
         appended: u64::from(published.published.appended),
         _charge: charge,
     })
@@ -974,222 +715,4 @@ fn bodies_batch(
         walk.direction,
     );
     extrinsics::read_batch(rows, walk, output, budget, admit, active)
-}
-
-/// Adds the merkle node `name` holding `value` to the flat parent rows, admitted first.
-fn parent_node(
-    parent: &mut BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
-    name: &[u8],
-    value: &StorageBytes<&[u8]>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(), StoreError> {
-    finality::admission(
-        admit,
-        name.len()
-            + value.bytes.len()
-            + crate::availability::tree_bytes::<(Vec<u8>, Option<StorageBytes<Vec<u8>>>)>(1)?,
-    )?;
-    let _ = parent.insert(
-        Vec::from(name),
-        Some(StorageBytes { hashed: value.hashed, bytes: Vec::from(value.bytes) }),
-    );
-    Ok(())
-}
-
-#[expect(
-    clippy::type_complexity,
-    reason = "timestamp intervals keep optional inline or hashed bytes"
-)]
-fn timestamp_intervals(
-    states: &RangeInclusive<u32>,
-    values: BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
-    let mut values = values.into_iter().peekable();
-    let mut output = Vec::new();
-    while let Some((first, value)) = values.next() {
-        let to = match values.peek() {
-            Some((next, _)) => next - 1,
-            None => *states.end(),
-        };
-        if first <= *states.end() && to >= *states.start() {
-            if output.len() == output.capacity() {
-                let additional = output.capacity().max(1);
-                finality::admission(
-                    admit,
-                    additional * size_of::<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>(),
-                )?;
-                output.reserve_exact(additional);
-            }
-            output.push((first.max(*states.start())..=to.min(*states.end()), value));
-        }
-    }
-    Ok(output)
-}
-
-/// Reads the version at the window start, then only the selected key's writes within the window.
-fn read_timestamps(
-    pin: &Pin<'_>,
-    base: u32,
-    blocks: RangeInclusive<u32>,
-    key: &[u8],
-    output: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(), StoreError> {
-    let (region, opening) = pin.region()?;
-    let workspace = pin.region_bytes(&region)?;
-    let mut working = crate::import::charge(admit.budget(), workspace)?;
-    let start = *blocks.start();
-    let (mut pages, mut decoding) =
-        (pin.opened(&region, opening, workspace)?, file::raw::paged::Decoding::default());
-    let seed = if let Some(selected) = pages.select(&mut decoding, key, start)? {
-        let bytes = key.len().checked_add(selected.payload()).ok_or(StoreError::SizeOverflow)?;
-        finality::admission(&mut working, bytes)?;
-        Some(pages.row::<file::raw::Row>(&mut decoding, key, &selected, bytes)?)
-    } else {
-        None
-    };
-    drop(pages);
-    if let Some(row) = seed {
-        let depth = if row.block == base {
-            crate::inventory::base_depth(
-                pin,
-                workspace,
-                base,
-                key,
-                &mut |bytes| finality::admission(&mut working, bytes),
-                &|| false,
-            )?
-            .expect("an uncancelled seed read has a depth")
-        } else {
-            key.len() * 2
-        };
-        let encoded = file::storage(row.payload())?.map(|node| node.bytes);
-        let value = timestamp_node(encoded, key, depth, admit)?;
-        record_timestamp(output, start, value, admit)?;
-    }
-
-    if start < *blocks.end() {
-        let mut rows = pin.scan_keys(workspace, start + 1..=*blocks.end(), None)?;
-        finality::admission(&mut working, 2 * key.len())?;
-        rows.seek_versions(Vec::from(key));
-        let mut capacity = rows.key_scan_bytes()?;
-        finality::admission(&mut working, capacity)?;
-        while let Some(required) = rows.required()? {
-            if required > capacity {
-                finality::admission(&mut working, required - capacity)?;
-                capacity = required;
-            }
-            let Some(batch) = rows.read(required)? else { break };
-            for row in batch {
-                let encoded = file::storage(row.payload())?.map(|node| node.bytes);
-                let value = timestamp_node(encoded, key, key.len() * 2, admit)?;
-                record_timestamp(output, row.block, value, admit)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn record_timestamp(
-    values: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    block: u32,
-    value: Option<StorageBytes<Vec<u8>>>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(), StoreError> {
-    if !values.contains_key(&block) {
-        finality::admission(
-            admit,
-            crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-        )?;
-    }
-    let _ = values.insert(block, value);
-    Ok(())
-}
-
-fn fold_timestamps(
-    rows: TimestampRows,
-    id: &[u8],
-    output: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<(), StoreError> {
-    let key = id;
-    let mut position = Position::First;
-    let mut value: Option<StorageBytes<Vec<u8>>> = None;
-    for (number, changes) in rows {
-        if position == Position::First || changes.contains_key(key) {
-            value = timestamp_value(&changes, key, position, admit)?;
-        }
-        position = Position::Later;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an absent timestamp carries no inline or hashed value bytes"
-        )]
-        finality::admission(admit, value.as_ref().map_or(0, |value| value.bytes.len()))?;
-        record_timestamp(output, number, value.clone(), admit)?;
-    }
-    Ok(())
-}
-
-/// The timestamp value `changes` stores under `key`, none for a deletion or an absent key.
-fn timestamp_value(
-    changes: &BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
-    key: &[u8],
-    position: Position,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
-    let Some(Some(node)) = changes.get(key) else { return Ok(None) };
-    let depth = match position {
-        Position::First => key_depth(changes, key, admit)?,
-        Position::Later => key.len() * 2,
-    };
-    timestamp_node(Some(node.bytes.as_slice()), key, depth, admit)
-}
-
-fn timestamp_node(
-    encoded: Option<&[u8]>,
-    key: &[u8],
-    depth: usize,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
-    let Some(encoded) = encoded else { return Ok(None) };
-    finality::admission(admit, encoded.len())?;
-    let (partial, value) = match sp_trie::NodeCodec::<BlakeTwo256>::decode(encoded)
-        .map_err(shukuzo_core::merkle::MerkleError::from)?
-    {
-        Node::Leaf(partial, value) => (partial, Some(value)),
-        Node::NibbledBranch(partial, _, value) => (partial, value),
-        Node::Empty | Node::Extension(..) | Node::Branch(..) => {
-            unreachable!("stored boundary node")
-        }
-    };
-    // A longer partial belongs to a descendant, not to the timestamp key itself.
-    Ok(value.filter(|_| partial.len() == key.len() * 2 - depth).map(|value| match value {
-        Value::Inline(value) => StorageBytes::inline(Vec::from(value)),
-        Value::Node(value) => StorageBytes::hashed(Vec::from(value)),
-    }))
-}
-
-/// The depth of `key` among the keys of `changes`, from its neighbours.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "one bound of each range is unbounded, so the bounds cannot be inverted"
-)]
-fn key_depth(
-    changes: &BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
-    key: &[u8],
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<usize, StoreError> {
-    let before = changes
-        .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
-        .next_back()
-        .map(|(key, _)| key.as_slice());
-    let after = changes
-        .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
-        .next()
-        .map(|(key, _)| key.as_slice());
-    let index = usize::from(before.is_some());
-    finality::admission(admit, 3 * size_of::<usize>())?;
-    let depths = descendant_depths(before.into_iter().chain(core::iter::once(key)).chain(after));
-    Ok(*depths.get(index).expect("a depth is listed for every key"))
 }

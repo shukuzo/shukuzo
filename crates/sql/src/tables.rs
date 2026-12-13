@@ -30,7 +30,7 @@ use shukuzo_core::extrinsic::table::Table;
 use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Requested};
-use shukuzo_store::{BlockTimes, ReadView, Store, StoreError, code, schema};
+use shukuzo_store::{ReadView, Store, StoreError, code, schema};
 use sp_core::storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,6 +38,8 @@ use std::sync::{Arc, OnceLock};
 
 /// The width of a metadata identity in bytes.
 pub(crate) const IDENTITY_LEN: usize = 32;
+
+const FIXED_COLUMNS: usize = 3;
 
 pub(crate) struct Tables {
     pub store: Arc<Store>,
@@ -167,6 +169,7 @@ struct RequestedRelation {
     name: TableReference,
     args: Vec<ScalarValue>,
     call: Option<Call>,
+    writes: Option<RangeInclusive<u32>>,
 }
 
 /// The table function resolves constant arguments in its statement's prepared inputs.
@@ -203,7 +206,8 @@ impl FixedSchema {
         let body = table::views(&self.body);
         let fields =
             crate::outcome::declared(&self.source.store, self.source.metadata.as_ref(), &body)?;
-        let table: Arc<dyn TableProvider> = Arc::new(table::extrinsics(table::empty(fields)?)?);
+        let fields = table::extrinsics(table::empty(fields)?)?.schema();
+        let table: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(block::time::fields(&fields)));
         *cached = Some(Arc::clone(&table));
         Ok(table)
     }
@@ -382,6 +386,9 @@ impl Tables {
                 (BTreeSet::from([own.entry.clone()]), point.capture_start()..=*block)
             }
             Call::Changes { runs, blocks, name: _, chain: _, keys: _, columns: _ } => {
+                if blocks.is_empty() {
+                    return Ok(None);
+                }
                 (runs.iter().map(|run| run.declared.entry.clone()).collect(), blocks.clone())
             }
             Call::Lookup { entry, blocks, occurrence: _, value: _ } => {
@@ -427,7 +434,9 @@ pub(crate) fn declare(
             Arc::new(EmptyTable::new(relation.fields())),
         )?;
     }
-    for (name, fields) in [("blocks", block::fields()), ("events", events::fields())] {
+    for (name, fields) in
+        [("blocks", block::fields()), ("events", block::time::fields(&events::fields()))]
+    {
         let _ = fixed.register_table(String::from(name), Arc::new(EmptyTable::new(fields)))?;
     }
     let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
@@ -504,7 +513,74 @@ impl PreparedCall {
     }
 }
 
-/// The call `name` makes with constant `values`, the declared defaults completing them.
+/// The numeric and temporal bounds on one occurrence, before it chooses a file.
+struct Bounds {
+    blocks: Option<RangeInclusive<u32>>,
+    times: Option<Box<block::time::Filter>>,
+    projected: bool,
+}
+
+impl Bounds {
+    fn storage(
+        &mut self,
+        columns: &arguments::Columns,
+        declaration: &storage::Declaration,
+    ) -> Result<()> {
+        if columns.alias_count() != 0 {
+            let block = declaration.storage.fields().index_of("block")?;
+            self.projected = columns.uses_time(block + 1);
+        }
+        Ok(())
+    }
+
+    fn point(
+        &mut self,
+        statement: &Statement,
+        points: Points,
+        call: &Call,
+        columns: &arguments::Columns,
+    ) -> Result<Option<RangeInclusive<u32>>> {
+        if points.fields_only(call) {
+            return Ok(None);
+        }
+        let Call::Point { name: _, block, chain: _, own, lookup: _ } = call else {
+            unreachable!("point requests prepare a point call")
+        };
+        self.storage(columns, own)?;
+        self.writes(statement, *block)
+    }
+
+    /// A point can return any last write from the imported state through the point.
+    fn writes(&self, statement: &Statement, last: u32) -> Result<Option<RangeInclusive<u32>>> {
+        if !self.projected && self.times.is_none() {
+            return Ok(None);
+        }
+        let clock = statement.view.clock().map_err(external("timestamp"))?;
+        let state = *clock.blocks().start() - 1;
+        let blocks = self.select(statement, state..=last, "block")?;
+        Ok(if self.times.is_some() || self.blocks.is_some() { Some(blocks) } else { None })
+    }
+
+    fn select(
+        &self,
+        statement: &Statement,
+        mut blocks: RangeInclusive<u32>,
+        name: &'static str,
+    ) -> Result<RangeInclusive<u32>> {
+        if let Some(bounds) = &self.blocks {
+            blocks = *blocks.start().max(bounds.start())..=*blocks.end().min(bounds.end());
+        }
+        if self.projected || self.times.is_some() {
+            let clock = statement.view.clock().map_err(external("timestamp"))?;
+            if let Some(times) = &self.times {
+                blocks = block::time::narrowed(&clock, blocks, &times.span, &times.written, name)?;
+            }
+            block::time::require(&clock, &blocks, name)?;
+        }
+        Ok(blocks)
+    }
+}
+
 fn request(
     statement: &Statement,
     state: &SessionState,
@@ -512,8 +588,10 @@ fn request(
     values: &[ScalarValue],
     keys: &[(usize, ScalarValue)],
     columns: arguments::Columns,
+    bounds: &mut Bounds,
 ) -> Result<Call> {
     let last = statement.tables.head.header().number;
+    let store = &statement.tables.store;
     Ok(match (name, values) {
         ("table_changes", [reference, from, rest @ ..]) if rest.len() <= 1 => {
             let entry_name = source(state, reference)?;
@@ -530,28 +608,20 @@ fn request(
                     "invalid table_changes range {from}..={to} at session block {last}"
                 )));
             }
-            let blocks = from..=to;
+            let declared = storage::Declared::read(&statement.view, store, &entry_name, last)?;
+            let (chain, latest) = declared.chain(&entry_name)?;
+            bounds.storage(&columns, &latest)?;
+            let blocks = bounds.select(statement, from..=to, "block")?;
             let held = statement.view.write_ranges(&statement.tables.head);
             require_held(&blocks, &held).map_err(external("table_changes"))?;
-            let declared = storage::Declared::read(
-                &statement.view,
-                &statement.tables.store,
-                &entry_name,
-                last,
-            )?;
             let runs = declared.runs(&entry_name, &blocks)?;
-            let (chain, _) = declared.chain(&entry_name)?;
             Call::Changes { name: entry_name, chain, runs, blocks, keys: Vec::from(keys), columns }
         }
         ("table_versions", [reference]) => {
             let entry_name = source(state, reference)?;
-            let declared = storage::Declared::read(
-                &statement.view,
-                &statement.tables.store,
-                &entry_name,
-                last,
-            )?;
-            let (chain, _) = declared.chain(&entry_name)?;
+            let declared = storage::Declared::read(&statement.view, store, &entry_name, last)?;
+            let (chain, latest) = declared.chain(&entry_name)?;
+            bounds.storage(&columns, &latest)?;
             Call::Versions { name: entry_name, declared, chain, keys: Vec::from(keys), columns }
         }
         ("events" | "index", [path, value, range @ ..]) if range.len() <= 2 => {
@@ -574,7 +644,7 @@ fn request(
                 occurrence,
                 entry: Entry::Index(path),
                 value: value.clone(),
-                blocks: start..=end,
+                blocks: bounds.select(statement, start..=end, "block")?,
             }
         }
         _ => {
@@ -589,7 +659,7 @@ fn runtime_request(
     name: &str,
     values: &[ScalarValue],
     columns: arguments::Columns,
-    block_bounds: Option<RangeInclusive<u32>>,
+    bounds: &Bounds,
 ) -> Result<Call> {
     let [owner, method, inputs @ .., point, first, last] = values else {
         return Err(DataFusionError::Plan(format!(
@@ -599,10 +669,7 @@ fn runtime_request(
     let head = statement.tables.head.header().number;
     let blocks = call::blocks(name, point, first, last, head)?;
     let layout_block = *blocks.end();
-    let blocks = match block_bounds {
-        Some(bounds) => (*blocks.start()).max(*bounds.start())..=(*blocks.end()).min(*bounds.end()),
-        None => blocks,
-    };
+    let blocks = bounds.select(statement, blocks, "block")?;
     Ok(Call::Runtime {
         executor: Arc::clone(executor),
         call: call::Request {
@@ -813,6 +880,12 @@ impl Statement {
         keys: &[(usize, ScalarValue)],
         columns: &arguments::Columns,
     ) -> Result<ViewTable> {
+        if blocks.is_empty() {
+            let fields =
+                storage::chain_shape(self, name, self.tables.head.header().number, chain, columns)?
+                    .fields();
+            return Ok(ViewTable::new(table::empty(table::views(&fields))?, None));
+        }
         let captured = self.captured();
         let intervals: Vec<_> =
             captured.writes().iter().filter(|range| !range.is_empty()).cloned().collect();
@@ -846,7 +919,7 @@ impl Statement {
             captured.kept(&entry, visible).map_err(external("extrinsics"))?
         };
         require_held(&blocks, &held).map_err(external("extrinsics"))?;
-        let aligned = if reads_body_layout(columns) || columns.body_aliases() > 2 {
+        let aligned = if reads_body_layout(columns) || columns.alias_count() > FIXED_COLUMNS {
             Some(self.extrinsic_shape(&blocks, columns)?)
         } else {
             None
@@ -893,7 +966,7 @@ impl Statement {
                         "the runtime has no portable extrinsics declaration at block {first}"
                     )));
                 }
-                Held::Untyped => {
+                Held::Untyped(_) => {
                     return Err(DataFusionError::Plan(format!(
                         "extrinsic metadata is unavailable at block {first}"
                     )));
@@ -913,18 +986,19 @@ impl Statement {
         Ok(Arc::new(aligned))
     }
 
-    fn prepare_named(&self, call: Call, points: Points) -> Result<Arc<dyn TableProvider>> {
+    fn prepare(
+        &self,
+        call: Call,
+        points: Points,
+        writes: Option<RangeInclusive<u32>>,
+    ) -> Result<Arc<dyn TableProvider>> {
         if points == Points::Fields
             && let Call::Point { name, block, chain, own, lookup: _ } = &call
         {
             let fields = point_fields(Some(self), name, chain, own, *block)?;
             return Ok(Arc::new(EmptyTable::new(fields)));
         }
-        self.prepare(call)
-    }
-
-    fn prepare(&self, call: Call) -> Result<Arc<dyn TableProvider>> {
-        Ok(match call {
+        let table: Arc<dyn TableProvider> = match call {
             Call::Fixed(fixed) => self.fixed(fixed)?,
             Call::Events(blocks) => Arc::new(events::ordinary(self, blocks)?),
             Call::Blocks { blocks, columns } => self.held_blocks(blocks, &columns)?,
@@ -954,7 +1028,11 @@ impl Statement {
             Call::Runtime { executor, call: requested, columns, layout_block } => {
                 Arc::new(call::table(self, executor, &requested, &columns, layout_block)?)
             }
-        })
+        };
+        if table.schema().index_of("block").is_ok() {
+            return Ok(Arc::new(block::time::column(table, self.view.clone(), writes)?));
+        }
+        Ok(table)
     }
 
     /// The fixed relation over every block through the head, with its status.
@@ -974,12 +1052,7 @@ impl Statement {
             }
         }
         let prepared = self.preparation()?;
-        let table = block::table(&prepared, blocks.clone(), self.control.authority())?;
-        if columns.uses("timestamp") {
-            let source = prepared.blocks().map_err(external("blocks"))?;
-            block::require_timestamps(&source, prepared.source(), blocks.clone())
-                .map_err(external("blocks timestamp"))?;
-        }
+        let table = block::table(&prepared, blocks.clone())?;
         Ok(Arc::new(status::table(
             self,
             table.logical_plan().clone(),
@@ -1047,14 +1120,14 @@ impl Statement {
                 !matches!(call, Call::Extrinsics { blocks: _, columns: _, signer: _ })
             });
         }
-        let requested = requested_relations(&statement, executor, state, calls)?;
+        let requested = requested_relations(&statement, executor, state, calls, points)?;
         statement.capture_relations(
             state,
             relations
                 .iter()
                 .map(|(_, call)| call)
-                .filter(|call| !points.fields_only(call))
-                .chain(requested.iter().filter_map(|request| request.call.as_ref())),
+                .chain(requested.iter().filter_map(|request| request.call.as_ref()))
+                .filter(|call| !points.fields_only(call)),
         )?;
         let mut providers = Vec::with_capacity(relations.len());
         let mut variant_ranges = BTreeMap::new();
@@ -1062,9 +1135,9 @@ impl Statement {
             if let Some(blocks) = variant_range(&call) {
                 let _ = variant_ranges.insert(name.clone(), blocks);
             }
-            providers.push((name, statement.prepare_named(call, points)?));
+            providers.push((name, statement.prepare(call, points, None)?));
         }
-        let functions = statement.prepare_calls(requested)?;
+        let functions = statement.prepare_calls(requested, points)?;
         let prepared =
             PreparedStatement { relations: providers, catalogs, variant_ranges, calls: functions };
         Ok((statement, prepared))
@@ -1077,12 +1150,8 @@ impl Statement {
     ) -> Result<()> {
         let mut inputs = Vec::new();
         let mut lookups = Vec::new();
-        let mut block_times = BlockTimes::Omitted;
         for call in calls {
             if let Some(input) = self.tables.input(&self.view, call)? {
-                if uses_block_times(call) {
-                    block_times = BlockTimes::Included;
-                }
                 collect_lookups(call, &input.blocks, &mut lookups);
                 inputs.push(input);
             }
@@ -1094,18 +1163,22 @@ impl Statement {
         let budget = history::query(&self.pool)?;
         let capture = self
             .view
-            .history_with_lookups(&self.tables.head, &inputs, &lookups, Some(&budget), block_times)
+            .history_with_lookups(&self.tables.head, &inputs, &lookups, Some(&budget))
             .map_err(external("tables"))?;
         self.retain_history(capture);
         Ok(())
     }
 
-    fn prepare_calls(&self, requested: Vec<RequestedRelation>) -> Result<Arc<[PreparedCall]>> {
+    fn prepare_calls(
+        &self,
+        requested: Vec<RequestedRelation>,
+        points: Points,
+    ) -> Result<Arc<[PreparedCall]>> {
         let mut functions = Vec::with_capacity(requested.len());
-        for RequestedRelation { locations, name, args, call } in requested {
+        for RequestedRelation { locations, name, args, call, writes } in requested {
             let variant_range = call.as_ref().and_then(variant_range);
             let body = matches!(&call, Some(Call::Extrinsics { blocks: _, columns: _, signer: _ }));
-            let table = call.map(|call| self.prepare(call)).transpose()?;
+            let table = call.map(|call| self.prepare(call, points, writes)).transpose()?;
             functions.push(PreparedCall { locations, name, args, variant_range, body, table });
         }
         Ok(Arc::from(functions))
@@ -1180,75 +1253,75 @@ fn collect_lookups(call: &Call, blocks: &RangeInclusive<u32>, lookups: &mut Vec<
     }
 }
 
-fn uses_block_times(call: &Call) -> bool {
-    matches!(call, Call::Blocks { blocks: _, columns } if columns.uses("timestamp"))
-}
-
 fn requested_relations(
     statement: &Statement,
     executor: Option<&Arc<Executor>>,
     state: &SessionState,
     calls: arguments::Calls,
+    points: Points,
 ) -> Result<Vec<RequestedRelation>> {
     let mut requested = Vec::new();
-    for arguments::Call { locations, source, keys, signer, columns, block_bounds } in calls {
+    let head = statement.tables.head.header().number;
+    for arguments::Call { locations, source, keys, signer, columns, block_bounds, times } in calls {
+        let mut bounds =
+            Bounds { blocks: block_bounds, times, projected: columns.uses_root("timestamp") };
         let relation = match source {
             arguments::Source::Function { name, values } => {
+                bounds.projected = columns.uses_time(1);
                 let prepared = if let Some(executor) = executor
                     && matches!(name.as_str(), "runtime_call" | "view_function")
                 {
-                    Some(runtime_request(
-                        statement,
-                        executor,
-                        &name,
-                        &values,
-                        columns,
-                        block_bounds,
-                    )?)
+                    Some(runtime_request(statement, executor, &name, &values, columns, &bounds)?)
                 } else if arguments::functions(None).any(|function| function.name == name) {
-                    Some(request(statement, state, &name, &values, &keys, columns)?)
+                    Some(request(statement, state, &name, &values, &keys, columns, &mut bounds)?)
                 } else {
                     None
                 };
+                let writes =
+                    if name == "table_versions" { bounds.writes(statement, head)? } else { None };
                 RequestedRelation {
                     locations,
                     name: TableReference::bare(name),
                     args: values,
                     call: prepared,
+                    writes,
                 }
             }
             arguments::Source::Bodies { name, end } => {
                 let events = name.table() == "events";
-                let blocks = coordinate_blocks(
-                    block_bounds,
-                    end,
-                    u32::from(!events),
-                    statement.tables.head.header().number,
-                );
+                if events {
+                    bounds.projected = columns.uses_time(1);
+                }
+                let blocks =
+                    coordinate_blocks(bounds.blocks.clone(), end, u32::from(!events), head);
+                let blocks = bounds.select(statement, blocks, "block")?;
                 let call = if events {
                     Call::Events(blocks)
                 } else {
                     Call::Extrinsics { blocks, columns, signer }
                 };
-                RequestedRelation { locations, name, args: Vec::new(), call: Some(call) }
+                RequestedRelation {
+                    locations,
+                    name,
+                    args: Vec::new(),
+                    call: Some(call),
+                    writes: None,
+                }
             }
             arguments::Source::Blocks { name, end: _ } => {
-                let last = statement.tables.head.header().number;
-                let blocks = match block_bounds {
-                    Some(bounds) => *bounds.start()..=(*bounds.end()).min(last),
-                    None => 0..=last,
-                };
+                let blocks = bounds.select(statement, 0..=head, "number")?;
                 RequestedRelation {
                     locations,
                     name,
                     args: Vec::new(),
                     call: Some(Call::Blocks { blocks, columns }),
+                    writes: None,
                 }
             }
             arguments::Source::Point { name, block } => {
-                let block = point_version(statement, block)?;
                 let call = statement.point(&name, block, &keys)?;
-                RequestedRelation { locations, name, args: Vec::new(), call: Some(call) }
+                let writes = bounds.point(statement, points, &call, &columns)?;
+                RequestedRelation { locations, name, args: Vec::new(), call: Some(call), writes }
             }
         };
         requested.push(relation);
@@ -1272,9 +1345,9 @@ fn point_fields(
     {
         let aligned = storage::point_shape(statement, name, chain, own, block)?;
         // The view owns its field tree. The catalogue can release the alignment here.
-        return Ok(table::views(&aligned.fields()));
+        return Ok(block::time::fields(&table::views(&aligned.fields())));
     }
-    Ok(table::views(&table::unwritten(&native)))
+    Ok(block::time::fields(&table::views(&table::unwritten(&native))))
 }
 
 fn wire_enum(ty: &DataType, depth: crate::session::Depth) -> bool {
@@ -1294,28 +1367,6 @@ fn wire_enum(ty: &DataType, depth: crate::session::Depth) -> bool {
             wire_enum(field.data_type(), below)
         }
         _ => false,
-    }
-}
-
-fn point_version(
-    statement: &Statement,
-    version: Option<arguments::Version>,
-) -> Result<Option<u32>> {
-    match version {
-        None => Ok(None),
-        Some(arguments::Version::Number(block)) => Ok(Some(block)),
-        Some(arguments::Version::Milliseconds(value)) => {
-            let prepared = statement.preparation()?;
-            let blocks = prepared.blocks().map_err(external("TIMESTAMP AS OF"))?;
-            block::time::resolve(
-                prepared.block_time_order().map_err(external("TIMESTAMP AS OF"))?,
-                &blocks,
-                prepared.source(),
-                value,
-                statement.control.authority(),
-            )
-            .map(Some)
-        }
     }
 }
 
@@ -1498,13 +1549,8 @@ pub(crate) mod tests {
                 fields: FieldOwners::default(),
                 preparation: OnceLock::new(),
                 captured: Some(Arc::new(
-                    view.history(
-                        &tables.head,
-                        inputs,
-                        Some(&history::query(pool).unwrap()),
-                        BlockTimes::Omitted,
-                    )
-                    .unwrap(),
+                    view.history(&tables.head, inputs, Some(&history::query(pool).unwrap()))
+                        .unwrap(),
                 )),
                 view,
             }

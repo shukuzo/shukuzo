@@ -193,7 +193,7 @@ fn commits_in_one_transaction() {
             body1.iter().map(Encode::encode).collect(),
             StateVersion::V0,
         ),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(header0.number) + 1),
     };
     let child_root1 = sdk.storage(child_key.as_slice()).unwrap().unwrap();
     let changes2 = vec![(vec![1; 33], Some(vec![14; 64])), (vec![3; 33], None)];
@@ -215,7 +215,7 @@ fn commits_in_one_transaction() {
             body2.iter().map(Encode::encode).collect(),
             StateVersion::V0,
         ),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(u64::from(header1.number) + 1),
     };
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
     let hard_forks = vec![
@@ -507,13 +507,7 @@ fn commits_in_one_transaction() {
         assert_eq!(removed, Some((header2.number, None)));
         assert_eq!(read.open_table(FILES).unwrap().len().unwrap(), closed);
     }
-    let header3 = Header {
-        number: header2.number + 1,
-        parent_hash: header2.hash(),
-        state_root: header2.state_root,
-        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-        digest: Default::default(),
-    };
+    let header3 = shukuzo_test_support::history::child(&header2, header2.state_root);
     let justification = justification::justification(&header3, slice::from_ref(&key), 10, 1);
     let finalized3 = authority
         .advance(slice::from_ref(&header3), Some(&Encode::encode(&justification)[..]))

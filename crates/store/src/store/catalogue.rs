@@ -563,8 +563,7 @@ impl Catalogue {
         Self { kinds: Arc::new(selected), per_file: self.per_file }
     }
 
-    /// Selects the block ranges of the given kinds. Merkle timestamp selection clips on the
-    /// catalogue's first block, before the native domain's predecessor.
+    /// Selects the block ranges of the given kinds.
     pub(crate) fn blocks(&self, kinds: &[Kind], blocks: &RangeInclusive<u32>) -> Self {
         let mut selected = BTreeMap::new();
         let last_key = *blocks.end();

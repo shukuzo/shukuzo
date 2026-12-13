@@ -1,9 +1,8 @@
-use super::{Committed, Hold, Store, metadata_row};
-use crate::chain::Chain;
-use crate::finality::Finalized;
-use crate::{StoreError, availability, code, finality, import};
 use core::fmt;
 use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use redb::ReadableTableMetadata as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
@@ -11,23 +10,10 @@ use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-/// Whether a capture includes the state sources of block timestamps.
-#[derive(Debug, Clone, Copy)]
-pub enum BlockTimes {
-    /// The requested columns include the timestamp.
-    Included,
-    /// The requested columns do not include the timestamp.
-    Omitted,
-}
-
-impl BlockTimes {
-    pub(crate) fn configured(chain: &Chain) -> Self {
-        if chain.extension().timestamp().is_some() { Self::Included } else { Self::Omitted }
-    }
-}
+use crate::finality::{self, Finalized};
+use crate::store::{self, Clock, Committed, Hold, Store};
+use crate::{StoreError, availability, code, import};
 
 /// A publication shared by the captures of a statement. Drop it after selecting those captures;
 /// the resulting readers keep the specific sources they use.
@@ -82,6 +68,11 @@ impl ReadView {
         self.published.published.finalized().map(|head| (head.number(), head.hash()))
     }
 
+    /// The slot file and code runs through this publication's finalized head.
+    pub fn clock(&self) -> Result<Arc<Clock>, StoreError> {
+        store::opened(&self.published.clock, || Clock::capture(self).map(Arc::new)).map(Arc::clone)
+    }
+
     /// The catalogue revision of this publication.
     pub fn revision(&self) -> u64 {
         self.published.published.revision
@@ -89,7 +80,8 @@ impl ReadView {
 
     /// The first point where this publication holds state.
     pub fn first_history_point(&self) -> Result<u32, StoreError> {
-        metadata_row(self.published.metadata()?, super::FIRST)?.ok_or(StoreError::MissingHead)
+        store::metadata_row(self.published.metadata()?, store::FIRST)?
+            .ok_or(StoreError::MissingHead)
     }
 
     /// The selected authenticated header from this publication.
@@ -139,22 +131,20 @@ impl ReadView {
             .map(|source| source.finalized(number, u64::from(appended)))
             .transpose()?
             .filter(|header| !matches!(at, Some(BlockId::Hash(hash)) if header.hash() != *hash));
-        let Some(header) = header else { return Err(super::missing(at, number)) };
+        let Some(header) = header else { return Err(store::missing(at, number)) };
         Ok(Some(header))
     }
 
-    /// Captures block sources and, where requested, the timestamp state sources.
+    /// Captures block sources.
     pub fn blocks(
         &self,
         head: &Finalized,
         blocks: RangeInclusive<u32>,
         query: Option<&Arc<Budget>>,
-        block_times: BlockTimes,
     ) -> Result<import::Blocks, StoreError> {
         availability::requested(&blocks, head)?;
         let lease = Hold::Read(self.store.core.lease(*blocks.start()));
-        let mut captured =
-            import::blocks::capture_view(self, head, blocks, lease, query, block_times)?;
+        let mut captured = import::blocks::capture_view(self, head, blocks, lease, query)?;
         captured.prepare_bodies()?;
         captured.head(self.published.blocks()?, &self.published)?;
         Ok(captured)
@@ -205,15 +195,14 @@ impl ReadView {
         code::declared::names(&table, kind, through)
     }
 
-    /// Selects history and optional timestamp sources from this publication.
+    /// Selects history from this publication.
     pub fn history(
         &self,
         head: &Finalized,
         inputs: &[import::Requested],
         query: Option<&Arc<Budget>>,
-        block_times: BlockTimes,
     ) -> Result<import::History, StoreError> {
-        self.history_with_lookups(head, inputs, &[], query, block_times)
+        self.history_with_lookups(head, inputs, &[], query)
     }
 
     /// Captures history and resolves lookup sources in this publication.
@@ -223,9 +212,8 @@ impl ReadView {
         inputs: &[import::Requested],
         lookups: &[import::LookupSource],
         query: Option<&Arc<Budget>>,
-        block_times: BlockTimes,
     ) -> Result<import::History, StoreError> {
-        import::history::capture(self, head, inputs, lookups, query, block_times)
+        import::history::capture(self, head, inputs, lookups, query)
     }
 
     /// The connected intervals of writes in this publication.

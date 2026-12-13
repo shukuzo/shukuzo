@@ -139,9 +139,9 @@ pub use crate::state::versions::Versions;
 pub use crate::state::{BlockTrie, FlatStorage, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
-    Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, BlockTimeOrder,
-    BlockTimes, Budgets, Cause, Changed, Checked, Closed, End, Holding, ImportHold, Opening,
-    Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
+    Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, Budgets, Cause,
+    Changed, Checked, Clock, Closed, End, Holding, ImportHold, Opening, Randomness, ReadView,
+    Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
 pub use crate::unfinalized::{Materialized, UNFINALIZED_BLOCKS, Unfinalized};
 pub use foldhash::quality::SeedableRandomState;

@@ -337,7 +337,14 @@ impl Node {
         new: NewBlockState,
         body: Vec<sp_runtime::OpaqueExtrinsic>,
     ) -> Header {
-        self.import_block(parent, state, changes, new, body, sp_runtime::Digest::default())
+        self.import_block(
+            parent,
+            state,
+            changes,
+            new,
+            body,
+            history::digest(u64::from(parent.number) + 1),
+        )
     }
 
     fn import_block(

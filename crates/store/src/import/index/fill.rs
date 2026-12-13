@@ -18,7 +18,7 @@ use shukuzo_core::merkle::Entry;
 use crate::file::{self, Kind};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{RunBuilder, Runs, Sources, Wanted};
-use crate::store::{BlockTimes, Committed, ReadView};
+use crate::store::{Committed, ReadView};
 use crate::{Store, StoreError, close, schema};
 use close::changes::Indices;
 
@@ -297,7 +297,7 @@ fn sourced<'closed>(
     let head = store.finalized(None)?.ok_or(StoreError::MissingHead)?;
     let entries = missing.iter().map(|one| one.index.clone()).collect();
     let requested = crate::import::Requested { entries, blocks: blocks.clone() };
-    let captured = view.history(&head, &[requested], None, BlockTimes::configured(store.chain()));
+    let captured = view.history(&head, &[requested], None);
     let Some(history) = unrefused(captured)? else { return Ok(Vec::new()) };
     let mut held = Vec::with_capacity(missing.len());
     for one in missing {

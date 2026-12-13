@@ -14,7 +14,7 @@ use shukuzo_core::merkle::StorageBytes;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator as _};
 use sp_storage::{ChildInfo, StateVersion};
 
@@ -194,17 +194,13 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
                     None
                 };
 
-                let header = Header {
-                    number: parent_record.header.number + 1,
-                    parent_hash: parent_record.hash,
-                    state_root: store_changes.transaction_storage_root,
-                    extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                    digest: sp_runtime::generic::Digest {
-                        logs: vec![sp_runtime::DigestItem::Other(
-                            u64::try_from(id.0).unwrap().to_le_bytes().to_vec(),
-                        )],
-                    },
-                };
+                let mut header = shukuzo_test_support::history::child(
+                    &parent_record.header,
+                    store_changes.transaction_storage_root,
+                );
+                header.digest.push(sp_runtime::DigestItem::Other(
+                    u64::try_from(id.0).unwrap().to_le_bytes().to_vec(),
+                ));
                 let hash = header.hash();
                 let leaf = if *is_best { NewBlockState::Best } else { NewBlockState::Normal };
 

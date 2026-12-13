@@ -4,9 +4,9 @@ use core::ops::RangeInclusive;
 use parking_lot::Mutex;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::code::Run;
+use shukuzo_store::code::{self, Run};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::{BlockTimeOrder, BlockTimes, ReadView, StoreError, code};
+use shukuzo_store::{ReadView, StoreError};
 use sp_core::traits::CallContext;
 use std::sync::Arc;
 
@@ -33,9 +33,8 @@ impl Preparation {
         &self.source
     }
 
-    /// The store's record of the order of its block times.
-    pub(crate) fn block_time_order(&self) -> Result<BlockTimeOrder, StoreError> {
-        self.view.store().block_time_order()
+    pub(crate) const fn view(&self) -> &ReadView {
+        &self.view
     }
 
     pub(crate) fn within(
@@ -76,7 +75,6 @@ impl Preparation {
             &self.finalized,
             self.states.clone(),
             self.query.as_ref(),
-            BlockTimes::Included,
         )?);
         Ok(Arc::clone(self.blocks.lock().get_or_insert(blocks)))
     }

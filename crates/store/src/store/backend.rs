@@ -3304,7 +3304,7 @@ pub(crate) mod tests {
                     body.iter().map(parity_scale_codec::Encode::encode).collect(),
                     StateVersion::V0,
                 ),
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
             };
             (header, changes)
         }
@@ -3871,7 +3871,7 @@ pub(crate) mod tests {
                 parent_hash: parent.hash(),
                 state_root: parent.state_root,
                 extrinsics_root: parent.extrinsics_root,
-                digest: Default::default(),
+                digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
             };
             let _import = store.import_lock().write();
             import(store, &header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
@@ -4359,13 +4359,7 @@ pub(crate) mod tests {
                 )),
                 StateVersion::V1,
             );
-            let header = Header {
-                number: chain.headers[0].number + 1,
-                parent_hash: chain.headers[0].hash(),
-                state_root,
-                extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                digest: Default::default(),
-            };
+            let header = shukuzo_test_support::history::child(&chain.headers[0], state_root);
             operation.update_db_storage(transaction).unwrap();
             operation
                 .update_storage(main.clone(), vec![(namespace.to_vec(), child_changes.clone())])
@@ -4726,13 +4720,7 @@ pub(crate) mod tests {
         for number in 30..=34u32 {
             let changes = vec![(key.clone(), Some(number.to_le_bytes().repeat(10)))];
             sdk.insert(vec![(None, changes.clone())], StateVersion::V1);
-            let header = Header {
-                number,
-                parent_hash: parent.hash(),
-                state_root: *sdk.root(),
-                extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                digest: Default::default(),
-            };
+            let header = shukuzo_test_support::history::header(number, parent.hash(), *sdk.root());
             import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
             headers.push(header.clone());
             parent = header;
@@ -6040,13 +6028,7 @@ pub(crate) mod tests {
                 vec![(None, main.clone()), (Some(child.clone()), children.clone())],
                 StateVersion::V1,
             );
-            let header = Header {
-                number: parent.number + 1,
-                parent_hash: parent.hash(),
-                state_root: *sdk.root(),
-                extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                digest: Default::default(),
-            };
+            let header = shukuzo_test_support::history::child(&parent, *sdk.root());
             let mut operation = store.begin_operation().unwrap();
             store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
             update_storage(

@@ -211,6 +211,19 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
     )
 }
 
+/// The installed history starts with the imported state, then one slot per successor.
+pub(crate) fn seed_slots(
+    store: &Store,
+    write: &WriteTransaction,
+    mut history: RangeInclusive<u32>,
+) {
+    let mut rows = write.open_table(METADATA).unwrap();
+    let _ = rows.insert(HISTORY_HEAD, history.next().unwrap()).unwrap();
+    let bytes: Vec<_> = history.flat_map(|number| u64::from(number).to_le_bytes()).collect();
+    fs::write(store.core().directory.join(block_times::FILE), &bytes).unwrap();
+    let _ = rows.insert(block_times::CRC, crc32c::crc32c(&bytes)).unwrap();
+}
+
 /// Finalizes `header` through `authority` and commits it with an empty body.
 fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
     let finalized = authority.advance(slice::from_ref(header), None).unwrap().unwrap();
@@ -1235,15 +1248,19 @@ fn failed_aux_commit_ends_store_progress_with_its_error() {
     ended_with(&store, &error);
 }
 
-/// A record of the block time order ends the store's progress with its failed commit, which
-/// the next write would meet as an earlier failure.
+/// A failed slot commit publishes neither the new head nor its slot.
 #[test]
-fn failed_time_order_commit_ends_store_progress_with_its_error() {
+fn failed_slot_commit_ends_store_progress_with_its_error() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, io, _, _) = with_backend(Signed::new().open(directory.path(), None));
+    let chain = Signed::new();
+    let store = chain.open(directory.path(), None);
+    let held = held_chain(&chain, &store, 1);
+    let head = store.head();
+    let (store, io, _, _) = with_backend(store);
     refuse_writes(&io);
-    let error = store.record_block_time_order(BlockTimeOrder::Verified(5)).unwrap_err();
+    let error = finalize(&store, &[&held[0]], chain.justify(&held[0]), Vec::new()).unwrap_err();
     ended_with(&store, &error);
+    assert_eq!(store.head(), head);
 }
 
 /// Makes every later write to the database `io` backs fail, as a disk that refuses writes does.
@@ -1471,8 +1488,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
     drop(store);
     let seeded = disposable(directory.path());
     let mut document: serde_json::Value = serde_json::from_slice(&spec::small(&forks)).unwrap();
-    document["shukuzo"]["timestamp"] =
-        serde_json::json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]);
+    document["shukuzo"]["hardForks"][0]["authorities"][0][1] = serde_json::json!(2);
     let (changed, _) = crate::chain::Request::new(
         &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
@@ -1496,7 +1512,10 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
     );
     assert!(matches!(
         result,
-        Err(StoreError::ChainSpecMismatch { input: crate::ChainInput::Timestamp, used: _ })
+        Err(StoreError::ChainSpecMismatch {
+            input: crate::ChainInput::HardFork { block: 0 },
+            used: _
+        })
     ));
     assert!(stored_tables(directory.path()) == before, "a refused open changed the files table");
     assert!(kept(&seeded), "a refused open removed disposable work");
@@ -2444,13 +2463,7 @@ fn finalization_keeps_head_readers() {
         vec![(None, changes.clone()), (Some(child_a.clone()), child_changes.clone())],
         StateVersion::V1,
     );
-    let second = Header {
-        number: blocks_per_file - 1,
-        parent_hash: first.hash(),
-        state_root: *sdk.root(),
-        extrinsics_root: first.extrinsics_root,
-        digest: sp_runtime::Digest::default(),
-    };
+    let second = shukuzo_test_support::history::child(&first, *sdk.root());
     let hard_forks = forks_at([&first, &second]);
 
     let store = open_with_blocks_per_file(directory.path(), &hard_forks, blocks_per_file);
@@ -2591,13 +2604,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
     };
     let changes = vec![(Vec::from(b"a"), Some(Vec::from(b"new")))];
     sdk.insert(vec![(None, changes.clone())], StateVersion::V1);
-    let second = Header {
-        number: blocks_per_file - 1,
-        parent_hash: first.hash(),
-        state_root: *sdk.root(),
-        extrinsics_root: first.extrinsics_root,
-        digest: sp_runtime::Digest::default(),
-    };
+    let second = shukuzo_test_support::history::child(&first, *sdk.root());
     let hard_forks = forks_at([&first, &second]);
     let store = open_with_blocks_per_file(directory.path(), &hard_forks, blocks_per_file);
     let mut authority = store.chain().authority_set();
@@ -2654,6 +2661,36 @@ fn head_names_a_point_of_the_publication_readers_read() {
     );
 }
 
+#[test]
+fn a_code_deletion_refuses_only_the_blocks_it_executes() {
+    let (forks, states) = finality::tests::history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    finality::tests::bootstrap(&store, &states, 0);
+    finality::tests::append(&store, &states[1..5]);
+
+    // The upgrade folds recorded identities without executing the intervening blocks.
+    let write = store.core().db.begin_write().unwrap();
+    {
+        let mut identities = write.open_table(code::history::IDENTITIES).unwrap();
+        identities.retain(|block, _| block == 4072).unwrap();
+        let hash = code::history::hash(&runtime_code());
+        for (block, identity) in [(4073, None), (4075, Some(hash))] {
+            code::history::record::<code::history::CodeHash>(&mut identities, block, identity)
+                .unwrap();
+        }
+    }
+    code::declared::fold(&write, &store).unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
+    let clock = store.read_view().clock().unwrap();
+    assert_eq!(clock.at(4073).unwrap(), 4_073_000);
+    assert_eq!(
+        clock.require(&(4073..=4076)).unwrap_err().to_string(),
+        "no runtime code for blocks 4074..=4075"
+    );
+    assert_eq!(clock.at(4076).unwrap(), 4_076_000);
+}
+
 /// A commit of a file range's last block waits until the range before it is closed.
 #[test]
 fn commit_waits_for_the_range_before_to_close() {
@@ -2672,8 +2709,12 @@ fn commit_waits_for_the_range_before_to_close() {
     finality::tests::bootstrap(&store, &states, 0);
     assert_eq!(store.boundary().unwrap(), Some(8..=8));
     assert_eq!(store.close().unwrap(), Some(8..=8));
+    let syncs = store.core.writes.slot_syncs.get();
     crate::testing::commit_empty(&store, &states[1]).unwrap();
+    assert_eq!(store.read_view().clock().unwrap().at(9).unwrap(), 9000);
+    assert_eq!(store.core.writes.slot_syncs.get(), syncs);
     assert_eq!(store.close().unwrap(), Some(9..=9));
+    assert!(store.core.writes.slot_syncs.get() > syncs);
     let (last, between) = states[2..].split_last().unwrap();
     for finalized in between {
         crate::testing::commit_empty(&store, finalized).unwrap();
@@ -3953,9 +3994,32 @@ fn admission_refuses_unknown_and_malformed_index_catalogue_revisions() {
 /// while writable open drops only those derived records in one catalogue commit.
 #[test]
 fn writable_open_retires_old_index_records_in_all_catalogues() {
+    // The v1 files bind the genesis runtime from before the fixture declared Aura.
     let directory = shukuzo_test_utils::directory::scratch();
-    let forks = [spec::small_genesis()];
-    let store = open(directory.path(), &forks);
+    let code = shukuzo_test_support::runtime::module(&[
+        (
+            "Core_version",
+            shukuzo_test_support::runtime::version(
+                "generated",
+                1,
+                1,
+                &[("Core", 4), ("Metadata", 1)],
+            )
+            .encode(),
+        ),
+        ("Metadata_metadata", shukuzo_test_support::runtime::empty_metadata().encode().encode()),
+    ]);
+    let top = vec![
+        (sp_storage::well_known_keys::CODE.to_vec(), code),
+        (b"a".to_vec(), b"one".to_vec()),
+        (b"b".to_vec(), b"two".to_vec()),
+    ];
+    let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
+    let genesis = shukuzo_test_support::history::header(0, H256::zero(), root);
+    let document = spec::document("generated", top, &[spec::fork(0, (genesis.hash(), 0))]);
+    let request = Arc::new(chain_of(&document).0);
+    let open = || open_arc(directory.path(), Arc::clone(&request));
+    let store = open();
     let chain = store.chain().genesis_hash();
     let fixtures: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
@@ -4007,7 +4071,7 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     let _ = Store::admit_directory(directory.path(), 64 << 20).unwrap();
     assert!(paths.iter().all(|path| path.exists()));
 
-    let store = open(directory.path(), &forks);
+    let store = open();
     assert_eq!(store.revision(), revision + 1);
     let read = store.core().db.begin_read().unwrap();
     assert_eq!(read.open_table(RAW_FILES).unwrap().len().unwrap(), initial + 1);
@@ -4020,7 +4084,7 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     }
     assert_eq!(store.core().published.load().published.committed, code);
     drop((read, store));
-    let store = open(directory.path(), &forks);
+    let store = open();
     assert_eq!(store.revision(), revision + 1);
 }
 
@@ -4838,6 +4902,7 @@ fn admission_requires_every_current_table_family() {
         ("store.redb", code::history::IDENTITIES.name()),
         ("store.redb", <HeapPages as code::history::Family>::TABLE.name()),
         ("store.redb", runtime::PREPARED.name()),
+        ("store.redb", runtime::DURATIONS.name()),
         ("store.redb", runtime::METADATA_IDENTITIES.name()),
     ] {
         let chain = Signed::new();
@@ -5042,12 +5107,14 @@ fn reopen_states_its_recovery() {
 pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
     let read = store.core().db.begin_read().unwrap();
     let mut derived = BTreeMap::new();
-    let rows = read.open_table(runtime::PREPARED).unwrap();
-    let rows = rows.iter().unwrap().map(|row| {
-        let (key, value) = row.unwrap();
-        format!("{:?} {:?}", key.value(), value.value())
-    });
-    let _ = derived.insert(runtime::PREPARED.name().to_owned(), rows.collect());
+    for table in [runtime::PREPARED, runtime::DURATIONS] {
+        let rows = read.open_table(table).unwrap();
+        let rows = rows.iter().unwrap().map(|row| {
+            let (key, value) = row.unwrap();
+            format!("{:?} {:?}", key.value(), value.value())
+        });
+        let _ = derived.insert(table.name().to_owned(), rows.collect());
+    }
     let stated = store.core().state.begin_read().unwrap();
     let (main, _) = crate::state::flat::tests::facts(&stated, crate::state::flat::MAIN);
     let rows = main.iter().map(|(key, fact)| format!("{key:?} {fact:?}"));

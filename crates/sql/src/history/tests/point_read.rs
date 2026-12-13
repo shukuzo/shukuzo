@@ -104,6 +104,98 @@ fn point_at(id: u32, block: u32) -> String {
 }
 
 #[tokio::test]
+async fn a_window_checks_the_write_range_before_looking_up_a_key() {
+    let (_directory, store) = stored(2);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for sql in [
+        "SELECT * FROM Measure.Map",
+        "SELECT * FROM Measure.Map WHERE key_0 = 0",
+        "SELECT timestamp FROM Measure.Map WHERE key_0 = 1 LIMIT 1",
+        "SELECT timestamp FROM Measure.Map WHERE key_0 = 2",
+        "SELECT timestamp FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = 1",
+    ] {
+        let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let text = crate::wording(&error).to_string();
+        assert!(
+            text.contains("runtime from block 4093")
+                && text.contains("4092..=4092")
+                && text.contains("WHERE block >= 4093")
+                && text.contains("without timestamp"),
+            "{sql}: {text}"
+        );
+    }
+    let rows =
+        tests::rows(&mut session, "SELECT key_0, value, block FROM Measure.Map ORDER BY key_0")
+            .await;
+    assert_eq!(cells(&rows), [["0", "0", "4092"], ["1", "40960", "4096"]]);
+    let aliased = tests::rows(
+        &mut session,
+        "SELECT m.k, m.v, m.b FROM Measure.Map AS m(k,b,t,h,v) ORDER BY m.k",
+    )
+    .await;
+    assert_eq!(cells(&aliased), cells(&rows));
+    let times = tests::rows(&mut session, "SELECT block, timestamp FROM table_changes('Measure.Map', 4093) WHERE timestamp >= '1970-01-01T01:08:15Z' ORDER BY block").await;
+    assert_eq!(times.column(0).as_primitive::<UInt32Type>().values(), &[4095, 4096]);
+    assert_eq!(
+        times.column(1).as_primitive::<arrow::datatypes::TimestampMillisecondType>().values(),
+        &[4_095_000, 4_096_000]
+    );
+    let rows = tests::rows(&mut session, "SELECT * FROM Measure.Map WHERE block >= 4093").await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column_by_name("key_0").unwrap().as_primitive::<UInt32Type>().value(0), 1);
+    assert_eq!(
+        rows.column_by_name("timestamp")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::TimestampMillisecondType>()
+            .value(0),
+        4_096_000
+    );
+}
+
+#[tokio::test]
+async fn a_point_schema_never_captures_history() {
+    let (_directory, store) = stored(2);
+    let mut head = crate::session::Head::new(store);
+    let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
+        Box::new(|| panic!("schema discovery captured history")),
+    ))));
+    let config = head.template_mut().config().take().unwrap();
+    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
+    for sql in ["SELECT value FROM Measure.Map", "SELECT * FROM Measure.Map VERSION AS OF 4095"] {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let _ = session.schema(sql, ParamValues::List(Vec::new())).await.unwrap();
+        assert!(hook.0.lock().is_some());
+    }
+}
+
+#[derive(parity_scale_codec::Encode, TypeInfo)]
+struct TimedItem {
+    timestamp: u32,
+}
+
+#[tokio::test]
+async fn a_nested_timestamp_is_a_value_field() {
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Plain(meta_type::<TimedItem>()),
+    );
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
+    let state = BTreeMap::from([
+        (CODE.to_vec(), metadata_code(1, 1, declaration)),
+        (key.to_vec(), TimedItem { timestamp: 17 }.encode()),
+    ]);
+    let states = [state.clone(), state];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let batch = tests::rows(&mut session, "SELECT m.value.timestamp FROM Measure.Map AS m").await;
+    assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[17]);
+}
+
+#[tokio::test]
 async fn surface_contract_preserves_relation_case() {
     let (_directory, store) = stored(2);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -996,6 +1088,18 @@ async fn an_absent_key_reads_its_declared_value() {
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
     let map = r#""Measure"."Map""#;
+    let absent =
+        tests::rows(&mut session, &format!("SELECT block, timestamp FROM {map} WHERE key_0 = 5"))
+            .await;
+    assert_eq!(cells(&absent), [["", ""]]);
+    let written =
+        tests::rows(&mut session, &format!("SELECT block, timestamp FROM {map} WHERE key_0 = 1"))
+            .await;
+    assert_eq!(written.column(0).as_primitive::<UInt32Type>().values(), &[1]);
+    assert_eq!(
+        written.column(1).as_primitive::<arrow::datatypes::TimestampMillisecondType>().values(),
+        &[1000]
+    );
     for (sql, expected) in [
         (
             format!("SELECT key_0, block, hashed, value FROM {map} WHERE key_0 = 5"),

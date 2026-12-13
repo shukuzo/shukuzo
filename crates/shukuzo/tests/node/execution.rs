@@ -112,7 +112,6 @@ async fn sealed_header(missing_method: bool) {
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let mut header = history::child(&genesis, root);
-    header.digest.push(DigestItem::PreRuntime(sp_consensus_aura::AURA_ENGINE_ID, 1_u64.encode()));
     header.digest.push(DigestItem::Seal(
         sp_consensus_aura::AURA_ENGINE_ID,
         signer.sign(header.hash().as_bytes()).encode(),
@@ -179,12 +178,8 @@ pub(crate) async fn joined_ranges() {
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let blocks = store.chain().blocks_per_file();
-    for number in 1..3 * blocks {
+    for _ in 1..3 * blocks {
         let mut header = history::child(headers.last().unwrap(), headers[0].state_root);
-        header.digest.push(DigestItem::PreRuntime(
-            sp_consensus_aura::AURA_ENGINE_ID,
-            u64::from(number).encode(),
-        ));
         header.digest.push(DigestItem::Seal(
             sp_consensus_aura::AURA_ENGINE_ID,
             signer.sign(header.hash().as_bytes()).encode(),

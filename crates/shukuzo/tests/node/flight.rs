@@ -325,21 +325,25 @@ async fn flight_sql() {
         wait::completed("the local query returns its rows", async {
             let head = Head::new(Arc::clone(&store));
             let local = Session::new(&head, heads[0].clone(), 64 << 20).unwrap();
-            let full = local
+            let refusal = local
                 .execute("SELECT * FROM \"Ledger\".\"Packets\"", HashMap::<String, _>::new().into())
+                .await
+                .err()
+                .unwrap();
+            let message = shukuzo_core::error::report(&refusal);
+            assert!(
+                message.contains("WHERE block >= 100") && message.contains("without timestamp"),
+                "{message}"
+            );
+            let full = Session::new(&head, heads[0].clone(), 64 << 20)
+                .unwrap()
+                .execute(
+                    "SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100",
+                    HashMap::<String, _>::new().into(),
+                )
                 .await
                 .unwrap();
             let table_schema = full.schema();
-            let refusal = tokio::task::spawn_blocking(move || full.collect::<Result<Vec<_>, _>>())
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert!(
-                refusal
-                    .to_string()
-                    .contains("storage row has no held write; writes are held from block 100"),
-                "{refusal}"
-            );
             let projected = Session::new(&head, heads[0].clone(), 64 << 20)
                 .unwrap()
                 .execute(sql, HashMap::<String, _>::new().into())
@@ -955,7 +959,7 @@ async fn flight_refuses_invalid_parameters() {
     let error = match task
         .wait(
             "the Flight query executes",
-            client.execute("SELECT * FROM \"Ledger\".\"Packets\"".into(), None),
+            client.execute("SELECT key_0, value, block FROM \"Ledger\".\"Packets\"".into(), None),
         )
         .await
     {

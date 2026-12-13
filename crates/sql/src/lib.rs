@@ -76,8 +76,6 @@
 )]
 mod arguments;
 mod block;
-/// The order of a store's finalized block times, which the node records after each commit.
-pub use block::time::record_finalized_order;
 mod call;
 mod error;
 /// A statement's failure in the words its author reads.

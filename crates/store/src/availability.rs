@@ -359,9 +359,9 @@ pub enum Provenance {
 }
 
 impl Sources {
-    /// The first retained write of the state component that serves this point.
-    pub fn first_write(&self) -> u32 {
-        self.published.published.first_write(self.block)
+    /// The imported state supplies each value at its own block.
+    pub fn starting_state(&self) -> Result<u32, StoreError> {
+        self.published.starting_state()
     }
 
     /// The oldest block the point reader needs to keep for its write provenance.
@@ -370,7 +370,7 @@ impl Sources {
         if crate::state::kept::flat_available(published, self.block) {
             self.block
         } else {
-            self.first_write().saturating_sub(1)
+            published.first_write(self.block).saturating_sub(1)
         }
     }
 

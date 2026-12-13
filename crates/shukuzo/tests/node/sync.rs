@@ -179,7 +179,7 @@ pub(crate) fn child(
     logs: Vec<DigestItem>,
 ) -> Header {
     let mut header = history::child(parent, root);
-    header.digest.push(DigestItem::PreRuntime(engine, pre));
+    header.digest.logs[0] = DigestItem::PreRuntime(engine, pre);
     for log in logs {
         header.digest.push(log);
     }
@@ -814,7 +814,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                                 "the runtime that executed each queued block"
                             );
                             let _ = selected.code().metadata().unwrap();
-                            observations.push((header.number, 0, logged_calls(OLD), 1, logged_calls(SUBSTITUTE), usize::from(header.number > 1), logged_calls(NEW)));
+                            observations.push((header.number, 0, logged_calls(OLD), 1, logged_calls(SUBSTITUTE), 1, logged_calls(NEW)));
                             assert_eq!(
                                 selected.code().aura_slot_duration().unwrap().as_millis(),
                                 if header.number == 1 { 6000 } else { 12000 },
@@ -877,8 +877,14 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                     2,
                     "both actual executed codes have successful facts"
                 );
-                for (hash, spec_version) in hashes.into_iter().zip([1, 2]) {
+                // Both codes declare 6000 through BABE. Only the second disagrees through Aura.
+                let durations = read
+                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations/1"))
+                    .unwrap();
+                let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
+                for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
                     let row = rows.get(hash).unwrap().unwrap();
+                    assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
                     let ((version, selected, calls), duration) = <(
                         (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
                         Option<Vec<u8>>,
@@ -1051,7 +1057,7 @@ fn aura_slot_duration_follows_substitute_activation() {
                         slot,
                         1,
                         logged_calls(ORIGINAL),
-                        usize::from(slot >= 3),
+                        1,
                         logged_calls(SUBSTITUTE),
                     ));
                     let state = node.client.state_at(header.hash()).unwrap();

@@ -310,12 +310,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
                 }
             }
         }
-        let header = Header {
-            number: previous.number + 1,
-            parent_hash: previous.hash(),
-            state_root: *sdk.root(),
-            ..previous.clone()
-        };
+        let header = shukuzo_test_support::history::child(&previous, *sdk.root());
         let child_delta = delta.clone();
         let held = Materialized::new(
             &state,
@@ -332,12 +327,8 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         // reason: the keeper supplies the SDK-computed root for these exact changes.
         .expect("native584 materialized transition");
         state = above(state, &[&held]).unwrap();
-        let import_header = Header {
-            number: finalizing_previous.number + 1,
-            parent_hash: finalizing_previous.hash(),
-            state_root: *finalizing.root(),
-            ..finalizing_previous.clone()
-        };
+        let import_header =
+            shukuzo_test_support::history::child(&finalizing_previous, *finalizing.root());
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, import_header.parent_hash).unwrap();
         crate::store::tests::update_storage(
@@ -745,7 +736,7 @@ fn sdk_iteration_survives_commit() {
             parent_hash: headers.last().map_or(H256::zero(), |parent: &Header| parent.hash()),
             state_root: *sdk.root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-            digest: Default::default(),
+            digest: shukuzo_test_support::history::digest(u64::from(number)),
         });
         expected.push((pairs(&sdk, None), pairs(&sdk, Some(&child))));
     }
@@ -1074,7 +1065,7 @@ fn unfinalized_merge_matches_ext() {
         parent_hash: first.hash(),
         state_root: *sdk.root(),
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-        digest: Default::default(),
+        digest: shukuzo_test_support::history::digest(2),
     };
     let directory = tempfile::tempdir().unwrap();
     let forks = [&first, &second]
@@ -1183,7 +1174,9 @@ fn unfinalized_merge_matches_ext() {
                         parent_hash: parent_header.hash(),
                         state_root: expected.transaction_storage_root,
                         extrinsics_root: H256::from([index as u8; 32]),
-                        digest: Default::default(),
+                        digest: shukuzo_test_support::history::digest(
+                            u64::from(parent_header.number) + 1,
+                        ),
                     },
                     expected.main_storage_changes,
                     expected.child_storage_changes,

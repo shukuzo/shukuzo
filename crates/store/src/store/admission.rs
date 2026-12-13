@@ -733,13 +733,14 @@ fn incomplete(directory: &Path) -> Result<bool, StoreError> {
     if has_state && !creating {
         return Err(StoreError::MissingEntry { name: named(&database(directory)) });
     }
-    only(directory, &["pending"], &[view::FILE])?;
     if !creating {
+        only(directory, &["pending"], &[])?;
         if has_pending {
             only(&pending, &[], &[])?;
         }
         return Ok(false);
     }
+    only(directory, &["pending"], &[view::FILE, crate::store::block_times::FILE])?;
     only(&pending, &[CREATING], &["store.redb", view::FILE])?;
     only(&intent, &[], &[])?;
     if !has_state {
