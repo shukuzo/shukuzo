@@ -418,6 +418,7 @@ fn earlier(store: &Store, unrun: &[u8]) -> Result<(), StoreError> {
     let unrun = BlakeTwo256::hash(unrun).0;
     let write = store.core().db.begin_write()?;
     let _ = write.open_table(crate::store::METADATA)?.insert(0, 5)?;
+    crate::testing::of_earlier_inputs(&write, &[]);
     assert!(write.delete_table(DECLARATIONS)?);
     assert!(write.open_table(PREPARED)?.remove(unrun)?.is_some());
     let mut identities = write.open_table(METADATA_IDENTITIES)?;

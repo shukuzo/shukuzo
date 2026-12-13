@@ -7,7 +7,6 @@ use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
-use crate::chain::extension::Extension;
 use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::extract::{self, alignment_error};
@@ -167,7 +166,6 @@ fn push(
 pub(crate) struct Fold<'wanted> {
     wanted: &'wanted [Wanted<'wanted>],
     declarations: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
-    extension: &'wanted Extension,
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     pending: BTreeSet<Entry>,
     source: Option<Source>,
@@ -193,8 +191,6 @@ struct Parts<'wanted> {
     wanted: &'wanted [Wanted<'wanted>],
     /// The declarations the bodies are indexed under.
     declarations: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
-    /// Resolves the index paths of signed accounts.
-    extension: &'wanted Extension,
     /// The membership plan of each wanted file.
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     /// The source entries whose rows the fold awaits.
@@ -209,7 +205,6 @@ impl<'wanted> Fold<'wanted> {
     pub(crate) fn new(
         wanted: &'wanted [Wanted<'wanted>],
         declarations_for_bodies: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
-        extension: &'wanted Extension,
         history: u32,
         mut retained: Charge,
         limit: usize,
@@ -241,7 +236,7 @@ impl<'wanted> Fold<'wanted> {
             event_sources.push(current_events);
             let mut incompatible = None;
             let domains = if source.occurrence() == Occurrence::Keys {
-                match Domains::new(index, extension, &selected.runs, &mut retained) {
+                match Domains::new(index, &selected.runs, &mut retained) {
                     Err(StoreError::InvalidIndexDomain(error)) if retained.budget().is_none() => {
                         incompatible = Some(error);
                         selected.runs.clear();
@@ -267,7 +262,6 @@ impl<'wanted> Fold<'wanted> {
         let parts = Parts {
             wanted,
             declarations: declarations_for_bodies,
-            extension,
             plans: Arc::new((plans, retained)),
             pending,
             events: Arc::from(event_sources),
@@ -280,7 +274,7 @@ impl<'wanted> Fold<'wanted> {
     }
 
     fn with(parts: Parts<'wanted>) -> Result<Self, StoreError> {
-        let Parts { wanted, declarations, extension, plans, pending, events, limit } = parts;
+        let Parts { wanted, declarations, plans, pending, events, limit } = parts;
         let mut current = crate::import::charge(plans.1.budget(), 0)?;
         let mut outputs = Vec::new();
         current.reserve(&mut outputs, wanted.len())?;
@@ -298,7 +292,6 @@ impl<'wanted> Fold<'wanted> {
         Ok(Self {
             wanted,
             declarations,
-            extension,
             plans,
             pending,
             source: None,
@@ -334,7 +327,6 @@ impl<'wanted> Fold<'wanted> {
         let parts = Parts {
             wanted: self.wanted,
             declarations: self.declarations,
-            extension: self.extension,
             plans: Arc::clone(&self.plans),
             pending: entries,
             events: Arc::clone(&self.events),
@@ -731,7 +723,7 @@ impl<'wanted> Fold<'wanted> {
             let Entry::Index(path) = wanted.index() else {
                 return Err(StoreError::UnsupportedEntry);
             };
-            match TypeDomain::new(storage.types(), self.extension, path, charge) {
+            match TypeDomain::new(storage.types(), path, charge) {
                 Ok(domain) => domains.push((at, domain)),
                 Err(error) => {
                     let output = self.outputs.get_mut(at).expect("a request has an output");
@@ -772,9 +764,8 @@ impl<'wanted> Fold<'wanted> {
         };
         // reason: a signer is an occurrence of its account type's index only; with no table or no
         // account declaration, every Signers index takes the decode's refusal.
-        let signer_index = table
-            .and_then(shukuzo_core::extrinsic::table::Table::account)
-            .map(|(_, path)| self.extension.index_path(path));
+        let signer_index =
+            table.and_then(shukuzo_core::extrinsic::table::Table::account).map(|(_, path)| path);
         let mut users = Vec::new();
         // reason: fold construction made one output per request.
         for (at, (wanted, output)) in self.wanted.iter().zip(&self.outputs).enumerate() {
@@ -845,10 +836,8 @@ impl<'wanted> Fold<'wanted> {
                 )>(1)?;
                 compilation.grow(node)?;
                 let (_, path) = table.account().expect("an extracted signer has its account path");
-                let index = self.extension.index_path(path);
                 slot.insert(
-                    TypeDomain::new(table.types(), self.extension, index, compilation)
-                        .map_err(alignment_error)?,
+                    TypeDomain::new(table.types(), path, compilation).map_err(alignment_error)?,
                 )
             }
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),

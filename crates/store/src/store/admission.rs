@@ -65,6 +65,8 @@ pub(crate) struct Existing {
     /// The state database, opened read-only, which a reader's store keeps as its own.
     pub state: ReadOnlyDatabase,
     pub read: ReadTransaction,
+    /// The chain database's version, one this binary opens.
+    pub version: u32,
     pub chain: Persisted,
     pub pruning: Pruning,
     pub files: Files,
@@ -76,12 +78,13 @@ const _: () = assert!(
     size_of::<Existing>()
         == (2 * size_of::<ReadOnlyDatabase>()
             + size_of::<ReadTransaction>()
+            + size_of::<u32>()
             + size_of::<Persisted>()
             + size_of::<Pruning>()
             + size_of::<Files>()
             + size_of::<Vec<StoreError>>())
         .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its two databases, read, chain identity, pruning, files and damaged checkpoints",
+    "an admitted store is its two databases, read, version, chain identity, pruning, files and damaged checkpoints",
 );
 
 /// The file catalogue as the one pass of admission over the file tables read it.
@@ -323,9 +326,9 @@ fn existing(
     owned_directories(directory)?;
     let db = read_only(main, cache_bytes, roots)?;
     let read = db.begin_read()?;
-    require_tables(&read)?;
+    let version = require_tables(&read)?;
     crate::finality::check_consensus_versions(&read)?;
-    let chain = kept_chain(&read)?;
+    let chain = kept_chain(&read, version)?;
     let pruning = kept_pruning(&read)?;
     let state = read_only(&directory.join(view::FILE), cache_bytes, roots)?;
     let state_read = state.begin_read()?;
@@ -339,7 +342,7 @@ fn existing(
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     let damaged = crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { db, state, read, chain, pruning, files, damaged })
+    Ok(Existing { db, state, read, version, chain, pruning, files, damaged })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
@@ -366,10 +369,10 @@ fn kept_pruning(read: &ReadTransaction) -> Result<Pruning, StoreError> {
     Pruning::decode(row.value())
 }
 
-fn kept_chain(read: &ReadTransaction) -> Result<Persisted, StoreError> {
+fn kept_chain(read: &ReadTransaction, version: u32) -> Result<Persisted, StoreError> {
     let table = read.open_table(CHAIN)?;
     let Some(row) = table.get(0)? else { return Err(StoreError::MissingRecord) };
-    Persisted::read(row.value())
+    Persisted::read(row.value(), version)
 }
 
 fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<(), StoreError> {

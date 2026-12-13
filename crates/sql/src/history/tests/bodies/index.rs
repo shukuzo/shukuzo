@@ -28,9 +28,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Encode, TypeInfo)]
-struct Alias([u8; 32]);
-
-#[derive(Encode, TypeInfo)]
 struct Other([u8; 32]);
 
 #[derive(Encode, TypeInfo)]
@@ -56,7 +53,6 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
             ("First", if upgraded { meta_type::<Other>() } else { meta_type::<AccountId32>() }, 1),
             ("Second", meta_type::<AccountId32>(), 1),
             ("Third", meta_type::<AccountId32>(), 1),
-            ("Alias", meta_type::<Alias>(), 1),
             ("Pair", meta_type::<(AccountId32, AccountId32)>(), 2),
         ]
         .into_iter()
@@ -79,7 +75,6 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
         (prefix("Events"), Vec::<EventRecord>::new().encode()),
         ([prefix("First"), vec![3; 32]].concat(), 1_u32.encode()),
         ([prefix("Second"), vec![5; 32]].concat(), 1_u32.encode()),
-        ([prefix("Alias"), vec![3; 32]].concat(), 1_u32.encode()),
         ([prefix("Pair"), vec![3; 64]].concat(), 1_u32.encode()),
     ]);
     let mut middle = before.clone();
@@ -102,13 +97,8 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
         bytes.extend(Call::Ledger(Ledger::Empty).encode());
         OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
     };
-    let (directory, store, _, document) = closed(
-        vec![before, middle, after],
-        [Vec::new(), vec![body(3)], vec![body(5)]],
-        None,
-        &[],
-        &[vec![path(AccountId32::type_info()).segments, path(Alias::type_info()).segments]],
-    );
+    let (directory, store, _, document) =
+        closed(vec![before, middle, after], [Vec::new(), vec![body(3)], vec![body(5)]], None, &[]);
     (directory, store, document)
 }
 
@@ -117,23 +107,18 @@ async fn arguments_use_indexed_key_domains() {
     let (_directory, store, _document) = store();
     let mut session = tests::session(&store, 64 << 20).await;
     let address = AccountId32::new([3; 32]).to_ss58check();
-    for alias in [path(AccountId32::type_info()), path(Alias::type_info())] {
-        let sql = format!(
-            "SELECT * FROM index('{}', X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, entry, key",
-            alias.segments.join("::")
-        );
-        let found = tests::rows(&mut session, &sql).await;
-        let text = sql.replace(
-            "X'0303030303030303030303030303030303030303030303030303030303030303'",
-            &format!("'{address}'"),
-        );
-        assert_eq!(tests::rows(&mut session, &text).await, found);
-        assert_eq!(found.num_rows(), 2);
-        assert_eq!(
-            found.column(2).as_string_view().iter().collect::<Vec<_>>(),
-            [Some("First"), Some("Second")]
-        );
-    }
+    let sql = "SELECT * FROM index('sp_core::crypto::AccountId32', X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, entry, key";
+    let found = tests::rows(&mut session, sql).await;
+    let text = sql.replace(
+        "X'0303030303030303030303030303030303030303030303030303030303030303'",
+        &format!("'{address}'"),
+    );
+    assert_eq!(tests::rows(&mut session, &text).await, found);
+    assert_eq!(found.num_rows(), 2);
+    assert_eq!(
+        found.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("First"), Some("Second")]
+    );
 
     let requested = path(Key::type_info());
     for case in ["decoy", "ambiguous", "upgrade"] {
@@ -503,15 +488,20 @@ struct AccountRecord {
 /// A runtime whose `System.Events` records `Transfers` and whose `First` and `Second` maps are
 /// keyed by `AccountId32`.
 fn events_code() -> Vec<u8> {
-    events_runtime(1, "Events")
+    events_runtime(1, "Events", Some(Vec::<AccountRecord>::new().encode()))
 }
 
-fn events_runtime(version: u32, event_entry: &'static str) -> Vec<u8> {
+/// [`events_code`] at `version` with its events under `event_entry`, which declares `default`.
+fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u8>>) -> Vec<u8> {
+    let modifier = match default {
+        Some(_) => v15::StorageEntryModifier::Default,
+        None => v15::StorageEntryModifier::Optional,
+    };
     let mut entries = vec![v15::StorageEntryMetadata {
         name: event_entry,
-        modifier: v15::StorageEntryModifier::Default,
+        modifier,
         ty: v15::StorageEntryType::Plain(meta_type::<Vec<AccountRecord>>()),
-        default: Vec::<AccountRecord>::new().encode(),
+        default: default.unwrap_or_default(),
         docs: Vec::new(),
     }];
     for name in ["First", "Second"] {
@@ -613,7 +603,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         .collect();
     for closed in [false, true] {
         let (directory, store, _, document) =
-            tests::imported(states.clone(), Default::default(), None, &[], &[], closed);
+            tests::imported(states.clone(), Default::default(), None, &[], closed);
         let entry = Entry::Main(Entry::of(&events).into_owned());
         let lookup = "SELECT block, index FROM events('sp_core::crypto::AccountId32',
             X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, index";
@@ -666,6 +656,219 @@ async fn indexed_events_read_the_certified_pinned_source() {
             .unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains("events at block 4094"), "{error}");
     }
+}
+
+/// An answer passes once over each block's events value, however many of its events it holds,
+/// and reads the events the walk of the block reads, through the postings closing wrote too; a
+/// posting whose position the value does not hold, whose event there carries other pallet and
+/// variant indices or whose block keeps no value is refused as damage.
+#[tokio::test]
+async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads() {
+    let events = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let code = events_code();
+    let [alice, bob] = [3, 5].map(|byte| AccountId32::new([byte; 32]));
+    let record = |position: u32| {
+        let (from, to) = if position.is_multiple_of(3) { (&alice, &bob) } else { (&bob, &alice) };
+        let event = if position % 4 == 1 {
+            Transfers::Endowed(Some(from.clone()))
+        } else {
+            Transfers::Transfer { from: from.clone(), to: to.clone(), amount: position.into() }
+        };
+        AccountRecord {
+            phase: Phase::ApplyExtrinsic(position),
+            event: RuntimeEvent::Balances(event),
+            topics: vec![[7; 32]; usize::try_from(position % 3).unwrap()],
+        }
+    };
+    // reason: records of several sizes; the second block holds more of alice's events than a
+    // batch of 8,192 rows, and the third block keeps no value.
+    let values = [(0..70).map(record).collect::<Vec<_>>(), (0..12_000).map(record).collect()];
+    let mut states: Vec<_> = values
+        .iter()
+        .map(|records| {
+            BTreeMap::from([(CODE.to_vec(), code.clone()), (events.clone(), records.encode())])
+        })
+        .collect();
+    states.push(BTreeMap::from([(CODE.to_vec(), code.clone())]));
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let mut session = tests::session(&store, 256 << 20).await;
+
+    let busiest = crate::probe::tests::Watch::new(values[1].encode());
+    let keyed = tests::rows(
+        &mut session,
+        "SELECT * FROM events('sp_core::crypto::AccountId32',
+            X'0303030303030303030303030303030303030303030303030303030303030303', 4093, 4095)
+            ORDER BY block, index",
+    )
+    .await;
+    assert_eq!(busiest.passes(), 1);
+    let walked = tests::rows(
+        &mut session,
+        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index",
+    )
+    .await;
+    let pairs = |rows: &arrow::record_batch::RecordBatch| {
+        let blocks = rows.column(0).as_primitive::<UInt32Type>().values().to_vec();
+        let indices = rows.column(1).as_primitive::<UInt32Type>().values().to_vec();
+        blocks.into_iter().zip(indices).collect::<Vec<_>>()
+    };
+    let posted: BTreeSet<_> = pairs(&keyed).into_iter().collect();
+    let mask: arrow::array::BooleanArray =
+        pairs(&walked).iter().map(|pair| Some(posted.contains(pair))).collect();
+    // reason: every transfer names alice, and an endowment names her at a position divisible by 3.
+    assert_eq!(keyed.num_rows(), 58 + 10_000);
+    assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
+
+    let statement = tests::statement(&session);
+    let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
+    let budget = Arc::new(Budget::new(256 << 20).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    for (block, records) in (4093..).zip(&values) {
+        let mut walk = Vec::new();
+        reader.visit(block, None, &mut charge, read(&mut walk)).unwrap();
+        assert_eq!(walk.len(), records.len());
+        let witness = |index: u32| {
+            let walked = &walk[usize::try_from(index).unwrap()];
+            (block, crate::events::Witness { index, tags: [walked.5[0], walked.5[1]] })
+        };
+        let last = u32::try_from(records.len()).unwrap() - 1;
+        let all: Vec<_> = (0..=last).map(witness).collect();
+        for witnesses in [vec![witness(0)], vec![witness(last / 2)], vec![witness(last)], all] {
+            let watch = crate::probe::tests::Watch::new(records.encode());
+            let mut at = Vec::new();
+            reader.visit(block, Some(&witnesses), &mut charge, read(&mut at)).unwrap();
+            let wanted: Vec<_> = witnesses
+                .iter()
+                .map(|(_, witness)| walk[usize::try_from(witness.index).unwrap()].clone())
+                .collect();
+            assert_eq!((at, watch.passes()), (wanted, 1));
+        }
+        let (_, middle) = witness(last / 2);
+        let past = crate::events::Witness { index: last + 1, ..middle };
+        let other = crate::events::Witness { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
+        for witness in [past, other] {
+            let refused =
+                reader.visit(block, Some(&[(block, witness)]), &mut charge, |_, _| Ok(()));
+            damaged(refused, &format!("event {} at block {block}", witness.index));
+        }
+    }
+    let witness = crate::events::Witness { index: 0, tags: [9, 4] };
+    let refused = reader.visit(4095, Some(&[(4095, witness)]), &mut charge, |_, _| Ok(()));
+    damaged(refused, "event 0 at block 4095");
+}
+
+/// A posting needs a stored value. A block keeping none, never written or deleted, refuses the
+/// event posted there as damage before decoding anything, whether the runtime declares a default
+/// holding that very event or no default.
+#[tokio::test]
+async fn a_posted_event_needs_a_stored_value() {
+    let events = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let stored = vec![AccountRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event: RuntimeEvent::Balances(Transfers::Endowed(Some(AccountId32::new([3; 32])))),
+        topics: Vec::new(),
+    }]
+    .encode();
+    for default in [Some(stored.clone()), None] {
+        let code = events_runtime(1, "Events", default.clone());
+        // reason: 4093 never writes the value, 4094 writes it and 4095 deletes it.
+        let states = [None, Some(&stored), None]
+            .map(|value| {
+                once((CODE.to_vec(), code.clone()))
+                    .chain(value.map(|value| (events.clone(), value.clone())))
+                    .collect()
+            })
+            .to_vec();
+        let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+        let session = tests::session(&store, 64 << 20).await;
+        let statement = tests::statement(&session);
+        let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
+        let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
+        let mut walk = Vec::new();
+        reader.visit(4094, None, &mut charge, read(&mut walk)).unwrap();
+        let witness = crate::events::Witness { index: 0, tags: [walk[0].5[0], walk[0].5[1]] };
+        let decoded = crate::probe::tests::Watch::new(stored.clone());
+        for block in [4093, 4095] {
+            let mut delivered = Vec::new();
+            let refused =
+                reader.visit(block, Some(&[(block, witness)]), &mut charge, read(&mut delivered));
+            damaged(refused, &format!("event 0 at block {block}"));
+            assert!(delivered.is_empty(), "{default:?} at {block}");
+        }
+        assert_eq!(decoded.passes(), 0, "{default:?}");
+    }
+}
+
+/// The value's end is checked when the last event posted is its last event: one event followed by
+/// a stray byte is refused as the walk refuses it.
+#[tokio::test]
+async fn a_last_posted_event_checks_the_end_of_its_value() {
+    let events = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let mut value = vec![AccountRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event: RuntimeEvent::Balances(Transfers::Endowed(Some(AccountId32::new([3; 32])))),
+        topics: Vec::new(),
+    }]
+    .encode();
+    let code = events_code();
+    let valid = BTreeMap::from([(CODE.to_vec(), code.clone()), (events.clone(), value.clone())]);
+    value.push(255);
+    let junk = BTreeMap::from([(CODE.to_vec(), code), (events, value)]);
+    // reason: the ranges after 4093 stay open, so closing never extracts the stray byte.
+    let (_directory, store, _, _) =
+        tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
+    let session = tests::session(&store, 64 << 20).await;
+    let statement = tests::statement(&session);
+    let reader = crate::events::Reader::new(&statement, 4093..=4094).unwrap();
+    let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
+    let mut walk = Vec::new();
+    reader.visit(4093, None, &mut charge, read(&mut walk)).unwrap();
+    let witness = crate::events::Witness { index: 0, tags: [walk[0].5[0], walk[0].5[1]] };
+    let walked = reader.visit(4094, None, &mut charge, |_, _| Ok(())).unwrap_err();
+    let posted =
+        reader.visit(4094, Some(&[(4094, witness)]), &mut charge, |_, _| Ok(())).unwrap_err();
+    let report = shukuzo_core::error::report(&walked);
+    assert!(report.contains("block 4094"), "{report}");
+    assert_eq!(shukuzo_core::error::report(&posted), report);
+}
+
+/// The fields of one event read, owned.
+type Read = (u32, Option<u32>, u8, String, String, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Collects each event read into `records`.
+fn read(
+    records: &mut Vec<Read>,
+) -> impl FnMut(
+    crate::events::Record<'_>,
+    &mut shukuzo_core::memory::Charge,
+) -> datafusion::common::Result<()>
++ '_ {
+    |record, _| {
+        records.push((
+            record.index,
+            record.extrinsic_index,
+            record.phase,
+            record.pallet.to_owned(),
+            record.name.to_owned(),
+            record.encoded.to_vec(),
+            record.payload.to_vec(),
+            record.topics.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+/// Asserts `refused` is a refusal of damage in `context`.
+fn damaged(refused: datafusion::common::Result<()>, context: &str) {
+    let error = refused.unwrap_err();
+    let report = shukuzo_core::error::report(&error);
+    let kind = match error.find_root() {
+        datafusion::common::DataFusionError::External(error) => {
+            error.downcast_ref::<shukuzo_store::StoreError>().map(shukuzo_store::StoreError::kind)
+        }
+        _ => None,
+    };
+    assert!(kind == Some(ErrorKind::Damaged) && report.contains(context), "{report}");
 }
 
 #[tokio::test]
@@ -849,7 +1052,10 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
         event_source.clone(),
         vec![event(3, 3, Vec::new()), event(4, 4, vec![[3; 32]]), event(4, 3, Vec::new())].encode(),
     );
-    let _ = block.insert(CODE.to_vec(), events_runtime(2, "Recorded"));
+    let _ = block.insert(
+        CODE.to_vec(),
+        events_runtime(2, "Recorded", Some(Vec::<AccountRecord>::new().encode())),
+    );
     let mut after = block.clone();
     let _ = after.remove(&event_source);
     let _ = after.insert(next_source.clone(), vec![event(4, 3, Vec::new())].encode());
@@ -1102,7 +1308,6 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
             ],
             None,
             &[],
-            &[],
             false,
         );
         let mut session = tests::session(&store, 64 << 20).await;
@@ -1184,7 +1389,6 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
         ],
         None,
         &[],
-        &[],
         false,
     );
     let mut session = tests::session(&store, 64 << 20).await;
@@ -1250,7 +1454,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     let states: Vec<_> = [0, 1, 2, 2]
         .map(|runtime| BTreeMap::from([(CODE.to_vec(), codes[runtime].clone())]))
         .into();
-    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: false };
+    let setup = tests::Setup { format: None, snapshots: &[], close: false };
     let bodies = [Vec::new(), vec![body(5), body(3)], vec![body(3), body(5)], vec![body(3)]];
     let (_directory, store, _, _) = tests::bootstrapped(codes[0].clone(), states, bodies, &setup);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -1367,7 +1571,6 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
         ],
         None,
         &[],
-        &[],
     );
     let mut session = tests::session(&store, 64 << 20).await;
     let signer = "block BETWEEN 4094 AND 4095
@@ -1410,7 +1613,6 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             vec![initial.clone(), initial.clone(), initial],
             Default::default(),
             None,
-            &[],
             &[],
             false,
         );

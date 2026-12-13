@@ -81,7 +81,6 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             ],
             None,
             &[],
-            &[],
         );
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);

@@ -21,7 +21,6 @@ pub(crate) fn postings(
     let (runs, _allocation) = history
         .lookup_metadata(&statement.tables.store, blocks.clone())
         .map_err(external("signed_account"))?;
-    let extension = statement.tables.store.chain().extension();
     let mut signed = Vec::new();
     let mut charge = history::charge(&history, 0).map_err(external("signed_account"))?;
     charge.reserve(&mut signed, runs.len()).map_err(lookup::memory)?;
@@ -38,7 +37,7 @@ pub(crate) fn postings(
         let entry = declaration
             .account()
             .filter(|(_, path)| !path.segments.is_empty())
-            .map(|(_, path)| Entry::Index(extension.index_path(path).clone()));
+            .map(|(_, path)| Entry::Index(path.clone()));
         let indexed = entry.as_ref().is_some_and(|entry| {
             history
                 .lookup_runs(entry, span.clone())

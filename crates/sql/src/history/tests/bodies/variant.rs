@@ -47,7 +47,6 @@ async fn ledger() -> (impl Sized, Session) {
         [Vec::new(), body, Vec::new()],
         None,
         &[],
-        &[],
         false,
     );
     let session = tests::session(&store, 64 << 20).await;
@@ -178,7 +177,6 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         ],
         None,
         &[],
-        &[],
         false,
     );
     let session = tests::session(&store, 64 << 20).await;
@@ -266,7 +264,6 @@ fn upgraded_ledger() -> (impl Sized, std::sync::Arc<shukuzo_store::Store>, Vec<u
         ],
         [Vec::new(), vec![extrinsic(older.clone())], vec![extrinsic(newer.clone())]],
         None,
-        &[],
         &[],
         false,
     );

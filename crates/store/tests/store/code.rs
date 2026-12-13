@@ -238,20 +238,7 @@ fn history_keeping(
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
     pruning: impl FnOnce(&Request) -> Pruning,
 ) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_aliased(states, first, substitutes, json!([]), bodies, pruning)
-}
-
-/// A history bootstrapped at `first`, under the chain document's code substitutes and index
-/// aliases.
-fn history_aliased(
-    states: &[BTreeMap<Vec<u8>, Vec<u8>>],
-    first: u32,
-    substitutes: Value,
-    aliases: Value,
-    bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
-    pruning: impl FnOnce(&Request) -> Pruning,
-) -> (Scratch, Arc<Store>, Vec<Header>, AuthoritySet, Vec<u8>) {
-    history_from(states, first, substitutes, aliases, bodies, pruning, hard_forks)
+    history_from(states, first, substitutes, bodies, pruning, hard_forks)
 }
 
 fn hard_forks(
@@ -271,7 +258,6 @@ fn history_from(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     first: u32,
     substitutes: Value,
-    aliases: Value,
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
     pruning: impl FnOnce(&Request) -> Pruning,
     forks: impl FnOnce(
@@ -293,14 +279,13 @@ fn history_from(
             )
         }),
     );
-    history_from_headers(states, headers, substitutes, aliases, pruning, forks)
+    history_from_headers(states, headers, substitutes, pruning, forks)
 }
 
 fn history_from_headers(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     headers: Vec<Header>,
     substitutes: Value,
-    aliases: Value,
     pruning: impl FnOnce(&Request) -> Pruning,
     forks: impl FnOnce(
         &[Header],
@@ -310,7 +295,6 @@ fn history_from_headers(
     let hard_forks = forks(&headers);
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["codeSubstitutes"] = substitutes;
-    document["shukuzo"]["indexAliases"] = aliases;
     let document = serde_json::to_vec(&document).unwrap();
     let chain = Request::new(
         &document,
@@ -407,7 +391,7 @@ fn recorded_history(
         (recorded.roots[index], recorded.body)
     });
     let headers = shukuzo_test_support::history::headers(first, H256::zero(), roots);
-    history_from_headers(states, headers, json!({}), json!([]), |_| Pruning::default(), hard_forks)
+    history_from_headers(states, headers, json!({}), |_| Pruning::default(), hard_forks)
 }
 
 /// One configured authority and one verified last-block proof, projected to its ancestors.
@@ -420,7 +404,7 @@ fn signed_history(
 ) -> (Scratch, Arc<Store>, Vec<Header>, Vec<shukuzo_store::finality::Finalized>, Vec<u8>) {
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
     let (directory, store, headers, mut authority, document) =
-        history_from(states, first, substitutes, json!([]), bodies, pruning, |headers| {
+        history_from(states, first, substitutes, bodies, pruning, |headers| {
             vec![sc_consensus_grandpa::AuthoritySetHardFork {
                 authorities: vec![(key.public(), 1)],
                 ..spec::fork(0, (headers[0].hash(), headers[0].number))
@@ -1075,7 +1059,6 @@ fn code_selection_pinned() {
             &states,
             headers,
             declarations,
-            json!([]),
             |_| Pruning::default(),
             hard_forks,
         );

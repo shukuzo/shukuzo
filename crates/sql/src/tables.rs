@@ -563,7 +563,6 @@ fn request(
             let Some(path) = crate::identifier::type_path(&text(path)?) else {
                 return Err(DataFusionError::Plan(format!("{name} requires a complete type path")));
             };
-            let path = statement.tables.store.chain().extension().index_path(&path).clone();
             let start = range.first().map(block_number).transpose()?.unwrap_or(0);
             let end = range.get(1).map(block_number).transpose()?.unwrap_or(last);
             if start > end || end > last {

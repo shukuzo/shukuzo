@@ -140,14 +140,7 @@ pub(crate) fn rows(
     derive(
         &read,
         captured,
-        Fold::new(
-            wanted,
-            declarations,
-            chain.extension(),
-            history,
-            crate::import::charge(budget, 0)?,
-            batch_rows,
-        )?,
+        Fold::new(wanted, declarations, history, crate::import::charge(budget, 0)?, batch_rows)?,
         start..=end,
         active,
         emit,
@@ -521,7 +514,7 @@ mod tests {
 
     use crate::file::{self, Kind};
     use crate::import::index::identity::Occurrence;
-    use crate::import::index::tests::{Blob, entry, evented, extension, metadata, path, schema};
+    use crate::import::index::tests::{Blob, entry, evented, metadata, path, schema};
     use crate::import::index::{Sources, Wanted};
     use shukuzo_core::memory::{Budget, Charge};
 
@@ -645,8 +638,7 @@ mod tests {
         install(&store, &source_entry, 6, &rows);
         let index = Entry::Index(path(AccountId32::type_info()));
         let selected = |upgraded| {
-            let mut sources =
-                schema(&metadata(upgraded), &extension(false), &index).unwrap().unwrap();
+            let mut sources = schema(&metadata(upgraded), &index).unwrap().unwrap();
             sources.retain(|entry, _| entry == &source_entry);
             Some(sources)
         };
@@ -742,7 +734,7 @@ mod tests {
         store.commit_flushed(write, facts).unwrap();
         install(&store, &source_entry, 2, &rows);
         let index = Entry::Index(path(AccountId32::type_info()));
-        let mut sources = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+        let mut sources = schema(&metadata(false), &index).unwrap().unwrap();
         sources.retain(|entry, _| entry == &source_entry);
         let schemas = [(0..=2, Some(sources))];
         let mut actual = Vec::new();
@@ -826,7 +818,7 @@ mod tests {
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (end, [0; 32])).unwrap();
         store.commit_flushed(write, publication).unwrap();
         let index = Entry::Index(path(AccountId32::type_info()));
-        let schemas = [(0..=end, schema(&metadata(false), &extension(false), &index).unwrap())];
+        let schemas = [(0..=end, schema(&metadata(false), &index).unwrap())];
         let run = |end: u32, cancel: bool| {
             let stream_reads = watch_reads();
             let budget = Arc::new(Budget::new(16 << 20).unwrap());
@@ -1109,7 +1101,7 @@ mod tests {
     /// The AccountId32 index with only `sources` selected, under one declaration through `end`.
     fn accounts(sources: &[&Entry], end: u32) -> (Entry, [Declared; 1]) {
         let index = Entry::Index(path(AccountId32::type_info()));
-        let mut selected = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+        let mut selected = schema(&metadata(false), &index).unwrap().unwrap();
         selected.retain(|entry, _| sources.contains(&entry));
         (index, [(0..=end, Some(selected))])
     }
@@ -1391,8 +1383,7 @@ mod tests {
         let _ = generation(&store, &within(7..=8), 7..=8);
         resume(&store, 8);
         let index = Entry::Index(path(Blob::type_info()));
-        let mut selected =
-            schema(&evented::<()>(false, false, true), &extension(false), &index).unwrap().unwrap();
+        let mut selected = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
         selected.retain(|entry, _| entry == &source);
         let schemas = [(0..=8, Some(selected))];
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
@@ -1450,8 +1441,7 @@ mod tests {
         let (_directory, store) = kept(core::slice::from_ref(&long), prefix.bytes());
         resume(&store, 1);
         let index = Entry::Index(path(Blob::type_info()));
-        let declared =
-            schema(&evented::<()>(false, false, true), &extension(false), &index).unwrap().unwrap();
+        let declared = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
         let mut selected = declared.clone();
         selected.retain(|entry, _| entry == &source);
         // A second declaration of the source beside another one is a boundary at block 1, where

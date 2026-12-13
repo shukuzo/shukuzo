@@ -26,29 +26,27 @@ use crate::import::Occurrence;
 use crate::{IndexInput, StoreError};
 
 use super::{
-    RuntimeEvent, UnkeyedRuntimeEvent, admission, body, body_row, entry, evented, extension,
-    extraction, identity_of, metadata, path, prefixed, row, schema, storage, storage_key,
+    RuntimeEvent, UnkeyedRuntimeEvent, admission, body, body_row, entry, evented, extraction,
+    identity_of, metadata, path, prefixed, row, schema, storage, storage_key,
 };
 
 fn event_rows(
     metadata: &crate::runtime::Metadata,
     index: &Entry,
-    aliases: &crate::chain::extension::Extension,
     bytes: &[u8],
 ) -> Result<Vec<Row>, StoreError> {
     let Entry::Index(path) = index else { unreachable!("an index path") };
     let source = metadata.events().ok_or_else(|| {
         extraction::at_input(10, IndexInput::Event(None), StoreError::MissingEventDeclaration)
     })?;
-    let declarations =
-        schema(metadata, aliases, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
+    let declarations = schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
     let (storage, _) = declarations.get(source).unwrap();
     let types = storage
         .types()
         .registry()
         .types
         .iter()
-        .filter(|ty| aliases.index_path(&ty.ty.path) == path)
+        .filter(|ty| ty.ty.path == *path)
         .map(|ty| ty.id)
         .collect::<BTreeSet<_>>();
     let mut admit = admission();
@@ -69,7 +67,7 @@ fn late_event_decode_error_refuses_the_event_source() {
     let alice = [3; 32];
     let bytes = [vec![8, 1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
     assert!(matches!(
-        event_rows(&metadata, &index, &extension(false), &bytes),
+        event_rows(&metadata, &index, &bytes),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), cause })
             if matches!(cause.as_ref(), StoreError::InvalidValue(_))
     ));
@@ -80,7 +78,7 @@ fn trailing_event_bytes_refuse_the_event_source() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let metadata = evented::<RuntimeEvent>(false, true, false);
     assert!(matches!(
-        event_rows(&metadata, &index, &extension(false), &[0, 9]),
+        event_rows(&metadata, &index, &[0, 9]),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(None), cause })
             if matches!(cause.as_ref(), StoreError::InvalidScale(
                 shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
@@ -91,7 +89,7 @@ fn trailing_event_bytes_refuse_the_event_source() {
 #[test]
 fn malformed_storage_key_refuses_the_region() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap().unwrap();
     let entry = entry("First");
     let (schema, positions) = &declaration[&entry];
     let good = storage_key(&entry, &[1; 32]);
@@ -113,7 +111,7 @@ fn malformed_storage_key_refuses_the_region() {
 #[test]
 fn a_concat_hash_must_match_the_reversible_bytes() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap().unwrap();
     let entry = entry("Second");
     let (schema, positions) = &declaration[&entry];
     let alice = [3_u8; 32];
@@ -147,7 +145,7 @@ fn an_indexed_value_only_in_topics_has_no_event_posting() {
     let account = [3; 32];
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![4], vec![5; 32]].concat();
     assert_eq!(
-        event_rows(&metadata, &index, &extension(false), &bytes).unwrap(),
+        event_rows(&metadata, &index, &bytes).unwrap(),
         [row(&account, "Events", &[0, 0, 0], 10, true)]
     );
 }
@@ -203,7 +201,7 @@ fn a_compact_member_uses_the_plain_key_encoding() {
         bytes.extend(Compact(value).encode());
         bytes.push(0);
         assert_eq!(
-            event_rows(&metadata, &index, &extension(false), &bytes).unwrap(),
+            event_rows(&metadata, &index, &bytes).unwrap(),
             [row(&value.to_le_bytes(), "Events", &[0, 0, 0], 10, true)]
         );
     }
@@ -214,7 +212,7 @@ fn nested_members_of_the_same_type_are_all_indexed() {
     let index = Entry::Index(path(Nested::type_info()));
     let metadata = with_indexed_key::<NestedRuntimeEvent, Nested>();
     let bytes = [4, 1, 0, 0, 4, 0, 0];
-    let rows = event_rows(&metadata, &index, &extension(false), &bytes).unwrap();
+    let rows = event_rows(&metadata, &index, &bytes).unwrap();
     assert_eq!(
         rows,
         [row(&[0], "Events", &[0, 0, 0], 10, true), row(&[4, 0], "Events", &[0, 0, 0], 10, true)]
@@ -226,7 +224,7 @@ fn an_unsupported_event_arm_refuses_the_event_source() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let metadata = evented::<UnkeyedRuntimeEvent>(false, true, false);
     assert!(matches!(
-        event_rows(&metadata, &index, &extension(false), &[4, 2, 10, 0]),
+        event_rows(&metadata, &index, &[4, 2, 10, 0]),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(0)), cause })
             if matches!(cause.as_ref(), StoreError::UnsupportedEventShape)
     ));
@@ -243,7 +241,7 @@ fn an_ambiguous_event_source_refuses_derivation() {
     entries.push(duplicate);
     let metadata = crate::tests::prepared::decoded(metadata);
     assert!(matches!(
-        event_rows(&metadata, &index, &extension(false), &[0]),
+        event_rows(&metadata, &index, &[0]),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(None), cause })
             if matches!(cause.as_ref(), StoreError::MissingEventDeclaration)
     ));
@@ -290,14 +288,13 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let (identity, metadata) = identity_of(&metadata(false)).unwrap();
     let table = Arc::new(Table::new(metadata, &identity).unwrap().unwrap());
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
-    let signer =
-        body_row(&index, &extension(false), Some(&table), &signed, 19, 64).unwrap().unwrap();
+    let signer = body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
     assert_eq!(signer.key(), [&[0x80][..], &account, &[4, 8, 1, 1]].concat());
     assert_eq!(signer.block, 19);
 
     let runtime = evented::<RuntimeEvent>(false, true, false);
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![0]].concat();
-    let event = event_rows(&runtime, &index, &extension(false), &bytes).unwrap().remove(0);
+    let event = event_rows(&runtime, &index, &bytes).unwrap().remove(0);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "Events");
     assert_eq!(event.key(), [&[0x80][..], &account, &[0], &prefix, &[12, 0, 0, 0]].concat());
     let storage_prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "First");
@@ -306,7 +303,7 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
         (entry("Second"), BTreeSet::new()),
         (entry("Repeated"), BTreeSet::new()),
     ]);
-    let declaration = schema(&runtime, &extension(false), &index).unwrap().map(|mut sources| {
+    let declaration = schema(&runtime, &index).unwrap().map(|mut sources| {
         sources.retain(|_, (_, positions)| !positions.is_empty());
         sources
     });
@@ -383,7 +380,7 @@ fn a_concat_part_outside_the_selection_still_has_its_hash_checked() {
     hashers[1] = frame_metadata::v15::StorageHasher::Twox64Concat;
     let metadata = crate::tests::prepared::decoded(metadata);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let sources = schema(&metadata, &extension(false), &index).unwrap().unwrap();
+    let sources = schema(&metadata, &index).unwrap().unwrap();
     let entry = entry("Repeated");
     let (schema, _) = &sources[&entry];
     let alice = [3_u8; 32];
@@ -411,31 +408,27 @@ fn an_untouched_key_has_the_members_each_declaration_gives_it() {
     let key = storage_key(&entry, &account);
     let before = metadata(false);
     let after = metadata(true);
-    for joins in [false, true] {
-        let extension = extension(joins);
-        let path = path(AccountId32::type_info());
-        let index = Entry::Index(extension.index_path(&path).clone());
-        for (metadata, point, present) in [(&before, 0, true), (&after, 1, joins)] {
-            let declarations = schema(metadata, &extension, &index).unwrap().unwrap();
-            let members = declarations
-                .get(&entry)
-                .map(|(declared, positions)| {
-                    extraction::storage_members(
-                        declared,
-                        positions,
-                        &entry,
-                        &key,
-                        point,
-                        &mut admission(),
-                    )
-                    .unwrap()
-                })
-                .unwrap_or_default();
-            assert_eq!(
-                members.iter().map(|(_, member)| *member).collect::<Vec<_>>(),
-                if present { vec![account.as_slice()] } else { Vec::new() }
-            );
-        }
+    let index = Entry::Index(path(AccountId32::type_info()));
+    for (metadata, point, present) in [(&before, 0, true), (&after, 1, false)] {
+        let declarations = schema(metadata, &index).unwrap().unwrap();
+        let members = declarations
+            .get(&entry)
+            .map(|(declared, positions)| {
+                extraction::storage_members(
+                    declared,
+                    positions,
+                    &entry,
+                    &key,
+                    point,
+                    &mut admission(),
+                )
+                .unwrap()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            members.iter().map(|(_, member)| *member).collect::<Vec<_>>(),
+            if present { vec![account.as_slice()] } else { Vec::new() }
+        );
     }
 }
 
@@ -458,7 +451,7 @@ fn a_nonindexed_payload_field_must_also_decode() {
     let account = [3_u8; 32];
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![4, 0xFF, 0]].concat();
     assert!(matches!(
-        event_rows(&metadata, &index, &extension(false), &bytes),
+        event_rows(&metadata, &index, &bytes),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(0)), cause })
             if matches!(cause.as_ref(), StoreError::InvalidValue(_))
     ));
@@ -889,7 +882,7 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     refused(&store);
     assert_eq!(listing(directory.path()), files);
     assert_eq!(store.revision(), revision);
-    record_metadata(&store, 0, crate::format::DECLARED);
+    record_version(&store, crate::format::DECLARED);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!(unfilled(&store), Some(0));
@@ -915,7 +908,7 @@ fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() 
     let reopened = index_files(&store, &index);
     forget(&store, &closed_keys(&store, &index, &Occurrence::ALL));
     assert_eq!(ready_chunks(&store, &index), []);
-    record_metadata(&store, 0, crate::format::DECLARED);
+    record_version(&store, crate::format::DECLARED);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!((ready_chunks(&store, &index), unfilled(&store)), (Vec::new(), Some(0)));
@@ -934,9 +927,10 @@ fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() 
     assert!(listing(directory.path()).is_subset(&files));
 }
 
-/// A version 7 store forgets on open every index file the fill derives again, and once the fill
-/// after the open ends holds byte for byte the files closing wrote: genesis's in its own file,
-/// then one file for each closed range.
+/// A version 7 store, whose chain row holds index alias groups, keeps its row in this binary's
+/// form and forgets on open every index file the fill derives again, and once the fill after the
+/// open ends holds byte for byte the files closing writes: genesis's in its own file, then one
+/// file for each closed range.
 #[test]
 fn an_upgrade_from_version_7_derives_its_index_files_again() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -959,13 +953,33 @@ fn an_upgrade_from_version_7_derives_its_index_files_again() {
     let file = |from| held.iter().find(|(key, _)| *key == (events.clone(), from)).unwrap();
     assert_ne!(file(0).1.file.hash(), file(1).1.file.hash(), "{held:?}");
     record_metadata(&store, 0, 7);
+    let kept = chain_row(&store);
     drop(store);
+    let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
+    let group = BTreeSet::from([
+        scale_info::Path::<scale_info::form::PortableForm> {
+            segments: vec!["a".into(), "Key".into()],
+        },
+        scale_info::Path { segments: vec!["b".into(), "Key".into()] },
+    ]);
+    let write = db.begin_write().unwrap();
+    crate::testing::of_earlier_inputs(&write, &[group]);
+    write.commit().unwrap();
+    drop(db);
     let store = genesis_open(directory.path(), &document);
+    assert_eq!(chain_row(&store), kept);
     let version = crate::store::metadata_row(store.core().published.load().metadata().unwrap(), 0);
     assert_eq!((version.unwrap(), unfilled(&store)), (Some(crate::format::STORE), Some(0)));
     assert!(catalogued(&store).iter().all(|((kind, _), _)| kind.derived().is_none()));
     filled(&store);
     assert_eq!(catalogued(&store), held);
+}
+
+/// The chain row `store` keeps.
+fn chain_row(store: &crate::Store) -> Vec<u8> {
+    let read = store.core().db.begin_read().unwrap();
+    let table = read.open_table(crate::store::CHAIN).unwrap();
+    table.get(0).unwrap().unwrap().value().to_vec()
 }
 
 /// Each catalogued region with its record.
@@ -1012,6 +1026,15 @@ fn a_derive_error_fails_the_fill_and_the_next_fill_derives() {
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
+}
+
+/// Records `version`, one before [`crate::format::INPUTS`], as the store's, with the chain row in
+/// the form its binary wrote.
+fn record_version(store: &crate::Store, version: u32) {
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, version).unwrap();
+    crate::testing::of_earlier_inputs(&write, &[]);
+    store.commit_flushed(write, store.core().facts()).unwrap();
 }
 
 /// Records `value` under the metadata `key`, as an execution's history head or validated prefix.
@@ -1120,7 +1143,7 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     let held = index_files(&store, &index);
     assert!(held.iter().all(|(key, _, _)| *key != snapshot), "{held:?}");
     forget(&store, &held.into_iter().map(|(key, _, _)| key).collect::<Vec<_>>());
-    record_metadata(&store, 0, crate::format::DECLARED);
+    record_version(&store, crate::format::DECLARED);
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning);
     filled(&store);
@@ -1544,7 +1567,7 @@ fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     assert!(genesis.iter().all(|(_, blocks, _)| *blocks == (0, 0)), "{genesis:?}");
     assert_eq!(keys_at(&store, &index, 0), 1);
     forget(&store, &genesis.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>());
-    record_metadata(&store, 0, crate::format::DECLARED);
+    record_version(&store, crate::format::DECLARED);
     drop(store);
     let store = genesis_open(directory.path(), &document);
     filled(&store);

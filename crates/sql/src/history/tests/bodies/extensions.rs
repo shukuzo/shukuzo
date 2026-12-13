@@ -80,7 +80,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
             body(Wider { amount: 70_000, unused: false }),
             body(Different { amount: true, unused: false }),
         ],
-        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], close: false },
     );
     let mut session = tests::session(&store, 64 << 20).await;
     let read = |last| {

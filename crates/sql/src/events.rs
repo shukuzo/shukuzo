@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 mod reader;
 
-pub(crate) use reader::{Encoded, Reader, Record};
+pub(crate) use reader::{Encoded, Reader, Record, Witness};
 
 const IDENTITY: i32 = 32;
 
@@ -204,7 +204,7 @@ impl Input {
         block: u32,
         schema: &SchemaRef,
         admit: &mut Charge,
-        mut selected: Option<&[(u32, Witness)]>,
+        selected: Option<&[(u32, Witness)]>,
     ) -> Result<Option<RecordBatch>> {
         let run_at = self.reader.runs().partition_point(|run| *run.blocks().end() < block);
         let Some(run) = self.reader.run(block) else {
@@ -217,40 +217,12 @@ impl Input {
         };
         let mut scratch = admit.split(0);
         let mut rows = Builders::default();
-        self.reader.visit(block, &mut scratch, |record, charge| {
-            if let Some(witnesses) = &mut selected {
-                let Some(((_, witness), remaining)) = witnesses.split_first() else {
-                    return Ok(());
-                };
-                if witness.index > record.index {
-                    return Ok(());
-                }
-                if witness.index != record.index || !record.encoded.starts_with(&witness.tags) {
-                    return Err(stale(block, witness.index));
-                }
-                *witnesses = remaining;
-            }
+        self.reader.visit(block, selected, &mut scratch, |record, charge| {
             let phase = run.phase_name(record.phase).map_err(external("event phase"))?;
             rows.push(&record, phase, program, charge)
         })?;
-        if let Some((_, witness)) = selected.and_then(|selected| selected.first()) {
-            return Err(stale(block, witness.index));
-        }
         rows.batch(block, schema, &self.domain, &mut scratch)
     }
-}
-
-/// A posting identifies one event in its block and serves as an integrity check on the raw row.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Witness {
-    index: u32,
-    tags: [u8; 2],
-}
-
-fn stale(block: u32, index: u32) -> DataFusionError {
-    DataFusionError::Execution(format!(
-        "indexed event {index} does not identify a source event at block {block}"
-    ))
 }
 
 fn indexed_stream(
@@ -259,10 +231,8 @@ fn indexed_stream(
     schema: SchemaRef,
     indexed: Arc<Prepared>,
 ) -> SendableRecordBatchStream {
-    let limit = context.session_config().batch_size().max(1);
     lookup::stream("indexed event rows", Arc::clone(&schema), context, move |active, emit| {
         indexed.grouped(
-            limit,
             active,
             |row, prefix| witness(&input.reader, row, prefix),
             |block, witnesses, charge| {
@@ -282,14 +252,14 @@ fn witness(
 ) -> Result<(u32, Witness)> {
     let (entry, suffix) = lookup::source(row, prefix)?;
     let Some((tags, mut rest)) = suffix.split_first_chunk::<2>() else {
-        return Err(stale(row.block, 0));
+        return Err(reader::mismatch(row.block, 0));
     };
     let index = Compact::<u32>::decode(&mut rest).map_err(external("event ordinal"))?.0;
     let source = reader.run(row.block).map(reader::Run::source);
     let present =
         shukuzo_store::file::storage(row.payload()).map_err(external("event posting"))?.is_some();
     if !rest.is_empty() || source != Some(&entry) || !present {
-        return Err(stale(row.block, index));
+        return Err(reader::mismatch(row.block, index));
     }
     Ok((row.block, Witness { index, tags: *tags }))
 }

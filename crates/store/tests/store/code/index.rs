@@ -609,6 +609,7 @@ fn derived_changes_survive_reopen() {
                 }
             }
             let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
+            shukuzo_store::testing::of_earlier_inputs(&write, &[]);
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
@@ -1598,18 +1599,8 @@ fn index_sources_in_interval_proof() {
         (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
         (StateVersion::V1, Vec::new()),
     ];
-    let Entry::Index(account) = index() else { unreachable!() };
-    let alias = Path {
-        segments: Alias::type_info().path.segments.into_iter().map(str::to_owned).collect(),
-    };
-    let (_directory, store, headers, mut authority, _document) = crate::code::history_aliased(
-        &states,
-        29,
-        json!({}),
-        json!([[account.segments, alias.segments]]),
-        &bodies,
-        |_| Pruning::default(),
-    );
+    let (_directory, store, headers, mut authority, _document) =
+        history_with_bodies(&states, 29, json!({}), &bodies);
     {
         let _closing = store.import_lock().upgradable_read();
         store.close().map(|closed| assert_eq!(closed, Some(29..=29)))
@@ -1621,33 +1612,28 @@ fn index_sources_in_interval_proof() {
         store.close().map(|closed| assert_eq!(closed, Some(31..=31)))
     }
     .unwrap();
-    // reason: an alias group's least complete path identifies its index; a request names any member.
-    let identity = store.chain().extension().index_entry(index());
     // reason: the index is first available at the first history point 30, typed by the
     // bootstrap state's `:code` at 29.
-    for requested in [index(), Entry::Index(alias.clone())] {
-        let proof =
-            proof::produce::interval(&store, 31..=31, &BTreeSet::from([requested]), None).unwrap();
-        let either::Either::Right(proven) = proof.verify(store.chain(), &budget).unwrap() else {
-            unreachable!()
-        };
-        // reason: the files it names reach back to the code at 29; the proof commits to 31 alone.
-        assert!(proven.blocks().iter().map(|at| at.header().number).eq([31]));
-        let proof::kind::Kind::Interval { files, entries, blocks: _, merkle: _ } = proof.kind
-        else {
-            unreachable!()
-        };
-        assert_eq!(entries, BTreeSet::from([identity.clone()]));
-        let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
-        assert!(files.contains(&store.pin(&code, 29).unwrap().file()));
-        // reason: the index has no snapshot at 31, so the proof reads its own changes at 31 and
-        // its sources from their snapshots at 30.
-        let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
-        assert!(files.contains(&store.pin(&keys, 31).unwrap().file()));
-        for source in [entry("First"), entry("Second")] {
-            let file = store.pin(&Kind::Storage(Storage::Snapshot(source)), 30).unwrap().file();
-            assert!(files.contains(&file));
-        }
+    let proof =
+        proof::produce::interval(&store, 31..=31, &BTreeSet::from([index()]), None).unwrap();
+    let either::Either::Right(proven) = proof.verify(store.chain(), &budget).unwrap() else {
+        unreachable!()
+    };
+    // reason: the files it names reach back to the code at 29; the proof commits to 31 alone.
+    assert!(proven.blocks().iter().map(|at| at.header().number).eq([31]));
+    let proof::kind::Kind::Interval { files, entries, blocks: _, merkle: _ } = proof.kind else {
+        unreachable!()
+    };
+    assert_eq!(entries, BTreeSet::from([index()]));
+    let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
+    assert!(files.contains(&store.pin(&code, 29).unwrap().file()));
+    // reason: the index has no snapshot at 31, so the proof reads its own changes at 31 and its
+    // sources from their snapshots at 30.
+    let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+    assert!(files.contains(&store.pin(&keys, 31).unwrap().file()));
+    for source in [entry("First"), entry("Second")] {
+        let file = store.pin(&Kind::Storage(Storage::Snapshot(source)), 30).unwrap().file();
+        assert!(files.contains(&file));
     }
     // reason: the index's snapshot at 30 is above the warp target 29, which validation has not
     // reached; a history capture serves the kept file rather than refusing it.
@@ -1664,7 +1650,7 @@ fn index_sources_in_interval_proof() {
         .unwrap();
     let mut sources = Vec::new();
     let _ = history
-        .files(&identity, 30..=30, |kind, blocks| {
+        .files(&index(), 30..=30, |kind, blocks| {
             sources.push((kind.clone(), blocks));
             Ok(())
         })
@@ -1868,6 +1854,7 @@ fn index_publication_counts_its_directory_synchronization() {
         }
     }
     let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
+    shukuzo_store::testing::of_earlier_inputs(&write, &[]);
     write.commit().unwrap();
     drop(db);
     let registry = substrate_prometheus_endpoint::Registry::new();

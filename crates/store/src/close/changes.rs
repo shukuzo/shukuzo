@@ -920,13 +920,9 @@ fn declared(
         let prepared = prepared.as_ref();
         let mut current_charge = crate::import::charge(budget, 0)?;
         let mut current = match (prepared, indexed) {
-            (Some(described), true) => index::schemas(
-                store.runtimes(),
-                described,
-                store.chain().extension(),
-                selected,
-                &mut current_charge,
-            )?,
+            (Some(described), true) => {
+                index::schemas(store.runtimes(), described, selected, &mut current_charge)?
+            }
             (None, _) | (Some(_), false) => BTreeMap::new(),
         };
         depend(

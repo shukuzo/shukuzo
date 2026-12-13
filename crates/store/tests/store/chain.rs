@@ -1,7 +1,6 @@
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_consensus_grandpa::AuthoritySetHardFork;
-use scale_info::form::PortableForm;
-use scale_info::{Path, TypeDefPrimitive};
+use scale_info::TypeDefPrimitive;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_utils::vectors::protected;
@@ -26,8 +25,7 @@ fn extension() -> Value {
             "authorities": [[ed25519::Public::from_raw([8; 32]), 1]],
             "lastFinalized": null
         }],
-        "timestamp": [H256::repeat_byte(2), "u64"],
-        "indexAliases": [[["one", "Id"], ["two", "Id"]]]
+        "timestamp": [H256::repeat_byte(2), "u64"]
     })
 }
 
@@ -431,17 +429,12 @@ fn extension_identity_is_typed_and_document_identity_is_exact() {
             authorities: vec![(ed25519::Public::from_raw([8; 32]).into(), 1)],
             last_finalized: None,
         }];
-    let aliases: Vec<BTreeSet<Path<PortableForm>>> = vec![BTreeSet::from([
-        Path { segments: vec!["one".into(), "Id".into()] },
-        Path { segments: vec!["two".into(), "Id".into()] },
-    ])];
     let fields = (
         forks
             .iter()
             .map(|fork| (fork.set_id, fork.block, &fork.authorities, fork.last_finalized))
             .collect::<Vec<_>>(),
         Some((Entry::Main(Entry::of(&[2; 32]).into_owned()), TypeDefPrimitive::U64)),
-        aliases,
     );
     assert_eq!(from_compact.extension().hash(), BlakeTwo256::hash(&fields.encode()));
     assert_eq!(from_compact.extension().hard_forks().len(), forks.len());
@@ -457,10 +450,6 @@ fn extension_identity_is_typed_and_document_identity_is_exact() {
     assert_eq!(from_compact.genesis(), changed.genesis());
     assert_ne!(from_compact.extension().hash(), changed.extension().hash());
     assert!(changed.extension().timestamp().is_none());
-    let mut reordered = input.clone();
-    reordered["shukuzo"]["indexAliases"][0].as_array_mut().unwrap().reverse();
-    let reordered = new(&serde_json::to_vec(&reordered).unwrap()).unwrap().0;
-    assert_eq!(from_compact.extension().hash(), reordered.extension().hash());
 }
 
 /// An unknown chain-document key refuses naming it rather than loading without its declaration.
@@ -539,11 +528,16 @@ fn chain_input_refuses_invalid_boundaries() {
     assert!(
         matches!(new(&serde_json::to_vec(&retired).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains("unknown field `counterPairs`")))
     );
+    let mut aliased = input.clone();
+    aliased["shukuzo"]["indexAliases"] = json!([]);
+    assert!(
+        matches!(new(&serde_json::to_vec(&aliased).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().contains("unknown field `indexAliases`")))
+    );
     let mut misspelt = input.clone();
     misspelt["shukuzo"]["hardForkz"] = misspelt["shukuzo"]["hardForks"].take();
     let _ = misspelt["shukuzo"].as_object_mut().unwrap().remove("hardForks");
     assert!(
-        matches!(new(&serde_json::to_vec(&misspelt).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().starts_with("unknown field `hardForkz`, expected one of `hardForks`, `timestamp`, `indexAliases`")))
+        matches!(new(&serde_json::to_vec(&misspelt).unwrap()), Err(error) if error.kind() == ErrorKind::Source && matches!(&error, StoreError::ParseChainSpec(source) if source.to_string().starts_with("unknown field `hardForkz`, expected one of `hardForks`, `timestamp`, `blocksPerFile`")))
     );
 
     assert!(

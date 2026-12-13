@@ -33,6 +33,13 @@ fn recorded(path: &Path) -> (Option<u32>, Head, Head, bool) {
     (version, head(COMMITTED), head(FINALIZED), merkle)
 }
 
+/// The chain row the chain database at `path` keeps.
+fn chain_row(path: &Path) -> Vec<u8> {
+    let db = redb::Database::open(path.join("store.redb")).unwrap();
+    let read = db.begin_read().unwrap();
+    read.open_table(crate::store::CHAIN).unwrap().get(0).unwrap().unwrap().value().to_vec()
+}
+
 /// Rewrites the closed chain database at `path` as `version` records the same store: version 3
 /// with one head, each with the Merkle table, and each before version 6 without the declaration
 /// history.
@@ -47,6 +54,9 @@ fn downgrade(path: &Path, version: u32) {
     }
     let _ = write.open_table(MERKLE).unwrap().insert(b"a".as_slice(), b"b".as_slice()).unwrap();
     let _ = write.open_table(METADATA).unwrap().insert(0, version).unwrap();
+    if version < crate::format::INPUTS {
+        crate::testing::of_earlier_inputs(&write, &[]);
+    }
     write.commit().unwrap();
 }
 
@@ -90,6 +100,7 @@ fn an_earlier_store_opens_upgraded() {
         assert!(!merkle);
         let current = (Some(crate::format::STORE), committed, committed, false);
         let earlier = finalized_at(version, committed);
+        let row = chain_row(directory.path());
         downgrade(directory.path(), version);
         assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
         let state = std::fs::read(directory.path().join(view::FILE)).unwrap();
@@ -98,7 +109,11 @@ fn an_earlier_store_opens_upgraded() {
             if version == crate::format::STORE_UPGRADED {
                 crate::store::finalized_recorded(&db).unwrap().commit().unwrap();
             }
-            crate::store::upgraded(&db).unwrap().commit().unwrap();
+            // reason: the store's upgrade keeps its chain inputs in the same transaction.
+            let upgrade = crate::store::upgraded(&db).unwrap();
+            let _ =
+                upgrade.open_table(crate::store::CHAIN).unwrap().insert(0, row.as_slice()).unwrap();
+            upgrade.commit().unwrap();
         }
         assert!(
             std::fs::read(directory.path().join(view::FILE)).unwrap() == state,
@@ -123,6 +138,7 @@ fn an_earlier_store_opens_upgraded() {
         assert_eq!(store.hash(0).unwrap(), Some(store.info().genesis_hash));
         drop(store);
         assert_eq!(recorded(directory.path()), current);
+        assert_eq!(chain_row(directory.path()), row, "the upgrade keeps the chain row's form");
         let reopened = chain
             .reopen_pruned(directory.path(), crate::pruning::Pruning::default())
             .authority_set();

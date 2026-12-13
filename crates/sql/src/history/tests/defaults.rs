@@ -47,7 +47,7 @@ async fn value_metadata_comes_from_the_version_read() {
         BTreeMap::from([(CODE.to_vec(), optional)]),
     ];
     let (_directory, store, _, _document) =
-        tests::imported(states.into(), Default::default(), None, &[], &[], true);
+        tests::imported(states.into(), Default::default(), None, &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
     // The key holds an empty option at 4093 and is absent after it, where the first runtime
     // declares the value of an absent key and the second declares none.
@@ -186,7 +186,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             state
         })
         .collect();
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let fields = mapping(&session, "Map").fields();
     for (left, right, expected, present) in
@@ -291,8 +291,7 @@ async fn absent_values_keep_field_metadata_in_the_schema() {
         index: 8,
     }]);
     let state = BTreeMap::from([(CODE.to_vec(), runtime)]);
-    let (_directory, store, _, _document) =
-        closed(vec![state; 3], Default::default(), None, &[], &[]);
+    let (_directory, store, _, _document) = closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
         let sql = format!("SELECT * FROM Visible.Empty VERSION AS OF 4094{suffix}");

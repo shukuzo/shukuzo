@@ -20,7 +20,6 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::StateVersion;
 
-use crate::chain::extension::Extension;
 use crate::file::raw::{Presence, presence};
 use crate::file::{Row, Storage};
 use crate::import::index;
@@ -293,19 +292,6 @@ pub(crate) fn entry(name: &str) -> Entry {
     Entry::Main(Entry::of(&encode_storage_key_prefix("Keys", name)).into_owned())
 }
 
-pub(crate) fn extension(aliases: bool) -> Extension {
-    Extension::new(
-        Vec::new(),
-        None,
-        if aliases {
-            vec![BTreeSet::from([path(AccountId32::type_info()), path(Alias::type_info())])]
-        } else {
-            Vec::new()
-        },
-    )
-    .unwrap()
-}
-
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
 enum Phase {
@@ -465,7 +451,6 @@ pub(crate) fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present
 
 pub(crate) fn schema(
     metadata: &crate::runtime::Metadata,
-    extension: &Extension,
     entry: &Entry,
 ) -> Result<Option<index::Sources>, StoreError> {
     let runtimes = crate::runtime::Cache::new(
@@ -479,7 +464,6 @@ pub(crate) fn schema(
     Ok(index::schemas(
         &runtimes,
         &facts,
-        extension,
         Some(&BTreeSet::from([entry.clone()])),
         &mut budget.charge(0)?,
     )?
@@ -489,9 +473,8 @@ pub(crate) fn schema(
 #[test]
 fn index_members_do_not_retain_each_encoded_suffix() {
     let index = Entry::Index(path(Blob::type_info()));
-    let extension = extension(false);
     let metadata = evented::<()>(false, false, true);
-    let declaration = schema(&metadata, &extension, &index).unwrap();
+    let declaration = schema(&metadata, &index).unwrap();
     let first = Blob(vec![3; 62]);
     let second = Blob(vec![5; 63]);
     for other in [&second, &first] {
@@ -527,9 +510,8 @@ fn index_members_do_not_retain_each_encoded_suffix() {
 #[test]
 fn index_members_follow_canonical_scale_length_order() {
     let index = Entry::Index(path(Blob::type_info()));
-    let extension = extension(false);
     let metadata = evented::<()>(false, false, true);
-    let declaration = schema(&metadata, &extension, &index).unwrap().unwrap();
+    let declaration = schema(&metadata, &index).unwrap().unwrap();
     let repeated = entry("Repeated");
     let (storage, positions) = &declaration[&repeated];
     let first = Blob(vec![3; 62]);
@@ -557,8 +539,7 @@ fn index_members_follow_canonical_scale_length_order() {
 #[test]
 fn index_member_decoding_key_allocations() {
     let index = Entry::Index(path(Blob::type_info()));
-    let declaration =
-        schema(&evented::<()>(false, false, true), &extension(false), &index).unwrap().unwrap();
+    let declaration = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
     let (storage, positions) = &declaration[&entry("Repeated")];
     let first = Blob(vec![3; 62]);
     let second = Blob(vec![5; 63]);
@@ -582,9 +563,7 @@ fn index_member_decoding_key_allocations() {
 
 #[test]
 fn index_membership_is_derived() {
-    let aliases = extension(true);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
     let before = metadata(false);
     let after = metadata(true);
     let alice = [3_u8; 32];
@@ -608,7 +587,7 @@ fn index_membership_is_derived() {
         storage(
             &Storage::Snapshot(index.clone()),
             &(10..=10),
-            &[(10..=10, schema(&before, &extension, &index).unwrap())],
+            &[(10..=10, schema(&before, &index).unwrap())],
             keys.clone(),
             BTreeMap::new(),
             &mut admission()
@@ -617,8 +596,8 @@ fn index_membership_is_derived() {
         expected
     );
     let schemas = vec![
-        (10..=13, schema(&before, &extension, &index).unwrap()),
-        (14..=15, schema(&after, &extension, &index).unwrap()),
+        (10..=13, schema(&before, &index).unwrap()),
+        (14..=15, schema(&after, &index).unwrap()),
     ];
     let writes = BTreeMap::from([
         (
@@ -699,7 +678,7 @@ fn index_membership_is_derived() {
         ),
         Err(StoreError::MissingHistory { block: 10 })
     ));
-    let birth = vec![(10..=10, None), (11..=11, schema(&before, &extension, &index).unwrap())];
+    let birth = vec![(10..=10, None), (11..=11, schema(&before, &index).unwrap())];
     let mut expected = vec![
         row(&alice, "First", &alice, 11, true),
         row(&bob, "Second", &second, 11, true),
@@ -751,34 +730,18 @@ fn index_membership_is_derived() {
         ),
         Err(StoreError::MissingMetadata { block: 10 })
     ));
-
-    let alias_index = Entry::Index(path(AccountId32::type_info()).min(path(Alias::type_info())));
-    let mut keys = keys;
-    let _ = keys.insert(entry("Alias"), BTreeSet::from([alice.to_vec()]));
-    let rows = storage(
-        &Storage::Snapshot(alias_index.clone()),
-        &(10..=10),
-        &[(10..=10, schema(&before, &aliases, &alias_index).unwrap())],
-        keys,
-        BTreeMap::new(),
-        &mut admission(),
-    )
-    .unwrap();
-    assert_eq!(rows.len(), 4);
-    assert!(rows.contains(&row(&alice, "Alias", &alice, 10, true)));
 }
 
 #[test]
 fn event_type_change_keeps_written_membership() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
     let before = evented::<RuntimeEvent>(false, true, false);
     let after = evented::<UpgradedRuntimeEvent>(false, true, false);
     let events = before.events().unwrap().clone();
     assert_eq!(after.events(), Some(&events));
     let schemas = vec![
-        (10..=11, schema(&before, &extension, &index).unwrap()),
-        (12..=13, schema(&after, &extension, &index).unwrap()),
+        (10..=11, schema(&before, &index).unwrap()),
+        (12..=13, schema(&after, &index).unwrap()),
     ];
     let selected = index::declarations(
         &Storage::Changes(index.clone()),
@@ -815,7 +778,7 @@ fn event_type_change_keeps_written_membership() {
 #[test]
 fn storage_key_its_metadata_does_not_decode_has_no_index_row() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap();
     let alice = [3_u8; 32];
     // Keys a hasher or key-type migration leaves behind: too short for an account under `First`
     // and `Second`, and a trailing byte after two accounts under `Repeated`.
@@ -876,7 +839,6 @@ fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec
 /// bare extrinsics.
 fn fold_body(
     indexes: &[&Entry],
-    extension: &Extension,
     table: Option<&Arc<Table>>,
     encoded: &[u8],
     block: u32,
@@ -897,7 +859,7 @@ fn fold_body(
     parts.extend((0..position).map(|_| bare.as_slice()));
     parts.push(encoded);
     let row = crate::file::raw::body(block, StateVersion::V0, &parts, usize::MAX)?;
-    let mut fold = index::fold::Fold::new(&wanted, &declarations, extension, 0, admission(), 1)?;
+    let mut fold = index::fold::Fold::new(&wanted, &declarations, 0, admission(), 1)?;
     assert!(fold.begin(&Entry::Extrinsics)?.is_none());
     Ok(fold.body(&row, emit)? && fold.finish(emit)?)
 }
@@ -905,7 +867,6 @@ fn fold_body(
 /// The index row of one stored body under `index`, as one pass derives it for that index alone.
 fn body_row(
     index: &Entry,
-    extension: &Extension,
     table: Option<&Arc<Table>>,
     encoded: &[u8],
     block: u32,
@@ -913,7 +874,7 @@ fn body_row(
 ) -> Result<Option<Row>, StoreError> {
     let mut rows = Vec::new();
     let mut refused = None;
-    let _ = fold_body(&[index], extension, table, encoded, block, position, &mut |_, batch| {
+    let _ = fold_body(&[index], table, encoded, block, position, &mut |_, batch| {
         match batch {
             index::fold::Batch::Rows { rows: emitted, charge: _ } => rows.extend(emitted),
             index::fold::Batch::Refused(error) => refused = Some(error),
@@ -933,10 +894,8 @@ fn index_membership_is_derived_from_signers() {
     let (identity, metadata) = identity_of(&metadata).unwrap();
     let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
-    let aliases = extension(true);
-    let extension = extension(false);
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
-    let row = body_row(&index, &extension, Some(&table), &signed, 19, 3).unwrap().unwrap();
+    let row = body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
     assert_eq!(
         row,
         presence(
@@ -946,7 +905,7 @@ fn index_membership_is_derived_from_signers() {
         )
     );
     let unsigned = body(Preamble::Bare(4));
-    assert!(body_row(&index, &extension, Some(&table), &unsigned, 19, 0).unwrap().is_none());
+    assert!(body_row(&index, Some(&table), &unsigned, 19, 0).unwrap().is_none());
     // A byte payload holding the account's width names the account its leading bytes spell, with
     // the key of an `Id` signer; an address that names no account refuses the region.
     for (address, account) in [
@@ -958,7 +917,7 @@ fn index_membership_is_derived_from_signers() {
         (MultiAddress::Index(5), None),
     ] {
         let signed = body(Preamble::Signed(address, [37; 64], ()));
-        let derived = body_row(&index, &extension, Some(&table), &signed, 19, 4);
+        let derived = body_row(&index, Some(&table), &signed, 19, 4);
         match account {
             Some(account) => {
                 let key = (account.to_vec(), Entry::Extrinsics, Compact(4_u32).encode()).encode();
@@ -972,19 +931,19 @@ fn index_membership_is_derived_from_signers() {
     }
     for raw in [&unsigned, &signed] {
         assert!(matches!(
-            body_row(&index, &extension, None, raw, 19, 4),
+            body_row(&index, None, raw, 19, 4),
             Err(StoreError::InvalidIndexInput { block: 19, .. })
         ));
     }
     assert!(
-        body_row(&Entry::Index(path(Alias::type_info())), &extension, Some(&table), &signed, 19, 3)
+        body_row(&Entry::Index(path(Alias::type_info())), Some(&table), &signed, 19, 3)
             .unwrap()
             .is_none()
     );
     let mut both = vec![Vec::new(), Vec::new()];
     let other = Entry::Index(path(Alias::type_info()));
     assert!(
-        fold_body(&[&index, &other], &extension, Some(&table), &signed, 19, 3, &mut |at, batch| {
+        fold_body(&[&index, &other], Some(&table), &signed, 19, 3, &mut |at, batch| {
             let index::fold::Batch::Rows { rows, charge: _ } = batch else {
                 panic!("a signed body refuses no region")
             };
@@ -997,7 +956,7 @@ fn index_membership_is_derived_from_signers() {
     assert_eq!(both, [vec![row.clone()], Vec::new()]);
     let mut delivered = 0;
     assert!(
-        !fold_body(&[&index, &index], &extension, Some(&table), &signed, 19, 3, &mut |_, batch| {
+        !fold_body(&[&index, &index], Some(&table), &signed, 19, 3, &mut |_, batch| {
             delivered += 1;
             let index::fold::Batch::Rows { rows, charge: _ } = batch else {
                 panic!("a signed body refuses no region")
@@ -1008,11 +967,6 @@ fn index_membership_is_derived_from_signers() {
         .unwrap()
     );
     assert_eq!(delivered, 1);
-    let alias_index = Entry::Index(path(AccountId32::type_info()).min(path(Alias::type_info())));
-    assert_eq!(
-        body_row(&alias_index, &aliases, Some(&table), &signed, 19, 3).unwrap().unwrap(),
-        row
-    );
 }
 
 /// A signer is decoded once, for its account type's index alone: an address no account decodes
@@ -1025,18 +979,16 @@ fn undecodable_signer_refuses_only_its_account_index() {
     let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let other = Entry::Index(path(Alias::type_info()));
-    let extension = extension(false);
     let signed = body(Preamble::Signed(MultiAddress::Index(5), [37; 64], ()));
     for (table, refused) in [(Some(&table), vec![0]), (None, vec![0, 1])] {
         let mut refusals = Vec::new();
-        let folded =
-            fold_body(&[&index, &other], &extension, table, &signed, 19, 3, &mut |at, batch| {
-                let index::fold::Batch::Refused(error) = batch else {
-                    panic!("an undecodable signer has no row")
-                };
-                refusals.push((at, error));
-                Ok(true)
-            });
+        let folded = fold_body(&[&index, &other], table, &signed, 19, 3, &mut |at, batch| {
+            let index::fold::Batch::Refused(error) = batch else {
+                panic!("an undecodable signer has no row")
+            };
+            refusals.push((at, error));
+            Ok(true)
+        });
         assert!(folded.unwrap());
         assert_eq!(refusals.iter().map(|(at, _)| *at).collect::<Vec<_>>(), refused);
         assert!(refusals.iter().all(|(_, error)| matches!(
@@ -1059,8 +1011,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
         Preamble::Signed(MultiAddress::<_, u32>::Id(signer), [37_u8; 64], ()).encode();
     payload.extend(Call::Keys(KeysCall::Read(7)).encode());
     let encoded = payload.encode();
-    let extension = extension(false);
-    let row = body_row(&index, &extension, Some(&table), &encoded, 19, 3).unwrap().unwrap();
+    let row = body_row(&index, Some(&table), &encoded, 19, 3).unwrap().unwrap();
     assert_eq!(row.key(), (expected, Entry::Extrinsics, Compact(3_u32).encode()).encode());
 
     let budget = Arc::new(
@@ -1088,7 +1039,6 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
     let (identity, metadata) = identity_of(&metadata).unwrap();
     let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
     // A signed preamble of an extrinsic version the SDK does not know, a signed `Id` address
     // shorter than an account, a `Raw` address longer than the extrinsic and a variant
     // `MultiAddress` does not declare.
@@ -1105,7 +1055,7 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
         [vec![0x84, 5], [31; 32].to_vec(), [37; 64].to_vec()].concat(),
     ] {
         assert!(matches!(
-            body_row(&index, &extension, Some(&table), &payload.encode(), 19, 3),
+            body_row(&index, Some(&table), &payload.encode(), 19, 3),
             Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), .. })
         ));
     }
@@ -1120,18 +1070,10 @@ fn finalized_raw_address_signer_has_its_index_row() {
     let (_, extrinsics, metadata) = raw_signer::block();
     let table = Arc::new(Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
     let mut rows = Vec::new();
     for (position, encoded) in extrinsics.iter().enumerate() {
-        let row = body_row(
-            &index,
-            &extension,
-            Some(&table),
-            encoded,
-            raw_signer::NUMBER,
-            position as u32,
-        )
-        .unwrap();
+        let row =
+            body_row(&index, Some(&table), encoded, raw_signer::NUMBER, position as u32).unwrap();
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(row.is_some(), payload[0] == 0x84, "extrinsic {position}");
@@ -1191,7 +1133,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap();
     let mut keys: Keys = declaration
         .as_ref()
         .unwrap()
@@ -1340,8 +1282,7 @@ fn from_state(
         store.core().lease(10)
     };
     let builder = index::RunBuilder::new(store, 10, Some(budget), Arc::new(lease))?;
-    let extension = store.chain().extension();
-    index::snapshot_from_state(builder, state, index, schemas, extension, Some(budget), active)
+    index::snapshot_from_state(builder, state, index, schemas, Some(budget), active)
 }
 
 #[test]
@@ -1451,7 +1392,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         }
         let metadata = evented::<RuntimeEvent>(false, with_events, false);
         let index = Entry::Index(path(AccountId32::type_info()));
-        let mut declaration = schema(&metadata, &extension(false), &index).unwrap();
+        let mut declaration = schema(&metadata, &index).unwrap();
         declaration.as_mut().unwrap().retain(|entry, _| entry == &source);
         let mut rows = (if carried { 3 } else { 2 }..=end)
             .filter(|_| !birth)
@@ -1594,7 +1535,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
 #[test]
 fn repeated_membership_transitions_release_temporary_workspace() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap();
     let mut keys: Keys = declaration
         .as_ref()
         .unwrap()
@@ -1638,7 +1579,7 @@ fn repeated_membership_transitions_release_temporary_workspace() {
 #[test]
 fn membership_output_capacity_and_scratch_share_bounded_admission() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &extension(false), &index).unwrap();
+    let declaration = schema(&metadata(false), &index).unwrap();
     let sources =
         [index::Declaration { blocks: 1..=BLOCKS_PER_FILE - 1, sources: declaration.as_ref() }];
     let budget = Arc::new(Budget::new(8 << 20).unwrap());
@@ -1693,7 +1634,6 @@ fn v14_bodies_resolve_their_signers() {
     let runtimes = vector["runtimes"].as_array().unwrap();
     assert_eq!(runtimes.len(), 43);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
     let cache = crate::runtime::Cache::new(
         &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
         std::sync::Weak::new(),
@@ -1730,8 +1670,7 @@ fn v14_bodies_resolve_their_signers() {
             );
             for (position, encoded) in extrinsics.iter().enumerate() {
                 let position = u32::try_from(position).unwrap();
-                let row = body_row(&index, &extension, table.as_ref(), encoded, number, position)
-                    .unwrap();
+                let row = body_row(&index, table.as_ref(), encoded, number, position).unwrap();
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
                     &mut &encoded[..],
                     declared,
@@ -1780,9 +1719,8 @@ fn earlier_declaration_change_rederives_snapshot() {
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let base = schema(&metadata(false), &extension, &index).unwrap();
-    let changed = schema(&metadata(true), &extension, &index).unwrap();
+    let base = schema(&metadata(false), &index).unwrap();
+    let changed = schema(&metadata(true), &index).unwrap();
     let writing = crate::close::Writing::new(&store).unwrap();
     let lease = Arc::new({
         let _files = store.core().files.read();
@@ -1811,16 +1749,8 @@ fn earlier_declaration_change_rederives_snapshot() {
         let builder =
             index::RunBuilder::new_in(writing.scratch().unwrap(), 8191, None, Arc::clone(&lease))
                 .unwrap();
-        let snapshot = index::snapshot_from_state(
-            builder,
-            &state,
-            &index,
-            &declarations,
-            writing.extension(),
-            None,
-            None,
-        )
-        .unwrap();
+        let snapshot =
+            index::snapshot_from_state(builder, &state, &index, &declarations, None, None).unwrap();
         let actual = snapshot
             .indexed_rows(usize::MAX)
             .unwrap()
@@ -1845,8 +1775,7 @@ fn earlier_declaration_change_rederives_snapshot() {
 #[test]
 fn declaration_removal_rederives_snapshot_content() {
     let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let declaration = schema(&metadata(false), &extension, &index).unwrap().map(|mut sources| {
+    let declaration = schema(&metadata(false), &index).unwrap().map(|mut sources| {
         sources.retain(|source, _| *source == entry("First"));
         sources
     });
@@ -2076,9 +2005,8 @@ fn closing_and_kept_file_index_rows_are_equal() {
     }
 
     let index = Entry::Index(path(AccountId32::type_info()));
-    let declared = |upgraded| {
-        schema(&evented::<RuntimeEvent>(upgraded, true, false), &extension(false), &index).unwrap()
-    };
+    let declared =
+        |upgraded| schema(&evented::<RuntimeEvent>(upgraded, true, false), &index).unwrap();
     let schemas = vec![(4091..=4093, declared(false)), (4094..=4095, declared(true))];
     assert!(schemas[0].1.as_ref().unwrap().contains_key(&entry("First")));
     assert!(!schemas[1].1.as_ref().unwrap().contains_key(&entry("First")));

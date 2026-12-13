@@ -425,3 +425,28 @@ impl Store {
         Ok(())
     }
 }
+
+/// Rewrites the chain row in `write` in the form a binary before chain database version 8 wrote,
+/// whose inputs held the index alias `groups` after the timestamp binding.
+pub fn of_earlier_inputs(
+    write: &redb::WriteTransaction,
+    groups: &[BTreeSet<scale_info::Path<scale_info::form::PortableForm>>],
+) {
+    let mut table = write.open_table(crate::store::CHAIN).expect("the chain table opens");
+    let kept = table
+        .get(0)
+        .expect("the chain row reads")
+        .expect("a store keeps its chain row")
+        .value()
+        .to_vec();
+    // reason: the row keeps the blocks of a file and the genesis hash before its inputs.
+    let rest = &mut &kept[4 + 32..];
+    let _ = <crate::chain::extension::Inputs<
+        Vec<crate::chain::AuthoritySetHardFork>,
+        scale_info::TypeDefPrimitive,
+    > as parity_scale_codec::Decode>::decode(rest)
+    .expect("the chain row holds this version's inputs");
+    let at = kept.len() - rest.len();
+    let earlier = [&kept[..at], &groups.encode(), &kept[at..]].concat();
+    let _ = table.insert(0, earlier.as_slice()).expect("the chain row writes");
+}

@@ -4298,6 +4298,7 @@ pub(crate) mod tests {
             let write = store.core().db.begin_write().unwrap();
             let earlier = crate::format::DECLARED - 1;
             let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, earlier).unwrap();
+            crate::testing::of_earlier_inputs(&write, &[]);
             assert!(write.delete_table(crate::code::declared::DECLARATIONS).unwrap());
             {
                 let mut staged = write.open_table(crate::unfinalized::STAGED).unwrap();

@@ -22,7 +22,6 @@ use parity_scale_codec::{Compact, Encode};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 
-use crate::chain::extension::Extension;
 use crate::file::raw::Presence;
 use crate::schema::Storage;
 use crate::{StoreError, availability, file, import, pruning, runtime};
@@ -86,7 +85,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     state: &B,
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<Sources>)],
-    extension: &Extension,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<Runs, StoreError> {
@@ -94,7 +92,7 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     let (Selection { runs, required: _ }, mut metadata) =
         snapshot_declarations(index, declarations, builder.point(), budget)?;
     let declared = runs.first().expect("a selection holds at least one declaration").sources;
-    let domain = snapshot_domain(index, declared, extension, &mut metadata)?;
+    let domain = snapshot_domain(index, declared, &mut metadata)?;
     snapshot_keys(builder, declared, &domain, budget, active, |prefix, append| {
         snapshot_state_keys(state, prefix, append)
     })
@@ -103,7 +101,6 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
 fn snapshot_domain(
     index: &Entry,
     sources: Option<&Sources>,
-    extension: &Extension,
     admit: &mut Charge,
 ) -> Result<domain::TypeDomain, StoreError> {
     let Entry::Index(path) = index else { return Err(StoreError::UnsupportedEntry) };
@@ -113,8 +110,7 @@ fn snapshot_domain(
         .map(|(_, declared)| declared)
         .find(|(_, positions)| !positions.is_empty())
         .ok_or(StoreError::UnsupportedMetadata)?;
-    domain::TypeDomain::new(source.types(), extension, path, admit)
-        .map_err(extract::alignment_error)
+    domain::TypeDomain::new(source.types(), path, admit).map_err(extract::alignment_error)
 }
 
 fn snapshot_state_keys<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
@@ -249,13 +245,12 @@ impl<'index> Wanted<'index> {
 pub(crate) fn schemas(
     runtimes: &runtime::Cache,
     facts: &Arc<runtime::Facts>,
-    extension: &Extension,
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut Charge,
 ) -> Result<BTreeMap<Entry, Sources>, StoreError> {
     let mut indices = BTreeMap::new();
     let identity = facts.metadata().identity();
-    let candidates = pruning::candidates(facts, extension, selected, charge)?;
+    let candidates = pruning::candidates(facts, selected, charge)?;
     for (index, sources) in candidates {
         let mut schemas = Sources::new();
         for (entry, positions) in sources {
@@ -648,7 +643,7 @@ fn events<'declarations>(
     Ok(events)
 }
 
-/// The key suffix of a keyed event, its pallet index, variant index and extrinsic position, with
+/// The key suffix of a keyed event, its pallet index, variant index and event position, with
 /// the bytes it uses; `None` for an event no index keys.
 fn event_suffix(
     record: &[u8],

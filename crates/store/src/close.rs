@@ -48,7 +48,6 @@ pub(crate) struct Writing<'store> {
     pending: tempfile::TempDir,
     writes: &'store crate::metrics::Writes,
     checked: &'store parking_lot::Mutex<crate::pin::Checked>,
-    extension: &'store crate::chain::extension::Extension,
     chain: sp_core::H256,
     blocks_per_file: u32,
     fan_in: usize,
@@ -62,15 +61,10 @@ impl<'store> Writing<'store> {
             pending: store.pending()?,
             writes: &store.core().writes,
             checked: &store.core().checked,
-            extension: store.chain().extension(),
             chain: store.chain().genesis_hash(),
             blocks_per_file: store.chain().blocks_per_file(),
             fan_in: store.core().scratch_fan_in,
         })
-    }
-
-    pub(crate) const fn extension(&self) -> &crate::chain::extension::Extension {
-        self.extension
     }
 
     pub(crate) fn scratch(&self) -> Result<index::Scratch, StoreError> {
@@ -124,7 +118,6 @@ pub(crate) fn wanted_ranges<'index>(
     applicable: &[RangeInclusive<u32>],
     within: RangeInclusive<u32>,
     occurrence: Occurrence,
-    extension: &crate::chain::extension::Extension,
 ) -> Result<(), StoreError> {
     for range in applicable {
         let first = (*range.start()).max(*within.start());
@@ -144,7 +137,7 @@ pub(crate) fn wanted_ranges<'index>(
             if !adjacent || !(start..=last).contains(&boundary) {
                 continue;
             }
-            if !index::domain::cuts(entry, extension, old.as_ref(), new.as_ref(), &mut charge)? {
+            if !index::domain::cuts(entry, old.as_ref(), new.as_ref(), &mut charge)? {
                 continue;
             }
             if boundary > start {
@@ -668,7 +661,7 @@ pub(crate) fn index_starts(
 
 /// The index files a closing of `blocks` derives that `catalogue` does not hold.
 fn wanted<'index>(
-    store: &Store,
+    _store: &Store,
     catalogue: &crate::store::Catalogue,
     indices: &'index changes::Indices,
     blocks: RangeInclusive<u32>,
@@ -686,7 +679,6 @@ fn wanted<'index>(
                 &applicable,
                 from..=*blocks.end(),
                 occurrence,
-                store.chain().extension(),
             )?;
         }
     }
@@ -1289,15 +1281,7 @@ impl<
                     end: u32| {
                 let builder =
                     index::RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(lease))?;
-                index::snapshot_from_state(
-                    builder,
-                    state,
-                    entry,
-                    declarations,
-                    writing.extension(),
-                    None,
-                    None,
-                )
+                index::snapshot_from_state(builder, state, entry, declarations, None, None)
             },
         };
         written.extend(self.snapshot_file(entries, &current)?);

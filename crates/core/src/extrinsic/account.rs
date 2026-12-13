@@ -45,22 +45,15 @@ fn declared(schema: &Schema, id: u32) -> Option<Account> {
         return None;
     }
     let ty = schema.registry().resolve(id)?;
-    let account_id = sp_core::crypto::AccountId32::type_info();
-    if ty.path.segments.iter().map(String::as_str).eq(account_id.path.segments) {
-        return native(schema, id, ty);
+    if schema.account(id) {
+        return Some(Account {
+            id,
+            fields: Vec::new(),
+            path: ty.path.clone(),
+            encoding: Encoding::Fixed(32),
+        });
     }
     multi_address(schema, ty)
-}
-
-fn native(schema: &Schema, id: u32, ty: &Type<PortableForm>) -> Option<Account> {
-    let Mapping::Newtype(target) = schema.mapping(id) else { return None };
-    let Mapping::Bytes { element: _, length: Some(32) } = schema.mapping(*target) else {
-        return None;
-    };
-    if !ty.type_params.is_empty() {
-        return None;
-    }
-    Some(Account { id, fields: Vec::new(), path: ty.path.clone(), encoding: Encoding::Fixed(32) })
 }
 
 fn multi_address(schema: &Schema, ty: &Type<PortableForm>) -> Option<Account> {

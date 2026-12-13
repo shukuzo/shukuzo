@@ -1,4 +1,3 @@
-use crate::chain::extension::Extension;
 use crate::schema::Pallet;
 use crate::{StoreError, runtime};
 use frame_decode::storage::StorageInfo;
@@ -140,11 +139,10 @@ impl fmt::Display for Pruning {
 /// its values, not its keys, hold occurrences.
 pub(crate) fn candidates(
     facts: &runtime::Facts,
-    extension: &Extension,
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
-    let mut indices = indices(facts.registry(), facts.pallets()?, extension, selected, charge)?;
+    let mut indices = indices(facts.registry(), facts.pallets()?, selected, charge)?;
     if let Some(events) = facts.metadata().events()
         && !indices.is_empty()
     {
@@ -183,20 +181,19 @@ pub(crate) fn dependencies(entries: &mut BTreeSet<Entry>) {
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// The index candidates that `pallets` declare over `types`, under the chain's index aliases.
+/// The index candidates that `pallets` declare over `types`.
 pub(crate) fn indices(
     types: &PortableRegistry,
     pallets: &[Arc<Pallet>],
-    extension: &Extension,
     selected: Option<&BTreeSet<Entry>>,
     output: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
     let mut charge = crate::import::charge(output.budget(), 0)?;
     let mut indices: BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>> = BTreeMap::new();
-    let scope = Scope { types, extension, selected };
+    let scope = Scope { types, selected };
     for pallet in pallets {
         for (_, entry, info) in pallet.entries() {
-            add_entry(&scope, &mut charge, &mut indices, entry, info)?;
+            add_entry(scope, &mut charge, &mut indices, entry, info)?;
         }
     }
     let mut released: usize = 0;
@@ -252,8 +249,6 @@ fn discarded_bytes(
 struct Scope<'scope> {
     /// The registry the key types resolve in.
     types: &'scope PortableRegistry,
-    /// The chain's index aliases.
-    extension: &'scope Extension,
     /// The indices kept, or none to keep every one.
     selected: Option<&'scope BTreeSet<Entry>>,
 }
@@ -261,13 +256,13 @@ struct Scope<'scope> {
 /// Records in `indices` each key position of `entry`, declared as `info`, that an index can be
 /// built from.
 fn add_entry(
-    scope: &Scope<'_>,
+    scope: Scope<'_>,
     charge: &mut shukuzo_core::memory::Charge,
     indices: &mut BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>,
     entry: &Entry,
     info: &StorageInfo<'static, u32>,
 ) -> Result<(), StoreError> {
-    let Scope { types, extension, selected } = *scope;
+    let Scope { types, selected } = scope;
     for (position, key) in
         info.keys.iter().enumerate().filter(|(_, key)| key.hasher.ends_with_key())
     {
@@ -277,7 +272,7 @@ fn add_entry(
         if ty.path.segments.is_empty() || ty.path.segments.iter().any(String::is_empty) {
             continue;
         }
-        let path = extension.index_path(&ty.path);
+        let path = &ty.path;
         if selected.is_some_and(|selected| {
             !selected.iter().any(|kept| matches!(kept, Entry::Index(wanted) if wanted == path))
         }) {

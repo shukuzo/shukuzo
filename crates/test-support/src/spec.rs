@@ -100,16 +100,16 @@ pub fn checkpoint(document: &Value) -> Header {
     .unwrap()
 }
 
-/// `document` with Shukuzo's extension stating `forks`, and no timestamp or index alias. A chain
-/// spec with a `grandpaWarpSyncCheckpoint` states no fork beyond it, because the chain input
-/// derives the checkpoint's hard fork itself.
+/// `document` with Shukuzo's extension stating `forks`, and no timestamp. A chain spec with a
+/// `grandpaWarpSyncCheckpoint` states no fork beyond it, because the chain input derives the
+/// checkpoint's hard fork itself.
 pub fn extension(document: &mut Value, forks: &[AuthoritySetHardFork<Block>]) {
     document["shukuzo"] = json!({
         "hardForks": forks.iter().map(|fork| json!({
             "setId": fork.set_id, "block": fork.block,
             "authorities": fork.authorities, "lastFinalized": fork.last_finalized
         })).collect::<Vec<_>>(),
-        "timestamp": null, "indexAliases": []
+        "timestamp": null
     });
 }
 

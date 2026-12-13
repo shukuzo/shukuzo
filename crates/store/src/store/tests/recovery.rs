@@ -118,7 +118,7 @@ impl Recovery {
         Self { child, bootstrap, headers, changes, chain, finalized }
     }
 
-    fn open(&self, path: &Path) -> Result<Arc<Store>, StoreError> {
+    pub(crate) fn open(&self, path: &Path) -> Result<Arc<Store>, StoreError> {
         self.open_pruned(path, None)
     }
 

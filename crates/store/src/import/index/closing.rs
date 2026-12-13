@@ -144,14 +144,7 @@ impl<'wanted> Preparation<'wanted> {
                 + size_of::<crate::store::Lease>()
                 + 6 * size_of::<usize>(),
         )?;
-        let fold = Fold::new(
-            wanted,
-            declarations_for_bodies,
-            store.chain().extension(),
-            history,
-            retained,
-            batch_rows,
-        )?;
+        let fold = Fold::new(wanted, declarations_for_bodies, history, retained, batch_rows)?;
         let _files_guard = store.core().files.read();
         let block_rows = published.read.open_table(crate::block::BLOCKS)?;
         // reason: a held base header proves the base available; nothing reads it.
@@ -398,7 +391,7 @@ mod tests {
 
     #[test]
     fn membership_projection_matches_parent_lookups_and_code_runs() {
-        use crate::import::index::tests::{extension, metadata, path, schema, storage};
+        use crate::import::index::tests::{metadata, path, schema, storage};
         use frame_decode::storage::encode_storage_key_prefix;
 
         let code = crate::import::tests::kept::runtime(false);
@@ -408,7 +401,7 @@ mod tests {
         let mut retained = budget.charge(0).unwrap();
         let index = Entry::Index(path(sp_core::crypto::AccountId32::type_info()));
         let metadata = metadata(false);
-        let schemas = schema(&metadata, &extension(false), &index).unwrap().unwrap();
+        let schemas = schema(&metadata, &index).unwrap().unwrap();
         let native = schemas.get(&crate::import::index::tests::entry("First")).unwrap().0.clone();
         let entries = ["Written", "Second", "Missing"].map(|name| {
             Entry::Main(Entry::of(&encode_storage_key_prefix("Kept", name)).into_owned())

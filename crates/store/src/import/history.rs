@@ -353,7 +353,6 @@ fn lookup_input(
     let Some((_, path)) = table.account().filter(|(_, path)| !path.segments.is_empty()) else {
         return Ok(None);
     };
-    let path = store.chain().extension().index_path(path);
     let mut bytes = 0_usize;
     for segment in &path.segments {
         bytes = bytes
@@ -578,6 +577,7 @@ impl History {
         if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
             return Ok(kept);
         }
+        crate::probe::count(crate::probe::Site::EmptyRanges, 1);
         let hidden = self.sources.published.unvalidated.as_ref();
         let empty = availability::selection::empty_windows(
             &self.core,
@@ -740,7 +740,8 @@ impl History {
         Ok(rows)
     }
 
-    /// One exact raw value, resolved and released within this call.
+    /// One exact raw value, resolved and released within this call. The capture's sources keep
+    /// every write from the component's baseline, so one key needs no empty ranges.
     pub fn point_row(
         &self,
         entry: &Entry,
@@ -756,17 +757,17 @@ impl History {
             {
                 return Err(StoreError::InvalidPrefix);
             }
-            self.point_empty(entry, block)
+            Ok(())
         })();
         match checked {
-            Ok(absent) => point::exact_in(
+            Ok(()) => point::exact_in(
                 &self.core,
                 Arc::clone(&self.sources),
                 &self.chain.genesis_hash(),
                 entry,
                 key,
                 block,
-                point::Absent::Captured(absent),
+                point::Absent::Baseline,
                 provenance,
                 admit,
             ),
@@ -1014,7 +1015,7 @@ impl History {
     ) -> Result<index::LookupEncoding, StoreError> {
         let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
         let (current, prior) = self.lookup_schemas(entry, occurrence, block)?;
-        index::LookupEncoding::new(current, prior, self.lookup_extension(), path, charge)
+        index::LookupEncoding::new(current, prior, path, charge)
     }
 
     /// The current lookup declaration and the preceding key declaration at a boundary.
@@ -1068,10 +1069,6 @@ impl History {
             None
         };
         Ok((current, predecessor))
-    }
-
-    pub(crate) fn lookup_extension(&self) -> &crate::chain::extension::Extension {
-        self.chain.extension()
     }
 
     /// Checks that the lookup's logical type and bounds are in this capture.
@@ -1937,6 +1934,94 @@ mod tests {
             [core::ops::RangeInclusive::new(4094, 4095)]
         );
         assert_eq!(captured.empty_points(&kept, &(4095..=4095), &mut working).unwrap(), [4095]);
+    }
+
+    /// An exact read takes the store's baseline and reads no empty ranges. Over a main entry
+    /// written every block and a child trie emptied every other block, across a file boundary,
+    /// held and then drained, under both provenances, each key's raw row is the prefix cursor's,
+    /// except where the cursor's later empty anchor hides a deletion: there the exact read reports
+    /// the deletion's tombstone, written at or before that anchor. A block or an entry outside the
+    /// capture and a key outside its entry are refused.
+    #[test]
+    fn an_exact_read_takes_the_baseline_and_reads_no_empty_ranges() {
+        use crate::availability::Provenance;
+        use crate::probe::{Site, tests::counted};
+        let recovery = crate::store::tests::recovery::Recovery::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = recovery.open(directory.path()).unwrap();
+        recovery.bootstrap(&store).unwrap();
+        for index in 0..recovery.changes.len() {
+            recovery.step(&store, index).unwrap();
+        }
+        let child = Entry::Child(recovery.child.storage_key().into());
+        let short = Entry::Main(Entry::of(b"short").into_owned());
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let mut hidden = 0;
+        for drained in [false, true] {
+            while drained && {
+                let status = crate::metrics::Status::capture(&store);
+                status.info.finalized_number > status.drained
+            } {
+                crate::store::tests::drain(&store);
+            }
+            let head = store.authority_set().head().unwrap().clone();
+            let blocks = recovery.headers[1].number..=head.header().number;
+            let asked = crate::import::Requested { entries: None, blocks: blocks.clone() };
+            let captured = store.history(&head, &[asked], None).unwrap();
+            let span = captured.blocks.clone();
+            assert_eq!(captured.sources.published.drained() >= *span.end(), drained);
+            for (entry, key) in [(&short, b"short".as_slice()), (&child, b"key".as_slice())] {
+                for (provenance, block) in [Provenance::Applied, Provenance::Reported]
+                    .into_iter()
+                    .flat_map(|provenance| span.clone().map(move |block| (provenance, block)))
+                {
+                    let at = format!("{entry:?} at {block}, {provenance:?}, drained {drained}");
+                    let walks = counted(Site::EmptyRanges);
+                    let (exact, _) = captured.point_row(entry, block, key, provenance, &mut admit);
+                    assert_eq!(counted(Site::EmptyRanges), walks, "{at}");
+                    let cursor: Vec<_> = captured
+                        .point_rows(
+                            entry.clone(),
+                            block,
+                            key.to_vec(),
+                            16,
+                            1 << 20,
+                            provenance,
+                            admit.split(0),
+                        )
+                        .unwrap()
+                        .flat_map(|(rows, _)| rows.unwrap())
+                        .filter(|row| row.key() == key)
+                        .collect();
+                    match (exact.unwrap(), cursor.as_slice()) {
+                        (exact, [cursor]) => assert_eq!(exact.as_ref(), Some(cursor), "{at}"),
+                        (None, []) => {}
+                        (Some(tombstone), []) => {
+                            let anchor = captured.point_empty(entry, block).unwrap();
+                            assert_eq!(tombstone.payload(), [0], "{at}");
+                            assert!(anchor.is_some_and(|anchor| tombstone.block <= anchor), "{at}");
+                            hidden += 1;
+                        }
+                        (exact, cursor) => panic!("{at}: exact {exact:?}, cursor {cursor:?}"),
+                    }
+                }
+            }
+            let before = *span.start() - 1;
+            let applied = Provenance::Applied;
+            let (outside, _) = captured.point_row(&short, before, b"short", applied, &mut admit);
+            assert!(
+                matches!(outside, Err(crate::StoreError::MissingHistory { block }) if block == before)
+            );
+            let (foreign, _) =
+                captured.point_row(&short, *span.end(), b"long", applied, &mut admit);
+            assert!(matches!(foreign, Err(crate::StoreError::InvalidPrefix)));
+            let only = BTreeSet::from([child.clone()]);
+            let asked = crate::import::Requested { entries: Some(only), blocks };
+            let narrow = store.history(&head, &[asked], None).unwrap();
+            let (omitted, _) = narrow.point_row(&short, *span.end(), b"short", applied, &mut admit);
+            assert!(matches!(omitted, Err(crate::StoreError::MissingHistory { .. })));
+        }
+        assert!(hidden > 0);
     }
 
     /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of 4095

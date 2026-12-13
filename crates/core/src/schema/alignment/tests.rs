@@ -1,4 +1,4 @@
-use super::{AlignmentError, Declaration, Domain, IndexAlias};
+use super::{AlignmentError, Declaration, Domain};
 use crate::decode::program::Program;
 use crate::memory::{Budget, Charge, MemoryError};
 use crate::schema::Schema;
@@ -176,99 +176,6 @@ fn account_types_do_not_align_with_undistinguished_bytes() {
     let account = declare::<sp_core::crypto::AccountId32>(1, false);
     let bytes = declare::<[u8; 32]>(2, true);
     assert!(matches!(Domain::new(&[account, bytes]), Err(AlignmentError::Incompatible)));
-}
-
-#[derive(TypeInfo)]
-#[expect(dead_code, reason = "the native bytes and root path are the declaration fixture")]
-struct Alias([u8; 32]);
-
-#[derive(TypeInfo)]
-#[expect(dead_code, reason = "the named nested members are the declaration fixture")]
-struct NativeNested {
-    signer: sp_core::crypto::AccountId32,
-    enabled: bool,
-}
-
-#[derive(TypeInfo)]
-#[expect(dead_code, reason = "the named nested members are the declaration fixture")]
-struct AliasNested {
-    signer: Alias,
-    enabled: bool,
-}
-
-#[test]
-fn configured_account_roots_keep_native_keys_and_the_lookup_marker() {
-    type Account = sp_core::crypto::AccountId32;
-    for alias_first in [false, true] {
-        let (native, alias) = if alias_first { (1, 0) } else { (0, 1) };
-        let mut roots = [
-            declare::<Account>(1, false).index_alias(IndexAlias::Account).unwrap(),
-            declare::<Alias>(2, true).index_alias(IndexAlias::Account).unwrap(),
-        ];
-        if alias_first {
-            roots.swap(0, 1);
-        }
-        let domain = Domain::new(&roots).unwrap();
-        let before = Domain::new(&[declare::<Account>(3, false)]).unwrap();
-        let alias_only =
-            Domain::new(&[declare::<Alias>(4, true).index_alias(IndexAlias::Account).unwrap()])
-                .unwrap();
-        assert!(domain.same_encoding(&before) && domain.same_encoding(&alias_only));
-        assert!(alias_only.field().metadata().contains_key(crate::schema::ACCOUNT));
-        assert!(domain.field().metadata().contains_key(crate::schema::ACCOUNT));
-        let mut charge = Charge::default();
-        let key = [7; 32];
-        let array = FixedSizeBinaryArray::try_from_iter([key.as_slice()].into_iter()).unwrap();
-        assert_eq!(domain.occurrence(alias, &key, &mut charge).unwrap().as_ref(), key);
-        assert_eq!(domain.occurrence(native, &key, &mut charge).unwrap().as_ref(), key);
-        assert_eq!(
-            domain.literal(&array, 0, &mut charge).unwrap().as_deref(),
-            Some(key.as_slice())
-        );
-        assert!(matches!(
-            domain.occurrence(alias, &[7; 33], &mut charge),
-            Err(AlignmentError::TrailingBytes)
-        ));
-    }
-    assert!(matches!(
-        Domain::new(&[declare::<Account>(1, false), declare::<Alias>(2, true)]),
-        Err(AlignmentError::Incompatible)
-    ));
-    assert!(matches!(
-        declare::<[u8; 31]>(1, true).index_alias(IndexAlias::Account),
-        Err(AlignmentError::Incompatible)
-    ));
-    let nested = [
-        declare::<NativeNested>(1, false).index_alias(IndexAlias::Transparent).unwrap(),
-        declare::<AliasNested>(2, true).index_alias(IndexAlias::Transparent).unwrap(),
-    ];
-    assert!(matches!(Domain::new(&nested), Err(AlignmentError::Incompatible)));
-}
-
-#[test]
-fn refused_alias_marker_releases_its_native_declaration() {
-    const MAX_BYTES: usize = 1 << 20;
-    let deny = Arc::new(AtomicBool::new(false));
-    let controller = Arc::clone(&deny);
-    let reserved = AtomicUsize::new(0);
-    let budget = Arc::new(
-        Budget::with_reservation(MAX_BYTES, move |bytes| {
-            if controller.load(Ordering::Relaxed) && bytes > reserved.load(Ordering::Relaxed) {
-                return Err(MemoryError::Exhausted);
-            }
-            reserved.store(bytes, Ordering::Relaxed);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let mut charge = budget.charge(0).unwrap();
-    let schema = shape::<Alias>(1, false);
-    let declaration = Declaration::new_charged(&schema, 0, &mut charge).unwrap();
-    assert!(budget.remaining() < MAX_BYTES);
-    deny.store(true, Ordering::Relaxed);
-    assert!(matches!(declaration.index_alias(IndexAlias::Account), Err(AlignmentError::Memory(_))));
-    deny.store(false, Ordering::Relaxed);
-    assert_eq!(budget.remaining(), MAX_BYTES);
 }
 
 #[test]

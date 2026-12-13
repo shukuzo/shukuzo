@@ -1,7 +1,6 @@
 //! Index sources are derived from each runtime's metadata, so these tests exercise the one
 //! derivation that closing, import and pruning share.
 
-use crate::chain::extension::Extension;
 use crate::pruning::{Count, Pruning, Request, indices};
 use crate::{ErrorKind, StoreError, schema};
 use frame_decode::storage::encode_storage_key_prefix;
@@ -220,32 +219,26 @@ fn metadata() -> [RuntimeMetadata; 3] {
     [RuntimeMetadata::V14(v14), RuntimeMetadata::V15(v15), RuntimeMetadata::V16(v16)]
 }
 
-fn extension(aliases: Vec<BTreeSet<Path<PortableForm>>>) -> Extension {
-    Extension::new(Vec::new(), None, aliases).unwrap()
-}
-
 type Sources = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
 
-fn sources(metadata: &RuntimeMetadata, extension: &Extension) -> Result<Sources, StoreError> {
+fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
     let pallets = schema::pallets(metadata)?.expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
     let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
-    indices(types, &pallets, extension, None, &mut budget.charge(0)?)
+    indices(types, &pallets, None, &mut budget.charge(0)?)
 }
 
 #[test]
 fn index_sources_follow_metadata() {
-    let aliased = extension(vec![BTreeSet::from([type_path::<Key>(), type_path::<OtherKey>()])]);
     for metadata in metadata() {
         assert_eq!(
-            sources(&metadata, &aliased).unwrap(),
+            sources(&metadata).unwrap(),
             BTreeMap::from([(
-                Entry::Index(type_path::<Key>().min(type_path::<OtherKey>())),
+                Entry::Index(type_path::<Key>()),
                 BTreeMap::from([
                     (entry("First"), vec![0]),
                     (entry("Second"), vec![0]),
                     (entry("Counted"), vec![0]),
-                    (entry("Alias"), vec![0]),
                     (entry("Tuple"), vec![1]),
                     (entry("Repeated"), vec![0, 1]),
                     (Entry::Extrinsics, vec![]),
@@ -254,14 +247,13 @@ fn index_sources_follow_metadata() {
         );
     }
 
-    let plain = extension(vec![]);
     let [RuntimeMetadata::V14(mut metadata), _, _] = metadata() else { unreachable!() };
-    let before = sources(&RuntimeMetadata::V14(metadata.clone()), &plain).unwrap();
+    let before = sources(&RuntimeMetadata::V14(metadata.clone())).unwrap();
     let storage = metadata.pallets[0].storage.as_mut().unwrap();
     let alias = storage.entries.iter().find(|entry| entry.name == "Alias").unwrap().ty.clone();
     storage.entries.iter_mut().find(|entry| entry.name == "First").unwrap().ty = alias;
     // reason: an upgrade that retypes a key moves its entry between indices.
-    let after = sources(&RuntimeMetadata::V14(metadata.clone()), &plain).unwrap();
+    let after = sources(&RuntimeMetadata::V14(metadata.clone())).unwrap();
     assert!(before[&Entry::Index(type_path::<Key>())].contains_key(&entry("First")));
     assert!(!after[&Entry::Index(type_path::<Key>())].contains_key(&entry("First")));
     assert_eq!(
@@ -275,7 +267,7 @@ fn index_sources_follow_metadata() {
     metadata.pallets[0].storage.as_mut().unwrap().entries.retain(|entry| entry.name == "Repeated");
     // reason: one storage source indexes nothing.
     assert!(
-        !sources(&RuntimeMetadata::V14(metadata), &plain)
+        !sources(&RuntimeMetadata::V14(metadata))
             .unwrap()
             .contains_key(&Entry::Index(type_path::<Key>()))
     );
@@ -283,9 +275,8 @@ fn index_sources_follow_metadata() {
 
 #[test]
 fn index_sources_refuse_invalid_metadata() {
-    let plain = extension(vec![]);
     for metadata in metadata() {
-        let available = sources(&metadata, &plain).unwrap();
+        let available = sources(&metadata).unwrap();
         for path in [
             type_path::<OtherKey>(),
             Path::default(),
@@ -302,7 +293,7 @@ fn index_sources_refuse_invalid_metadata() {
         value: invalid.ty,
     };
     assert!(
-        matches!(sources(&RuntimeMetadata::V14(invalid.clone()), &plain), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
+        matches!(sources(&RuntimeMetadata::V14(invalid.clone())), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
     );
     let storage = invalid.pallets[0].storage.as_mut().unwrap();
     storage.entries[0].ty = v14::StorageEntryType::Map {
@@ -311,7 +302,7 @@ fn index_sources_refuse_invalid_metadata() {
         value: invalid.ty,
     };
     assert!(
-        matches!(sources(&RuntimeMetadata::V14(invalid), &plain), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
+        matches!(sources(&RuntimeMetadata::V14(invalid)), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
     );
     let [RuntimeMetadata::V14(mut invalid), _, _] = metadata() else { unreachable!() };
     let tuple = invalid
@@ -331,7 +322,7 @@ fn index_sources_refuse_invalid_metadata() {
         .unwrap();
     tuple.fields[1] = u32::MAX.into();
     assert!(matches!(
-        sources(&RuntimeMetadata::V14(invalid), &plain),
+        sources(&RuntimeMetadata::V14(invalid)),
         Err(StoreError::UnknownType { id: u32::MAX })
     ));
 }
@@ -339,25 +330,23 @@ fn index_sources_refuse_invalid_metadata() {
 #[test]
 fn index_candidates_release_discarded_sources() {
     let selected = BTreeSet::from([Entry::Index(type_path::<OtherKey>())]);
-    let extension = extension(vec![]);
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap().unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         let before = budget.remaining();
         let mut charge = budget.charge(0).unwrap();
-        let candidates =
-            indices(registry, &pallets, &extension, Some(&selected), &mut charge).unwrap();
+        let candidates = indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
         assert!(candidates.is_empty(), "a single source is not an index candidate");
         assert_eq!(charge.bytes(), 0, "discarded candidates retain no charge");
         assert_eq!(budget.remaining(), before);
 
         let selected = BTreeSet::from([Entry::Index(type_path::<Key>())]);
-        let kept = indices(registry, &pallets, &extension, Some(&selected), &mut charge).unwrap();
+        let kept = indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
         let retained = charge.bytes();
         assert!(retained > 0);
         let mut all_charge = budget.charge(0).unwrap();
-        let all = indices(registry, &pallets, &extension, None, &mut all_charge).unwrap();
+        let all = indices(registry, &pallets, None, &mut all_charge).unwrap();
         assert_eq!(all, kept);
         assert_eq!(all_charge.bytes(), retained);
         drop((all, kept));
@@ -371,7 +360,6 @@ fn index_candidates_refuse_and_release_query_admission() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    let extension = extension(vec![]);
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap().unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
@@ -395,7 +383,7 @@ fn index_candidates_refuse_and_release_query_admission() {
         for maximum in [1, 2048] {
             limit.store(maximum, Ordering::Relaxed);
             assert_eq!(
-                indices(registry, &pallets, &extension, None, &mut charge).unwrap_err().kind(),
+                indices(registry, &pallets, None, &mut charge).unwrap_err().kind(),
                 ErrorKind::Exhausted,
             );
             assert_eq!(charge.bytes(), 0);
@@ -403,7 +391,7 @@ fn index_candidates_refuse_and_release_query_admission() {
             assert_eq!(budget.remaining(), budget.limit());
         }
         limit.store(usize::MAX, Ordering::Relaxed);
-        let candidates = indices(registry, &pallets, &extension, None, &mut charge).unwrap();
+        let candidates = indices(registry, &pallets, None, &mut charge).unwrap();
         assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
         assert!(charge.bytes() > 0);
         assert_eq!(current.load(Ordering::Relaxed), charge.bytes());

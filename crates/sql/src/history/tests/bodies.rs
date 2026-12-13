@@ -139,7 +139,7 @@ async fn raw_extrinsics_preserve_sql_bytes() {
     ];
     let expected: Vec<_> = bodies.iter().map(Encode::encode).collect();
     let (_directory, store, _, _document) =
-        closed(vec![state, head.clone(), head], [Vec::new(), bodies, Vec::new()], None, &[], &[]);
+        closed(vec![state, head.clone(), head], [Vec::new(), bodies, Vec::new()], None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let found = tests::rows(
         &mut session,
@@ -247,7 +247,7 @@ async fn events_and_extrinsics_preserve_values() {
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     bodies.push(OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&payload)).unwrap());
     let (_directory, store, _, _document) =
-        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], &[], false);
+        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], false);
     let mut opened = tests::session(&store, 64 << 20).await;
     let events = tests::rows(
         &mut opened,
@@ -847,7 +847,7 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()]
         };
         let (_directory, store, _, _document) =
-            closed(states, [Vec::new(), body(17), body(19)], None, &[], &[]);
+            closed(states, [Vec::new(), body(17), body(19)], None, &[]);
         let mut session = tests::session(&store, 64 << 20).await;
         // reason: the upgrade is written at the head, so the head still executes the old code.
         let expected = 2;
@@ -967,7 +967,7 @@ async fn historical_events_follow_the_selected_prefix() {
         BTreeMap::from([(CODE.to_vec(), new.clone()), (old_key, records(2))]),
         BTreeMap::from([(CODE.to_vec(), new), (new_key, records(3))]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for (block, expected) in [(4094, 2), (4095, 3)] {
         let sql = format!(
@@ -1004,7 +1004,7 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         runtime,
         states,
         [Vec::new(), (0..4096).map(body).collect(), vec![body(999_999)], vec![body(999_999)]],
-        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: true },
+        &tests::Setup { format: None, snapshots: &[], close: true },
     );
     let entry = Entry::Extrinsics;
     let changes =
@@ -1299,7 +1299,7 @@ async fn selected_signed_account_refuses_an_index_address() {
     })
     .collect();
     let (_directory, store, _, _document) =
-        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], &[], false);
+        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], false);
     let mut session = tests::session(&store, 64 << 20).await;
     let answered = tests::rows(
         &mut session,
@@ -1354,7 +1354,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
         runtime.to_vec(),
         states,
         bodies,
-        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], close: false },
     );
     assert_eq!(tests::close(&store), Some(4096..=4127));
     let mut session = tests::session(&store, 64 << 20).await;

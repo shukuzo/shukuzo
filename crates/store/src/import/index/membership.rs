@@ -164,7 +164,6 @@ pub(crate) struct Domains {
 impl Domains {
     pub(crate) fn new(
         entry: &Entry,
-        extension: &crate::chain::extension::Extension,
         runs: &[crate::import::index::Declaration<'_>],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
@@ -178,7 +177,7 @@ impl Domains {
         for run in runs {
             let schema = super::domain::key_schema(run.sources);
             let local = schema
-                .map(|schema| TypeDomain::new(schema, extension, index, &mut charge))
+                .map(|schema| TypeDomain::new(schema, index, &mut charge))
                 .transpose()
                 .map_err(alignment_error)?;
             let boundary = Self::changed_boundary(
@@ -187,7 +186,6 @@ impl Domains {
                 current.last(),
                 local.as_ref(),
                 index,
-                extension,
                 &mut charge,
             )?;
             current.push(local);
@@ -203,7 +201,6 @@ impl Domains {
         older: Option<&Option<TypeDomain>>,
         newer: Option<&TypeDomain>,
         index: &scale_info::Path<scale_info::form::PortableForm>,
-        extension: &crate::chain::extension::Extension,
         charge: &mut Charge,
     ) -> Result<Option<Boundary>, StoreError> {
         let (Some(older_schema), Some(newer_schema)) = (older_schema, newer_schema) else {
@@ -213,10 +210,10 @@ impl Domains {
         if older.same_encoding(newer) {
             return Ok(None);
         }
-        let (before, _older_guard) = TypeDomain::new(older_schema, extension, index, charge)
+        let (before, _older_guard) = TypeDomain::new(older_schema, index, charge)
             .map_err(alignment_error)?
             .into_declarations();
-        let (after, _newer_guard) = TypeDomain::new(newer_schema, extension, index, charge)
+        let (after, _newer_guard) = TypeDomain::new(newer_schema, index, charge)
             .map_err(alignment_error)?
             .into_declarations();
         Boundary::new(before, after, charge).map(Some).map_err(alignment_error)

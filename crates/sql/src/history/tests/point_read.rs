@@ -247,7 +247,7 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
             ])
         })
         .collect();
-    let (_directory, store, proven, _) = tests::closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, proven, _) = tests::closed(states, Default::default(), None, &[]);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
@@ -1163,8 +1163,7 @@ async fn cross_join_retains_typed_list_fields() {
             Vec::from(values).encode(),
         ),
     ]);
-    let (_directory, store, _, _) =
-        tests::closed(vec![state; 3], Default::default(), None, &[], &[]);
+    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT a.value AS first, b.value AS second
         FROM Measure.Samples a CROSS JOIN Measure.Samples b";

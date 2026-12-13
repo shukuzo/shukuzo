@@ -2052,10 +2052,10 @@ fn open_chain(
     Ok((Arc::new(request.with_blocks_per_file(blocks_per_file)), pruning, changed))
 }
 
-/// Refuses a chain database that is not a store this binary opens: one with no version or
-/// another than this binary's or the one its open upgrades, or one whose tables are not exactly
-/// those its format declares.
-fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
+/// The version of a chain database that is a store this binary opens, refusing one with no
+/// version or another than this binary's or the one its open upgrades, or one whose tables are not
+/// exactly those its format declares.
+fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
     let version = stored_version(read, METADATA)?;
     let Some(version @ crate::format::STORE_UPGRADED..=crate::format::STORE) = version else {
         return Err(StoreError::UnsupportedVersion { found: version, opens: crate::format::STORE });
@@ -2083,7 +2083,8 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
             runtime::METADATA_IDENTITIES.name(),
             crate::ethereum::OCCURRENCES.name(),
         ],
-    )
+    )?;
+    Ok(version)
 }
 
 /// Creates the state database's tables in `write`.
@@ -2303,11 +2304,10 @@ pub(crate) fn finalized_recorded(db: &Database) -> Result<WriteTransaction, Stor
     Ok(write)
 }
 
-/// The uncommitted transaction upgrading the chain database `db` from an earlier version: it
-/// deletes the Merkle table and the staged table, and leaves the index files of the closed history
-/// that an earlier version left to a lookup to the fill from block 0. An upgrade stopped before its
-/// commit leaves the earlier version, and the next open repeats it; the state database is not
-/// written.
+/// The uncommitted transaction upgrading the chain database `db`: it deletes the Merkle table and
+/// the staged table, and leaves the index files of the closed history that an earlier version left
+/// to a lookup to the fill from block 0. An upgrade stopped before its commit leaves the earlier
+/// version, and the next open repeats it; the state database is not written.
 pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
     let _ = write.delete_table(MERKLE)?;
@@ -2375,6 +2375,7 @@ fn open_database(
         db: inspected,
         state: inspected_state,
         read,
+        version: _,
         chain: identity,
         pruning: stored,
         files,
@@ -2435,14 +2436,14 @@ fn reading(
         db,
         state,
         read,
+        version,
         chain: identity,
         pruning: stored,
         files,
         damaged: _,
     } = admitted;
-    let version = stored_version(&read, METADATA)?;
-    if let Some(found @ ..crate::format::STORE) = version {
-        return Err(StoreError::UpgradePending { found });
+    if version < crate::format::STORE {
+        return Err(StoreError::UpgradePending { found: version });
     }
     // reason: a reader requests no pruning, which keeps the stored one, so no window changes.
     let (chain, pruning, _) =
@@ -3615,6 +3616,7 @@ impl Store {
             db: inspected_db,
             state: inspected_state,
             read: inspected,
+            version: _,
             chain: _,
             pruning: _,
             files: _,
@@ -5486,17 +5488,15 @@ impl Store {
         self.runtimes.storage(&metadata.identity(), entry, || self.facts(metadata))
     }
 
-    /// The index candidates `facts` declare under this chain's index aliases, restricted to
-    /// `selected` when supplied. The returned charge follows the kept candidates.
+    /// The index candidates `facts` declare, restricted to `selected` when supplied. The returned
+    /// charge follows the kept candidates.
     pub fn indices(
-        &self,
         facts: &runtime::Facts,
         selected: Option<&BTreeSet<Entry>>,
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(Candidates, shukuzo_core::memory::Charge), StoreError> {
         let mut charge = import::charge(query, 0)?;
-        let candidates =
-            pruning::candidates(facts, self.chain().extension(), selected, &mut charge)?;
+        let candidates = pruning::candidates(facts, selected, &mut charge)?;
         Ok((candidates, charge))
     }
 
@@ -5649,12 +5649,13 @@ impl Store {
     }
 
     /// Upgrades the chain database from version `from` with [`upgraded`], forgetting in its
-    /// transaction every index file the fill derives again and deriving the declaration history
-    /// of the codes the store records where `from` predates it. Where an earlier binary's staged
-    /// table names any block, every held block is reverted first, with the SDK's revert: that
-    /// binary's node start emptied the table, so a non-empty one means its import wrote last and
-    /// no node has run since, and no SDK consensus state covers a staged block; sync fetches them
-    /// again. A stop in between leaves the earlier version, and the next open repeats all of it.
+    /// transaction every index file the fill derives again, keeping there the chain inputs in this
+    /// version's encoding and deriving the declaration history of the codes the store records where
+    /// the inputs changed or `from` predates it. Where an earlier binary's staged table names any
+    /// block, every held block is reverted first, with the SDK's revert: that binary's node start
+    /// emptied the table, so a non-empty one means its import wrote last and no node has run since,
+    /// and no SDK consensus state covers a staged block; sync fetches them again. A stop in between
+    /// leaves the earlier version, and the next open repeats all of it.
     fn upgrade(&self, from: u32) -> Result<(), StoreError> {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
         let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
@@ -5668,7 +5669,7 @@ impl Store {
         let mut next = self.core.facts();
         let write = upgraded(self.core.db.writer()?)?;
         forget_index_files(&write, &mut next)?;
-        if from < crate::format::DECLARED {
+        if self.chain().write(&write)? || from < crate::format::DECLARED {
             code::declared::fold(&write, self)?;
         }
         self.commit_flushed(write, next)

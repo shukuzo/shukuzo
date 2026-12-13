@@ -349,7 +349,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     );
     let indexed = crate::index::table(
         &selected,
-        Entry::Index(selected.tables.store.chain().extension().index_path(&index).clone()),
+        Entry::Index(index),
         &ScalarValue::Binary(Some(vec![8; 32])),
         4094..=4094,
     )
@@ -725,7 +725,7 @@ async fn storage_diff_holds_one_value_read_at_a_time() {
         let _ = after.insert(map(number), vec![2]);
     }
     let (_directory, store, _proven, _document) =
-        closed(vec![before, after.clone(), after], Default::default(), None, &[], &[]);
+        closed(vec![before, after.clone(), after], Default::default(), None, &[]);
     let mut session = tests::session(&store, 2 << 20).await;
     let batch = tests::rows(&mut session, "SELECT count(*) FROM storage_diff(4093, 4094)").await;
     assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 1024);
@@ -741,7 +741,7 @@ async fn an_entry_read_selects_its_own_availability() {
         .chain([(CODE.to_vec(), code(Vec::new()))])
         .collect();
     let (_directory, store, _proven, _document) =
-        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[], &[]);
+        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let captured = store
         .history(
@@ -830,7 +830,7 @@ async fn storage_diff_reads_change_rows_only() {
             })
             .collect();
     let (_directory, store, proven, _document) =
-        closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[], &[]);
+        closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let (availability, table) = state::diff(&tests::statement(&session), 4093..=4095).unwrap();
     let context = tests::context(&session);
@@ -1223,7 +1223,7 @@ async fn history_preserves_authenticated_absence() {
     let _ = after.remove(&first);
     let _ = after.remove(&second);
     let (directory, store, _, document) =
-        closed(vec![before.clone(), after.clone(), after], Default::default(), None, &[], &[]);
+        closed(vec![before.clone(), after.clone(), after], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
     drop(store);
     let kinds = [b"deleted".to_vec(), key("Trees")].map(|key| {
@@ -1630,7 +1630,7 @@ async fn state_and_diff_complete_in_pool() {
             state
         })
         .collect();
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 8 << 20).await;
     let context = tests::context(&session);
     let (_, table) =
@@ -1821,7 +1821,7 @@ async fn relations_match_sdk_trie_reads() {
             runtime.clone(),
             states.clone(),
             [const { Vec::new() }; 4],
-            &tests::Setup { format: None, snapshots: &[], aliases: &[], close },
+            &tests::Setup { format: None, snapshots: &[], close },
         );
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);

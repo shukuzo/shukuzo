@@ -85,8 +85,6 @@ pub enum ChainInput {
     },
     /// The shukuzo section's timestamp binding.
     Timestamp,
-    /// The shukuzo section's index aliases.
-    IndexAliases,
 }
 
 impl ChainInput {
@@ -96,7 +94,7 @@ impl ChainInput {
             Self::HardFork { block } | Self::CodeSubstitute { spec_version: _, from: block } => {
                 block
             }
-            Self::Timestamp | Self::IndexAliases => 0,
+            Self::Timestamp => 0,
         }
     }
 }
@@ -109,7 +107,6 @@ impl fmt::Display for ChainInput {
                 write!(f, "the code substitute for spec_version {spec_version} from block {from}")
             }
             Self::Timestamp => f.write_str("shukuzo.timestamp"),
-            Self::IndexAliases => f.write_str("shukuzo.indexAliases"),
         }
     }
 }
@@ -312,8 +309,6 @@ pub enum StoreError {
     },
     /// A memory budget refused the request.
     InsufficientMemory,
-    /// The chain bindings' index aliases name fewer than two complete type paths.
-    InvalidAliases,
     /// Arrow values do not encode as SCALE; the inner error says why.
     InvalidArrays(EncodeError),
     /// An authority list is empty, has zero weight or overflows its total, or is absent.
@@ -872,7 +867,6 @@ impl StoreError {
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::GenesisMismatch { found: _ }
             | Self::InexactBlock { block: _ }
-            | Self::InvalidAliases
             | Self::InvalidAuthorities
             | Self::InvalidAuthorityChanges
             | Self::InvalidCheckpoint
@@ -1111,9 +1105,6 @@ impl StoreError {
             }
             Self::InsufficientMemory => out.write_str("memory budget refused the request"),
             Self::MemoryAdmission(_) => out.write_str("caller refused a memory reservation"),
-            Self::InvalidAliases => {
-                out.write_str("index aliases name fewer than two complete type paths")
-            }
             Self::InvalidArrays(_) => out.write_str("Arrow values do not encode as SCALE"),
             Self::InvalidAuthorities => out.write_str("authority list is absent, empty or invalid"),
             Self::InvalidAuthorityChanges => out.write_str("authority set changes overlap"),
@@ -1457,7 +1448,6 @@ impl error::Error for StoreError {
             | Self::GenesisMismatch { found: _ }
             | Self::InexactBlock { block: _ }
             | Self::InsufficientMemory
-            | Self::InvalidAliases
             | Self::InvalidAuthorities
             | Self::InvalidAuthorityChanges
             | Self::InvalidBlock { hash: _ }

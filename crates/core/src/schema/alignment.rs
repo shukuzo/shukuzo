@@ -26,16 +26,7 @@ pub struct Declaration {
     root: Node,
     program: Program,
     metadata_identity: [u8; super::IDENTITY_LEN],
-    allocation: Charge,
-}
-
-/// The root compatibility assigned by a chain's explicit index alias group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexAlias {
-    /// Transparent root wrappers share a logical identity.
-    Transparent,
-    /// Every root is compatible with the configured account anchor.
-    Account,
+    _allocation: Charge,
 }
 
 impl Declaration {
@@ -60,7 +51,7 @@ impl Declaration {
             Err(DecodeError::Memory(error)) => return Err(AlignmentError::Memory(error)),
             Err(error) => return Err(AlignmentError::Decode(error)),
         };
-        Ok(Self { root, program, metadata_identity: schema.identity(), allocation })
+        Ok(Self { root, program, metadata_identity: schema.identity(), _allocation: allocation })
     }
 
     /// Admits a member of a schema's mapped field tree, keeping its nested representation.
@@ -77,7 +68,7 @@ impl Declaration {
         let program = Program::build_member(schema, &(id, Arc::clone(field)))
             .map_err(crate::decode::program::CompileError::decode)?
             .own_build(workspace);
-        Ok(Self { root, program, metadata_identity: schema.identity(), allocation })
+        Ok(Self { root, program, metadata_identity: schema.identity(), _allocation: allocation })
     }
 
     /// Encodes a literal as this declaration stores it, retaining local compact encodings
@@ -89,35 +80,6 @@ impl Declaration {
         charge: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
         self.root.literal(array, row, Input::NativeLiteral, charge)
-    }
-
-    /// Uses this declaration as a root in an explicitly configured index alias group.
-    /// Transparent wrapper names at the root do not distinguish members of that group.
-    /// An account group requires the native fixed 32-byte unsigned encoding for every root.
-    pub fn index_alias(mut self, alias: IndexAlias) -> Result<Self, AlignmentError> {
-        if alias == IndexAlias::Account {
-            let Kind::Leaf(leaf) = &self.root.kind else {
-                return Err(AlignmentError::Incompatible);
-            };
-            let native = leaf.schema.schema.mapping(leaf.id);
-            if !matches!(native, Mapping::Bytes { element: _, length: Some(32) })
-                || self.root.field.data_type() != &DataType::FixedSizeBinary(32)
-                || matches!(self.root.identity, Some(Identity::Fixed { number: _, fractional: _ }))
-            {
-                return Err(AlignmentError::Incompatible);
-            }
-            self.root.identity = Some(Identity::Account);
-            if !self.root.field.metadata().contains_key(super::ACCOUNT) {
-                self.allocation.grow(field_bytes(&self.root.field) + super::ACCOUNT.len() + 64)?;
-                let mut field = self.root.field.as_ref().clone();
-                let _ =
-                    field.metadata_mut().insert(String::from(super::ACCOUNT), String::from("true"));
-                self.root.field = Arc::new(field);
-                self.root.owned_field = true;
-            }
-        }
-        self.root.wrappers.clear();
-        Ok(self)
     }
 
     /// Projects an arbitrary portable type and admits its operation-local declaration.
@@ -691,7 +653,7 @@ impl Node {
             Kind::Leaf(Leaf::new(schema, id, field, None, charge)?)
         } else {
             let mapping = schema.mapping(id);
-            let wrapper = Self::wrapper(schema, mapping, ty, field, place, below, charge)?;
+            let wrapper = Self::wrapper(schema, id, ty, field, place, below, charge)?;
             if let Some(node) = wrapper {
                 return Ok(node);
             }
@@ -782,7 +744,7 @@ impl Node {
 
     fn wrapper(
         schema: &Schema,
-        mapping: &Mapping,
+        id: u32,
         ty: &Type<PortableForm>,
         field: &FieldRef,
         place: Place,
@@ -790,7 +752,7 @@ impl Node {
         charge: &mut Charge,
     ) -> Result<Option<Self>, AlignmentError> {
         #[expect(clippy::wildcard_enum_match_arm, reason = "only wrappers require this recursion")]
-        let (target, compact) = match mapping {
+        let (target, compact) = match schema.mapping(id) {
             Mapping::Compact { target, unit: _ } => (*target, true),
             Mapping::Newtype(target) => (*target, false),
             _ => return Ok(None),
@@ -798,12 +760,7 @@ impl Node {
         let mut node = Self::read(schema, target, field, place, below, charge)?;
         if compact {
             node.compact = true;
-        } else if ty.path.segments.iter().map(String::as_str).eq([
-            "sp_core",
-            "crypto",
-            "AccountId32",
-        ]) && node.field.data_type() == &DataType::FixedSizeBinary(32)
-        {
+        } else if schema.account(id) {
             node.identity = Some(Identity::Account);
         } else if let Some(name) = ty.path.segments.last() {
             let mut reallocate = charge.split(0);

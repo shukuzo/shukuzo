@@ -362,7 +362,7 @@ async fn prepared_status_follows_native_view_sources() {
 async fn empty_history_preserves_status_inputs() {
     let state = BTreeMap::from([(CODE.to_vec(), ledger(1))]);
     let (_directory, store, _, _document) =
-        tests::closed(vec![state; 3], Default::default(), None, &[], &[]);
+        tests::closed(vec![state; 3], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
     let key = encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());

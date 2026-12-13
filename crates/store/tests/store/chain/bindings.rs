@@ -399,7 +399,7 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
     )
     .unwrap();
     let facts = store.facts(&prepare(RuntimeMetadata::V14(original.clone())).unwrap()).unwrap();
-    let (expected, _charge) = store.indices(&facts.unwrap(), None, None).unwrap();
+    let (expected, _charge) = Store::indices(&facts.unwrap(), None, None).unwrap();
     assert!(!expected.is_empty());
     for case in 0..2 {
         let mut metadata = original.clone();
@@ -424,7 +424,7 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
             assert_eq!(metadata.events(), Some(&events), "case {case}");
             assert!(store.storage(&metadata, &events).unwrap().is_some());
             let facts = store.facts(&metadata).unwrap().unwrap();
-            let (candidates, _charge) = store.indices(&facts, None, None).unwrap();
+            let (candidates, _charge) = Store::indices(&facts, None, None).unwrap();
             assert_eq!(
                 candidates.keys().collect::<Vec<_>>(),
                 expected.keys().collect::<Vec<_>>(),

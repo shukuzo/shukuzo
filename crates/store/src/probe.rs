@@ -72,6 +72,8 @@ pub(crate) enum Site<'at> {
     DrainPreparing,
     /// The generations a drain selected, counted in generations.
     DrainSelected,
+    /// An entry's empty ranges a history read over a window.
+    EmptyRanges,
     /// An old value read by a runtime call.
     ExecutionOldValueRead,
     /// A point of store work where a test runs its fault.

@@ -194,7 +194,7 @@ fn require_typed(
         let Some(facts) = store.runtimes().recorded_facts(identity)? else {
             return Err(StoreError::UnsupportedMetadata);
         };
-        let (candidates, _) = store.indices(&facts, None, None)?;
+        let (candidates, _) = Store::indices(&facts, None, None)?;
         for (index, sources) in &candidates {
             require_index(index, sources, indices, selected, required)?;
         }

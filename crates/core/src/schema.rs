@@ -12,7 +12,7 @@ use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use scale_bits::scale::format::Format;
 use scale_info::form::PortableForm;
-use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive};
+use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive, TypeInfo as _};
 use scale_type_resolver::portable_registry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync;
@@ -387,6 +387,19 @@ impl Schema {
         // reason: Schema::new maps every root and every type it reaches, and decoding and
         // encoding visit no other.
         self.mapped(id).expect("every reached portable type is mapped")
+    }
+
+    /// Whether `id` is the linked SDK's `AccountId32`: a newtype of 32 bytes at its path, with no
+    /// type parameters.
+    pub(crate) fn account(&self, id: u32) -> bool {
+        let Mapping::Newtype(target) = self.mapping(id) else { return false };
+        let Mapping::Bytes { element: _, length: Some(32) } = self.mapping(*target) else {
+            return false;
+        };
+        let Some(ty) = self.registry().resolve(id) else { return false };
+        let sdk = sp_core::crypto::AccountId32::type_info();
+        ty.type_params.is_empty()
+            && ty.path.segments.iter().map(String::as_str).eq(sdk.path.segments)
     }
 
     /// Each root's portable type and Arrow field, in root order.
@@ -1593,25 +1606,13 @@ impl Types<'_> {
             }
         };
         output.set_nullable(place == Place::Member || output.is_nullable());
-        self.projected_metadata(id, mapping, output)
+        self.projected_metadata(id, output)
     }
 
-    fn projected_metadata(
-        &self,
-        id: u32,
-        mapping: &Mapping,
-        mut output: Field,
-    ) -> Result<Field, SchemaError> {
+    fn projected_metadata(&self, id: u32, mut output: Field) -> Result<Field, SchemaError> {
         let _ = output.metadata_mut().insert(String::from("scale_type"), format!("{id}"));
         let path = self.path(id)?;
-        if path == "sp_core::crypto::AccountId32"
-            && let Mapping::Newtype(target) = mapping
-            && matches!(
-                self.schema.mapping(*target),
-                Mapping::Bytes { element: _, length: Some(32) }
-            )
-            && self.registry.resolve(id).is_some_and(|ty| ty.type_params.is_empty())
-        {
+        if self.schema.account(id) {
             let _ = output.metadata_mut().insert(String::from(ACCOUNT), String::from("true"));
         }
         let fixed = path.starts_with("substrate_fixed::");

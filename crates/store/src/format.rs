@@ -27,6 +27,10 @@ pub(crate) const STORE_UPGRADED: u32 = 3;
 /// The first chain database version holding the declaration history.
 pub(crate) const DECLARED: u32 = 6;
 
+/// The first chain database version whose `CHAIN[0]` keeps the chain inputs without index alias
+/// groups.
+pub(crate) const INPUTS: u32 = 8;
+
 /// The state database version, written in its `metadata[0]` at creation; open refuses every
 /// other.
 pub const STATE: u32 = 3;

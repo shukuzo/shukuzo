@@ -1,51 +1,12 @@
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use parity_scale_codec::Encode as _;
-use scale_info::form::PortableForm;
-use scale_info::{Path, TypeInfo};
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::chain::extension::Extension;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
 
 use crate::support::chain::chain;
-
-#[derive(TypeInfo)]
-pub struct Key(pub [u8; 32]);
-
-#[derive(TypeInfo)]
-pub struct OtherKey(pub [u8; 32]);
-
-fn key_path() -> Path<PortableForm> {
-    Path { segments: Key::type_info().path.segments.into_iter().map(String::from).collect() }
-}
-
-fn other_path() -> Path<PortableForm> {
-    Path { segments: OtherKey::type_info().path.segments.into_iter().map(String::from).collect() }
-}
-
-#[test]
-fn extension_closes_aliases_without_order_dependence() {
-    let third = Path { segments: vec!["other".into(), "Key".into()] };
-    let groups = vec![
-        BTreeSet::from([key_path(), other_path()]),
-        BTreeSet::from([other_path(), third.clone()]),
-    ];
-    let forward = extension(groups.clone()).unwrap();
-    let reversed = extension(groups.into_iter().rev().collect()).unwrap();
-    assert_eq!(forward.hash(), reversed.hash());
-    assert_eq!(forward.index_aliases(), &[BTreeSet::from([key_path(), other_path(), third])]);
-    for aliases in [
-        BTreeSet::new(),
-        BTreeSet::from([key_path()]),
-        BTreeSet::from([key_path(), Path::default()]),
-    ] {
-        assert!(
-            matches!(extension(vec![aliases]), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::InvalidAliases))
-        );
-    }
-}
 
 #[test]
 fn a_stored_entry_selection_is_refused_before_recovery() {
@@ -172,8 +133,4 @@ fn pruning_refusal_names_flags() {
         error.to_string(),
         "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical"
     );
-}
-
-fn extension(aliases: Vec<BTreeSet<Path<PortableForm>>>) -> Result<Extension, StoreError> {
-    Extension::new(Vec::new(), None, aliases)
 }

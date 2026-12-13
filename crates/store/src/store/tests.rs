@@ -4234,6 +4234,7 @@ fn a_reader_refuses_a_store_the_node_upgrades() {
     let chain = Arc::clone(store.chain());
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::DECLARED).unwrap();
+    crate::testing::of_earlier_inputs(&write, &[]);
     store.commit_flushed(write, store.core().facts()).unwrap();
     drop(store);
     let before = tree(directory.path());

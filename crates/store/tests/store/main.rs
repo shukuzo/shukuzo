@@ -416,9 +416,7 @@ fn bootstrap(path: &Path, input: &Value) -> Arc<Store> {
 #[test]
 fn cosmetic_chain_spec_edit_opens() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let mut original = input();
-    original["shukuzo"]["indexAliases"] =
-        json!([[["a", "Key"], ["b", "Key"]], [["b", "Key"], ["c", "Key"]]]);
+    let original = input();
     let store = bootstrap(directory.path(), &original);
     let head = store.head();
     let identity = store.chain().identity(0);
@@ -434,7 +432,6 @@ fn cosmetic_chain_spec_edit_opens() {
     edited["chainType"] = json!("Live");
     edited["telemetryEndpoints"] =
         json!([["/dns/telemetry.example/tcp/443/x-parity-wss/%2Fsubmit%2F", 0]]);
-    edited["shukuzo"]["indexAliases"] = json!([[["c", "Key"], ["a", "Key"], ["b", "Key"]]]);
     let store = open_input(directory.path(), &edited).unwrap();
     assert_eq!(store.head(), head);
     assert_eq!(store.chain().identity(0), identity);
@@ -621,17 +618,10 @@ fn interpretation_changes_refused_before_recovery() {
     fs::write(pending.join("sentinel"), b"pending bytes").unwrap();
     let orphan = directory.path().join("a".repeat(64));
     fs::write(&orphan, b"unreferenced bytes").unwrap();
-    let mut edits = Vec::new();
-    for (field, input) in
-        [("timestamp", ChainInput::Timestamp), ("indexAliases", ChainInput::IndexAliases)]
-    {
-        let mut edited = original.clone();
-        edited["shukuzo"][field] = match field {
-            "timestamp" => json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]),
-            _ => json!([[["a", "Key"], ["b", "Key"]]]),
-        };
-        edits.push((edited, Some(input)));
-    }
+    let mut timestamp = original.clone();
+    timestamp["shukuzo"]["timestamp"] =
+        json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]);
+    let mut edits = vec![(timestamp, Some(ChainInput::Timestamp))];
     let mut changed = original.clone();
     changed["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
     let top = changed["genesis"]["raw"]["top"]

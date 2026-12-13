@@ -112,7 +112,6 @@ async fn query_arguments_reencode_exactly() {
             [Vec::new(), vec![body(3), body(5)], Vec::new()],
             None,
             &[],
-            &[],
         );
         let mut session = tests::session(&store, 64 << 20).await;
         let path = path.segments.join("::");
@@ -194,7 +193,6 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         vec![state.clone(), state.clone(), state],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
-        &[],
         &[],
     );
     let session = tests::session(&store, 64 << 20).await;

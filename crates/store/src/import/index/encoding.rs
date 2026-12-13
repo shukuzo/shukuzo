@@ -10,7 +10,6 @@ use super::boundary::Boundary;
 use super::domain::TypeDomain;
 use super::extract::alignment_error;
 use crate::StoreError;
-use crate::chain::extension::Extension;
 
 /// The logical value domain and encoding in force at one block.
 pub struct LookupEncoding {
@@ -36,16 +35,14 @@ impl LookupEncoding {
     pub(crate) fn new(
         schema: &Schema,
         predecessor: Option<&Schema>,
-        extension: &Extension,
         path: &Path<PortableForm>,
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let current = TypeDomain::new(schema, extension, path, charge).map_err(alignment_error)?;
+        let current = TypeDomain::new(schema, path, charge).map_err(alignment_error)?;
         if let Some(predecessor) =
             predecessor.filter(|previous| previous.identity() != schema.identity())
         {
-            let older =
-                TypeDomain::new(predecessor, extension, path, charge).map_err(alignment_error)?;
+            let older = TypeDomain::new(predecessor, path, charge).map_err(alignment_error)?;
             if !current.same_encoding(&older) {
                 let (older, _older_guard) = older.into_declarations();
                 let (current, _current_guard) = current.into_declarations();

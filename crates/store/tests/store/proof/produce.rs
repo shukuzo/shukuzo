@@ -104,7 +104,7 @@ fn closed() -> Closed {
         "genesis": {"raw": {"top": top, "childrenDefault": {"0x6368696c64": {"0x": "0x", "0x6b6579": format!("0x{}", hex::encode([3;80]))}}}},
         "shukuzo": {
             "hardForks": [{"setId": 9, "block": [H256::zero(),1], "authorities": [[first_key.public(),1]], "lastFinalized": null}],
-            "timestamp": null, "indexAliases": []
+            "timestamp": null
         }
     });
     let executor = executor();

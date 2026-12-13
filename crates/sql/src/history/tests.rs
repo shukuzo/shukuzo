@@ -266,7 +266,7 @@ async fn sessions_share_the_declarations_of_their_metadata() {
     );
     let states =
         [old, new.clone(), new].map(|code| BTreeMap::from([(CODE.to_vec(), code)])).to_vec();
-    let (_scratch, store, _, _) = imported(states, Default::default(), None, &[], &[], true);
+    let (_scratch, store, _, _) = imported(states, Default::default(), None, &[], true);
     let owner = Head::new(Arc::clone(&store));
     let published = store.finalized(None).unwrap().unwrap();
     let start =
@@ -505,7 +505,7 @@ fn stored(
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    closed(raw_states(count, 2), Default::default(), format, snapshots, &[])
+    closed(raw_states(count, 2), Default::default(), format, snapshots)
 }
 
 fn raw_states(count: u32, last: u32) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -543,9 +543,8 @@ pub(crate) fn closed(
     bodies: [Vec<OpaqueExtrinsic>; 3],
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
-    aliases: &[Vec<Vec<String>>],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    imported(states, bodies, format, snapshots, aliases, true)
+    imported(states, bodies, format, snapshots, true)
 }
 
 pub(crate) fn imported(
@@ -553,11 +552,10 @@ pub(crate) fn imported(
     bodies: [Vec<OpaqueExtrinsic>; 3],
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
-    aliases: &[Vec<Vec<String>>],
     close: bool,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
     let parent = states[0][CODE].clone();
-    bootstrapped(parent, states, bodies, &Setup { format, snapshots, aliases, close })
+    bootstrapped(parent, states, bodies, &Setup { format, snapshots, close })
 }
 
 /// How [`bootstrapped`] declares its chain and imports its blocks.
@@ -566,8 +564,6 @@ struct Setup<'input> {
     format: Option<u16>,
     /// The entries written as snapshot files, each at its block.
     snapshots: &'input [(Entry, u32)],
-    /// The index aliases the chain spec declares.
-    aliases: &'input [Vec<Vec<String>>],
     /// Whether the ranges after block 4093 are closed.
     close: bool,
 }
@@ -579,7 +575,7 @@ fn bootstrapped<const N: usize>(
     bodies: [Vec<OpaqueExtrinsic>; N],
     setup: &Setup<'_>,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    let &Setup { format, snapshots, aliases, close } = setup;
+    let &Setup { format, snapshots, close } = setup;
     assert_eq!(states.len(), bodies.len());
     assert_eq!(bodies[0], []);
     // reason: history begins after the bootstrap block, so 4092 bootstraps the state 4093 keeps.
@@ -607,7 +603,6 @@ fn bootstrapped<const N: usize>(
         .collect();
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["properties"] = json!(format.map(|format| json!({"ss58Format": format})));
-    document["shukuzo"]["indexAliases"] = json!(aliases);
     let document = serde_json::to_vec(&document).unwrap();
     let chain =
         Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
@@ -971,7 +966,7 @@ async fn history_reads_hold_bounded_native_batches() {
                 .collect()
         })
         .collect();
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, POOL).await;
     let (_, table) = table(
@@ -1084,7 +1079,7 @@ async fn open_typed_reads_hold_bounded_batches() {
 #[tokio::test]
 async fn storage_points_apply_writes_and_tombstones() {
     let (_directory, store, _, _document) =
-        closed(write_states(), [const { Vec::new() }; 3], None, &[], &[]);
+        closed(write_states(), [const { Vec::new() }; 3], None, &[]);
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
     // reason: a key's row names the block that last changed it, the bootstrap block 4092 included.
@@ -1142,7 +1137,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
             state
         })
         .collect();
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
     let entry = Entry::Main(Entry::of(&later).into_owned());
@@ -1265,7 +1260,7 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
 async fn history_keeps_writes_at_snapshot_point() {
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let (_directory, store, _proven, _document) =
-        closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)], &[]);
+        closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)]);
     let session = session(&store, 64 << 20).await;
     let (_, table) = table(
         &statement(&session),
@@ -1471,7 +1466,6 @@ async fn typed_points_preserve_values() {
         Default::default(),
         None,
         &[(Entry::Main(Entry::of(&recursive_keys).into_owned()), 4094)],
-        &[],
     );
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
@@ -1749,7 +1743,7 @@ async fn typed_extremes_survive_native_sql() {
         let _ = state.insert([choices.as_slice(), &variants.encode()].concat(), vec![0]);
         let _ = state.insert([choices.as_slice(), &(variants + 1).encode()].concat(), vec![1, 0]);
         let (_directory, store, _, _document) =
-            closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[], &[]);
+            closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
         let session = session(&store, 64 << 20).await;
         let context = context(&session);
         let (_, table) = typed_point(&session, Entry::Main(Entry::of(&amounts).into_owned()), 4095)
@@ -1868,7 +1862,7 @@ async fn open_diff_replacements_fit_the_retained_working_set() {
             state
         })
         .collect();
-    let (directory, store, _, _) = imported(states, Default::default(), None, &[], &[], false);
+    let (directory, store, _, _) = imported(states, Default::default(), None, &[], false);
     let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
     // reason: one version of each value plus workspace fits; two versions cannot fit.
     let batches = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap();
@@ -1891,7 +1885,7 @@ async fn closed_diff_predecessors_are_charged_to_the_query_pool() {
             state
         })
         .collect();
-    let (directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
+    let (directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
     let error = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)), "{error}");

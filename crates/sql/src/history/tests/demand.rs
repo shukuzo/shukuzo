@@ -248,7 +248,6 @@ pub(crate) fn closed_history(
         [Vec::new(), Vec::new(), Vec::new()],
         None,
         &[],
-        &[],
     );
     (directory, store)
 }

@@ -631,7 +631,7 @@ fn tail(
     while let Some(from) = next.filter(|from| blocks.contains(from)) {
         require_active(Some(active))?;
         let through = match occurrence {
-            Occurrence::Keys => key_end(store, history, entry, from, *blocks.end(), budget)?,
+            Occurrence::Keys => key_end(history, entry, from, *blocks.end(), budget)?,
             Occurrence::Events | Occurrence::Signers => *blocks.end(),
         };
         let range = from..=through;
@@ -646,7 +646,6 @@ fn tail(
 
 /// The last block before the next key representation cut after `from`, or `through`.
 fn key_end(
-    store: &Store,
     history: &History,
     entry: &Entry,
     from: u32,
@@ -664,13 +663,7 @@ fn key_end(
         if !(from..=through).contains(&boundary) || older.end().checked_add(1) != Some(boundary) {
             continue;
         }
-        let framed = super::domain::cuts(
-            entry,
-            store.chain().extension(),
-            old.as_ref(),
-            new.as_ref(),
-            &mut charge,
-        )?;
+        let framed = super::domain::cuts(entry, old.as_ref(), new.as_ref(), &mut charge)?;
         if framed {
             return Ok(if boundary == from { from } else { boundary - 1 });
         }

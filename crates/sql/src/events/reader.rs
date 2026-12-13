@@ -39,6 +39,14 @@ pub(crate) struct Encoded<'record> {
     pub topics: &'record [u8],
 }
 
+/// One event an index posting names in its block: its position and its pallet and variant
+/// indices, which the event there must carry.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Witness {
+    pub index: u32,
+    pub tags: [u8; 2],
+}
+
 /// Opens block event records in the statement's pinned publication.
 pub(crate) struct Reader {
     history: Arc<History>,
@@ -151,17 +159,42 @@ impl Reader {
             .filter(|run| run.blocks.contains(&block))
     }
 
+    /// Visits the events of `block`: those `witnesses` name, in one forward pass that stops at the
+    /// last of them, or without them every event. A witness whose position the block's events do
+    /// not hold, or whose event there carries other pallet and variant indices, disagrees with the
+    /// index that posted it.
     pub(crate) fn visit(
         &self,
         block: u32,
+        witnesses: Option<&[(u32, Witness)]>,
         charge: &mut Charge,
         mut each: impl FnMut(Record<'_>, &mut Charge) -> Result<()>,
     ) -> Result<()> {
-        self.scan(block, charge, |run, index, encoded, charge| {
-            run.describe(index, &encoded)
-                .map_err(at_record(block, index))
-                .and_then(|record| each(record, charge))
-        })
+        let Some(mut witnesses) = witnesses else {
+            return self.pass(block, None, charge, |run, index, encoded, charge| {
+                run.describe(index, &encoded)
+                    .map_err(at_record(block, index))
+                    .and_then(|record| each(record, charge))
+                    .map(|()| true)
+            });
+        };
+        let posted = witnesses.first().map(|(_, witness)| witness.index);
+        self.pass(block, posted, charge, |run, index, encoded, charge| {
+            while let Some(((_, witness), rest)) = witnesses.split_first()
+                && witness.index == index
+            {
+                if !encoded.encoded.starts_with(&witness.tags) {
+                    return Err(mismatch(block, index));
+                }
+                each(run.describe(index, &encoded).map_err(at_record(block, index))?, charge)?;
+                witnesses = rest;
+            }
+            Ok(!witnesses.is_empty())
+        })?;
+        match witnesses.first() {
+            Some((_, witness)) => Err(mismatch(block, witness.index)),
+            None => Ok(()),
+        }
     }
 
     /// Visits checked event encodings without looking up names or payload fields.
@@ -171,18 +204,22 @@ impl Reader {
         charge: &mut Charge,
         mut each: impl FnMut(Encoded<'_>, &mut Charge) -> Result<()>,
     ) -> Result<()> {
-        self.scan(block, charge, |run, index, encoded, charge| {
+        self.pass(block, None, charge, |run, index, encoded, charge| {
             run.check_wrapper(&encoded)
                 .map_err(at_record(block, index))
                 .and_then(|()| each(encoded, charge))
+                .map(|()| true)
         })
     }
 
-    fn scan(
+    /// Walks the events of `block` in order while `each` asks for the next. A walk reads a block
+    /// keeping no value as the declared default; a read of the event at `posted` refuses it.
+    fn pass(
         &self,
         block: u32,
+        posted: Option<u32>,
         charge: &mut Charge,
-        mut each: impl FnMut(&Run, u32, Encoded<'_>, &mut Charge) -> Result<()>,
+        mut each: impl FnMut(&Run, u32, Encoded<'_>, &mut Charge) -> Result<bool>,
     ) -> Result<()> {
         let Some(run) = self.run(block) else { return Err(missing(block)) };
         let Entry::Main(prefix) = &run.source else { return Err(missing(block)) };
@@ -201,11 +238,16 @@ impl Reader {
             .transpose()
             .map_err(at_block(block))?
             .flatten();
-        let mut input = stored
-            .map(|value| value.bytes)
-            .or_else(|| run.storage.default_value())
-            .ok_or(StoreError::UnsupportedMetadata)
-            .map_err(at_block(block))?;
+        let mut input = match (stored, posted) {
+            (Some(value), _) => value.bytes,
+            (None, Some(index)) => return Err(mismatch(block, index)),
+            (None, None) => run
+                .storage
+                .default_value()
+                .ok_or(StoreError::UnsupportedMetadata)
+                .map_err(at_block(block))?,
+        };
+        crate::probe::count(crate::probe::Site::EventsPassed { value: &input }, 1);
         let count = Compact::<u32>::decode(&mut input)
             .map_err(StoreError::from)
             .map_err(at_block(block))?
@@ -214,19 +256,20 @@ impl Reader {
         let walked =
             run.scan.scan_members(&mut input, count, &mut source, |index, bytes, found| {
                 next = index + 1;
-                let error = run
+                let read = run
                     .encoded(bytes, found)
                     .map_err(at_record(block, index))
                     .and_then(|encoded| each(run, index, encoded, charge));
-                match error {
-                    Ok(()) => ControlFlow::Continue(()),
-                    Err(error) => ControlFlow::Break(error),
+                match read {
+                    Ok(false) if next < count => ControlFlow::Break(Ok(())),
+                    Ok(_) => ControlFlow::Continue(()),
+                    Err(error) => ControlFlow::Break(Err(error)),
                 }
             });
-        if let ControlFlow::Break(error) =
+        if let ControlFlow::Break(read) =
             walked.map_err(StoreError::from).map_err(at_record(block, next))?
         {
-            return Err(error);
+            return read;
         }
         if !input.is_empty() {
             let error = shukuzo_core::scale::ScaleError::UnexpectedBytes { count: input.len() };
@@ -428,6 +471,12 @@ fn keep<T>(items: &mut Vec<T>, item: T, charge: &mut Charge) -> Result<(), Store
     }
     items.push(item);
     Ok(())
+}
+
+/// The refusal of an index posting for event `index` of `block` that the block's events do not
+/// hold: the index disagrees with the history it derives from.
+pub(crate) fn mismatch(block: u32, index: u32) -> DataFusionError {
+    at_record(block, index)(StoreError::RecordMismatch)
 }
 
 fn missing(block: u32) -> DataFusionError {

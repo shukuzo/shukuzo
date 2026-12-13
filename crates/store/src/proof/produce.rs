@@ -97,11 +97,9 @@ pub fn interval(
     if entries.is_empty() {
         return Err(StoreError::InvalidRange);
     }
-    let entries: BTreeSet<Entry> =
-        entries.iter().map(|entry| store.chain().extension().index_entry(entry.clone())).collect();
     let serving = *blocks.start();
     let admit = &mut allowance()?;
-    let published = capture(store, &blocks, &entries)?;
+    let published = capture(store, &blocks, entries)?;
     availability::closed_through(store, &published, &blocks)?;
     let metadata = published.metadata()?;
     let first = crate::import::index::first_point(metadata)?;
@@ -156,7 +154,12 @@ pub fn interval(
         store,
         query,
         finality,
-        kind::Kind::Interval { blocks, entries, merkle, files: files.into_values().collect() },
+        kind::Kind::Interval {
+            blocks,
+            entries: entries.clone(),
+            merkle,
+            files: files.into_values().collect(),
+        },
     ))
 }
 
@@ -302,7 +305,7 @@ fn index_sources(
         let Some(facts) = store.runtimes().recorded_facts(&identity)? else {
             return Err(StoreError::UnsupportedMetadata);
         };
-        let (candidates, _candidates_charge) = store.indices(&facts, None, budget)?;
+        let (candidates, _candidates_charge) = Store::indices(&facts, None, budget)?;
         for (source, positions) in candidates.get(entry).into_iter().flatten() {
             if !matches!(source, Entry::Extrinsics) && !positions.is_empty() {
                 pending.push_back((source.clone(), blocks.clone()));

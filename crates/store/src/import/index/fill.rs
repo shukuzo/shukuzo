@@ -132,7 +132,6 @@ impl Closed {
                     &super::ranges(sources),
                     from..=closed,
                     occurrence,
-                    store.chain().extension(),
                 )?;
             }
         }
@@ -330,9 +329,11 @@ pub(crate) fn refusal(
     budget: &Arc<Budget>,
     active: &dyn Fn() -> bool,
 ) -> StoreError {
-    rederive(store, index, occurrence, from, &(budget, active))
-        .err()
-        .unwrap_or(StoreError::MissingRecord)
+    match rederive(store, index, occurrence, from, &(budget, active)) {
+        // reason: the file closing wants derives, so the catalogue's lack of it is damage.
+        Ok(()) => StoreError::MissingRecord,
+        Err(refused) => refused,
+    }
 }
 
 /// Derives in memory the file closing wants of `index`'s `occurrence` holding `from`, refused with
@@ -386,8 +387,7 @@ fn from_state(
     let absent = StoreError::MissingHistory { block: point };
     let Some(hash) = sp_blockchain::HeaderBackend::hash(store, point)? else { return Err(absent) };
     let Some(state) = store.state_of(&hash)? else { return Err(absent) };
-    let extension = store.chain().extension();
-    super::snapshot_from_state(builder, &state, index, declarations, extension, budget, active)
+    super::snapshot_from_state(builder, &state, index, declarations, budget, active)
 }
 
 /// Derives the rows of each changes file `wanted` of `closed` into its builder in `builders`, in

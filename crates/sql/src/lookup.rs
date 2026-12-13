@@ -115,23 +115,31 @@ impl Prepared {
         Ok(true)
     }
 
-    /// Groups a bounded set of matched identities by block while keeping the native cursor open.
+    /// Groups every identity the answer matches by block and emits each block once, in block
+    /// order, so that the answer reads a block's source once however many identities it holds.
     pub(crate) fn grouped<Identity: Ord>(
         &self,
-        limit: usize,
         active: &dyn Fn() -> bool,
         mut locate: impl FnMut(&file::Row, &[u8]) -> Result<(u32, Identity)>,
         mut emit: impl FnMut(u32, &[(u32, Identity)], &mut Charge) -> Result<bool>,
     ) -> Result<()> {
         let mut allocation = empty_charge(&self.charge)?;
-        let mut pending = Vec::new();
-        allocation.reserve(&mut pending, limit).map_err(memory)?;
-        let complete = self.visit(active, |row, prefix, charge| {
-            pending.push(locate(&row, prefix)?);
-            if pending.len() == limit { groups(&mut pending, charge, &mut emit) } else { Ok(true) }
+        let mut matched = Vec::new();
+        let _ = self.visit(active, |row, prefix, _| {
+            let capacity = matched.capacity();
+            if matched.len() == capacity {
+                allocation.reserve(&mut matched, capacity.max(1)).map_err(memory)?;
+            }
+            matched.push(locate(&row, prefix)?);
+            Ok(true)
         })?;
-        if complete {
-            let _ = groups(&mut pending, &mut allocation, &mut emit)?;
+        matched.sort_unstable();
+        matched.dedup();
+        for group in matched.chunk_by(|left, right| left.0 == right.0) {
+            let block = group.first().expect("chunk_by yields nonempty chunks").0;
+            if !emit(block, group, &mut allocation)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -141,23 +149,6 @@ impl Seek {
     fn queries(&self) -> impl Iterator<Item = (RangeInclusive<u32>, &[u8])> {
         self.prefixes.iter().flatten().map(|prefix| (self.blocks.clone(), prefix.as_slice()))
     }
-}
-
-fn groups<Identity: Ord>(
-    pending: &mut Vec<(u32, Identity)>,
-    charge: &mut Charge,
-    emit: &mut impl FnMut(u32, &[(u32, Identity)], &mut Charge) -> Result<bool>,
-) -> Result<bool> {
-    pending.sort_unstable();
-    pending.dedup();
-    for group in pending.chunk_by(|left, right| left.0 == right.0) {
-        let block = group.first().expect("chunk_by yields nonempty chunks").0;
-        if !emit(block, group, charge)? {
-            return Ok(false);
-        }
-    }
-    pending.clear();
-    Ok(true)
 }
 
 /// The entry and unframed occurrence suffix from one matched canonical term.
@@ -295,7 +286,7 @@ pub(crate) fn is_indexed(
 ) -> Result<bool> {
     let facts = store.recorded_facts(identity).map_err(external("lookup"))?;
     let (indices, _charge) =
-        store.indices(&facts, Some(selected), Some(query)).map_err(external("lookup"))?;
+        Store::indices(&facts, Some(selected), Some(query)).map_err(external("lookup"))?;
     Ok(indices.iter().next().is_some())
 }
 

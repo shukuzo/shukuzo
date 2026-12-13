@@ -12,8 +12,8 @@ use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::Schema;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::{ACCOUNT, Schema};
 use shukuzo_store::code::Run;
 use shukuzo_store::{Store, StoreError};
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
@@ -397,7 +397,7 @@ fn encode(
 }
 
 fn array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
-    if field.metadata().get("scale_path").is_some_and(|path| path == "sp_core::crypto::AccountId32")
+    if field.metadata().contains_key(ACCOUNT)
         && let Some(Some(text)) = value.try_as_str()
     {
         const SS58_TEXT: usize = 50;
@@ -438,3 +438,6 @@ fn declaration_error(error: AlignmentError) -> DataFusionError {
         | AlignmentError::OutsideDomain => external("runtime call declarations")(error),
     }
 }
+
+#[cfg(test)]
+mod tests;

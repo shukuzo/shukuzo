@@ -179,14 +179,8 @@ async fn open(
         let _ = written.insert(key, events);
     }
     let states = vec![parent, written.clone(), written];
-    let (_directory, store, _, _) = tests::imported(
-        states,
-        [Vec::new(), vec![body(); count], Vec::new()],
-        None,
-        &[],
-        &[],
-        false,
-    );
+    let (_directory, store, _, _) =
+        tests::imported(states, [Vec::new(), vec![body(); count], Vec::new()], None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     (_directory, session)
 }
@@ -310,7 +304,6 @@ async fn dispatch_error_uses_the_executing_declaration() {
         vec![parent, changed, later],
         [Vec::new(), vec![body()], vec![body()]],
         None,
-        &[],
         &[],
         false,
     );
@@ -577,7 +570,6 @@ async fn a_batch_joins_the_outcomes_of_its_blocks() {
             ],
             None,
             &[],
-            &[],
             close,
         );
         let mut session = tests::session(&store, 64 << 20).await;
@@ -816,7 +808,6 @@ async fn signer_outcomes_use_indexed_body_positions_and_the_unindexed_run() {
         [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
         None,
         &[],
-        &[],
         false,
     );
     let mut session = tests::session(&store, 64 << 20).await;
@@ -854,7 +845,7 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
     let indexed = vec![signed_body(4), signed_body(3)];
     let bodies = [Vec::new(), Vec::new(), indexed.clone(), Vec::new()];
     let (_source, sender, proven, document) =
-        tests::closed(Vec::from(&states[1..]), [Vec::new(), indexed, Vec::new()], None, &[], &[]);
+        tests::closed(Vec::from(&states[1..]), [Vec::new(), indexed, Vec::new()], None, &[]);
     let headers = proven.blocks().iter().map(|block| block.header().clone()).collect::<Vec<_>>();
     let (_target, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 1, |_| Pruning::default());
