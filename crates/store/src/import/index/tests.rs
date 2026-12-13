@@ -1026,7 +1026,8 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
                             },
                         })
                     }),
-                    &finalized,
+                    finalized.header(),
+                    finalized.justification(),
                     None,
                 )
                 .unwrap();
@@ -1450,7 +1451,8 @@ fn closing_and_kept_file_index_rows_are_equal() {
                     value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                 })
             }),
-            &finalized,
+            finalized.header(),
+            finalized.justification(),
             None,
         )
     }
@@ -1474,7 +1476,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
                 )
                 .unwrap(),
                 bodies[at].encode(),
-                &finalized,
+                finalized.justification(),
             )
         }
         .unwrap();

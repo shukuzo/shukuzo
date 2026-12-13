@@ -17,6 +17,8 @@ use crate::warp::Warping;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Phase {
     Warp,
+    Headers,
+    History,
     Sync,
     Waiting,
     Live,
@@ -58,7 +60,6 @@ pub(crate) struct Response {
     target: Option<u32>,
     remaining: Option<u32>,
     rate: Option<f64>,
-    eta_ms: Option<u64>,
     phase: Phase,
     warp: Option<Warp>,
     waiting: Option<u32>,
@@ -79,7 +80,10 @@ fn warp_progress(warp: &Warping) -> Option<Warp> {
             Warping::Receiving { number, hash: _, progress: _ }
             | Warping::Waiting { number, hash: _ }
             | Warping::Importing { number, hash: _ } => Some(*number),
-            Warping::Proving(_) | Warping::Unproven => None,
+            Warping::Proving(_)
+            | Warping::Unproven
+            | Warping::Headers { to: _, next: _ }
+            | Warping::History(_) => None,
         },
         percent: progress.map(|progress| progress.percent),
         bytes: progress.map(|progress| progress.bytes),
@@ -105,7 +109,6 @@ impl Response {
             target,
             remaining: target.map(|target| target - info.best_number),
             rate: status.rate,
-            eta_ms: status.eta_ms,
             phase: status.stage().phase(),
             warp,
             waiting: status.waiting,
@@ -157,10 +160,12 @@ impl Response {
         }
     }
 
-    /// The sync line with any active warp, target, rate, ETA or wait reason.
+    /// The sync line with any active warp, target, rate or wait reason.
     fn progress(&self) -> String {
         let phase = match self.phase {
             Phase::Warp => "warp",
+            Phase::Headers => "headers",
+            Phase::History => "history",
             Phase::Sync => "sync",
             Phase::Waiting => "waiting",
             Phase::Live => "live",
@@ -189,9 +194,6 @@ impl Response {
         }
         if let Some(rate) = self.rate {
             write!(progress, "  {rate:.2} blk/s").expect("a String accepts every write");
-        }
-        if let Some(eta_ms) = self.eta_ms {
-            write!(progress, "  ETA {}", duration(eta_ms)).expect("a String accepts every write");
         }
         if let Some(reason) = &self.reason {
             write!(progress, "  {}", reason.escape_debug()).expect("a String accepts every write");
@@ -291,7 +293,6 @@ mod tests {
             announced: None,
             disconnects: (0, None),
             rate: None,
-            eta_ms: None,
         }
     }
 
@@ -479,7 +480,6 @@ mod tests {
         };
         status.announced = Some(100);
         status.rate = Some(0.25);
-        status.eta_ms = Some(400_000);
         status.store.validated = Some(42);
         status.executing = Some((1, started.instant + Duration::from_secs(8)));
         status.store.held =
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(value["age_ms"], 3_000);
         assert_eq!(value["phase"], "sync");
         assert_eq!(value["rate"], 0.25);
-        assert_eq!(value["eta_ms"], 400_000);
+        assert_eq!(value.get("eta_ms"), None);
         assert_eq!(value["validated"], 42);
         assert_eq!(value["executing"], serde_json::json!({ "block": 1, "elapsed_ms": 5_000 }));
         assert!(
@@ -515,7 +515,6 @@ mod tests {
             rendered.lines().any(|line| {
                 line.starts_with("Sync      sync")
                     && line.contains("0.25 blk/s")
-                    && line.contains("ETA 6m40s")
                     && line.contains("  #9 branches at #8 below committed #10")
             }),
             "{rendered}"
@@ -608,12 +607,12 @@ mod tests {
             let carries = |field: &str| line.split_ascii_whitespace().any(|token| token == field);
             assert!(carries(&format!("phase={expected:?}")), "{case}: {written}");
             assert_eq!(rpc["phase"], expected, "{case}: {rpc}");
+            assert_eq!(rpc.get("eta_ms"), None, "{case}: {rpc}");
             if expected == "sync" {
                 assert_eq!(rpc["rate"], 0.5, "{case}: {rpc}");
-                assert_eq!(rpc["eta_ms"], 190_000, "{case}: {rpc}");
-                assert!(carries("rate=0.50") && carries("eta_ms=190000"), "{written}");
+                assert!(carries("rate=0.50") && !line.contains(" eta_ms="), "{written}");
             } else {
-                assert!(rpc["rate"].is_null() && rpc["eta_ms"].is_null(), "{case}: {rpc}");
+                assert!(rpc["rate"].is_null(), "{case}: {rpc}");
             }
             if expected == "waiting" {
                 let reason = rpc["reason"].as_str().unwrap();

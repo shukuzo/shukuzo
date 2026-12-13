@@ -240,7 +240,12 @@ async fn requests_from_the_drivers_last_poll_are_counted() {
         asked
             .send(Asked {
                 peer: PeerId::random(),
-                request: super::super::block_request(0, 1, BlockAttributes::HEADER),
+                request: crate::fetch::block_request(
+                    0,
+                    1,
+                    BlockAttributes::HEADER,
+                    Direction::Descending,
+                ),
                 answer,
             })
             .await

@@ -35,7 +35,7 @@ use crate::execution::state::Progress;
 use crate::execution::worker;
 use crate::informant::{Informant, Moment, Sample, Status};
 use crate::service;
-use crate::warp::Warping;
+use crate::warp::{Climb, Warping};
 
 /// 2026-10-15 at `hour:minute:second` UTC.
 fn at(hour: u64, minute: u64, second: u64) -> SystemTime {
@@ -156,6 +156,20 @@ fn warp_waiting_names_its_target_once() {
         }
     }
     assert_eq!(named, 2);
+}
+
+/// History's first line, at the block it starts from, is at 0 percent of the climb to the target.
+#[test]
+fn history_starts_at_its_first_block() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test owns the clock its informant's rates read"
+    )]
+    let started = Instant::now();
+    let informant = Informant::new(started);
+    let climb = Climb { from: 63, block: 63, to: 100, received: 0, executed: 0, sending: 0 };
+    let written = capture(|| informant.history(&climb, started));
+    assert!(written.contains("block=63 left=37 percent=0"), "{written}");
 }
 
 /// A warp with no listed peer left to ask for a proof says once that it waits for a peer that
@@ -700,7 +714,7 @@ fn block_backfill_progress_ignores_head_growth() {
         assert!(completions[0].contains(&format!("from={wanted} to=4")), "{written}");
         let expected_rate = if wanted == 0 { "rate=0.03" } else { "rate=0.02" };
         assert!(carries(completions[0], expected_rate), "{written}");
-        assert!(carries(completions[0], "eta_ms=0"), "{written}");
+        assert!(!completions[0].contains(" eta_ms="), "{written}");
         assert_eq!(store.first_complete_block(), Some(4));
     }
 }
@@ -880,7 +894,6 @@ fn observation(
         announced: *target,
         disconnects: (0, None),
         rate: None,
-        eta_ms: None,
     }
 }
 
@@ -943,7 +956,6 @@ fn published_status_keeps_completed_owner_outputs() {
         announced: Some(200),
         disconnects: (0, None),
         rate: None,
-        eta_ms: None,
     });
     let _ = published.send_replace(Some(Arc::clone(&first)));
     let held = latest.borrow().as_ref().unwrap().clone();
@@ -971,7 +983,6 @@ fn published_status_keeps_completed_owner_outputs() {
         announced: None,
         disconnects: (0, None),
         rate: None,
-        eta_ms: None,
     });
     let _ = published.send_replace(Some(Arc::clone(&second)));
     let current = latest.borrow().as_ref().unwrap().clone();
@@ -1036,7 +1047,6 @@ fn execution_lines_project_completed_status() {
         announced: None,
         disconnects: (0, None),
         rate: None,
-        eta_ms: None,
     };
     let mut informant = Informant::new(first.at.instant);
     let render = |informant: &mut Informant, status: &Status| {
@@ -1092,7 +1102,6 @@ fn execution_lines_project_completed_status() {
         announced: None,
         disconnects: (0, None),
         rate: None,
-        eta_ms: None,
     };
     assert_eq!(
         render(&mut informant, &second),
@@ -1171,15 +1180,11 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             let line = status(&events);
             assert_eq!(best, initial + 70 * (second.min(120) / 60) as u32);
             assert!(carries(line, "phase=\"sync\""), "{events:?}");
+            assert!(!line.contains(" eta_ms="), "at {second} seconds: {events:?}");
             if second <= 120 {
                 assert!(carries(line, "rate=1.17"), "at {second} seconds: {events:?}");
-                assert!(
-                    carries(line, &format!("eta_ms={}", u64::from(target - best) * 60_000 / 70)),
-                    "at {second} seconds: {events:?}"
-                );
             } else {
                 assert!(carries(line, "rate=0.00"), "{events:?}");
-                assert!(!line.contains(" eta_ms="), "{events:?}");
             }
         }
     }
@@ -1353,7 +1358,6 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         announced: Some(17),
         disconnects: reports.borrow().clone(),
         rate: None,
-        eta_ms: None,
     };
     let mut first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
@@ -1703,7 +1707,7 @@ fn executing_block_suppresses_stall_and_shows_in_sync_status() {
 }
 
 #[test]
-fn sub_unit_sync_rate_keeps_precision_and_raw_delta_eta() {
+fn sub_unit_sync_rate_keeps_precision() {
     let started = Moment::now().instant;
     let (_directory, store, _) = crate::tests::closing_store();
     let mut informant = Informant::new(started);
@@ -1719,5 +1723,4 @@ fn sub_unit_sync_rate_keeps_precision_and_raw_delta_eta() {
     );
     let line = status(&events);
     assert!(carries(line, "rate=0.02"), "{events:?}");
-    assert!(carries(line, "eta_ms=6000000"), "{events:?}");
 }

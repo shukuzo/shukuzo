@@ -2019,7 +2019,8 @@ pub(crate) mod tests {
                             value: StorageBytes { hashed, bytes: value },
                         })
                     }),
-                    &finalized,
+                    finalized.header(),
+                    finalized.justification(),
                     None,
                 )
                 .unwrap();

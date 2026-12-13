@@ -5,13 +5,17 @@ use std::sync::Arc;
 use futures::channel::oneshot;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_network::PeerId;
+use sc_network::config::SyncMode;
 use sc_network::request_responses::{IncomingRequest, OutgoingResponse};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncFragment;
+use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{generated, history, justification};
 use sp_core::{H256, Pair as _};
 use sp_storage::StateVersion;
+
+use crate::history::Start;
 
 /// The block the fixture warps to, inside range 0.
 const WARPED: u32 = 29;
@@ -24,19 +28,7 @@ const VALUE_BYTES: usize = 80 * 1024;
 /// [`WARPED`], whose blocks through [`HEAD`] each write one key, committed final and closed: it
 /// holds range 0 in part and ranges 1 and 2 whole.
 fn store(directory: &Path) -> Arc<Store> {
-    let (chain, storage) = Request::new(
-        &generated::document(&[(generated::genesis().hash(), 0)]),
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap();
-    let store = shukuzo_store::testing::open(
-        directory,
-        chain,
-        None,
-        shukuzo_store::sync::testing::observed,
-    );
+    let (store, storage) = empty(directory, &[(generated::genesis().hash(), 0)], None);
     let mut target = store.chain().genesis().clone();
     while target.number < WARPED {
         target = history::child(&target, target.state_root);
@@ -79,6 +71,25 @@ fn store(directory: &Path) -> Arc<Store> {
         parent = header;
     }
     store
+}
+
+/// An empty store at `directory` over the generated chain at 32 blocks per file with the hard
+/// forks `forks`, keeping `states` states, and the chain's genesis storage.
+fn empty(
+    directory: &Path,
+    forks: &[(H256, u32)],
+    states: Option<NonZeroU32>,
+) -> (Arc<Store>, sp_storage::Storage) {
+    let (chain, storage) = Request::new(
+        &generated::document(forks),
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
+    let pruning = Some(Pruning { states, blocks: None });
+    let observed = shukuzo_store::sync::testing::observed;
+    (shukuzo_store::testing::open(directory, chain, pruning, observed), storage)
 }
 
 /// The handler over `store` and the queue its requests arrive on.
@@ -234,4 +245,79 @@ async fn an_unreadable_file_is_refused() {
         assert_eq!(refused.result, Err(()));
         assert!(refused.sent_feedback.is_none());
     }
+}
+
+/// A new store's start: `--sync full` syncs from genesis, and under `--sync warp` a store keeping
+/// every state receives history from genesis, recording it in history's directory, one keeping
+/// more than a file range's states that window, and any other warps; a chain whose first hard
+/// fork follows genesis warps under either mode.
+#[test]
+fn a_new_store_starts_by_its_mode_and_state_count() {
+    let genesis = [(generated::genesis().hash(), 0)];
+    let later = [(H256::repeat_byte(1), 5)];
+    let count = |states| NonZeroU32::new(states).unwrap();
+    for (forks, sync, states, start) in [
+        (genesis, SyncMode::Full, None, Start::Full),
+        (genesis, SyncMode::Warp, None, Start::Archive),
+        (genesis, SyncMode::Warp, Some(count(33)), Start::Window(count(33))),
+        (genesis, SyncMode::Warp, Some(count(32)), Start::Warp),
+        (later, SyncMode::Full, None, Start::Warp),
+        (later, SyncMode::Warp, None, Start::Warp),
+    ] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let data = directory.path().join("node");
+        let (store, _) = empty(directory.path(), &forks, states);
+        assert_eq!(
+            crate::history::start(sync, &store, &data).unwrap(),
+            start,
+            "{sync:?} {states:?}"
+        );
+        assert_eq!(crate::history::directory(&data).exists(), start == Start::Archive, "{start:?}");
+    }
+}
+
+/// History's directory resumes the start it records under either mode, as the state count
+/// names it.
+#[test]
+fn a_pending_start_resumes_under_either_mode() {
+    let count = NonZeroU32::new(40).unwrap();
+    for states in [None, Some(count)] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let data = directory.path().join("node");
+        let (store, _) = empty(directory.path(), &[(generated::genesis().hash(), 0)], states);
+        std::fs::create_dir_all(crate::history::directory(&data)).unwrap();
+        let start = states.map_or(Start::Archive, Start::Window);
+        for sync in [SyncMode::Full, SyncMode::Warp] {
+            assert_eq!(crate::history::start(sync, &store, &data).unwrap(), start, "{sync:?}");
+        }
+    }
+}
+
+/// A store keeping every state whose history starts after genesis syncs in full under
+/// `--sync full` and is refused under `--sync warp`, with the words naming a new store.
+#[test]
+fn an_archive_from_after_genesis_is_refused_under_warp() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let data = directory.path().join("node");
+    let store = store(directory.path());
+    assert_eq!(crate::history::start(SyncMode::Full, &store, &data).unwrap(), Start::Full);
+    assert_eq!(
+        crate::history::start(SyncMode::Warp, &store, &data).unwrap_err().to_string(),
+        "this store keeps history from block 30; history from block 0 needs a new store: start \
+         with an empty --base-path"
+    );
+    assert!(!crate::history::directory(&data).exists());
+}
+
+/// A window's first block lies `blocks - 1` below the target, and at genesis for a window as long
+/// as the chain or longer.
+#[test]
+fn a_window_starts_below_its_target() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, _) = empty(directory.path(), &[(generated::genesis().hash(), 0)], None);
+    let window =
+        |blocks| crate::history::window(NonZeroU32::new(blocks).unwrap(), 100, store.chain());
+    assert_eq!(window(81), Ok(20));
+    assert_eq!(window(101), Ok(0));
+    assert_eq!(window(u32::MAX), Ok(0));
 }

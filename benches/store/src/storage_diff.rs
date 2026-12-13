@@ -57,7 +57,7 @@ pub(crate) fn run() {
     });
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows, &finalized, None).unwrap();
+        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
     }
 
     let justified = slice.blocks.iter().position(|block| block.justification.is_some()).unwrap();
@@ -80,7 +80,7 @@ pub(crate) fn run() {
         let state = store.state().unwrap();
         let received =
             Materialized::received(&state, block.header.clone(), main, children).unwrap();
-        store.commit(received, block.body.encode(), finalized).unwrap();
+        store.commit(received, block.body.encode(), finalized.justification()).unwrap();
     }
 
     let [parent, header] = &headers[justified - 1..] else {

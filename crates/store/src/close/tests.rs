@@ -1511,7 +1511,8 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                         })
                     },
                 ),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -1535,7 +1536,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }
@@ -3076,7 +3077,7 @@ fn historical_values_survive_two_file_ranges() {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

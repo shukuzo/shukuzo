@@ -261,7 +261,8 @@ fn build(
                                 })
                             },
                         )),
-                    &finalized,
+                    finalized.header(),
+                    finalized.justification(),
                     None,
                 )
                 .unwrap();
@@ -284,7 +285,7 @@ fn build(
                     )
                     .unwrap(),
                     body.encode(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

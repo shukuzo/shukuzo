@@ -102,7 +102,8 @@ pub(crate) fn run() {
                                 },
                             })
                         }),
-                        &finalized,
+                        finalized.header(),
+                        finalized.justification(),
                         None,
                     )
                     .unwrap();
@@ -117,7 +118,7 @@ pub(crate) fn run() {
                         )
                         .unwrap(),
                         history::empty_body(),
-                        &finalized,
+                        finalized.justification(),
                     )
                     .unwrap();
             }

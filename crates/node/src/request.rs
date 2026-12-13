@@ -3,7 +3,7 @@ use parity_scale_codec::Encode as _;
 use prost_sdk::encoding::{self, DecodeContext, WireType};
 use prost_sdk::{DecodeError, Message as _};
 use sc_network::request_responses::OutboundFailure;
-use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
+use sc_network::{IfDisconnected, PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_common::sync::message::{
     BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
 };
@@ -77,14 +77,24 @@ impl Outgoing {
     ) -> Self {
         Self { peer: *peer, network, protocol, payload }
     }
+
+    /// Sends the request, giving the peer's answer or the request's failure. A peer not connected
+    /// is dialled or failed at once as `dial` says: an asked request fails, as its peer is one
+    /// sync connected, and a history part dials its provider, which the DHT may have named.
+    pub(crate) async fn send(
+        self,
+        dial: IfDisconnected,
+    ) -> Result<(Vec<u8>, ProtocolName), RequestFailure> {
+        let Self { peer, network, protocol, payload } = self;
+        network.request(peer, protocol, payload, None, dial).await
+    }
 }
 
 pub(crate) async fn ask<R: Request>(request: R) -> AnswerOf<R> {
-    let (Outgoing { peer, network, protocol, payload }, context) = request.prepare();
+    let (outgoing, context) = request.prepare();
+    let peer = outgoing.peer;
     let started = tokio::time::Instant::now();
-    let response = network
-        .request(peer, protocol, payload, None, sc_network::IfDisconnected::ImmediateError)
-        .await;
+    let response = outgoing.send(IfDisconnected::ImmediateError).await;
     let elapsed = started.elapsed();
     let outcome = match response {
         Ok((bytes, _)) => R::verify(context, bytes).await,

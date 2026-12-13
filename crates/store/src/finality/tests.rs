@@ -11,7 +11,7 @@ use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
 use shukuzo_test_support::{generated, justification};
-use sp_blockchain::HeaderBackend as _;
+use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_consensus_grandpa::{ConsensusLog, GRANDPA_ENGINE_ID, ScheduledChange};
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -428,7 +428,8 @@ pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
                     value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                 })
             }),
-            finalized,
+            finalized.header(),
+            finalized.justification(),
             None,
         )
     }
@@ -2274,4 +2275,291 @@ fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
         write.commit().unwrap();
         check_consensus_versions(&db.begin_read().unwrap()).unwrap();
     }
+}
+
+/// A store of the generated chain under one hard fork at genesis, with blocks 1 to 8 whose
+/// blocks 2 and 5 each enact a new set at once: the store, the genesis storage, the headers and
+/// the keys of sets 0, 1 and 2.
+fn windowed() -> (
+    shukuzo_test_utils::directory::Scratch,
+    Arc<Store>,
+    sp_core::storage::Storage,
+    Vec<Header>,
+    [sp_consensus_grandpa::AuthorityPair; 3],
+) {
+    let keys = [
+        sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED),
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[11; 32]),
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[12; 32]),
+    ];
+    let mut headers = vec![generated::genesis()];
+    while headers.len() <= 8 {
+        let parent = headers.last().unwrap();
+        let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
+        if let Some(key) = match header.number {
+            2 => Some(&keys[1]),
+            5 => Some(&keys[2]),
+            _ => None,
+        } {
+            header.digest.push(DigestItem::Consensus(
+                GRANDPA_ENGINE_ID,
+                ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+                    next_authorities: vec![(key.public(), 1)],
+                    delay: 0,
+                })
+                .encode(),
+            ));
+        }
+        headers.push(header);
+    }
+    let (chain, storage) = crate::chain::Request::new(
+        &generated::document(&[(headers[0].hash(), 0)]),
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Store::open(
+        directory.path(),
+        chain,
+        None,
+        crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            effects: crate::sync::testing::observed,
+            budgets: crate::Budgets { cache_bytes: 1 << 20 },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    )
+    .unwrap();
+    (directory, store, storage, headers, keys)
+}
+
+/// `header`'s justification by `key` for set `set`.
+fn justified(header: &Header, key: &sp_consensus_grandpa::AuthorityPair, set: u64) -> Vec<u8> {
+    justification::justification(header, core::slice::from_ref(key), 1, set).encode()
+}
+
+/// The warp fragment of `header` justified by `keys` for set `set`.
+fn fragment(
+    header: &Header,
+    keys: &[sp_consensus_grandpa::AuthorityPair],
+    set: u64,
+) -> WarpSyncFragment {
+    WarpSyncFragment {
+        header: header.clone(),
+        justification: justification::justification(header, keys, 1, set),
+    }
+}
+
+/// The warp to block 8 of [`windowed`]'s chain: fragments 2, 5 and 8, by sets 0, 1 and 2.
+fn honest(
+    headers: &[Header],
+    keys: &[sp_consensus_grandpa::AuthorityPair; 3],
+) -> [WarpSyncFragment; 3] {
+    [
+        fragment(&headers[2], &keys[..1], 0),
+        fragment(&headers[5], &keys[1..2], 1),
+        fragment(&headers[8], &keys[2..], 2),
+    ]
+}
+
+/// Commits `header` as the cursor does, with no changes and an empty body, after closing.
+fn commit(store: &Store, header: &Header, justification: Option<&[u8]>) -> Result<(), StoreError> {
+    let _ = {
+        let _closing = store.import_lock().upgradable_read();
+        store.close()
+    }
+    .unwrap();
+    let _import = store.import_lock().write();
+    let block =
+        crate::Materialized::received(&store.state()?, header.clone(), Vec::new(), Vec::new())?;
+    store.commit(block, shukuzo_test_support::history::empty_body(), justification)
+}
+
+/// Bootstraps the genesis `storage` at `header`, a block whose state equals genesis's.
+fn bootstrap_at(
+    store: &Store,
+    storage: sp_core::storage::Storage,
+    header: &Header,
+) -> Result<(), StoreError> {
+    let _import = store.import_lock().write();
+    store
+        .bootstrap(crate::genesis::rows(storage, StateVersion::V1).map(Ok), header, None, None)
+        .map(drop)
+}
+
+/// A window's bootstrap at block 3, below a warp to block 8 whose fragments 2, 5 and 8 lie below
+/// and above it, folds from the set the warp opened with through fragment 2 to block 3: the fold
+/// equals the one built ascending over every header from genesis, and keeps fragment 2 with its
+/// justification.
+#[test]
+fn window_bootstrap_folds_the_warp_fragments_at_or_below_its_block() {
+    let (_directory, store, storage, headers, keys) = windowed();
+    store.warp(&honest(&headers, &keys)).unwrap();
+    bootstrap_at(&store, storage, &headers[3]).unwrap();
+
+    let mut ascending = store.chain().authority_set();
+    for header in &headers[..=3] {
+        ascending
+            .append(&Finalized::retained(header, &header.hash(), None, None).unwrap())
+            .unwrap();
+    }
+    let folded = store.authority_set();
+    assert_eq!(folded.set_id(), 1);
+    assert!(folded.same_set(&ascending));
+    assert_eq!(folded.head().unwrap().header(), &headers[3]);
+    assert_eq!(store.import_head().unwrap(), Some(3));
+    let kept = store.justifications(headers[2].hash()).unwrap().unwrap();
+    assert_eq!(kept.get(GRANDPA_ENGINE_ID), Some(&justified(&headers[2], &keys[0], 0)));
+}
+
+/// Without a held warp a bootstrap above genesis has only the published fold, which takes the
+/// configured hard fork's block alone: any other block is refused and nothing is written.
+#[test]
+fn bootstrap_above_genesis_without_a_warp_is_refused() {
+    let (_directory, store, storage, headers, _keys) = windowed();
+    assert!(matches!(
+        bootstrap_at(&store, storage, &headers[3]),
+        Err(StoreError::InvalidHeaderPath)
+    ));
+    assert_eq!(store.import_head().unwrap(), None);
+}
+
+/// The cursor's commit folds a block without a justification where its set needs none, and
+/// verifies one it is given under the set the store's fold holds at the block: a justification
+/// by another set is refused with nothing written, and a verified one is kept and enacts the
+/// change its block schedules.
+#[test]
+fn commit_verifies_a_justification_under_the_fold_at_its_block() {
+    let (_directory, store, storage, headers, keys) = windowed();
+    store.warp(&honest(&headers, &keys)).unwrap();
+    bootstrap_at(&store, storage, &headers[3]).unwrap();
+    commit(&store, &headers[4], None).unwrap();
+    assert_eq!(store.import_head().unwrap(), Some(4));
+
+    let refused = justified(&headers[5], &keys[0], 0);
+    assert_eq!(commit(&store, &headers[5], Some(&refused)).unwrap_err().kind(), ErrorKind::Source);
+    assert_eq!(store.import_head().unwrap(), Some(4));
+    assert_eq!(store.authority_set().set_id(), 1);
+
+    let proof = justified(&headers[5], &keys[1], 1);
+    commit(&store, &headers[5], Some(&proof)).unwrap();
+    let folded = store.authority_set();
+    assert_eq!(folded.head().unwrap().justification(), Some(proof.as_slice()));
+    assert_eq!(folded.set_id(), 2);
+    assert_eq!(store.import_head().unwrap(), Some(5));
+}
+
+/// The aux key the target imports below write, as GRANDPA and BABE write theirs.
+const IMPORTED: &[u8] = b"imported";
+
+/// A storage of `:code` alone, as the SDK's state import supplies it.
+fn code_only(code: Vec<u8>) -> sp_core::storage::Storage {
+    sp_core::storage::Storage {
+        top: [(sp_core::storage::well_known_keys::CODE.to_vec(), code)].into(),
+        children_default: Default::default(),
+    }
+}
+
+/// Imports `header`, the cursor's target over the committed head, through the SDK client's state
+/// import with `storage`, writing [`IMPORTED`] in the operation's aux.
+fn import_target(
+    store: &Arc<Store>,
+    header: &Header,
+    storage: sp_core::storage::Storage,
+) -> Result<(), Box<sp_blockchain::Error>> {
+    let state = store.state().unwrap();
+    let block = crate::Materialized::received(&state, header.clone(), Vec::new(), Vec::new());
+    let target = crate::prepare::Target::Committed {
+        block: Arc::new(block.unwrap()),
+        body: shukuzo_test_support::history::empty_body(),
+    };
+    let preparation = crate::prepare::Backend::new(Arc::clone(store));
+    let _handed = preparation.hand_target(&header.hash(), target);
+    let mut operation = store.begin_operation().unwrap();
+    let _ = operation.reset_storage(storage, StateVersion::V1).map_err(Box::new)?;
+    let final_block = NewBlockState::Final;
+    operation.set_block_data(header.clone(), Some(Vec::new()), None, None, final_block).unwrap();
+    operation.insert_aux([(IMPORTED.to_vec(), Some(header.hash().encode()))]).unwrap();
+    store.commit_operation(operation).map_err(Box::new)
+}
+
+/// The cursor's target enters through the SDK client's state import of `:code` alone: storage
+/// with another code or another key is refused, naming what differed, and the import of its code
+/// commits the target in one write with the operation's aux, finalized by the warp's last
+/// fragment under the set the warp verified.
+#[test]
+fn target_state_import_commits_the_cursor_target() {
+    let (_directory, store, storage, headers, keys) = windowed();
+    let code = storage.top[sp_core::storage::well_known_keys::CODE].clone();
+    store.warp(&honest(&headers, &keys)).unwrap();
+    bootstrap_at(&store, storage, &headers[3]).unwrap();
+    commit(&store, &headers[4], None).unwrap();
+    commit(&store, &headers[5], Some(&justified(&headers[5], &keys[1], 1))).unwrap();
+    commit(&store, &headers[6], None).unwrap();
+    commit(&store, &headers[7], None).unwrap();
+
+    let mut keyed = code_only(code.clone());
+    let _ = keyed.top.insert(b"extra".to_vec(), vec![1]);
+    for (storage, refusal) in [
+        (
+            code_only(vec![0; 8]),
+            "Backend error: the state import of block 8 holds another :code than its state",
+        ),
+        (keyed, "Backend error: the state import of block 8 holds keys besides :code"),
+    ] {
+        assert_eq!(import_target(&store, &headers[8], storage).unwrap_err().to_string(), refusal);
+    }
+    assert_eq!(store.import_head().unwrap(), Some(7));
+
+    import_target(&store, &headers[8], code_only(code)).unwrap();
+    assert_eq!(store.import_head().unwrap(), Some(8));
+    assert_eq!(store.info().finalized_hash, headers[8].hash());
+    let imported = sc_client_api::backend::AuxStore::get_aux(&*store, IMPORTED).unwrap();
+    assert_eq!(imported, Some(headers[8].hash().encode()));
+    let folded = store.authority_set();
+    assert_eq!(folded.set_id(), 2);
+    let proof = fragment(&headers[8], &keys[2..], 2).justification.encode();
+    assert_eq!(folded.head().unwrap().justification(), Some(proof.as_slice()));
+}
+
+/// A warp whose forged fragment at block 5 enacts set 2 with other voters than block 5 does
+/// verifies the target's justification signed by both sets' voters, but the cursor's fold over
+/// the committed headers holds another set at the target: its state import is refused and writes
+/// nothing.
+#[test]
+fn target_state_import_under_another_set_is_refused() {
+    let (_directory, store, storage, headers, keys) = windowed();
+    let code = storage.top[sp_core::storage::well_known_keys::CODE].clone();
+    let mut forged = shukuzo_test_support::history::child(&headers[4], H256::repeat_byte(5));
+    forged.digest.push(DigestItem::Consensus(
+        GRANDPA_ENGINE_ID,
+        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+            next_authorities: vec![(keys[1].public(), 3), (keys[2].public(), 1)],
+            delay: 0,
+        })
+        .encode(),
+    ));
+    store
+        .warp(&[
+            fragment(&headers[2], &keys[..1], 0),
+            fragment(&forged, &keys[1..2], 1),
+            fragment(&headers[8], &keys[1..], 2),
+        ])
+        .unwrap();
+    bootstrap_at(&store, storage, &headers[3]).unwrap();
+    commit(&store, &headers[4], None).unwrap();
+    commit(&store, &headers[5], Some(&justified(&headers[5], &keys[1], 1))).unwrap();
+    commit(&store, &headers[6], None).unwrap();
+    commit(&store, &headers[7], None).unwrap();
+
+    assert_eq!(
+        import_target(&store, &headers[8], code_only(code)).unwrap_err().to_string(),
+        "Backend error: authority set at block 8 differs from the one declared"
+    );
+    assert_eq!(store.import_head().unwrap(), Some(7));
+    assert_eq!(store.info().finalized_hash, headers[7].hash());
+    assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, IMPORTED).unwrap(), None);
 }

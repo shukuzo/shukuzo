@@ -1861,6 +1861,7 @@ fn announced_target_uses_only_connected_best_announcements() {
     assert_eq!(*announced.borrow(), Some((peer, 90)));
     client.imported.store(true, Ordering::Relaxed);
     strategy.update_chain_info(&client.target.hash(), client.target.number);
+    strategy.on_block_finalized(&client.target.hash(), client.target.number);
     assert_eq!(*announced.borrow(), Some((peer, 90)));
     strategy.add_peer(peer, header(99, client.target.hash()).hash(), 99);
     assert_eq!(*announced.borrow(), Some((peer, 99)));
@@ -2022,11 +2023,48 @@ fn a_peer_leaving_during_the_warp_never_joins_chain_sync() {
     );
     client.imported.store(true, Ordering::Relaxed);
     strategy.update_chain_info(&target.hash(), target.number);
+    strategy.on_block_finalized(&target.hash(), target.number);
     assert_eq!(
         requested(strategy.actions(&handle).unwrap(), &downloader),
         [(staying, FromBlock::Number(target.number), Some(1))]
     );
     assert_eq!(strategy.num_peers(), 1);
+}
+
+/// Every store-direct commit below the warp target moves the best block, which sync hears as a
+/// new best; chain sync still knows no peer and asks nothing. The target's finalization hands the
+/// peers over, and chain sync's search starts at the target.
+#[test]
+fn best_blocks_below_the_warp_target_keep_every_peer_held() {
+    let client = Warped::new();
+    let downloader = Recording::new();
+    let handle = NetworkServiceProvider::new().handle();
+    let target = client.target.clone();
+    let next = header(101, target.hash());
+    let (at, ahead) = (PeerId::random(), PeerId::random());
+    let (_directory, store, _) = starting();
+    let admitted = downloads(&store, downloader.clone());
+    let mut strategy =
+        Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Warp);
+    strategy.add_peer(at, target.hash(), target.number);
+    strategy.add_peer(ahead, next.hash(), next.number);
+    let mut parent = client.genesis;
+    for number in 1..target.number {
+        let committed = header(number, parent);
+        parent = committed.hash();
+        strategy.update_chain_info(&parent, number);
+        assert_eq!(requested(strategy.actions(&handle).unwrap(), &downloader), []);
+        assert!(strategy.is_major_syncing());
+        let status = strategy.status();
+        assert_eq!((status.state, status.num_peers), (SyncState::Downloading { target: 0 }, 2));
+    }
+    client.imported.store(true, Ordering::Relaxed);
+    strategy.on_block_finalized(&target.hash(), target.number);
+    assert_eq!(
+        requested(strategy.actions(&handle).unwrap(), &downloader),
+        [(ahead, FromBlock::Number(target.number), Some(1))]
+    );
+    assert!(!strategy.is_major_syncing());
 }
 
 /// With no connected peer at the target, the reception keeps its fixed target in typed Waiting,
@@ -2077,6 +2115,8 @@ async fn warp_target_unserved_waits_for_peers() {
                 Arc::clone(&requests),
             ),
             requests,
+            history: "/history/1".into(),
+            fetch: (64, core::time::Duration::from_secs(10)),
         };
         let (status, mut shown) = tokio::sync::watch::channel(None);
         let receiving = super::receive(&store, target.clone(), &network, &status);
@@ -2175,6 +2215,8 @@ async fn warp_target_exhausted_waits_for_peers() {
                 Arc::clone(&requests),
             ),
             requests,
+            history: "/history/1".into(),
+            fetch: (64, core::time::Duration::from_secs(10)),
         };
         let (status, mut shown) = tokio::sync::watch::channel(None);
         let receiving = super::receive(&store, target.clone(), &network, &status);
@@ -2439,6 +2481,8 @@ fn requester(
             Arc::clone(&requests),
         ),
         requests,
+        history: "/history/1".into(),
+        fetch: (64, core::time::Duration::from_secs(10)),
     };
     Requester { receiver, network, peers, _directory: directory, _store: store }
 }
@@ -3099,6 +3143,8 @@ async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor()
             Arc::clone(&requests),
         ),
         requests,
+        history: "/history/1".into(),
+        fetch: (64, core::time::Duration::from_secs(10)),
     };
     let mut peers = [PeerId::random(), PeerId::random(), PeerId::random()];
     peers.sort();
@@ -3219,6 +3265,8 @@ async fn warp_proofs_wake_on_peer_connected_without_waiting_for_poll_interval() 
             Arc::clone(&requests),
         ),
         requests,
+        history: "/history/1".into(),
+        fetch: (64, core::time::Duration::from_secs(10)),
     };
     let peer = PeerId::random();
     let target = header(100, sp_core::H256::repeat_byte(1));
@@ -3324,6 +3372,8 @@ async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval()
             Arc::clone(&requests),
         ),
         requests,
+        history: "/history/1".into(),
+        fetch: (64, core::time::Duration::from_secs(10)),
     };
     let connected = Mutex::new(std::collections::BTreeMap::new());
     let (wake, mut woken) = tokio::sync::watch::channel(false);

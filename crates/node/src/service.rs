@@ -144,6 +144,8 @@ pub struct Parts {
     pub link: GrandpaLinkHalf,
     pub consensus: Consensus,
     pub head_executing: HeadExecuting,
+    /// How the node receives the chain.
+    pub start: crate::history::Start,
 }
 
 type StartupTask = Arc<Shared<BoxFuture<'static, ()>>>;
@@ -440,18 +442,6 @@ fn not_a_directory(path: &Path) -> std::io::Error {
     )
 }
 
-/// The historical executions that run at once over `store`, kept in `directory`: `slots`, within
-/// the free space of its file system (`execution::width`), read once at start.
-pub fn execution_width(
-    store: &Store,
-    directory: &Path,
-    slots: core::num::NonZeroUsize,
-) -> Result<core::num::NonZeroUsize, OpenError> {
-    let space = rustix::fs::statvfs(directory).map_err(std::io::Error::from)?;
-    let free = space.f_bavail.saturating_mul(space.f_frsize);
-    Ok(crate::execution::width(slots, free, store.state_bytes()?))
-}
-
 /// Why the service's store or its peer key was not opened.
 #[derive(Debug)]
 pub enum OpenError {
@@ -698,7 +688,8 @@ pub fn client_config(config: &Configuration, chain: &Chain) -> ClientConfig<Bloc
 ///
 /// Assembles the client with the chain input's fork blocks, bad blocks and code
 /// substitutes, which reuses the chain's derived genesis header and version while checking the
-/// supplied storage root before importing it, committing its state unless `config.no_genesis()`;
+/// supplied storage root before importing it, committing its state where the start
+/// (`history::start`) receives the chain from genesis;
 /// then the transaction pool within the SDK's default limits (`pool::Limits`) and the
 /// import queue, Aura and BABE over GRANDPA's `block_import` selected by each header's pre-runtime
 /// digest (`node/src/consensus/hybrid_import_queue.rs`). The Prometheus registry reaches the task
@@ -730,6 +721,8 @@ pub fn new_partial(
         TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())?;
     let startup = Startup::new(&mut task_manager);
     let genesis = Arc::new(genesis);
+    let start = crate::history::start(config.network.sync_mode, &store, &config.data_path)
+        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let client = client(
         config,
         &store,
@@ -737,7 +730,7 @@ pub fn new_partial(
         Genesis {
             store: Arc::clone(&store),
             storage: Arc::clone(&genesis),
-            commit: !config.no_genesis(),
+            commit: start.genesis(),
         },
         Box::new(startup.clone()),
     )?;
@@ -780,6 +773,7 @@ pub fn new_partial(
             link,
             consensus,
             head_executing,
+            start,
         },
     })
 }
@@ -879,6 +873,7 @@ fn new_full(
         link,
         consensus: engines,
         head_executing,
+        start,
     } = parts;
     let consensus = engines.state();
     let _network_guard = phase(&config, "network")?;
@@ -891,11 +886,8 @@ fn new_full(
     );
     // reason: the node drives SDK warp sync itself and streams its target's state; SDK sync
     // follows in full, which it also does over a store holding finalized state
-    // (`warp.rs:240-244`). GRANDPA cannot follow finality from genesis where the first hard fork
-    // is a later block, so a store without its state warps there under either mode.
-    let after_genesis = store.chain().first_hard_fork().1 != 0;
-    let warping = (config.network.sync_mode.is_warp() || after_genesis)
-        && client.info().finalized_state.is_none();
+    // (`warp.rs:240-244`).
+    let warping = start.warping();
     net_config.network_config.sync_mode = SyncMode::Full;
     let metrics =
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(
@@ -1134,6 +1126,8 @@ fn new_full(
             parallel,
             requests: Arc::clone(&requests),
             blocks: Arc::clone(&downloader),
+            history: history.clone(),
+            fetch: (blocks_per_request, block_timeout),
         };
         spawn.spawn(
             "warp",
@@ -1155,6 +1149,7 @@ fn new_full(
                     },
                     engines,
                     warp_network,
+                    (start, config.data_path.clone()),
                     warp_status,
                 ),
             )

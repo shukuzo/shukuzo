@@ -781,7 +781,7 @@ fn point_reads_below_the_finalized_head_stay_at_their_block() {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

@@ -29,6 +29,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
             "--base-path",
             directory.path().to_str().unwrap(),
             "--no-prometheus",
+            "--sync=full",
         ],
     );
     let (chain, storage) = crate::service::chain(&config, &document, None, None, None).unwrap();

@@ -193,7 +193,14 @@ fn closed() -> Closed {
     }
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows.into_iter().map(Ok), &finalized[&4087], None).unwrap();
+        let _ = store
+            .bootstrap(
+                rows.into_iter().map(Ok),
+                finalized[&4087].header(),
+                finalized[&4087].justification(),
+                None,
+            )
+            .unwrap();
     }
     let initial =
         proof::produce::point(&store, 4087, None, &BTreeSet::from([b"empty".to_vec()]), None)
@@ -246,7 +253,7 @@ fn closed() -> Closed {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized[&block],
+                    finalized[&block].justification(),
                 )
                 .unwrap();
         }

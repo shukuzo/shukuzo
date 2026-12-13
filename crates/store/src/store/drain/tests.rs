@@ -239,7 +239,7 @@ fn unmerged_segments_preserve_selected_history() {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }
@@ -530,7 +530,7 @@ impl History {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                finalized,
+                finalized.justification(),
             )
             .unwrap();
     }

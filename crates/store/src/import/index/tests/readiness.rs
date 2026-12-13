@@ -1389,7 +1389,7 @@ fn genesis_open(directory: &Path, document: &[u8]) -> Arc<crate::Store> {
             store.authority_set().advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
         let _import = store.import_lock().write();
         let rows = crate::genesis::rows(storage, StateVersion::V1).map(Ok);
-        let _ = store.bootstrap(rows, &finalized, None).unwrap();
+        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
     }
     store
 }

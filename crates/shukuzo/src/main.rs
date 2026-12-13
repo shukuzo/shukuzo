@@ -532,8 +532,7 @@ fn service(
     let spec = cli::chain_spec(&document)?;
     let config = cli::configuration(run, spec, parallelism, runtime.handle().clone())?;
     let (mut opened, mut tasks) = (None, None);
-    let mut start =
-        Box::pin(serve(config, run, document, parallelism, &mut opened, &mut tasks, startup));
+    let mut start = Box::pin(serve(config, run, document, &mut opened, &mut tasks, startup));
     let served = runtime.block_on(async {
         tokio::select! {
             biased;
@@ -666,13 +665,11 @@ struct Opened {
 /// so its end stops the node. The store opens on Tokio's blocking pool, so a stop signal ends the
 /// command while its integrity check runs. Its start lines name the release and
 /// chain, the genesis block only where the store is created from it, the store it opened, how it
-/// syncs and each address it serves. History executes on at most `slots` at once, as many as the
-/// free disk holds seeds for.
+/// syncs and each address it serves.
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
     document: Vec<u8>,
-    slots: NonZeroUsize,
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
     startup: &Startup,
@@ -712,10 +709,9 @@ async fn serve(
         )?;
         let prepared = (|| -> Result<_, CommandError> {
             service::identify(&mut config.network, key)?;
-            let width = service::execution_width(&store, &directory, slots)?;
             let partial = service::new_partial(&config, Arc::clone(&store), genesis)?;
             let bytes = (if !new && show_data { Some(store.bytes()) } else { None }).transpose()?;
-            Ok((Opened { config, partial, directory, new, bytes }, width))
+            Ok(Opened { config, partial, directory, new, bytes })
         })();
         Ok((store, prepared))
     })
@@ -723,14 +719,14 @@ async fn serve(
     // reason: a failed start's report precedes the teardown that closes this store, so the start
     // holds it until it has started.
     *opened = Some(Arc::clone(&store));
-    let (prepared, width) = prepared?;
+    let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
     let server = flight_server(&configured, &store, &partial)?;
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, Some(width), &startup.started) {
+        match service::start(listeners, configured, partial, None, &startup.started) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -833,9 +829,7 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
     if let Some(range) = unclosed {
         event::Opening::Resumed { from: *range.start(), to: *range.end() }.emit();
     }
-    // reason: the SDK's warp sync continues in full over a store holding finalized state
-    // (`warp.rs:240-244`).
-    if opened.config.network.sync_mode.is_warp() && info.finalized_state.is_none() {
+    if opened.partial.parts.start.warping() {
         event::Opening::WarpSync.emit();
     } else {
         event::Opening::FullSync { best: info.best_number }.emit();
@@ -1160,7 +1154,6 @@ async fn shell_run(
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
     use core::time::Duration;
     use redb::{ReadableDatabase as _, ReadableTable as _};
     use shukuzo_node::{cli, service};
@@ -1170,7 +1163,6 @@ mod tests {
     use std::fs;
 
     const ANSWER: Duration = Duration::from_secs(30);
-    const PARALLELISM: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
     /// The command line `arguments`, after the program name, as the node parses it.
     fn parsed(arguments: &[&std::ffi::OsStr]) -> cli::Command {
@@ -1207,7 +1199,7 @@ mod tests {
         (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
         super::CommandError,
     > {
-        crate::serve(config, run, Vec::from(document), PARALLELISM, opened, tasks, startup).await
+        crate::serve(config, run, Vec::from(document), opened, tasks, startup).await
     }
 
     fn startup() -> super::Startup {

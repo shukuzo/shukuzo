@@ -166,7 +166,7 @@ pub(crate) async fn joined_ranges() {
     use sc_rpc_spec_v2::archive::{Archive, ArchiveApiServer as _};
     let directory = shukuzo_test_utils::directory::scratch();
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (config, _) = node::configuration(&document, directory.path(), &["--sync=warp"], 32);
+    let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (chain, storage) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
     std::fs::create_dir_all(&config.data_path).unwrap();

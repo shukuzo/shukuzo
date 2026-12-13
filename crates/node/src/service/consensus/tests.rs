@@ -391,7 +391,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     .unwrap();
     let completed = Arc::new(pool.complete().unwrap());
     let received = Arc::downgrade(&completed);
-    let receiving = engines.receiving(completed);
+    let receiving = engines.receiving(shukuzo_store::prepare::Target::Received(completed));
     let mut refused = history::child(&received_header, genesis.state_root);
     refused.digest = header.digest.clone();
     let hash = refused.hash();

@@ -810,7 +810,8 @@ pub(crate) mod tests {
                     StateVersion::V1
                 )
                 .into_iter(),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
         }
@@ -1861,7 +1862,8 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.bootstrap(
                 shukuzo_test_support::rows!(crate, &sdk, &[], version).into_iter(),
-                &first,
+                first.header(),
+                first.justification(),
                 None,
             )
         }
@@ -1879,7 +1881,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
         }
         .unwrap();
@@ -1948,7 +1950,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
         }
         .unwrap();
@@ -2051,7 +2053,12 @@ pub(crate) mod tests {
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(bootstrap.into_iter(), &finalized, None)
+            store.bootstrap(
+                bootstrap.into_iter(),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
         }
         .unwrap();
         {
@@ -2080,7 +2087,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
         }
         .unwrap();
@@ -2394,7 +2401,8 @@ pub(crate) mod tests {
             store.bootstrap(
                 shukuzo_test_support::rows!(crate, &references[0], &children, StateVersion::V1)
                     .into_iter(),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
         }
@@ -2411,7 +2419,13 @@ pub(crate) mod tests {
             let block =
                 Materialized::new(&store.state().unwrap(), unfinalized(1, StateVersion::V1))
                     .unwrap();
-            store.commit(block, shukuzo_test_support::history::empty_body(), &finalized).unwrap();
+            store
+                .commit(
+                    block,
+                    shukuzo_test_support::history::empty_body(),
+                    finalized.justification(),
+                )
+                .unwrap();
         }
         let committed = store.state().unwrap();
         let second =
@@ -2587,7 +2601,8 @@ pub(crate) mod tests {
                 let _ = store
                     .bootstrap(
                         shukuzo_test_support::rows!(crate, &sdk, &children, version).into_iter(),
-                        &finalized,
+                        finalized.header(),
+                        finalized.justification(),
                         None,
                     )
                     .unwrap();
@@ -3074,7 +3089,8 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.bootstrap(
                 shukuzo_test_support::rows!(crate, &sdk, &[], StateVersion::V1).into_iter(),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
         }
@@ -3280,7 +3296,12 @@ pub(crate) mod tests {
         .unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(crate::genesis::rows(storage, version).map(Ok), &finalized, None)
+            store.bootstrap(
+                crate::genesis::rows(storage, version).map(Ok),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
         }
         .unwrap();
         let state = store.state().unwrap();
@@ -3998,7 +4019,14 @@ pub(crate) mod tests {
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(bootstrap.iter().cloned().map(Ok), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(
+                    bootstrap.iter().cloned().map(Ok),
+                    finalized.header(),
+                    finalized.justification(),
+                    None,
+                )
+                .unwrap();
         }
         {
             let _import = store.import_lock().upgradable_read();
@@ -4030,7 +4058,7 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }
@@ -4194,7 +4222,14 @@ pub(crate) mod tests {
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(bootstrap.into_iter(), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(
+                    bootstrap.into_iter(),
+                    finalized.header(),
+                    finalized.justification(),
+                    None,
+                )
+                .unwrap();
         }
         {
             let _import = store.import_lock().upgradable_read();
@@ -4214,7 +4249,7 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }
@@ -4371,7 +4406,14 @@ pub(crate) mod tests {
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
         {
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(bootstrap.into_iter(), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(
+                    bootstrap.into_iter(),
+                    finalized.header(),
+                    finalized.justification(),
+                    None,
+                )
+                .unwrap();
         }
         {
             let _import = store.import_lock().upgradable_read();
@@ -4394,7 +4436,7 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

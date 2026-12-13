@@ -4,13 +4,9 @@ use std::io::Write as _;
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_test_support::history::empty_body;
-use shukuzo_test_utils::directory::scratch;
-use sp_core::H256;
 
-use crate::file::packed::tests::leaf_file;
-use crate::file::packed::{self, Format, Packed, Region, RegionKey, RegionRole};
-use crate::file::raw::paged::{Counts, Descriptor, Maxima, Source};
+use crate::file::packed::{self, Packed, RegionKey, RegionRole};
+use crate::file::raw::paged::{Descriptor, Source};
 use crate::file::raw::{PayloadKind, Row, storage};
 use crate::file::{Domain, Kind, Range, Storage};
 use crate::replay::{BLOCK_BYTES, REPLAY_BYTES, Received};
@@ -21,61 +17,24 @@ use crate::{Store, StoreError};
 /// The blocks of the first file of a chain of 32 blocks per file.
 const BLOCKS: RangeInclusive<u32> = 0..=31;
 
-/// A file bound by `binding` whose one region, of main storage, `descriptor` declares over bytes
-/// no page holds, and the file's identity.
+/// The file [`crate::testing::region_file`] makes of `binding` and `descriptor`, and its
+/// identity.
 fn crafted(
     binding: &packed::Binding,
     blocks_per_file: u32,
     descriptor: Descriptor,
 ) -> (std::fs::File, crate::File) {
-    let bound = binding.bytes(blocks_per_file);
-    let domain = descriptor.domain;
-    let length: u64 = descriptor.sections.iter().map(|(length, _)| length).sum();
-    let region = Region {
-        key: RegionKey {
-            entry: Some(Entry::Main(Entry::of(b"key").into_owned())),
-            role: RegionRole::Changes,
-            from: domain.first,
-        },
-        base: bound.len() as u64,
-        length,
-        format: Format::Paged { descriptor },
-    };
-    let mut record = Vec::new();
-    region.encode_to(&mut record);
-    let bytes = leaf_file(&bound, &vec![0xA5; length as usize], domain, &[record]);
+    let bytes = crate::testing::region_file(binding, blocks_per_file, descriptor);
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&bytes).unwrap();
     (file, crate::File::import(&mut bytes.as_slice()).unwrap())
-}
-
-/// A region over `BLOCKS`: empty, or of one row with a row header of at most `header` bytes,
-/// whose page and index sections take 64 bytes each.
-fn declared(header: Option<u64>) -> Descriptor {
-    let empty = Descriptor {
-        kind: RegionRole::Changes.payload(),
-        domain: Domain { first: *BLOCKS.start(), last: *BLOCKS.end() },
-        counts: Counts::default(),
-        maxima: Maxima::default(),
-        dictionary: (0, 0),
-        sections: [(0, 0); 4],
-    };
-    match header {
-        None => empty,
-        Some(header) => Descriptor {
-            counts: Counts { rows: 1, runs: 1, pages: 1, arrays: 0, array_pages: 0 },
-            maxima: Maxima { key: 3, value: 4, header },
-            sections: [(64, 0), (64, 0), (0, 0), (0, 0)],
-            ..empty
-        },
-    }
 }
 
 /// A region whose row header passes the reader budget refuses at the open, before any of its
 /// pages is read: within the budget, the open reads its index, whose bytes are not one.
 #[test]
 fn received_open_bounds_its_readers_before_reading() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
     let chain = store.chain();
     let binding = packed::Binding {
@@ -84,7 +43,11 @@ fn received_open_bounds_its_readers_before_reading() {
         range: Range::Changes(BLOCKS),
     };
     let open = |header| {
-        let (file, identity) = crafted(&binding, chain.blocks_per_file(), declared(Some(header)));
+        let (file, identity) = crafted(
+            &binding,
+            chain.blocks_per_file(),
+            crate::testing::declared(&BLOCKS, Some(header)),
+        );
         Received::open(file, &identity, BLOCKS, chain)
     };
     let past = open(REPLAY_BYTES as u64 + 1);
@@ -97,17 +60,21 @@ fn received_open_bounds_its_readers_before_reading() {
 /// are read in order.
 #[test]
 fn received_open_refuses_another_binding() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
     let chain = store.chain();
     let bound = |hash, kind| packed::Binding { chain: hash, kind, range: Range::Changes(BLOCKS) };
     let open = |binding: &packed::Binding, range| {
-        let (file, identity) = crafted(binding, chain.blocks_per_file(), declared(None));
+        let (file, identity) =
+            crafted(binding, chain.blocks_per_file(), crate::testing::declared(&BLOCKS, None));
         Received::open(file, &identity, range, chain)
     };
     let own = bound(chain.genesis_hash(), packed::Kind::Changes);
     for (case, refused) in [
-        ("another chain", open(&bound(H256::repeat_byte(7), packed::Kind::Changes), BLOCKS)),
+        (
+            "another chain",
+            open(&bound(sp_core::H256::repeat_byte(7), packed::Kind::Changes), BLOCKS),
+        ),
         ("another kind", open(&bound(chain.genesis_hash(), packed::Kind::Merkle), BLOCKS)),
         ("another range", open(&own, 0..=15)),
     ] {
@@ -140,7 +107,7 @@ fn changes_file(store: &Store) -> crate::File {
 #[test]
 fn a_replayed_changes_file_closes_to_the_same_file() {
     let signed = Signed::new();
-    let source_directory = scratch();
+    let source_directory = shukuzo_test_utils::directory::scratch();
     let source = signed.open(source_directory.path(), None);
     let mut parent = signed.headers[0].clone();
     let mut blocks = Vec::new();
@@ -156,7 +123,7 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
             header.clone(),
             changes,
             Vec::new(),
-            empty_body(),
+            shukuzo_test_support::history::empty_body(),
             &finalized,
         )
         .unwrap();
@@ -165,7 +132,7 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
     }
     source.close_all().unwrap();
     let file = changes_file(&source);
-    let replica_directory = scratch();
+    let replica_directory = shukuzo_test_utils::directory::scratch();
     let replica = signed.open(replica_directory.path(), None);
     let range = blocks[0].header().number..=parent.number;
     let mut received = Received::open(
@@ -182,7 +149,7 @@ fn a_replayed_changes_file_closes_to_the_same_file() {
             finalized.header().clone(),
             main,
             children,
-            empty_body(),
+            shukuzo_test_support::history::empty_body(),
             finalized,
         )
         .unwrap();
@@ -268,7 +235,7 @@ fn a_replay_decodes_each_page_once() {
 /// three child regions binding one prepare it once.
 #[test]
 fn a_received_file_prepares_its_dictionary_once() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
     let chain = store.chain();
     let binding = packed::Binding {
@@ -335,7 +302,7 @@ fn a_received_file_prepares_its_dictionary_once() {
 /// A received block whose rows pass [`BLOCK_BYTES`] is refused by its number and the bound.
 #[test]
 fn a_received_block_past_the_bound_is_refused() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
     let chain = store.chain();
     let binding = packed::Binding {

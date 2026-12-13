@@ -9,7 +9,8 @@
 
 pub(crate) mod syncing;
 
-use crate::execution::state::{Peers, Progress, RECEPTION_CACHE_BYTES, Ran, Reception};
+use crate::execution::state::{Peers, Progress, Ran, Reception};
+use crate::history::Start;
 use core::convert::Infallible;
 use core::time::Duration;
 use core::{error, fmt};
@@ -35,10 +36,13 @@ use sc_network_sync::{SyncEvent, SyncEventStream as _, SyncingService};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
 use shukuzo_store::execution::{Completed, Pool, Requests};
+use shukuzo_store::prepare::Target;
 use sp_consensus::BlockOrigin;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::H256;
 use sp_runtime::SaturatedConversion as _;
+use sp_runtime::traits::BlakeTwo256;
+use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -48,6 +52,22 @@ const PEERS: Duration = Duration::from_secs(1);
 /// Reasons the startup warp stops.
 #[derive(Debug)]
 pub enum WarpError {
+    /// Executing block `number`, which its header's record and its body authenticate, failed.
+    Execution {
+        /// The block's number.
+        number: u32,
+        /// Why the runtime failed.
+        source: Box<sp_api::ApiError>,
+    },
+    /// Fetching blocks from peers failed; the inner error says why.
+    Fetch(Box<crate::backfill::BackfillError>),
+    /// `path` in history's directory is not a history file.
+    Foreign {
+        /// The entry's path.
+        path: std::path::PathBuf,
+    },
+    /// History's files failed; the inner error says why.
+    History(std::io::Error),
     /// The SDK's block import refused the warp target `number` with hash `hash`.
     Import {
         /// The target's number.
@@ -62,17 +82,37 @@ pub enum WarpError {
         /// The target's number.
         number: u32,
     },
+    /// The store's head `head` is at or above the warp target `target`, which peers proved
+    /// finalized below the history it holds.
+    Passed {
+        /// The store's head.
+        head: u32,
+        /// The warp target.
+        target: u32,
+    },
     /// The received state refused to read the target's `:code`; its message is attached, the
     /// only form the state's backend gives it in.
     ReadCode(String),
     /// Receiving the target's state failed; the inner error says why.
     Reception(Box<crate::execution::ExecutionError>),
+    /// The hash files do not record block `number` as the block above it names it.
+    Records {
+        /// The block's number.
+        number: u32,
+    },
+    /// The node's options cannot receive this history; the refusal says why.
+    Refused(crate::history::Refusal),
     /// The sync service stopped during the warp.
     Stopped,
     /// The store failed; the inner error says why.
     Store(Box<shukuzo_store::StoreError>),
     /// A warp task was cancelled or panicked.
     Task(tokio::task::JoinError),
+    /// No hash file records block `number`: a descent left it out.
+    Unrecorded {
+        /// The block's number.
+        number: u32,
+    },
     /// The SDK's warp sync finished without a target.
     Untargeted,
 }
@@ -80,17 +120,31 @@ pub enum WarpError {
 impl fmt::Display for WarpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Execution { number, source: _ } => write!(f, "execute block #{number}"),
+            Self::Fetch(source) => fmt::Display::fmt(source, f),
+            Self::Foreign { path } => write!(f, "{} is not a history file", path.display()),
+            Self::History(_) => f.write_str("history files failed"),
             Self::Import { number, hash, source: _ } => {
                 write!(f, "import warp target #{number} {hash:#x}")
             }
             Self::MissingCode { number } => {
                 write!(f, "warp target #{number} has no :code in its state")
             }
+            Self::Passed { head, target } => write!(
+                f,
+                "the store's head #{head} is at or above #{target}, the finalized block peers \
+                 proved; start again once they follow the chain past it"
+            ),
             Self::ReadCode(message) => write!(f, "state read failed: {message}"),
             Self::Reception(source) => fmt::Display::fmt(source, f),
+            Self::Records { number } => {
+                write!(f, "the hash files do not record block #{number} as its child names it")
+            }
+            Self::Refused(refusal) => fmt::Display::fmt(refusal, f),
             Self::Stopped => f.write_str("the sync service stopped during warp sync"),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::Task(_) => f.write_str("warp task failed"),
+            Self::Unrecorded { number } => write!(f, "no hash file records block #{number}"),
             Self::Untargeted => f.write_str("SDK warp sync finished without a target"),
         }
     }
@@ -99,13 +153,21 @@ impl fmt::Display for WarpError {
 impl error::Error for WarpError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::Execution { number: _, source } => Some(&**source),
+            Self::Fetch(source) => error::Error::source(source),
+            Self::History(source) => Some(source),
             Self::Import { number: _, hash: _, source } => Some(&**source),
             Self::Reception(source) => error::Error::source(&**source),
             Self::Store(source) => error::Error::source(&**source),
             Self::Task(source) => Some(source),
-            Self::MissingCode { number: _ }
+            Self::Foreign { path: _ }
+            | Self::MissingCode { number: _ }
+            | Self::Passed { head: _, target: _ }
             | Self::ReadCode(_)
+            | Self::Records { number: _ }
+            | Self::Refused(_)
             | Self::Stopped
+            | Self::Unrecorded { number: _ }
             | Self::Untargeted => None,
         }
     }
@@ -114,6 +176,24 @@ impl error::Error for WarpError {
 impl From<Box<crate::execution::ExecutionError>> for WarpError {
     fn from(source: Box<crate::execution::ExecutionError>) -> Self {
         Self::Reception(source)
+    }
+}
+
+impl From<crate::backfill::BackfillError> for WarpError {
+    fn from(source: crate::backfill::BackfillError) -> Self {
+        Self::Fetch(Box::new(source))
+    }
+}
+
+impl From<std::io::Error> for WarpError {
+    fn from(source: std::io::Error) -> Self {
+        Self::History(source)
+    }
+}
+
+impl From<crate::history::Refusal> for WarpError {
+    fn from(source: crate::history::Refusal) -> Self {
+        Self::Refused(source)
     }
 }
 
@@ -144,6 +224,28 @@ pub enum Warping {
     Waiting { number: u32, hash: H256 },
     /// The SDK verifier and block import import the target with its received state.
     Importing { number: u32, hash: H256 },
+    /// Recording the hashes of the blocks from `to` up to the target, at block `next` going
+    /// down.
+    Headers { to: u32, next: u32 },
+    /// Committing history up to the target.
+    History(Climb),
+}
+
+/// The history cursor's progress from block `from` up to the target `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Climb {
+    /// The block history starts from, the first whose state the store keeps.
+    pub from: u32,
+    /// The committed head.
+    pub block: u32,
+    /// The warp target.
+    pub to: u32,
+    /// The blocks committed with a received file's rows so far.
+    pub received: u64,
+    /// The blocks committed by executing them so far.
+    pub executed: u64,
+    /// The peers sending a part of a file.
+    pub sending: usize,
 }
 
 /// Whether peer membership starts now or at the warp target.
@@ -359,17 +461,21 @@ impl SyncingStrategy<Block> for Strategy {
             return;
         }
         self.sdk.on_block_finalized(hash, number);
+        // The warp's hand-off is the only sender of a finalized block. Store-direct commits below
+        // the target move the best block too, so the hold ends here and not on a best block.
+        if core::mem::take(&mut self.warping) {
+            self.sdk.update_chain_info(hash, number);
+            for (peer, (best_hash, best_number)) in &self.peers {
+                self.sdk.add_peer(*peer, *best_hash, *best_number);
+            }
+        }
     }
 
     fn update_chain_info(&mut self, best_hash: &H256, best_number: u32) {
         let advanced = self.committed != Some(best_number);
         self.sdk.update_chain_info(best_hash, best_number);
         self.committed = Some(best_number);
-        if core::mem::take(&mut self.warping) {
-            for (peer, (hash, number)) in &self.peers {
-                self.sdk.add_peer(*peer, *hash, *number);
-            }
-        } else if advanced {
+        if advanced && !self.warping {
             for peer in core::mem::take(&mut self.budgeted) {
                 if let Some(&(hash, number)) = self.peers.get(&peer) {
                     self.sdk.add_peer(peer, hash, number);
@@ -451,47 +557,66 @@ pub struct Network {
     pub parallel: usize,
     pub requests: Arc<Requests>,
     pub blocks: Arc<crate::request::Downloader>,
+    /// History's protocol.
+    pub history: ProtocolName,
+    /// The blocks one request asks for and the block protocol's timeout.
+    pub fetch: (u32, Duration),
 }
 
 /// Warps the store to the target that `proving` proves.
 ///
-/// SDK warp sync, `sdk` given that target,
-/// downloads the target block: the warp receives its state and imports it through `engines`, whose
-/// import restores the target's consensus mode and makes it the best block SDK sync announces, and
-/// tells SDK sync the target is finalized; chain sync's peers join at it (`Strategy`).
+/// A history start, given with the data path, receives the history below the target
+/// (`history::receive`), whose cursor fetches the target block and gives it materialized over the
+/// committed head; any other has SDK warp sync, `sdk` given the target, download the target block
+/// and receives the target's state. SDK warp sync refuses a store holding state, as a history
+/// start's does. Either is imported through `engines`, whose import restores the target's
+/// consensus mode and makes it the best block SDK sync announces, and SDK sync is told the target
+/// is finalized; chain sync's peers join at it (`Strategy`). History then ends
+/// (`history::complete`).
 pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     store: Arc<Store>,
     proving: Proving,
     sdk: F,
     engines: crate::service::Consensus,
     network: Network,
+    history: (Start, std::path::PathBuf),
     status: tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<(), WarpError> {
-    let WarpSyncResult {
-        target_header: target,
-        target_body: body,
-        target_justifications: justifications,
-    } = prove(proving, sdk, &network, &status).await?;
-    let completed = Arc::new(receive(&store, target.clone(), &network, &status).await?);
+    let (start, data) = &history;
+    let (from, received, warped) = match start {
+        Start::Archive | Start::Window(_) => {
+            let top = proofs(proving, &network, &status).await?;
+            let calls = engines.calls();
+            let (from, received, warped) =
+                crate::history::receive(&store, &top, &history, calls, &network, &status).await?;
+            (Some(from), received, warped)
+        }
+        // reason: a full start does not warp.
+        Start::Full | Start::Warp => {
+            let warped = prove(proving, sdk, &network, &status).await?;
+            let top = warped.target_header.clone();
+            let completed = receive(&store, top, &network, &status).await?;
+            (None, Target::Received(Arc::new(completed)), warped)
+        }
+    };
+    let WarpSyncResult { target_header: target, target_body: body, target_justifications } = warped;
     let (number, hash) = (target.number, target.hash());
     let _ = status.send_replace(Some(Warping::Importing { number, hash }));
-    let engines = engines.receiving(Arc::clone(&completed));
+    let engines = engines.receiving(received.clone());
     let runtime = tokio::runtime::Handle::current();
     let header = target.clone();
+    let state = Arc::clone(&store);
     let imported = crate::blocking::run(move || {
-        let Some(code) =
-            sp_state_machine::Backend::storage(&*completed, sp_storage::well_known_keys::CODE)
-                .map_err(WarpError::ReadCode)?
-        else {
+        let Some(code) = code(&state, &received)? else {
             return Err(WarpError::MissingCode { number });
         };
-        drop(completed);
+        drop(received);
         let block = IncomingBlock {
             hash,
             header: Some(target),
             body,
             indexed_body: None,
-            justifications,
+            justifications: target_justifications,
             origin: None,
             // reason: as SDK state sync imports its target (`strategy/state.rs:222-233`).
             allow_missing_state: true,
@@ -519,13 +644,28 @@ pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     .await??;
     match imported {
         Ok(BlockImportStatus::ImportedUnknown(..) | BlockImportStatus::ImportedKnown(..)) => {}
-        Err(source) => {
-            return Err(WarpError::Import { number, hash, source: Box::new(source) });
-        }
+        Err(source) => return Err(WarpError::Import { number, hash, source: Box::new(source) }),
     }
     network.sync.on_block_finalized(hash, header);
+    if let Some(from) = from {
+        crate::history::complete(&store, data, from, number, &*network.service, &network.history)?;
+    }
     let _ = status.send_replace(None);
     Ok(())
+}
+
+/// The `:code` of the warp target's state: the received state's, or the materialized target's
+/// over the committed head.
+fn code(store: &Store, target: &Target) -> Result<Option<Vec<u8>>, WarpError> {
+    match target {
+        Target::Received(completed) => {
+            sp_state_machine::Backend::storage(&**completed, sp_storage::well_known_keys::CODE)
+                .map_err(WarpError::ReadCode)
+        }
+        Target::Committed { block, body: _ } => {
+            Ok(block.code(&store.state().map_err(Box::new)?).map_err(Box::new)?)
+        }
+    }
 }
 
 /// The start of the warp's proof requests and the trusted set their proof is verified from, the
@@ -967,23 +1107,25 @@ fn verify_body(
     target: &Header,
     blocks: &[BlockData<Block>],
 ) -> Result<(), sc_network::ReputationChange> {
-    use sp_runtime::traits::BlakeTwo256;
-    use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
-
     for body in blocks.iter().filter_map(|block| block.body.as_ref()) {
         let encoded: Vec<Vec<u8>> = body.iter().map(parity_scale_codec::Encode::encode).collect();
-        if LayoutV0::<BlakeTwo256>::ordered_trie_root(&encoded) != target.extrinsics_root
-            && LayoutV1::<BlakeTwo256>::ordered_trie_root(&encoded) != target.extrinsics_root
-        {
+        if !commits(target, &encoded) {
             return Err(crate::request::rep::VERIFICATION_FAIL);
         }
     }
     Ok(())
 }
 
+/// Whether `encoded`, a block's extrinsics each in its SCALE encoding, is the body whose root, in
+/// either trie layout, `header` names.
+pub(crate) fn commits(header: &Header, encoded: &[Vec<u8>]) -> bool {
+    LayoutV0::<BlakeTwo256>::ordered_trie_root(encoded) == header.extrinsics_root
+        || LayoutV1::<BlakeTwo256>::ordered_trie_root(encoded) == header.extrinsics_root
+}
+
 /// Receives the state of `target`, waiting with the same target and verified nodes while no
 /// connected peer serves it.
-async fn receive(
+pub(crate) async fn receive(
     store: &Arc<Store>,
     target: Header,
     network: &Network,
@@ -991,9 +1133,11 @@ async fn receive(
 ) -> Result<Completed, WarpError> {
     let (number, hash) = (target.number, target.hash());
     let captured = Arc::clone(store);
-    let pool = crate::blocking::run(move || Pool::new(&captured, target, RECEPTION_CACHE_BYTES))
-        .await?
-        .map_err(Box::new)?;
+    let pool = crate::blocking::run(move || {
+        Pool::new(&captured, target, crate::execution::state::RECEPTION_CACHE_BYTES)
+    })
+    .await?
+    .map_err(Box::new)?;
     let mut reception = Reception::new(pool);
     let shown = reception.progress();
     let connected = Mutex::new(BTreeMap::<PeerId, Option<Duration>>::new());
@@ -1069,7 +1213,9 @@ async fn follow(
                         Warping::Proving(_)
                         | Warping::Unproven
                         | Warping::Waiting { number: _, hash: _ }
-                        | Warping::Importing { number: _, hash: _ },
+                        | Warping::Importing { number: _, hash: _ }
+                        | Warping::Headers { to: _, next: _ }
+                        | Warping::History(_),
                     )
                     | None => false,
                 });

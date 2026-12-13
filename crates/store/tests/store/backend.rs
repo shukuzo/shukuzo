@@ -878,7 +878,8 @@ fn restart_keeps_pending_change() {
                             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                         })
                     }),
-                    &finalized,
+                    finalized.header(),
+                    finalized.justification(),
                     None,
                 )
                 .unwrap();

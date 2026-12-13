@@ -1,6 +1,12 @@
 mod regions;
 
-use core::mem::discriminant;
+use core::mem;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::Path;
+
+use parity_scale_codec::{Decode as _, Encode as _};
+use shukuzo_core::merkle::{Entry, StorageBytes};
 
 pub(crate) use crate::file::packed::directory::PACKED_FOOTER;
 use crate::file::packed::directory::{DIRECTORY_CHILD_BYTES, DIRECTORY_PAGE_HEADER};
@@ -13,13 +19,6 @@ use crate::file::raw::{Claim, Pages, PayloadKind, Reads, Row, body, checksum, st
 use crate::file::{Domain, Input, Range};
 use crate::tests::{allocated, read_rows};
 use crate::{ErrorKind, StoreError};
-use parity_scale_codec::{Decode as _, Encode};
-use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_test_utils::directory::scratch;
-use sp_core::H256;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::Path;
 
 type Result<T> = core::result::Result<T, StoreError>;
 
@@ -92,47 +91,10 @@ fn record(key: &RegionKey, base: u64, length: u64, domain: Domain) -> Vec<u8> {
     record
 }
 
-/// A packed footer of `fields` in their SCALE order, written field by field rather than by the
-/// writer: magic, the fields, zeros, then its CRC32C.
-fn footer(fields: impl Encode) -> Vec<u8> {
-    let mut footer = b"SZPKD001".to_vec();
-    fields.encode_to(&mut footer);
-    footer.resize(PACKED_FOOTER - 4, 0);
-    let crc = checksum(&footer);
-    footer.extend(crc.to_le_bytes());
-    footer
-}
-
 /// A packed file over `domain` whose payload is empty and whose directory is one leaf of
 /// `records`.
 fn one_leaf(domain: Domain, records: &[Vec<u8>]) -> Vec<u8> {
-    leaf_file(BINDING, &[], domain, records)
-}
-
-/// A packed file over `domain` of `binding`, then `payload`, then a directory of one leaf of
-/// `records`.
-pub(crate) fn leaf_file(
-    binding: &[u8],
-    payload: &[u8],
-    domain: Domain,
-    records: &[Vec<u8>],
-) -> Vec<u8> {
-    let mut leaf = vec![0_u8];
-    leaf.extend((records.len() as u32).to_le_bytes());
-    for record in records {
-        leaf.extend((record.len() as u32).to_le_bytes());
-        leaf.extend(record);
-    }
-    let largest = records.iter().map(Vec::len).max().unwrap() as u32;
-    let mut bytes = binding.to_vec();
-    bytes.extend(payload);
-    bytes.extend(&leaf);
-    bytes.extend(footer((
-        (domain, (binding.len() as u64, checksum(binding))),
-        (payload.len() as u64, leaf.len() as u64, records.len() as u64, largest),
-        (0_u64, leaf.len() as u32, checksum(&leaf), 1_u8),
-    )));
-    bytes
+    crate::testing::leaf_file(BINDING, &[], domain, records)
 }
 
 /// Rewrites the CRC32C of the footer `bytes` end with, after an edit to its fields.
@@ -172,7 +134,7 @@ fn counted(pages: &mut Pages<'_>) -> BTreeMap<u32, u32> {
 
 #[test]
 fn physical_declarations_bind_kind_range_chain_and_n() {
-    let chain = H256::repeat_byte(7);
+    let chain = sp_core::H256::repeat_byte(7);
     for (kind, range, (first, last)) in [
         (Kind::Changes, Range::Changes(32..=63), (32, 63)),
         (Kind::Snapshot, Range::Snapshot(63), (63, 63)),
@@ -191,7 +153,7 @@ fn physical_declarations_bind_kind_range_chain_and_n() {
             (kind, range, Domain { first, last })
         );
         assert!(matches!(
-            Binding::read(&bytes, &H256::repeat_byte(8), 32).unwrap_err(),
+            Binding::read(&bytes, &sp_core::H256::repeat_byte(8), 32).unwrap_err(),
             StoreError::BindingMismatch
         ));
         assert!(matches!(
@@ -271,7 +233,7 @@ fn packed_directory_binds_region_extents() {
     ] {
         let altered = one_leaf(Domain { first: 1, last: 2 }, &[first.clone(), second]);
         let error = packed_open(&altered, BINDING, BUDGET).err().unwrap();
-        assert_eq!(discriminant(&error), discriminant(&refusal));
+        assert_eq!(mem::discriminant(&error), mem::discriminant(&refusal));
     }
     // The magic, the payload length, the directory root's CRC32C and the first reserved byte.
     let at = bytes.len() - PACKED_FOOTER;
@@ -285,7 +247,7 @@ fn packed_directory_binds_region_extents() {
         altered[at + field] ^= 1;
         rewrite_footer_crc(&mut altered);
         let error = packed_open(&altered, BINDING, BUDGET).err().unwrap();
-        assert_eq!(discriminant(&error), discriminant(&refusal), "footer byte {field}");
+        assert_eq!(mem::discriminant(&error), mem::discriminant(&refusal), "footer byte {field}");
     }
 }
 
@@ -318,7 +280,7 @@ fn packed_directory_walk_is_bounded_by_pages() {
     directory.extend(&top);
     let mut bytes = BINDING.to_vec();
     bytes.extend(&directory);
-    bytes.extend(footer((
+    bytes.extend(crate::testing::footer((
         ((1_u32, 2_u32), (base, checksum(BINDING))),
         (0_u64, directory.len() as u64, 1024_u64, largest),
         (root_at, top.len() as u32, checksum(&top), 2_u8),
@@ -352,7 +314,7 @@ fn packed_index_directory_bounds_decoded_path_owners() {
         role: RegionRole::IndexChanges,
         from: 1,
     };
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let (output, claim, _) =
         pushed(pending.path(), Domain { first: 1, last: 2 }, [(key.clone(), Vec::new())]);
     let mut directory =
@@ -406,7 +368,7 @@ fn packed_roles_domains_and_empty_regions_are_checked() {
     let entry = Some(Entry::Child(b"child".as_slice().into()));
     let snapshot = RegionKey { entry: entry.clone(), role: RegionRole::Snapshot, from: 2 };
     let refusal = |records: &[Vec<u8>]| {
-        discriminant(
+        mem::discriminant(
             &packed_open(&one_leaf(Domain { first: 1, last: 2 }, records), BINDING, BUDGET)
                 .err()
                 .unwrap(),
@@ -434,7 +396,7 @@ fn packed_roles_domains_and_empty_regions_are_checked() {
         let key = RegionKey { entry, role, from };
         assert_eq!(
             refusal(&[record(&key, base, 0, Domain { first: 1, last: 2 })]),
-            discriminant(&refused),
+            mem::discriminant(&refused),
             "{key:?}"
         );
     }
@@ -445,7 +407,7 @@ fn packed_roles_domains_and_empty_regions_are_checked() {
     ] {
         assert_eq!(
             refusal(&[record(&snapshot, base, 0, Domain { first, last })]),
-            discriminant(&refused),
+            mem::discriminant(&refused),
             "{first}..={last}"
         );
     }
@@ -453,7 +415,7 @@ fn packed_roles_domains_and_empty_regions_are_checked() {
     let changes = RegionKey { entry, role: RegionRole::Changes, from: 2 };
     assert_eq!(
         refusal(&[record(&changes, base, 0, Domain { first: 2, last: 1 })]),
-        discriminant(&StoreError::MalformedPage)
+        mem::discriminant(&StoreError::MalformedPage)
     );
     // Counts, maxima, the dictionary binding and each section's length and CRC32C of an empty
     // region.
@@ -466,13 +428,13 @@ fn packed_roles_domains_and_empty_regions_are_checked() {
         } else {
             StoreError::MalformedPage
         };
-        assert_eq!(refusal(&[altered]), discriminant(&refused), "descriptor byte {field}");
+        assert_eq!(refusal(&[altered]), mem::discriminant(&refused), "descriptor byte {field}");
     }
 }
 
 #[test]
 fn packed_writer_streams_each_source_and_returns_exact_rows() {
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let mut writer =
         Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 2 }, BUDGET)
@@ -542,7 +504,7 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
 
 #[test]
 fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     for payload in [0, 1 << 20] {
         let value = vec![7_u8; payload];
         let counts: [u32; 2] = if payload == 0 { [32, 4096] } else { [8, 128] };
@@ -593,7 +555,7 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
     const WORKSPACE: usize = (24 << 20) + 4 * VALUE;
     // Distinct random values keep every page incompressible, so the file holds every value's bytes.
     let value = |key: u32| Random(41 + u64::from(key)).bytes(VALUE);
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let mut consumed = 0;
     let (result, peak) = allocated(|| -> Result<_> {
@@ -689,7 +651,7 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
 
 #[test]
 fn packed_directory_lookup_reads_at_most_its_height() {
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let (mut output, claim, _) = pushed(
         pending.path(),
         Domain { first: 1, last: 2 },
@@ -729,7 +691,7 @@ fn packed_directory_lookup_reads_at_most_its_height() {
 #[test]
 fn packed_directory_refuses_incorrect_first_keys() {
     for (regions, height) in [(64, 2), (8192, 3)] {
-        let pending = scratch();
+        let pending = shukuzo_test_utils::directory::scratch();
         let (mut output, _, directory) = pushed(
             pending.path(),
             Domain { first: 1, last: 2 },
@@ -755,7 +717,7 @@ fn packed_directory_refuses_incorrect_first_keys() {
 
 #[test]
 fn packed_staging_empty_regions() {
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let mut output = std::fs::File::options()
         .create_new(true)
         .read(true)
@@ -785,7 +747,7 @@ fn packed_staging_empty_regions() {
 /// file's footer CRC32C or its last four bytes, nor the whole file's identity opens it.
 #[test]
 fn truncated_packed_files_make_no_claim() {
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let rows = [
         storage(b"k", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap(),
         storage(b"k", 2, None, BUDGET).unwrap(),
@@ -818,10 +780,10 @@ fn truncated_packed_files_make_no_claim() {
         for footer_crc in claims {
             let declared =
                 Directory::declared(&output, &identity, footer_crc, BUDGET).err().unwrap();
-            assert_eq!(discriminant(&declared), discriminant(&refusal), "{length} bytes");
+            assert_eq!(mem::discriminant(&declared), mem::discriminant(&refusal), "{length} bytes");
             let opened =
                 Directory::open(&output, identity, footer_crc, BINDING, BUDGET).err().unwrap();
-            assert_eq!(discriminant(&opened), discriminant(&refusal), "{length} bytes");
+            assert_eq!(mem::discriminant(&opened), mem::discriminant(&refusal), "{length} bytes");
         }
         let whole =
             Directory::declared(&output, &claim.file, claim.footer_crc, BUDGET).err().unwrap();
@@ -878,7 +840,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         bodies.push(body(number, sp_storage::StateVersion::V0, &[&encoded], BUDGET).unwrap());
     }
     let entry = Some(Entry::Child(b"child".as_slice().into()));
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     for (key, (first, last), arrays, rows) in [
         (
             RegionKey { entry: entry.clone(), role: RegionRole::Changes, from: 10 },
@@ -964,8 +926,10 @@ fn packed_writer_keeps_a_bounded_heap() {
             storage(b"long", block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
         })
         .collect();
-    let fixed = crate::file::raw::tests::ENCODE_BYTES + 2 * super::write::OUTPUT + PACKED_FOOTER;
-    let pending = scratch();
+    let fixed = crate::file::raw::tests::ENCODE_BYTES
+        + 2 * crate::file::packed::write::OUTPUT
+        + PACKED_FOOTER;
+    let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let (written, peak) = allocated(|| {
         Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 64 }, fixed)?
@@ -1012,7 +976,7 @@ fn packed_directory_refuses_invalid_tree_structure() {
         directory.extend(&top);
         let mut bytes = BINDING.to_vec();
         bytes.extend(&directory);
-        bytes.extend(footer((
+        bytes.extend(crate::testing::footer((
             ((1_u32, 2_u32), (base, checksum(BINDING))),
             (0_u64, directory.len() as u64, count, largest),
             (root_at, top.len() as u32, checksum(&top), 2_u8),
@@ -1037,7 +1001,7 @@ fn packed_directory_refuses_invalid_tree_structure() {
     let refuse = |bytes: Vec<u8>, reason: StoreError| {
         let error = packed_open(&bytes, BINDING, BUDGET).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Source, "{reason:?}");
-        assert_eq!(discriminant(&error), discriminant(&reason));
+        assert_eq!(mem::discriminant(&error), mem::discriminant(&reason));
     };
     for (at, word, reason) in [
         (0, vec![1], StoreError::MalformedPage),
@@ -1098,7 +1062,7 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
                 .collect()
         })
         .collect();
-    let pending = scratch();
+    let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let mut writer = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
         .unwrap()

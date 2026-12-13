@@ -192,7 +192,7 @@ pub(crate) fn native(
                         )
                         .unwrap(),
                         history::empty_body(),
-                        &finalized,
+                        finalized.justification(),
                     )
                     .unwrap();
             }

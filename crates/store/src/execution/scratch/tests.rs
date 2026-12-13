@@ -747,7 +747,7 @@ fn scratch_restart_keeps_refcounts_and_mixed_representation() {
             )
             .unwrap(),
             shukuzo_test_support::history::empty_body(),
-            &finalized,
+            finalized.justification(),
         )
         .unwrap();
     drop(_import);

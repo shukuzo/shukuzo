@@ -48,8 +48,8 @@ pub struct BlockImportOperation {
     block: Option<Submission>,
     changes: Option<(StorageCollection, ChildStorageCollection)>,
     storage: Option<Reset>,
-    /// The completed reception handed to this import's preparation when the operation began.
-    received: Option<(H256, Arc<crate::execution::Completed>)>,
+    /// The sync target's state handed to this import's preparation when the operation began.
+    received: Option<(H256, crate::prepare::Target)>,
     aux: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     finalized: Vec<(H256, Option<Justification>)>,
     head: Option<H256>,
@@ -61,11 +61,11 @@ impl core::fmt::Debug for BlockImportOperation {
     }
 }
 
-/// The state an operation resets to: the SDK's pairs under their version, or a completed reception
+/// The state an operation resets to: the SDK's pairs under their version, or a sync target's state
 /// bound to its authenticated block.
 enum Reset {
     Pairs { state: Box<Storage>, version: StateVersion },
-    Received(Arc<crate::execution::Completed>),
+    Target(crate::prepare::Target),
 }
 
 /// What an operation hands to the import of its block: the parent's state, the SDK's transaction
@@ -291,24 +291,36 @@ impl BlockImportOperation {
         Ok(root)
     }
 
-    /// The handed reception's root, when the SDK client resets to exactly that state's `:code`,
+    /// The handed target's root, when the SDK client resets to exactly that state's `:code`,
     /// which it reads the target's state version from.
     fn received(
         &mut self,
         hash: &H256,
-        completed: Arc<crate::execution::Completed>,
+        target: crate::prepare::Target,
         storage: &Storage,
     ) -> Result<H256, StoreError> {
-        let header = completed.header();
-        let code = completed.value(None, sp_storage::well_known_keys::CODE)?;
-        let only_code = storage.children_default.is_empty()
-            && storage.top.len() == 1
-            && storage.top.get(sp_storage::well_known_keys::CODE) == code.as_ref();
-        if header.hash() != *hash || !only_code {
+        let header = target.header();
+        if header.hash() != *hash {
             return Err(StoreError::from(sp_blockchain::Error::InvalidState));
         }
+        let block = header.number;
+        if !storage.children_default.is_empty() || storage.top.len() != 1 {
+            return Err(StoreError::ImportedKeys { block });
+        }
+        let supplied = storage.top.get(sp_storage::well_known_keys::CODE);
+        let code = match &target {
+            crate::prepare::Target::Received(completed) => {
+                supplied == completed.value(None, sp_storage::well_known_keys::CODE)?.as_ref()
+            }
+            crate::prepare::Target::Committed { block: materialized, body: _ } => {
+                supplied.map(|code| crate::code::history::hash(code)) == materialized.code
+            }
+        };
+        if !code {
+            return Err(StoreError::ImportedCode { block });
+        }
         let root = header.state_root;
-        self.storage = Some(Reset::Received(completed));
+        self.storage = Some(Reset::Target(target));
         Ok(root)
     }
 }
@@ -384,7 +396,7 @@ impl backend::BlockImportOperation<Block> for BlockImportOperation {
         state_version: StateVersion,
     ) -> sp_blockchain::Result<H256> {
         let root = match self.received.take() {
-            Some((hash, completed)) => self.received(&hash, completed, &storage)?,
+            Some((hash, target)) => self.received(&hash, target, &storage)?,
             None => self.storage(storage, state_version)?,
         };
         Ok(root)
@@ -1103,12 +1115,12 @@ impl Store {
                         drop((transaction, main, child));
                         // reason: the prepared execution stands in for the SDK client's, which
                         // refuses a block whose root differs from its header's as this error.
-                        Materialized::from_prepared(parent, header.clone(), &hash, result)
+                        Materialized::prepared(parent, header.clone(), &hash, result)
                             .map_err(client_refusal)
                     }
                     // reason: the take above accepts only a prepared result.
-                    Some((_, crate::prepare::Handoff::Received(_))) => {
-                        unreachable!("a block import took a received state")
+                    Some((_, crate::prepare::Handoff::Target(_))) => {
+                        unreachable!("a block import took a target's state")
                     }
                     None => {
                         drop(transaction);
@@ -1489,7 +1501,7 @@ impl Store {
             return Err(StoreError::GenesisMismatch { found: *hash });
         }
         match storage {
-            Some(Reset::Received(_)) => {
+            Some(Reset::Target(_)) => {
                 return Err(StoreError::UnexpectedState);
             }
             Some(Reset::Pairs { state, version }) if self.chain().first_hard_fork().1 == 0 => {
@@ -1508,7 +1520,8 @@ impl Store {
     }
 
     /// Imports a block whose state replaces the store's: the received state of a sync or the
-    /// pairs of a hard fork, finalized at the block, then closes its snapshot.
+    /// pairs of a hard fork, finalized at the block, then closes its snapshot; or commits the
+    /// history cursor's top.
     fn import_received_state(
         &self,
         header: &Header,
@@ -1518,8 +1531,8 @@ impl Store {
         reset: Reset,
         aux: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
     ) -> Result<(), StoreError> {
-        if let Reset::Received(completed) = &reset
-            && completed.header().hash() != *hash
+        if let Reset::Target(target) = &reset
+            && target.header().hash() != *hash
         {
             return Err(StoreError::InvalidBlock { hash: *hash });
         }
@@ -1545,9 +1558,17 @@ impl Store {
             Reset::Pairs { state, version } => {
                 Box::new(crate::genesis::rows(*state, version).map(Ok))
             }
-            Reset::Received(received) => {
+            Reset::Target(crate::prepare::Target::Received(received)) => {
                 completed = received;
                 Box::new(completed.rows()?)
+            }
+            // reason: the cursor committed every block below its top, which this import commits
+            // finalized by the verified target, with GRANDPA's and BABE's records, under the set
+            // the warp proof verified.
+            Reset::Target(crate::prepare::Target::Committed { block, body: encoded }) => {
+                let aux = core::mem::take(aux);
+                let proof = target.justification();
+                return self.commit_target(block, encoded, proof, &verified, &aux);
             }
         };
         let _ = self.import_state(
@@ -1859,9 +1880,7 @@ impl backend::Backend<Block> for Store {
         // reason: `Backend::begin_operation` returns an empty operation, as `sc-client-db`'s,
         // naming the reception its import's preparation handed over, which `reset_storage` reads.
         let received = match &*self.core.prepared.lock() {
-            Some((hash, crate::prepare::Handoff::Received(completed))) => {
-                Some((*hash, Arc::clone(completed)))
-            }
+            Some((hash, crate::prepare::Handoff::Target(target))) => Some((*hash, target.clone())),
             Some((_, crate::prepare::Handoff::Prepared(_))) | None => None,
         };
         Ok(BlockImportOperation { received, ..BlockImportOperation::default() })
@@ -3251,7 +3270,12 @@ pub(crate) mod tests {
                 .collect();
             let rows = shukuzo_test_support::rows!(crate, &self.state, &children, StateVersion::V1);
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(rows.into_iter(), &finalized, None)?;
+            let _ = store.bootstrap(
+                rows.into_iter(),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )?;
             Ok(())
         }
 
@@ -3315,7 +3339,7 @@ pub(crate) mod tests {
                             )
                             .unwrap(),
                             shukuzo_test_support::history::empty_body(),
-                            &finalized,
+                            finalized.justification(),
                         )
                         .unwrap();
                 }
@@ -3706,7 +3730,9 @@ pub(crate) mod tests {
         let rows = shukuzo_test_support::rows!(crate, &signed.state, &[], StateVersion::V1);
         {
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(rows.into_iter(), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+                .unwrap();
         }
         settle(&store).unwrap();
         let (first, changes) = signed.child(&store, &signed.headers[0], (b"first", vec![1]), &[]);
@@ -6572,7 +6598,7 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             let block =
                 Materialized::received(&store.state()?, header.clone(), changes, Vec::new())?;
-            store.commit(block, encoded, &finalized)
+            store.commit(block, encoded, finalized.justification())
         });
         result.unwrap();
         assert_eq!(counts, [0, 0, 0]);

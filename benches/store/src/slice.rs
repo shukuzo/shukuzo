@@ -105,7 +105,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
     });
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows, &finalized, None).unwrap();
+        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
     }
     store.close_all().unwrap();
     // A justification finalizes its block and every unjustified block below it.
@@ -175,7 +175,7 @@ impl Bootstrapped {
         let _import = self.store.import_lock().write();
         let state = self.store.state().unwrap();
         let received = Materialized::received(&state, header, main, children).unwrap();
-        self.store.commit(received, block.body.encode(), &block.finalized).unwrap();
+        self.store.commit(received, block.body.encode(), block.finalized.justification()).unwrap();
     }
 
     /// Imports `block` as a following node imports it, then finalizes it in an operation of its

@@ -792,6 +792,18 @@ impl AuthoritySet {
         })
     }
 
+    /// Folds `finalized`, the head's child or the block of the hard fork the fold adopts next,
+    /// verifying the justification it carries under the set the fold holds at it; one that
+    /// carries none is appended.
+    pub(crate) fn fold(&mut self, finalized: &Finalized) -> Result<(), StoreError> {
+        match finalized.justification() {
+            Some(proof) => {
+                self.advance_to(core::slice::from_ref(finalized.header()), Some(proof)).map(drop)
+            }
+            None => self.append(finalized),
+        }
+    }
+
     pub(crate) fn with_hasher(mut self, hasher: crate::SeedableRandomState) -> Self {
         self.hasher = hasher;
         self

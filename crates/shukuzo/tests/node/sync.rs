@@ -23,8 +23,8 @@ use sc_executor::WasmExecutor;
 use sc_network::config::FullNetworkConfiguration;
 use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
 use sc_network::{
-    Event, IfDisconnected, Litep2pNetworkBackend, NetworkBackend, NetworkPeers as _,
-    NetworkRequest as _, NetworkStateInfo as _, NetworkWorker, NotificationService, ProtocolName,
+    IfDisconnected, Litep2pNetworkBackend, NetworkBackend, NetworkPeers as _, NetworkRequest as _,
+    NetworkStateInfo as _, NetworkWorker, NotificationService, ProtocolName,
 };
 use sc_network_sync::service::network::NetworkServiceProvider;
 use sc_network_sync::{BlockRequest, Direction, SyncEventStream as _, SyncingService};
@@ -62,6 +62,7 @@ use std::sync::Arc;
 use substrate_prometheus_endpoint::Registry;
 
 mod authorities;
+mod receiving;
 mod refusal;
 mod serving;
 
@@ -85,8 +86,16 @@ pub(crate) fn aura_input(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (Header, Vec<u8>) {
 pub(crate) fn run<const N: usize>(
     test: impl AsyncFnOnce([&shukuzo_test_utils::directory::Scratch; N]),
 ) {
+    run_on(&mut tokio::runtime::Builder::new_multi_thread(), test);
+}
+
+/// Runs a node test as [`run`] does, on a runtime `builder` makes.
+pub(crate) fn run_on<const N: usize>(
+    builder: &mut tokio::runtime::Builder,
+    test: impl AsyncFnOnce([&shukuzo_test_utils::directory::Scratch; N]),
+) {
     let directories: [_; N] = core::array::from_fn(|_| shukuzo_test_utils::directory::scratch());
-    tokio::runtime::Builder::new_multi_thread()
+    builder
         .worker_threads(2)
         .enable_all()
         .build()
@@ -1501,6 +1510,7 @@ fn voter_finalization_commits() {
                     genesis: _,
                     consensus: _,
                     head_executing: _,
+                    start: _,
                 },
         } = service::new_partial(&config, store, storage).unwrap();
         let _ = keystore
@@ -1855,7 +1865,11 @@ fn reserved_node_serves_blocks() {
         let (node_config, command) = node::configuration(
             &input,
             &directory.path().join("node"),
-            &["--sync=warp", &format!("--reserved-nodes={}", address(&network))],
+            &[
+                "--sync=warp",
+                "--state-pruning=32",
+                &format!("--reserved-nodes={}", address(&network)),
+            ],
             32,
         );
         let (node_store, genesis) = node::store(&node_config, &command, &input).unwrap();
@@ -2007,8 +2021,9 @@ fn warping(
     warping_through(path, forks, &[&format!("--bootnodes={peer}")])
 }
 
-/// An empty archive node started under `--sync warp` over the generated chain with the hard forks
-/// `forks`, whose peers the flags `peering` name, and a service of its import queue.
+/// An empty node keeping a file range's states, started under `--sync warp` over the generated
+/// chain with the hard forks `forks`, whose peers the flags `peering` name, and a service of its
+/// import queue.
 fn warping_through(
     path: &Path,
     forks: &[(H256, u32)],
@@ -2019,7 +2034,7 @@ fn warping_through(
     Box<dyn sc_consensus::import_queue::ImportQueueService<Block>>,
     Running,
 ) {
-    let args = [&["--sync=warp", "--state-pruning=archive-canonical"][..], peering].concat();
+    let args = [&["--sync=warp", "--state-pruning=32"][..], peering].concat();
     let (config, service) = open(path, &document(forks), &args);
     let (store, client) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
     let imports = service.parts.import_queue.service();
@@ -3390,192 +3405,6 @@ fn warp_target_finalizes_from_proof() {
     });
 }
 
-fn sdk_backfill_blocks(change_at: u32, last: u32) -> Vec<(Header, Option<Vec<u8>>)> {
-    let change = ScheduledChange {
-        next_authorities: vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(), 1)],
-        delay: 0,
-    };
-    let mut parent = genesis();
-    (1..=last)
-        .map(|number| {
-            let logs = (number == change_at)
-                .then(|| {
-                    DigestItem::Consensus(
-                        GRANDPA_ENGINE_ID,
-                        sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change.clone())
-                            .encode(),
-                    )
-                })
-                .into_iter()
-                .collect();
-            parent = aura(&parent, number.into(), logs);
-            (parent.clone(), None)
-        })
-        .collect()
-}
-
-async fn import_sdk_blocks(peer: &mut SdkNode, blocks: &[(Header, Option<Vec<u8>>)]) {
-    for window in blocks.chunks(256) {
-        peer.imports.import_blocks(BlockOrigin::Own, incoming(window));
-        until(
-            "the SDK authority finalizes the window's last block",
-            &mut [("SDK authority", &mut peer.tasks)],
-            &peer.client,
-            |info| info.finalized_hash == window.last().unwrap().0.hash(),
-        )
-        .await;
-    }
-}
-
-/// A node warp-synced from an SDK peer over the SDK's own database fills every block below its warp
-/// target W newest first to genesis through the SDK's block request protocol: each header and
-/// justification equals the peer's, the ancestry authenticates the blocks and the sets derived from
-/// genesis verify the justifications, the set change below W is among the store's derived changes,
-/// and the store writes the block file of the complete file range below W. The filled node then
-/// serves what SDK nodes ask of it: a warp proof from genesis, across the set change only backfill
-/// brings, and each block request's blocks.
-#[test]
-fn backfill_fills_blocks_below_warp_target() {
-    const CHANGE: u32 = 513;
-    const FILE_BLOCKS: u32 = 640;
-    run(async |[directory, node_directory, warped_directory]| {
-        let mut peer = sdk_peer(directory.path());
-        let blocks = sdk_backfill_blocks(CHANGE, FILE_BLOCKS + 1);
-        const { assert!(CHANGE > service::GRANDPA_JUSTIFICATION_PERIOD) };
-        assert!(blocks.len() / 128 >= 3);
-        let headers = core::iter::once(genesis())
-            .chain(blocks.iter().map(|(header, _)| header.clone()))
-            .collect::<Vec<_>>();
-        import_sdk_blocks(&mut peer, &blocks).await;
-
-        let (config, service) = open(
-            node_directory.path(),
-            &document(&[(genesis().hash(), 0)]),
-            &[
-                "--sync=warp",
-                "--state-pruning=archive-canonical",
-                &format!("--bootnodes={}", peer.address()),
-            ],
-        );
-        let (store, node) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
-        let (mut tasks, network, _, _) = Running::start(config, service);
-        until(
-            "the node warp-syncs",
-            &mut [("SDK authority", &mut peer.tasks), ("node", &mut tasks)],
-            &node,
-            |info| info.finalized_number > 0,
-        )
-        .await;
-        // reason: the kept justifications settle once backfill reaches genesis and the sets
-        // derive.
-        committed(
-            "backfill keeps block 1's justification",
-            &mut [("SDK authority", &mut peer.tasks), ("node", &mut tasks)],
-            &store,
-            || store.justified().unwrap() == Some(1),
-        )
-        .await;
-        let target = node.info().finalized_number;
-        let blocks_per_file = store.chain().blocks_per_file();
-        assert!(target > blocks_per_file, "{target}");
-        assert!(target / 128 >= 3);
-        for header in &headers[1..target as usize] {
-            let hash = header.hash();
-            assert_eq!(node.hash(header.number).unwrap(), Some(hash));
-            assert_eq!(node.header(hash).unwrap().as_ref(), Some(header));
-            assert_eq!(
-                node.justifications(hash).unwrap(),
-                peer.client.justifications(hash).unwrap(),
-                "block {}",
-                header.number
-            );
-        }
-        assert!(node.justifications(headers[CHANGE as usize].hash()).unwrap().is_some());
-        let changes = store.set_changes().unwrap();
-        assert!(changes.iter().any(|(_, number)| *number == CHANGE), "{changes:?}");
-        committed(
-            "backfill writes the first range's block file",
-            &mut [("node", &mut tasks)],
-            &store,
-            || shukuzo_store::testing::close_gap_blocks(&store, 1..=blocks_per_file - 1).unwrap(),
-        )
-        .await;
-        assert!(store.has_block_file(1..=blocks_per_file - 1).unwrap());
-
-        // What a warp-syncing or block-requesting node asks of the node once backfill has filled
-        // it. A node with it as its only peer warp-syncs from genesis, across the set change below
-        // the warp target that only backfill brings, which GRANDPA's set-change list never records,
-        // so the node's provider generates that proof over the store's derived sets. Each 128-block
-        // request, as the SDK's block request handler answers it through the client's hash, header,
-        // body and justification reads, returns what the SDK peer holds.
-        // reason: the warping node reaches the backfilled node alone, by its reserved set
-        // without discovery, so its warp proof is the backfilled node's. SDK peer information
-        // covers connections established during startup; the stream records later openings.
-        let only = address(&network);
-        let (warped_config, warped_service) = open(
-            warped_directory.path(),
-            &document(&[(genesis().hash(), 0)]),
-            &[
-                "--sync=warp",
-                "--reserved-only",
-                &format!("--reserved-nodes={only}"),
-                &format!("--bootnodes={only}"),
-            ],
-        );
-        let warped = Arc::clone(&warped_service.parts.client);
-        let (mut warped_tasks, warped_network, warped_rpc, _) =
-            Running::start(warped_config, warped_service);
-        let mut opened = BTreeSet::new();
-        let mut events = warped_network.event_stream("warped-peers");
-        until(
-            "the warping node warp-syncs from the backfilled node",
-            &mut [("backfilled", &mut tasks), ("warping", &mut warped_tasks)],
-            &warped,
-            |info| info.finalized_number >= target,
-        )
-        .await;
-        assert_eq!(warped.hash(target).unwrap(), node.hash(target).unwrap());
-        let active: Vec<sc_rpc_api::system::PeerInfo<H256, u32>> =
-            warped_rpc.handle().call("system_peers", Vec::<()>::new()).await.unwrap();
-        while let Some(Some(event)) = futures::FutureExt::now_or_never(events.next()) {
-            if let Event::NotificationStreamOpened {
-                remote,
-                protocol: _,
-                negotiated_fallback: _,
-                role: _,
-                received_handshake: _,
-            } = event
-            {
-                let _ = opened.insert(remote);
-            }
-        }
-        drop(events);
-        opened.extend(
-            active.into_iter().map(|peer| peer.peer_id.parse::<sc_network::PeerId>().unwrap()),
-        );
-        assert!(opened.contains(&only.peer_id), "{opened:?}");
-        assert!(!opened.contains(&peer.address().peer_id), "{opened:?}");
-        for window in headers[1..target as usize].chunks(128) {
-            for header in window.iter().rev() {
-                let hash = node.hash(header.number).unwrap().unwrap();
-                assert_eq!(node.header(hash).unwrap().as_ref(), Some(header));
-                assert_eq!(
-                    node.block_body(hash).unwrap(),
-                    peer.client.block_body(hash).unwrap(),
-                    "block {}",
-                    header.number
-                );
-                let _ = node.justifications(hash).unwrap();
-            }
-        }
-        drop((warped_rpc, warped_network, warped));
-        warped_tasks.stop().await;
-        drop((network, node, store));
-        tasks.stop().await;
-        peer.stop().await;
-    });
-}
-
 /// Backfill through the SDK's network, from two peers: a node warp-synced from an honest peer
 /// backfills to genesis while the other peer, announcing only genesis so that sync asks nothing of
 /// it, serves another chain's blocks by number through the SDK's block request handler, so none of
@@ -3614,6 +3443,7 @@ fn backfill_reports_an_invalid_link_to_the_peer_store() {
             &document(&[root]),
             &[
                 "--sync=warp",
+                "--state-pruning=32",
                 &format!("--bootnodes={}", serving.address),
                 &format!("--bootnodes={}", invalid.address),
             ],
@@ -3696,7 +3526,7 @@ fn warp_target_builds_babe() {
         let (config, service) = open(
             directory.path(),
             &document(&[(genesis().hash(), 0)]),
-            &["--sync=warp", "--state-pruning=archive-canonical", &peer],
+            &["--sync=warp", "--state-pruning=32", &peer],
         );
         let mut publication = service.parts.consensus.state();
         assert!(matches!(publication.borrow().as_ref(), service::ConsensusMode::Aura));
@@ -3997,6 +3827,9 @@ async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: 
         matches!(imported[..], [(Ok(BlockImportStatus::ImportedUnknown(..)), _)]),
         "{imported:?}"
     );
+    // reason: the warp this import stands in for leaves a store the node follows in full, as the
+    // start decided over it on the next run.
+    service.parts.start = shukuzo_node::history::Start::Full;
 }
 
 /// Initial-sync state import must update the SDK handshake before another block arrives.
@@ -4012,7 +3845,8 @@ fn warp_state_import_updates_block_announce_handshake() {
         )
         .await;
         let peer = format!("--bootnodes={}", serving.address);
-        let (config, service) = open(directory.path(), &input, &["--sync=warp", &peer]);
+        let (config, service) =
+            open(directory.path(), &input, &["--sync=warp", "--state-pruning=32", &peer]);
         let client = Arc::clone(&service.parts.client);
         let (mut tasks, network, rpc, _) = Running::start(config, service);
         until(

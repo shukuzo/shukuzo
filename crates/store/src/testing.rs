@@ -1,12 +1,18 @@
 //! Test-only access to store snapshots, readers and fixtures.
 
+use core::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
-use parity_scale_codec::{Compact, Encode as _};
+use parity_scale_codec::{Compact, Encode};
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::Entry;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 
+use crate::chain::Chain;
+use crate::file::packed::{self, Format, Region, RegionKey, RegionRole};
+use crate::file::raw::paged::{Counts, Descriptor, Maxima};
+use crate::file::{Domain, Range, raw};
 use crate::finality::Finalized;
 use crate::pruning::Pruning;
 use crate::{Row, Store, StoreError};
@@ -23,6 +29,9 @@ pub const RANDOMNESS: crate::Randomness = crate::Randomness { identity: [1; 32] 
 
 /// The caller-drawn values of a second, independent store beside one opened with [`RANDOMNESS`].
 pub const OTHER_RANDOMNESS: crate::Randomness = crate::Randomness { identity: [2; 32] };
+
+/// A packed footer's bytes, its CRC32C the last four.
+const FOOTER_BYTES: usize = 128;
 
 /// Opens a new store at `path` with the fixed hasher, a 64 MiB cache and [`RANDOMNESS`].
 pub fn open(
@@ -41,7 +50,9 @@ pub fn open(
 pub fn bootstrap(store: &Store, rows: impl IntoIterator<Item = Row>, finalized: &Finalized) {
     let _import = store.import_lock().write();
     let rows = rows.into_iter().map(Ok);
-    let _ = store.bootstrap(rows, finalized, None).expect("the test store bootstraps");
+    let _ = store
+        .bootstrap(rows, finalized.header(), finalized.justification(), None)
+        .expect("the test store bootstraps");
 }
 
 /// Commits `header` with `main` and `children` as received and `body`, holding the import lock.
@@ -55,7 +66,7 @@ pub fn commit(
 ) -> Result<(), StoreError> {
     let _import = store.import_lock().write();
     let block = crate::Materialized::received(&store.state()?, header, main, children)?;
-    store.commit(block, body, finalized)
+    store.commit(block, body, finalized.justification())
 }
 
 /// Commits `finalized`'s header with no changes and an empty body, as [`commit`] does.
@@ -86,4 +97,101 @@ pub async fn failed(store: &Store) -> String {
             let _woken = changed.await;
         }
     }
+}
+
+/// `chain`'s Changes file of `blocks` as a provider could send it, whose one region declares a
+/// row header past the bytes a received file's readers hold together.
+pub fn oversized(chain: &Chain, blocks: RangeInclusive<u32>) -> Vec<u8> {
+    let range = Range::Changes(blocks.clone());
+    let binding =
+        packed::Binding { chain: chain.genesis_hash(), kind: packed::Kind::Changes, range };
+    let header = u64::try_from(crate::replay::REPLAY_BYTES).expect("the budget fits in u64") + 1;
+    region_file(&binding, chain.blocks_per_file(), declared(&blocks, Some(header)))
+}
+
+/// A region over `blocks`: empty, or of one row with a row header of at most `header` bytes,
+/// whose page and index sections take 64 bytes each.
+pub(crate) fn declared(blocks: &RangeInclusive<u32>, header: Option<u64>) -> Descriptor {
+    let empty = Descriptor {
+        kind: RegionRole::Changes.payload(),
+        domain: Domain { first: *blocks.start(), last: *blocks.end() },
+        counts: Counts::default(),
+        maxima: Maxima::default(),
+        dictionary: (0, 0),
+        sections: [(0, 0); 4],
+    };
+    match header {
+        None => empty,
+        Some(header) => Descriptor {
+            counts: Counts { rows: 1, runs: 1, pages: 1, arrays: 0, array_pages: 0 },
+            maxima: Maxima { key: 3, value: 4, header },
+            sections: [(64, 0), (64, 0), (0, 0), (0, 0)],
+            ..empty
+        },
+    }
+}
+
+/// The bytes of a file bound by `binding` whose one region, of main storage, `descriptor`
+/// declares over bytes no page holds.
+pub(crate) fn region_file(
+    binding: &packed::Binding,
+    blocks_per_file: u32,
+    descriptor: Descriptor,
+) -> Vec<u8> {
+    let bound = binding.bytes(blocks_per_file);
+    let domain = descriptor.domain;
+    let length: u64 = descriptor.sections.iter().map(|(length, _)| length).sum();
+    let region = Region {
+        key: RegionKey {
+            entry: Some(Entry::Main(Entry::of(b"key").into_owned())),
+            role: RegionRole::Changes,
+            from: domain.first,
+        },
+        base: u64::try_from(bound.len()).expect("a length fits in u64"),
+        length,
+        format: Format::Paged { descriptor },
+    };
+    let mut record = Vec::new();
+    region.encode_to(&mut record);
+    let payload = vec![0xA5; usize::try_from(length).expect("a test region fits in memory")];
+    leaf_file(&bound, &payload, domain, &[record])
+}
+
+/// A packed file over `domain` of `binding`, then `payload`, then a directory of one leaf of
+/// `records`.
+pub(crate) fn leaf_file(
+    binding: &[u8],
+    payload: &[u8],
+    domain: Domain,
+    records: &[Vec<u8>],
+) -> Vec<u8> {
+    let narrow = |bytes: usize| u32::try_from(bytes).expect("a test file's lengths fit in u32");
+    let wide = |bytes: usize| u64::try_from(bytes).expect("a length fits in u64");
+    let mut leaf = vec![0_u8];
+    leaf.extend(narrow(records.len()).to_le_bytes());
+    for record in records {
+        leaf.extend(narrow(record.len()).to_le_bytes());
+        leaf.extend(record);
+    }
+    let largest = narrow(records.iter().map(Vec::len).max().expect("a leaf holds a record"));
+    let mut bytes = binding.to_vec();
+    bytes.extend(payload);
+    bytes.extend(&leaf);
+    bytes.extend(footer((
+        (domain, (wide(binding.len()), raw::checksum(binding))),
+        (wide(payload.len()), wide(leaf.len()), wide(records.len()), largest),
+        (0_u64, narrow(leaf.len()), raw::checksum(&leaf), 1_u8),
+    )));
+    bytes
+}
+
+/// A packed footer of `fields` in their SCALE order, written field by field rather than by the
+/// writer: magic, the fields, zeros, then its CRC32C.
+pub(crate) fn footer(fields: impl Encode) -> Vec<u8> {
+    let mut footer = b"SZPKD001".to_vec();
+    fields.encode_to(&mut footer);
+    footer.resize(FOOTER_BYTES - 4, 0);
+    let crc = raw::checksum(&footer);
+    footer.extend(crc.to_le_bytes());
+    footer
 }

@@ -257,7 +257,8 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         let _import_guard = store.import_lock().write();
         store.bootstrap(
             rows!(crate, &sdk, &[child.clone(), other.clone()], StateVersion::V1).into_iter(),
-            &finalized,
+            finalized.header(),
+            finalized.justification(),
             None,
         )
     }
@@ -779,29 +780,32 @@ fn sdk_iteration_survives_commit() {
             })
         }))
         .collect::<Vec<_>>();
+    let first = finalized.next().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), &finalized.next().unwrap(), None)
+        store.bootstrap(rows.into_iter(), first.header(), first.justification(), None)
     }
     .unwrap();
-    let commit =
-        |store: &Store, header: &Header, changes: &[(Vec<u8>, Option<Vec<u8>>)], finalized| {
-            let _import = store.import_lock().write();
-            store.commit(
-                Materialized::new(
-                    &store.state().unwrap(),
-                    Unfinalized::new(
-                        header.clone(),
-                        changes.to_vec(),
-                        vec![(child.storage_key().to_vec(), changes.to_vec())],
-                        StateVersion::V1,
-                    ),
-                )
-                .unwrap(),
-                shukuzo_test_support::history::empty_body(),
-                &finalized,
+    let commit = |store: &Store,
+                  header: &Header,
+                  changes: &[(Vec<u8>, Option<Vec<u8>>)],
+                  finalized: crate::finality::Finalized| {
+        let _import = store.import_lock().write();
+        store.commit(
+            Materialized::new(
+                &store.state().unwrap(),
+                Unfinalized::new(
+                    header.clone(),
+                    changes.to_vec(),
+                    vec![(child.storage_key().to_vec(), changes.to_vec())],
+                    StateVersion::V1,
+                ),
             )
-        };
+            .unwrap(),
+            shukuzo_test_support::history::empty_body(),
+            finalized.justification(),
+        )
+    };
     {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(1..=1));
@@ -850,7 +854,7 @@ fn sdk_iteration_survives_commit() {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &last,
+                last.justification(),
             ),
         )
         .unwrap();
@@ -1083,7 +1087,7 @@ fn unfinalized_merge_matches_ext() {
     let finalized = authority.advance(core::slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(bootstrap.into_iter(), &finalized, None)
+        store.bootstrap(bootstrap.into_iter(), finalized.header(), finalized.justification(), None)
     }
     .unwrap();
     {
@@ -1110,7 +1114,7 @@ fn unfinalized_merge_matches_ext() {
             )
             .unwrap(),
             shukuzo_test_support::history::empty_body(),
-            &finalized,
+            finalized.justification(),
         )
     }
     .unwrap();
@@ -1268,7 +1272,12 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
         .unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows!(crate, &sdk, &[], version).into_iter(), &finalized, None)
+        store.bootstrap(
+            rows!(crate, &sdk, &[], version).into_iter(),
+            finalized.header(),
+            finalized.justification(),
+            None,
+        )
     }
     .unwrap();
     // reason: the bootstrap read the head rows through its view to derive the drained Merkle

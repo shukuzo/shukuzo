@@ -36,7 +36,6 @@ use shukuzo_store::Store;
 use shukuzo_test_support::{generated, history, runtime};
 use sp_core::traits::CallContext;
 use sp_core::{H256, OpaqueMetadata, Pair as _};
-use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
@@ -2857,53 +2856,6 @@ async fn archive_methods(node: &Node) -> BTreeSet<String> {
         .filter(|method| method.starts_with("archive_v1_"))
         .map(str::to_owned)
         .collect()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn archive_methods_answer_after_history_completes_without_restart() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=warp", "--state-pruning=archive-canonical"];
-    let node = start(directory.path(), genesis(), &flags, None);
-    assert!(!shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
-    let address = node.address();
-    let methods = archive_methods(&node).await;
-    let sdk = node.sdk(&flags, DenyUnsafe::Yes);
-    let request = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "archive_v1_call",
-        "params": [generated::genesis().hash(), "Core_version", "0x"]
-    })
-    .to_string();
-    let (expected_before, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-    let (actual_before, _) = node.rpc.rpc_query(&request).await.unwrap();
-    let finalized =
-        node.store.authority_set().advance(&[generated::genesis()], None).unwrap().unwrap();
-    let storage = sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(
-        document(genesis()),
-    )
-    .unwrap()
-    .build_storage()
-    .unwrap();
-    let rows = shukuzo_store::genesis::rows(storage, StateVersion::V1);
-    shukuzo_store::testing::bootstrap(&node.store, rows, &finalized);
-    assert!(shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
-    let after = archive_methods(&node).await;
-    let (expected_after, _) = sdk.raw_json_request(&request, 1).await.unwrap();
-    let (actual_after, _) = node.rpc.rpc_query(&request).await.unwrap();
-    let expected: Value = serde_json::from_str(&expected_after).unwrap();
-    assert_eq!(expected["result"]["success"], true, "{expected_after}");
-    assert_eq!(actual_after.as_bytes(), expected_after.as_bytes());
-    assert_eq!(actual_before.as_bytes(), expected_before.as_bytes());
-    assert_eq!(address, node.address());
-    assert_eq!(methods, after);
-    assert_eq!(
-        after,
-        sdk.method_names()
-            .filter(|name| name.starts_with("archive_v1_"))
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>(),
-    );
-    drop(sdk);
-    node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

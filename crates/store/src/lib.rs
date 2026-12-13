@@ -53,7 +53,7 @@
 //! });
 //! {
 //!     let _import = store.import_lock().write();
-//!     store.bootstrap(rows, &head, None)?;
+//!     store.bootstrap(rows, head.header(), head.justification(), None)?;
 //! }
 //!
 //! let (key, value) = storage.top.first_key_value().expect("genesis holds storage");

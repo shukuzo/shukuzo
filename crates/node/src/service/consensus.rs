@@ -48,8 +48,8 @@ pub struct Consensus {
     engines: Engines,
     grandpa: GrandpaBlockImport,
     published: tokio::sync::watch::Sender<Arc<ConsensusMode>>,
-    /// The completed reception the warp target's import carries.
-    received: Option<Arc<shukuzo_store::execution::Completed>>,
+    /// The state the warp target's import carries.
+    received: Option<shukuzo_store::prepare::Target>,
 }
 
 impl Consensus {
@@ -68,14 +68,19 @@ impl Consensus {
         self.published.subscribe()
     }
 
-    /// This importer for the warp target, whose state `completed` holds.
-    pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
+    /// The runtime calls the importer executes blocks with.
+    pub(crate) fn calls(&self) -> Arc<crate::prepared::RuntimeCalls> {
+        self.engines.calls()
+    }
+
+    /// This importer for the warp target, whose state `target` holds.
+    pub(crate) fn receiving(&self, target: shukuzo_store::prepare::Target) -> Self {
         Self {
             store: Arc::clone(&self.store),
             engines: self.engines.clone(),
             grandpa: self.grandpa.clone(),
             published: self.published.clone(),
-            received: Some(completed),
+            received: Some(target),
         }
     }
 }
@@ -124,9 +129,7 @@ impl BlockImport<Block> for Consensus {
             .map_err(|failure| sp_consensus::Error::ClientImport(format!("{failure}")))?;
         let with_state = block.with_state();
         let imported = match &self.received {
-            Some(completed) => {
-                self.engines.receiving(Arc::clone(completed)).import_block(block).await
-            }
+            Some(target) => self.engines.receiving(target.clone()).import_block(block).await,
             None => self.engines.import_block(block).await,
         };
         if let Ok(ImportResult::Imported(aux)) = &imported
@@ -160,7 +163,7 @@ impl Verifier<Block> for Consensus {
         // plainstyle-allow(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
         match &self.received {
-            Some(completed) => self.engines.receiving(Arc::clone(completed)).verify(block).await,
+            Some(target) => self.engines.receiving(target.clone()).verify(block).await,
             None => self.engines.verify(block).await,
         }
     }

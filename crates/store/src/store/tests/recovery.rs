@@ -155,7 +155,12 @@ impl Recovery {
     pub(crate) fn bootstrap(&self, store: &Store) -> Result<(), StoreError> {
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(self.bootstrap.iter().cloned().map(Ok), &self.finalized[0], None)
+            store.bootstrap(
+                self.bootstrap.iter().cloned().map(Ok),
+                self.finalized[0].header(),
+                self.finalized[0].justification(),
+                None,
+            )
         }?;
         Self::settle(store)
     }
@@ -221,7 +226,7 @@ impl Recovery {
                 ),
             )?,
             shukuzo_test_support::history::empty_body(),
-            &self.finalized[index + 1],
+            self.finalized[index + 1].justification(),
         )?;
         Ok(())
     }

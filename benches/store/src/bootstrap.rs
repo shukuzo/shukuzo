@@ -86,7 +86,14 @@ pub(crate) fn run() {
                 let (store, rows, _) = awaiting.next().unwrap();
                 let rows = core::mem::take(rows);
                 let _import = store.import_lock().write();
-                let proven = store.bootstrap(rows.into_iter().map(Ok), finalized, None).unwrap();
+                let proven = store
+                    .bootstrap(
+                        rows.into_iter().map(Ok),
+                        finalized.header(),
+                        finalized.justification(),
+                        None,
+                    )
+                    .unwrap();
                 assert_eq!(proven.values().root(), finalized.header().state_root);
                 proven
             },
@@ -101,7 +108,14 @@ pub(crate) fn run() {
                 let (store, rows, _) = awaiting.next().unwrap();
                 let rows = core::mem::take(rows);
                 let _import = store.import_lock().write();
-                let error = store.bootstrap(rows.into_iter().map(Ok), finalized, None).unwrap_err();
+                let error = store
+                    .bootstrap(
+                        rows.into_iter().map(Ok),
+                        finalized.header(),
+                        finalized.justification(),
+                        None,
+                    )
+                    .unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::Source);
                 assert!(
                     matches!(error, StoreError::StateRootMismatch { block, found: _ } if block == finalized.header().number),
@@ -144,7 +158,8 @@ pub(crate) fn run() {
                     value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                 })
             });
-            let _ = store.bootstrap(rows, finalized, None).unwrap();
+            let _ =
+                store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
         }
         for (store, rows, _) in native.iter().chain(rejected.iter()) {
             assert_eq!(rows.as_slice(), []);

@@ -231,6 +231,48 @@ impl Serving<'_> {
     }
 }
 
+/// History received from peers below the warp target.
+#[derive(Debug)]
+pub enum Receiving<'text> {
+    /// History is received from block `from`, the first whose state the store keeps, to the warp
+    /// target `to`.
+    Started { from: u32, to: u32 },
+    /// A file or a block from `peer` in file range `range` refused for `reason`; the peer is not
+    /// asked for it again.
+    Refused { peer: &'text str, range: u32, reason: &'text (dyn core::error::Error + 'static) },
+    /// History from block `from` to `to` is received.
+    Complete { from: u32, to: u32 },
+}
+
+impl Receiving<'_> {
+    /// Sends the event through tracing.
+    pub fn emit(&self) {
+        match self {
+            Self::Started { from, to } => {
+                tracing::info!(target: "shukuzo::sync", from = *from, to = *to, "Receiving")
+            }
+            Self::Refused { peer, range, reason } => {
+                tracing::info!(
+                    target: "shukuzo::sync",
+                    refused = *peer,
+                    range = *range,
+                    reason = *reason,
+                    "Receiving"
+                )
+            }
+            Self::Complete { from, to } => {
+                tracing::info!(
+                    target: "shukuzo::sync",
+                    from = *from,
+                    to = *to,
+                    complete = true,
+                    "Receiving"
+                )
+            }
+        }
+    }
+}
+
 /// Peers and the head the node follows.
 #[derive(Debug)]
 pub enum Network<'text> {
@@ -403,7 +445,6 @@ pub enum Backfill {
         from: u32,
         to: u32,
         rate: Option<f64>,
-        eta_ms: Option<u64>,
     },
     /// No connected peer serves `block`, the block backfill needs next.
     Waiting {
@@ -427,14 +468,13 @@ impl Backfill {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Progress { percent, from, to, rate, eta_ms } => {
+            Self::Progress { percent, from, to, rate } => {
                 tracing::info!(
                     target: "shukuzo::sync",
                     percent = *percent,
                     from = *from,
                     to = *to,
                     rate = rate.map(Rate).map(tracing::field::display),
-                    eta_ms = *eta_ms,
                     "Backfill"
                 )
             }
@@ -550,6 +590,21 @@ pub enum Status<'text> {
         bytes: Option<u64>,
         peers: usize,
     },
+    Headers {
+        to: u32,
+        left: u32,
+        rate: Option<f64>,
+        peers: usize,
+    },
+    History {
+        block: u32,
+        left: u32,
+        percent: u64,
+        rate: Option<f64>,
+        received: Option<f64>,
+        executed: Option<f64>,
+        sending: usize,
+    },
     Sync {
         best: u32,
         finalized: u32,
@@ -558,7 +613,6 @@ pub enum Status<'text> {
         reason: Option<&'text str>,
         percent: Option<u64>,
         rate: Option<f64>,
-        eta_ms: Option<u64>,
         executing: Option<u32>,
         executing_ms: Option<u64>,
         peers: usize,
@@ -582,6 +636,7 @@ pub enum Status<'text> {
 
 impl Status<'_> {
     /// Sends the event through tracing.
+    #[expect(clippy::too_many_lines, reason = "one tracing call for each variant of `Status`")]
     pub fn emit(&self) {
         match self {
             Self::Warp { step, percent, bytes, peers } => {
@@ -595,6 +650,31 @@ impl Status<'_> {
                     "Status"
                 )
             }
+            Self::Headers { to, left, rate, peers } => {
+                tracing::info!(
+                    target: "shukuzo::status",
+                    phase = "headers",
+                    to = *to,
+                    left = *left,
+                    rate = rate.map(Rate).map(tracing::field::display),
+                    peers = *peers,
+                    "Status"
+                )
+            }
+            Self::History { block, left, percent, rate, received, executed, sending } => {
+                tracing::info!(
+                    target: "shukuzo::status",
+                    phase = "history",
+                    block = *block,
+                    left = *left,
+                    percent = *percent,
+                    rate = rate.map(Rate).map(tracing::field::display),
+                    received = received.map(Rate).map(tracing::field::display),
+                    executed = executed.map(Rate).map(tracing::field::display),
+                    sending = *sending,
+                    "Status"
+                )
+            }
             Self::Sync {
                 best,
                 finalized,
@@ -603,7 +683,6 @@ impl Status<'_> {
                 reason,
                 percent,
                 rate,
-                eta_ms,
                 executing,
                 executing_ms,
                 peers,
@@ -618,7 +697,6 @@ impl Status<'_> {
                     reason = *reason,
                     percent = *percent,
                     rate = rate.map(Rate).map(tracing::field::display),
-                    eta_ms = *eta_ms,
                     executing = *executing,
                     executing_ms = *executing_ms,
                     peers = *peers,

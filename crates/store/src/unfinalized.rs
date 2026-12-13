@@ -256,26 +256,8 @@ impl Materialized {
         Self::build(state, block.header, &hash, version, update)
     }
 
-    /// `block`'s update over its parent's `state`: the root computed over its supplied changes,
-    /// which then keep only the transition. The root of each supplied child group, an empty one
-    /// included, replaces or joins the block's child-root row, as the SDK's `full_storage_root`
-    /// computes it.
-    fn canonical(
-        state: &BlockTrie,
-        block: &mut Unfinalized,
-    ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        state
-            .compute_root(
-                None,
-                core::mem::take(&mut block.changes),
-                core::mem::take(&mut block.children),
-                block.version,
-            )?
-            .canonicalized(block.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
-    }
-
     /// `header` built from the update `result` prepared over `state`, canonicalized.
-    pub(crate) fn from_prepared(
+    pub fn prepared(
         state: &BlockTrie,
         header: Header,
         hash: &H256,
@@ -316,6 +298,15 @@ impl Materialized {
         })
     }
 
+    /// The block's `:code`: its own write, else the one its `parent`, the state it was
+    /// materialized over, holds.
+    pub fn code(&self, parent: &BlockTrie) -> Result<Option<Vec<u8>>, StoreError> {
+        match crate::generation::written(&self.changes, None, sp_storage::well_known_keys::CODE) {
+            Some(at) => Ok(self.changes.storage_row(at).1.map(Vec::from)),
+            None => sp_state_machine::Backend::storage(parent, sp_storage::well_known_keys::CODE),
+        }
+    }
+
     /// `held` with this block, which extends the finalized head or a block with state that the
     /// tree keeps.
     pub(crate) fn committed(&self, held: &HeldBlocks) -> HeldBlocks {
@@ -323,6 +314,24 @@ impl Materialized {
         let head = self.overlay.head().cloned().expect("a held parent's child has tries");
         held.commit(&self.header.parent_hash, &self.hash, &self.changes, head)
             .expect("the finalized head and each block with state that the tree keeps are held")
+    }
+
+    /// `block`'s update over its parent's `state`: the root computed over its supplied changes,
+    /// which then keep only the transition. The root of each supplied child group, an empty one
+    /// included, replaces or joins the block's child-root row, as the SDK's `full_storage_root`
+    /// computes it.
+    fn canonical(
+        state: &BlockTrie,
+        block: &mut Unfinalized,
+    ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
+        state
+            .compute_root(
+                None,
+                core::mem::take(&mut block.changes),
+                core::mem::take(&mut block.children),
+                block.version,
+            )?
+            .canonicalized(block.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
     }
 }
 
@@ -1239,7 +1248,7 @@ mod tests {
                     });
                 let _ = {
                     let _import = store.import_lock().write();
-                    store.bootstrap(rows, &finalized, None)
+                    store.bootstrap(rows, finalized.header(), finalized.justification(), None)
                 }
                 .unwrap();
 
@@ -1895,7 +1904,12 @@ mod tests {
                 .unwrap();
             let _ = {
                 let _import = store.import_lock().write();
-                store.bootstrap(bootstrap.iter().cloned().map(Ok), &finalized, None)
+                store.bootstrap(
+                    bootstrap.iter().cloned().map(Ok),
+                    finalized.header(),
+                    finalized.justification(),
+                    None,
+                )
             }
             .unwrap();
             let state = store.state().unwrap();
@@ -2145,7 +2159,7 @@ mod tests {
             .unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(rows.into_iter(), &finalized, None)
+            store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
         }
         .unwrap();
         let key = child.prefixed_storage_key().into_inner();
@@ -2311,7 +2325,7 @@ mod tests {
             .unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(rows.into_iter(), &finalized, None)
+            store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
         }
         .unwrap();
         let changes = vec![

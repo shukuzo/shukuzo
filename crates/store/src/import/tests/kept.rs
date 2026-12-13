@@ -274,7 +274,7 @@ pub(crate) fn history_with_child_values(
     }));
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), &finalized, None)
+        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
     }
     .unwrap();
     {
@@ -305,7 +305,7 @@ pub(crate) fn history_with_child_values(
                 )
                 .unwrap(),
                 bodies[index].encode(),
-                &finalized,
+                finalized.justification(),
             )
         }
         .unwrap();

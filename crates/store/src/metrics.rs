@@ -667,7 +667,8 @@ mod tests {
         let _ = store
             .bootstrap(
                 crate::genesis::rows(storage.clone(), sp_storage::StateVersion::V1).map(Ok),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
             .unwrap();

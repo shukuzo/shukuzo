@@ -194,6 +194,14 @@ pub(crate) struct Finalizing {
 
 const _: () = assert!(size_of::<Finalizing>() == 40, "a finalizing block is five words");
 
+/// A block the history cursor commits, made final: the block to write, the set the fold holds
+/// past it and the set change it enacted.
+struct CursorBlock {
+    blocks: Finalization,
+    authorities: AuthoritySet,
+    change: Option<(u64, u32)>,
+}
+
 /// The blocks one finality write finalizes, in order: `prefix`, then `last`.
 pub(crate) struct Finalization {
     /// How finalizing `last` disposes of the tree's held block.
@@ -260,6 +268,9 @@ pub(crate) enum Step {
     /// advances the import head. GRANDPA's and BABE's live state are the SDK's to write, once at
     /// the cursor's top.
     Commit,
+    /// The commit of the cursor's top through the SDK client's state import, with GRANDPA's and
+    /// BABE's records; it advances the import head and flushes.
+    Handoff,
     /// The store's crossing of a configured hard fork declaring another set, which writes that
     /// set as GRANDPA's record, keeping the changes GRANDPA holds above the fork; BABE's state at
     /// the fork stays the one its import wrote.
@@ -270,7 +281,7 @@ impl Step {
     pub(crate) fn recorder(self) -> Recorder {
         match self {
             Self::HardFork => Recorder::Store,
-            Self::Commit | Self::Client => Recorder::Client,
+            Self::Commit | Self::Client | Self::Handoff => Recorder::Client,
         }
     }
 }
@@ -3739,6 +3750,38 @@ impl Store {
         Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
     }
 
+    /// [`Self::bootstrap`] at the block whose state `completed` received, with its `body`.
+    pub fn bootstrap_received(
+        &self,
+        completed: &crate::execution::Completed,
+        body: &[u8],
+    ) -> Result<Proven, StoreError> {
+        self.bootstrap(completed.rows()?, completed.header(), None, Some(body))
+    }
+
+    /// Commits the history cursor's top `block` with its encoded `body` through the SDK client's
+    /// state import, writing the operation's `aux` in the same transaction. The store's fold at
+    /// the block must be `verified`, the set the warp proof verified there.
+    pub(crate) fn commit_target(
+        &self,
+        block: Arc<Materialized>,
+        body: Vec<u8>,
+        justification: Option<&[u8]>,
+        verified: &AuthoritySet,
+        aux: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Result<(), StoreError> {
+        let CursorBlock { blocks, authorities, change } =
+            self.committing(block, body, justification)?;
+        if !authorities.same_set(verified) {
+            let number = blocks.last.finalized.header().number;
+            return Err(StoreError::AuthoritySetMismatch { block: number });
+        }
+        self.until_closable(&blocks)?;
+        let records =
+            AuthorityRecords { authorities, step: Step::Handoff, recorded: change.as_slice() };
+        self.write_blocks(&blocks, aux, None, None, Some(records), None)
+    }
+
     fn accepted<'open>(
         admission: Admission,
         request: crate::chain::Request,
@@ -4178,18 +4221,22 @@ impl Store {
         Ok(Opening::Ready(Arc::clone(self)))
     }
 
-    /// The caller holds `import_lock().write()` while establishing the initial state. Point n
-    /// is typed by `:code` at n - 1, so above genesis history begins at the bootstrap block's
-    /// successor, typed by the bootstrap state's `:code`, which its closing keeps. `body`, the
-    /// block's body as the network encodes it, is kept once its header's extrinsics root
-    /// authenticates it; the block's justification is the one `finalized` holds.
+    /// The caller holds `import_lock().write()` while establishing the initial state at
+    /// `header`, which the caller authenticated. Point n is typed by `:code` at n - 1, so above
+    /// genesis history begins at the bootstrap block's successor, typed by the bootstrap state's
+    /// `:code`, which its closing keeps. `body`, the block's body as the network encodes it, is
+    /// kept once its header's extrinsics root authenticates it; `justification`, where one is
+    /// given, once the fold verifies it. Above genesis the fold at the block is the held warp's,
+    /// as [`Self::warp_encoded`] verified it, folded from the set it opened with through its
+    /// fragments at or below the block, which are kept, or a configured hard fork's at the block.
     pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
         &self,
         rows: Stream,
-        finalized: &Finalized,
+        header: &Header,
+        justification: Option<&[u8]>,
         body: Option<&[u8]>,
     ) -> Result<Proven, StoreError> {
-        self.bootstrap_reading(rows, finalized, body)
+        self.bootstrap_reading(rows, header, justification, body)
     }
 
     /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
@@ -4200,24 +4247,45 @@ impl Store {
     >(
         &self,
         rows: Stream,
-        finalized: &Finalized,
+        header: &Header,
+        justification: Option<&[u8]>,
         body: Option<&[u8]>,
     ) -> Result<Proven, Error> {
-        let mut authorities = self.authority_set();
-        let ((), change) =
-            finality::enacted(&mut authorities, finalized.header().number, |authorities| {
-                authorities.append(finalized)
+        let finalized = Finalized::retained(header, &header.hash(), justification, None)?;
+        let warp = self.warp.lock();
+        let fragments = match &*warp {
+            Some(warped) => warped.history.blocks.as_slice(),
+            None => &[],
+        };
+        let mut authorities = match fragments.first() {
+            Some(first) => self.opening(&(first.hash(), first.header().number))?,
+            None => self.authority_set(),
+        };
+        let kept: Vec<_> = (fragments.iter())
+            .take_while(|block| block.header().number <= header.number)
+            .cloned()
+            .collect();
+        drop(warp);
+        let mut enacted = Vec::new();
+        for block in &kept {
+            let ((), change) = finality::enacted(&mut authorities, block.header().number, |set| {
+                set.append(block)
             })?;
+            enacted.extend(change);
+        }
+        let ((), change) =
+            finality::enacted(&mut authorities, header.number, |set| set.fold(&finalized))?;
+        enacted.extend(change);
         let mut unread = None;
         let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
         let imported = self.import_state(
             rows,
             StateImport {
-                finalized,
+                finalized: &finalized,
                 authorities,
                 recorder: Recorder::Store,
-                kept: &[],
-                enacted: change,
+                kept: &kept,
+                enacted,
                 aux: &[],
                 body,
             },
@@ -4399,44 +4467,57 @@ impl Store {
         Ok((written, authorities, recorder))
     }
 
-    /// Commits `block`, the committed head's child that `finalized` finalizes, with its encoded
-    /// `body`: the history cursor's write. The caller holds the import lock. A block ending a file
+    /// Commits `block`, the committed head's child, with its encoded `body` and the `justification`
+    /// that proves it final where one came with it: the history cursor's write. The store's fold
+    /// verifies a justification under the set it holds at the block and folds the block without
+    /// one where its set needs none. The caller holds the import lock. A block ending a file
     /// range waits until the range before it is closed; a block ending a segment is flushed.
     pub fn commit(
         &self,
         block: Materialized,
         body: Vec<u8>,
-        finalized: &Finalized,
+        justification: Option<&[u8]>,
     ) -> Result<(), StoreError> {
         let _commit_guard = self.timer(|metrics| &metrics.commit);
-        let head = self.core.published.load().published.committed.ok_or(StoreError::MissingHead)?;
-        let number = block.header.number;
-        if head.number().checked_add(1) != Some(number) || head.hash() != block.header.parent_hash {
-            return Err(StoreError::ParentMismatch { block: number });
-        }
-        if &block.header != finalized.header() {
-            return Err(StoreError::ChangesMismatch);
-        }
-        let (_, runtime) = self.state()?.execution_version()?;
-        let layout = crate::verify::body(&body, finalized, runtime)?;
-        let mut authorities = self.authority_set();
-        let ((), change) =
-            finality::enacted(&mut authorities, number, |set| set.append(finalized))?;
-        let blocks = Finalization {
-            disposition: FinalityDisposition::Head,
-            last: Finalizing {
-                held: Arc::new(block),
-                body: Some((Arc::new(body), layout)),
-                blob: Some(layout),
-                finalized: finalized.clone(),
-            },
-            prefix: Vec::new(),
-        };
+        let CursorBlock { blocks, authorities, change } =
+            self.committing(Arc::new(block), body, justification)?;
         self.until_closable(&blocks)?;
         self.write_store_finality(
             &blocks,
             AuthorityRecords { authorities, step: Step::Commit, recorded: change.as_slice() },
         )
+    }
+
+    /// The finality of `block`, the committed head's child, with its encoded `body`: its body
+    /// verified against its header, and the fold advanced over it, verifying the `justification`
+    /// that came with it under the set the fold holds there.
+    fn committing(
+        &self,
+        block: Arc<Materialized>,
+        body: Vec<u8>,
+        justification: Option<&[u8]>,
+    ) -> Result<CursorBlock, StoreError> {
+        let head = self.core.published.load().published.committed.ok_or(StoreError::MissingHead)?;
+        let number = block.header.number;
+        if head.number().checked_add(1) != Some(number) || head.hash() != block.header.parent_hash {
+            return Err(StoreError::ParentMismatch { block: number });
+        }
+        let finalized = Finalized::retained(&block.header, &block.hash, justification, None)?;
+        let (_, runtime) = self.state()?.execution_version()?;
+        let layout = crate::verify::body(&body, &finalized, runtime)?;
+        let mut authorities = self.authority_set();
+        let ((), change) = finality::enacted(&mut authorities, number, |set| set.fold(&finalized))?;
+        let blocks = Finalization {
+            disposition: FinalityDisposition::Head,
+            last: Finalizing {
+                held: block,
+                body: Some((Arc::new(body), layout)),
+                blob: Some(layout),
+                finalized,
+            },
+            prefix: Vec::new(),
+        };
+        Ok(CursorBlock { blocks, authorities, change })
     }
 
     /// The next held hard fork: Break names the earlier enactment still awaiting finality;
@@ -4585,7 +4666,9 @@ impl Store {
             {
                 Durability::Unflushed
             }
-            Some(Step::Commit | Step::Client | Step::HardFork) | None => Durability::Flushed,
+            Some(Step::Commit | Step::Client | Step::Handoff | Step::HardFork) | None => {
+                Durability::Flushed
+            }
         };
         let hashes: Vec<_> = blocks.blocks().map(|block| block.finalized.hash()).collect();
         let WriteGuards { closing: _closing_guard, files: _files_guard, writing } =
@@ -4718,7 +4801,7 @@ impl Store {
         let start = self.pin_floor().map(|pin| start.min(pin)).unwrap_or(start);
         let floor = gap::advanced_justification_floor(self, previous, lowest, start, anchor.number);
         write_metadata(&mut metadata, JUSTIFICATION_FLOOR, floor)?;
-        if records.is_some_and(|records| records.step == Step::Commit) {
+        if records.is_some_and(|records| matches!(records.step, Step::Commit | Step::Handoff)) {
             let last_number = blocks.last.finalized.header().number;
             write_metadata(&mut metadata, IMPORT_HEAD, Some(last_number))?;
         }
@@ -5729,26 +5812,7 @@ impl Store {
         let mut warp = self.warp.lock();
         let mut authorities = match &*warp {
             Some(warped) => warped.authorities.clone(),
-            None => {
-                let forks = self.chain().extension().hard_forks();
-                match forks.iter().position(|fork| fork.block == (first.0.hash(), first.0.number)) {
-                    Some(at) => AuthoritySet::new(
-                        forks.get(at..).expect("a found fork lies within the forks"),
-                    )?
-                    .with_hasher(*self.hasher()),
-                    None if self.chain().first_hard_fork().1 == 0 => {
-                        // SDK proofs without a later checkpoint begin with the first enactment,
-                        // or the target, rather than repeating the genesis request's root.
-                        let mut authorities = AuthoritySet::new(forks)?.with_hasher(*self.hasher());
-                        let _ =
-                            authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
-                        authorities
-                    }
-                    None => {
-                        return Err(StoreError::InvalidProof);
-                    }
-                }
-            }
+            None => self.opening(&(first.0.hash(), first.0.number))?,
         };
         let (mut blocks, mut changes) = (Vec::new(), Vec::new());
         for fragment in iter::once(Ok(first)).chain(fragments) {
@@ -5770,6 +5834,26 @@ impl Store {
             None => *warp = Some(Warped { authorities, history: WarpHistory { blocks, changes } }),
         }
         Ok(())
+    }
+
+    /// The set a warp proof whose first fragment is `first` opens with: the configured hard
+    /// fork's at that block, or genesis's where the chain's first hard fork is genesis.
+    fn opening(&self, first: &(H256, u32)) -> Result<AuthoritySet, StoreError> {
+        let forks = self.chain().extension().hard_forks();
+        match forks.iter().position(|fork| fork.block == *first) {
+            Some(at) => {
+                Ok(AuthoritySet::new(forks.get(at..).expect("a found fork lies within the forks"))?
+                    .with_hasher(*self.hasher()))
+            }
+            None if self.chain().first_hard_fork().1 == 0 => {
+                // SDK proofs without a later checkpoint begin with the first enactment, or the
+                // target, rather than repeating the genesis request's root.
+                let mut authorities = AuthoritySet::new(forks)?.with_hasher(*self.hasher());
+                let _ = authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
+                Ok(authorities)
+            }
+            None => Err(StoreError::InvalidProof),
+        }
     }
 
     /// Ends this store's progress: `End::Failed` when a worker the node cannot run without

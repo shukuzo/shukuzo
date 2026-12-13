@@ -408,7 +408,9 @@ fn bootstrap(path: &Path, input: &Value) -> Arc<Store> {
         .unwrap();
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows.map(Ok), &finalized, None).unwrap();
+        let _ = store
+            .bootstrap(rows.map(Ok), finalized.header(), finalized.justification(), None)
+            .unwrap();
     }
     store
 }
@@ -542,7 +544,7 @@ fn hard_fork_above_head_adopted_at_open() {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
             .unwrap();
     }

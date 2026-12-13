@@ -5,11 +5,13 @@ use sc_client_api::{CallExecutor as _, execution_extensions::ExecutionExtensions
 use sc_consensus::{BlockCheckParams, BlockImport, BlockImportParams, ImportResult, StateAction};
 use sc_service::{ClientConfig, client::LocalCallExecutor};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_store::{Store, prepare};
+use shukuzo_store::{BlockTrie, Materialized, Store, prepare};
 use sp_api::{CallApiAt, CallApiAtParams};
 use sp_consensus::BlockStatus;
-use sp_core::{H256, traits::CallContext};
-use sp_runtime::{OpaqueExtrinsic, StateVersion, traits::BlakeTwo256};
+use sp_core::H256;
+use sp_core::traits::CallContext;
+use sp_runtime::traits::BlakeTwo256;
+use sp_runtime::{DigestItem, OpaqueExtrinsic, StateVersion};
 use sp_state_machine::OverlayedChanges;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,8 +27,31 @@ pub(crate) struct RuntimeCalls {
     client: Arc<Client>,
     executing: watch::Sender<Option<(u32, Instant)>>,
 }
+impl RuntimeCalls {
+    /// Block `header` executed with its `body` over its parent, the committed head whose state is
+    /// `state`, and materialized. Finality authenticates the header with its seal, so the block
+    /// runs as its author built it, before sealing.
+    pub(crate) fn materialize(
+        &self,
+        header: Header,
+        body: &[OpaqueExtrinsic],
+        state: &BlockTrie,
+    ) -> Result<Materialized, PrepareError> {
+        let mut built = header.clone();
+        if matches!(built.digest.logs().last(), Some(DigestItem::Seal(..))) {
+            let _ = built.digest.pop();
+        }
+        let _preparing_guard = self.backend.lock();
+        let (_, prepared) =
+            execute(self, &built, body, self.backend.scope(), |changes, parent, version| {
+                Ok(changes.storage_root(parent, version))
+            })?;
+        let hash = header.hash();
+        Materialized::prepared(state, header, &hash, prepared).map_err(PrepareError::Finish)
+    }
+}
 impl CallApiAt<Block> for RuntimeCalls {
-    type StateBackend = shukuzo_store::BlockTrie;
+    type StateBackend = BlockTrie;
     fn call_api_at(&self, params: CallApiAtParams<'_, Block>) -> Result<Vec<u8>, sp_api::ApiError> {
         self.executor
             .contextual_call(
@@ -66,8 +91,8 @@ impl CallApiAt<Block> for RuntimeCalls {
 pub struct Import {
     context: Arc<RuntimeCalls>,
     inner: GrandpaBlockImport,
-    /// The completed reception one warp target import hands to the Store's state import.
-    received: Option<Arc<shukuzo_store::execution::Completed>>,
+    /// The state one warp target import hands to the Store's state import.
+    received: Option<prepare::Target>,
 }
 impl Import {
     #[expect(clippy::result_large_err, reason = "the service uses the SDK error type")]
@@ -102,12 +127,17 @@ impl Import {
         ))
     }
 
-    /// This import for one warp target, carrying its completed reception.
-    pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
+    /// The runtime calls this import executes blocks with.
+    pub(crate) fn calls(&self) -> Arc<RuntimeCalls> {
+        Arc::clone(&self.context)
+    }
+
+    /// This import for one warp target, carrying its state.
+    pub(crate) fn receiving(&self, target: prepare::Target) -> Self {
         Self {
             context: Arc::clone(&self.context),
             inner: self.inner.clone(),
-            received: Some(completed),
+            received: Some(target),
         }
     }
 }
@@ -174,15 +204,13 @@ pub(crate) fn execute<C: CallApiAt<Block>, T>(
     let collected = collect(changes.get_mut(), &state, version)?;
     Ok((collected, scope.finish().map_err(PrepareError::Finish)?))
 }
+
 /// Refuses a reception that completed another block than `hash`.
-fn check_received(
-    completed: &shukuzo_store::execution::Completed,
-    hash: &H256,
-) -> Result<(), sp_consensus::Error> {
-    if completed.header().hash() != *hash {
+fn check_received(target: &prepare::Target, hash: &H256) -> Result<(), sp_consensus::Error> {
+    let found = target.header().hash();
+    if found != *hash {
         return Err(sp_consensus::Error::ClientImport(format!(
-            "the received state of {:?} cannot import block {hash:?}",
-            completed.header().hash()
+            "the state of {found:?} cannot import block {hash:?}"
         )));
     }
     Ok(())
@@ -217,14 +245,12 @@ impl BlockImport<Block> for Import {
         mut block: BlockImportParams<Block>,
     ) -> Result<ImportResult, Self::Error> {
         let _preparing_guard = self.context.backend.lock();
-        if let (
-            StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(_)),
-            Some(completed),
-        ) = (&block.state_action, &self.received)
+        if let (StateAction::ApplyChanges(sc_consensus::StorageChanges::Import(_)), Some(target)) =
+            (&block.state_action, &self.received)
         {
             let hash = block.post_hash();
-            check_received(completed, &hash)?;
-            let _handed_guard = self.context.backend.hand_received(&hash, Arc::clone(completed));
+            check_received(target, &hash)?;
+            let _handed_guard = self.context.backend.hand_target(&hash, target.clone());
             return self.inner.import_block(block).await;
         }
         if !matches!(block.state_action, StateAction::Execute | StateAction::ExecuteIfPossible) {

@@ -9,20 +9,19 @@ use sc_network::config::{
     ProtocolId, Role, SetConfig, TransportConfig,
 };
 use sc_network::service::traits::NetworkService;
-use sc_network::{Litep2pNetworkBackend, NetworkBackend, NotificationService, ProtocolName};
+use sc_network::{Litep2pNetworkBackend, NetworkBackend, ProtocolName};
 use sp_core::H256;
 
-/// The network and its block-announce protocol owner.
+/// The network; a task owns its block-announce service.
 pub struct Peer {
-    /// Keep the notification service alive with the network handle.
-    connection: (Arc<dyn NetworkService>, Box<dyn NotificationService>),
+    network: Arc<dyn NetworkService>,
     spawner: sc_service::SpawnEssentialTaskHandle,
     ended: futures::future::Shared<futures::future::BoxFuture<'static, String>>,
 }
 
 impl Peer {
     pub const fn network(&self) -> &Arc<dyn NetworkService> {
-        &self.connection.0
+        &self.network
     }
 
     pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, name: &'static str, future: F) {
@@ -48,9 +47,36 @@ pub fn peer(genesis: &H256) -> Peer {
     configured(genesis, &[], None)
 }
 
+/// A chain peer whose block-announce service is polled, so its peer set answers queries such as
+/// the reserved peers, as a node's sync engine has it; it validates no inbound substream.
+pub fn polled_peer(genesis: &H256) -> Peer {
+    let loopback = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")];
+    listening(genesis, &[], None, loopback, Announces::Polled)
+}
+
 /// A peer with no listening addresses.
 pub fn unbound_peer(genesis: &H256) -> Peer {
-    listening(genesis, &[], None, Vec::new())
+    listening(genesis, &[], None, Vec::new(), Announces::Held)
+}
+
+/// What a peer's task does with its block-announce service.
+#[derive(Clone, Copy)]
+enum Announces {
+    /// Holds it, so the network keeps the protocol.
+    Held,
+    /// Polls it, so its peer set answers queries.
+    Polled,
+}
+
+/// A [`polled_peer`] that also speaks the request-response protocol `config` describes, with
+/// `peers` as its boot nodes.
+pub fn polled_request_peer(
+    genesis: &H256,
+    peers: &[&Peer],
+    config: <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
+) -> Peer {
+    let loopback = vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")];
+    listening(genesis, peers, Some(config), loopback, Announces::Polled)
 }
 
 pub fn request_peer(
@@ -73,6 +99,7 @@ fn configured(
         peers,
         request,
         vec!["/ip4/127.0.0.1/tcp/0".parse().expect("the loopback address parses")],
+        Announces::Held,
     )
 }
 
@@ -83,6 +110,7 @@ fn listening(
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig,
     >,
     listen_addresses: Vec<sc_network::Multiaddr>,
+    handling: Announces,
 ) -> Peer {
     let mut settings =
         NetworkConfiguration::new("peer", "shukuzo-test", NodeKeyConfig::default(), None);
@@ -105,7 +133,7 @@ fn listening(
     }
     let metrics =
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(None);
-    let (block_announce_config, announces) =
+    let (block_announce_config, mut announces) =
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::notification_config(
             ProtocolName::from(format!("/{}/block-announces/1", hex::encode(genesis))),
             Vec::new(),
@@ -140,9 +168,18 @@ fn listening(
         None,
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::run(backend),
     );
+    tasks.spawn_essential_handle().spawn("announces", None, async move {
+        match handling {
+            Announces::Held => {
+                let _held = announces;
+                core::future::pending::<()>().await;
+            }
+            Announces::Polled => while announces.next_event().await.is_some() {},
+        }
+    });
     let peer = network.local_peer_id();
     Peer {
-        connection: (network, announces),
+        network,
         spawner: tasks.spawn_essential_handle(),
         ended: async move { format!("peer {peer} task ended: {:?}", tasks.future().await) }
             .boxed()

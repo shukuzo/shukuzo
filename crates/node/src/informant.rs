@@ -8,7 +8,7 @@ pub(crate) mod rpc;
 use crate::cli::logging::event;
 use crate::execution::state::Progress;
 use crate::service::Client;
-use crate::warp::Warping;
+use crate::warp::{Climb, Warping};
 use chrono::{DateTime, SecondsFormat, Utc};
 use core::time::Duration;
 use futures::StreamExt as _;
@@ -74,7 +74,17 @@ enum Phase {
 
 /// The status phase with the active warp or wait witness that selected it.
 enum Stage {
-    Warp { step: WarpStep, progress: Option<Progress> },
+    Warp {
+        step: WarpStep,
+        progress: Option<Progress>,
+    },
+    /// Recording block hashes down to `to`, at block `next`.
+    Headers {
+        to: u32,
+        next: u32,
+    },
+    /// Committing history up to the target.
+    History(Climb),
     Sync,
     Waiting(String),
     Live,
@@ -84,10 +94,17 @@ impl Stage {
     fn phase(&self) -> rpc::Phase {
         match self {
             Self::Warp { step: _, progress: _ } => rpc::Phase::Warp,
+            Self::Headers { to: _, next: _ } => rpc::Phase::Headers,
+            Self::History(_) => rpc::Phase::History,
             Self::Sync => rpc::Phase::Sync,
             Self::Waiting(_) => rpc::Phase::Waiting,
             Self::Live => rpc::Phase::Live,
         }
+    }
+
+    /// Whether a warp is under way, the history it receives included.
+    fn warps(&self) -> bool {
+        !matches!(self, Self::Sync | Self::Waiting(_) | Self::Live)
     }
 }
 
@@ -138,8 +155,6 @@ pub(crate) struct Status {
     disconnects: (u64, Option<BadPeer>),
     /// Sync rate in blocks per second over the sampled window, absent outside sync.
     rate: Option<f64>,
-    /// Sync ETA in milliseconds from the sampled delta, absent outside sync or when stalled.
-    eta_ms: Option<u64>,
 }
 
 impl Status {
@@ -166,7 +181,11 @@ impl Status {
 
     /// The phase and its witness, shared by the status log, `shukuzo_status` and `shukuzo status`.
     fn stage(&self) -> Stage {
-        if let Some((step, progress)) = warping(self.warp.as_ref()) {
+        if let Some(Warping::Headers { to, next }) = self.warp {
+            Stage::Headers { to, next }
+        } else if let Some(Warping::History(climb)) = self.warp {
+            Stage::History(climb)
+        } else if let Some((step, progress)) = warping(self.warp.as_ref()) {
             Stage::Warp { step, progress }
         } else if self.syncing() {
             Stage::Sync
@@ -284,7 +303,6 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     announced: announced.borrow().map(|(_, height)| height),
                     disconnects: disconnects.borrow().clone(),
                     rate: None,
-                    eta_ms: None,
                 };
                 informant.observed(
                     &mut status,
@@ -330,13 +348,6 @@ fn millis(later: Instant, earlier: Instant) -> u64 {
         .expect("a span in milliseconds fits in 64 bits")
 }
 
-/// The time `remaining` takes at `advanced` over `elapsed`, where `advanced` is positive.
-pub(crate) fn eta(remaining: u64, advanced: u64, elapsed: Duration) -> Option<u64> {
-    let elapsed_ms =
-        u64::try_from(elapsed.as_millis()).expect("an interval in milliseconds fits in 64 bits");
-    remaining.saturating_mul(elapsed_ms).checked_div(advanced)
-}
-
 struct Informant {
     started: Instant,
     peers: usize,
@@ -348,6 +359,9 @@ struct Informant {
     catchup: Option<Catchup>,
     download: Option<Download>,
     previous: Option<Sample>,
+    /// The history step the last status line named and when, which the next line's rates
+    /// count from.
+    climbed: Option<(Instant, Warping)>,
     /// When the last status line was written, or when the informant started before the first.
     stated: Instant,
     backfill: Option<(Instant, u32)>,
@@ -378,6 +392,7 @@ impl Informant {
             catchup: None,
             download: None,
             previous: None,
+            climbed: None,
             stated: started,
             backfill: None,
             counts: None,
@@ -395,7 +410,7 @@ impl Informant {
         let best = status.store.info.best_number;
         let major = status.sync.state.is_major_syncing();
         let syncing = status.syncing();
-        let warp = warping(status.warp.as_ref()).is_some();
+        let warp = status.stage().warps();
         if !syncing {
             self.caught_up(at, best);
         }
@@ -420,17 +435,10 @@ impl Informant {
         }
     }
 
-    fn catchup_progress(&self, status: &Status) -> (Option<f64>, Option<u64>) {
-        let Some(catchup) = &self.catchup else { return (None, None) };
-        let Some((first_at, first_best)) = catchup.samples.front() else { return (None, None) };
-        let best = status.store.info.best_number;
-        let advanced = u64::from(best.saturating_sub(*first_best));
-        let elapsed = status.at.instant.saturating_duration_since(*first_at);
-        let rate = blocks_per_second(advanced, elapsed);
-        let eta_ms = status
-            .target()
-            .and_then(|target| eta(u64::from(target.saturating_sub(best)), advanced, elapsed));
-        (rate, eta_ms)
+    fn catchup_rate(&self, status: &Status) -> Option<f64> {
+        let (first_at, first_best) = self.catchup.as_ref()?.samples.front()?;
+        let advanced = u64::from(status.store.info.best_number.saturating_sub(*first_best));
+        blocks_per_second(advanced, status.at.instant.saturating_duration_since(*first_at))
     }
 
     fn observed(
@@ -441,7 +449,8 @@ impl Informant {
         self.disconnected(status);
         self.execution(status.execution.as_ref());
         let Moment { instant: at, wall } = status.at;
-        let phase = status.stage().phase();
+        let stage = status.stage();
+        let phase = stage.phase();
         let best = status.store.info.best_number;
         let finalized = status.store.info.finalized_number;
         let peers =
@@ -463,7 +472,7 @@ impl Informant {
         }
         self.was_live = live;
         // reason: the status line names the store's hold at every interval.
-        if self.watch_stall(&status.at, best, warping.as_ref(), status.executing.as_ref())
+        if self.watch_stall(&status.at, best, &stage, status.executing.as_ref())
             && status.store.held.is_none()
         {
             let (external, listen) = addresses();
@@ -475,11 +484,12 @@ impl Informant {
         let backfill = self.backfill(at, &status.store);
         self.sampled(at, best);
         if phase == rpc::Phase::Sync {
-            (status.rate, status.eta_ms) = self.catchup_progress(status);
+            status.rate = self.catchup_rate(status);
         }
         if at.saturating_duration_since(self.stated) >= STATUS {
             self.status(status, &sample, backfill);
             self.stated = at;
+            self.climbed = status.warp.clone().map(|warp| (at, warp));
         }
         self.previous = Some(sample);
     }
@@ -534,12 +544,12 @@ impl Informant {
     }
 
     /// Notes the advance of the `best` block or an in-flight block execution. Whether the node
-    /// has now gone `STALL` without either, once.
+    /// has now gone `STALL` without either, once; a warp, history included, does not stall.
     fn watch_stall(
         &mut self,
         clock: &Moment,
         best: u32,
-        warping: Option<&(WarpStep, Option<Progress>)>,
+        stage: &Stage,
         executing: Option<&(u32, Instant)>,
     ) -> bool {
         let Moment { instant: at, wall } = *clock;
@@ -552,7 +562,7 @@ impl Informant {
         {
             self.phase = Phase::Following { progress: at, stalled: false };
         }
-        if warping.is_some() {
+        if stage.warps() {
             self.phase = Phase::Warping;
             false
         } else {
@@ -653,7 +663,9 @@ impl Informant {
                 Warping::Proving(_)
                 | Warping::Unproven
                 | Warping::Receiving { number: _, hash: _, progress: _ }
-                | Warping::Importing { number: _, hash: _ },
+                | Warping::Importing { number: _, hash: _ }
+                | Warping::Headers { to: _, next: _ }
+                | Warping::History(_),
             )
             | None => None,
         };
@@ -743,14 +755,48 @@ impl Informant {
                 from: lowest,
                 to: target,
                 rate: progress.and_then(|(advanced, elapsed)| blocks_per_second(advanced, elapsed)),
-                eta_ms: progress.and_then(|(advanced, elapsed)| {
-                    eta(u64::from(lowest - wanted), advanced, elapsed)
-                }),
             }
             .emit();
             self.backfill = Some((at, lowest));
         }
         if !finished { Some(percent) } else { None }
+    }
+
+    /// The status line of the hash files' descent to block `to`, at block `next`, with its rate
+    /// since the last line at `at`.
+    fn headers(&self, to: u32, next: u32, at: Instant, peers: usize) {
+        let rate = if let Some((then, Warping::Headers { to: down_to, next: was })) = &self.climbed
+            && *down_to == to
+        {
+            blocks_per_second(u64::from(was - next), at.saturating_duration_since(*then))
+        } else {
+            None
+        };
+        event::Status::Headers { to, left: next - to + 1, rate, peers }.emit();
+    }
+
+    /// The status line of the history cursor's `climb`, with its rates since the last line at
+    /// `at`.
+    fn history(&self, climb: &Climb, at: Instant) {
+        let Climb { from, block, to, received, executed, sending } = *climb;
+        let [rate, received_rate, executed_rate] = match &self.climbed {
+            Some((then, Warping::History(was))) => {
+                let elapsed = at.saturating_duration_since(*then);
+                [u64::from(block - was.block), received - was.received, executed - was.executed]
+                    .map(|advanced| blocks_per_second(advanced, elapsed))
+            }
+            Some(_) | None => [None, None, None],
+        };
+        event::Status::History {
+            block,
+            left: to - block,
+            percent: u64::from(block - from) * 100 / u64::from(to - from),
+            rate,
+            received: received_rate,
+            executed: executed_rate,
+            sending,
+        }
+        .emit();
     }
 
     /// The status line from what the node reads: a warp names no block, because the client holds
@@ -771,6 +817,8 @@ impl Informant {
                 }
                 .emit();
             }
+            Stage::Headers { to, next } => self.headers(to, next, sample.at, peers),
+            Stage::History(climb) => self.history(&climb, sample.at),
             Stage::Sync => {
                 let target = status.target();
                 let reason = status.reason();
@@ -786,7 +834,6 @@ impl Informant {
                         .filter(|target| *target > 0)
                         .map(|target| u64::from(info.best_number) * 100 / u64::from(target)),
                     rate: status.rate,
-                    eta_ms: status.eta_ms,
                     executing,
                     executing_ms,
                     peers,
@@ -881,6 +928,7 @@ fn warping(warp: Option<&Warping>) -> Option<(WarpStep, Option<Progress>)> {
         }
         Warping::Waiting { number: _, hash: _ } => Some((WarpStep::Waiting, None)),
         Warping::Importing { number: _, hash: _ } => Some((WarpStep::Importing, None)),
+        Warping::Headers { to: _, next: _ } | Warping::History(_) => None,
     }
 }
 

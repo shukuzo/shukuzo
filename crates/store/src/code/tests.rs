@@ -80,7 +80,12 @@ fn captures_without_files_keep_core() {
     .unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(genesis::rows(storage, version).map(Ok), &finalized, None)
+        store.bootstrap(
+            genesis::rows(storage, version).map(Ok),
+            finalized.header(),
+            finalized.justification(),
+            None,
+        )
     }
     .unwrap();
     let store_owner = Arc::downgrade(&store);
@@ -205,7 +210,8 @@ fn code_read_failure_is_not_absence() {
                         value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                     })
                 }),
-                &finalized[0],
+                finalized[0].header(),
+                finalized[0].justification(),
                 None,
             )
         }
@@ -577,7 +583,8 @@ fn coded<const N: usize>(
                     value: StorageBytes { hashed: value.len() >= 33, bytes: value },
                 })
             }),
-            &finalized[0],
+            finalized[0].header(),
+            finalized[0].justification(),
             None,
         )
     }
@@ -609,7 +616,7 @@ fn coded<const N: usize>(
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized[index],
+                finalized[index].justification(),
             )
         }
         .unwrap();

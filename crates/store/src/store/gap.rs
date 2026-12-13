@@ -1660,7 +1660,7 @@ mod tests {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
             .unwrap();
         crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
@@ -1709,7 +1709,7 @@ mod tests {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
             assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(number));

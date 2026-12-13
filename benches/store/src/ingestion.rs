@@ -210,7 +210,7 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
             let state = held.store.state().unwrap();
             let header = finalized.header().clone();
             let block = Materialized::received(&state, header, main, Vec::new()).unwrap();
-            held.store.commit(block, history::empty_body(), finalized).unwrap();
+            held.store.commit(block, history::empty_body(), finalized.justification()).unwrap();
         },
     );
     for held in &native {

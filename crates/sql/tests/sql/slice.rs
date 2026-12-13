@@ -153,5 +153,5 @@ fn commit(store: &Store, finalized: &Finalized, body: Vec<u8>, mut changes: Chan
     let block =
         shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)
             .expect("a recorded block materializes");
-    store.commit(block, body, finalized).expect("a recorded block commits");
+    store.commit(block, body, finalized.justification()).expect("a recorded block commits");
 }

@@ -745,7 +745,6 @@ impl<W: io::Write> io::Write for Identity<W> {
 
 impl File {
     /// Hashes from the caller's current position through EOF without seeking.
-    #[cfg(any(test, feature = "testing"))]
     pub fn import(reader: &mut dyn io::Read) -> io::Result<Self> {
         let mut identity = Identity::new(io::sink());
         let _ = io::copy(reader, &mut identity)?;

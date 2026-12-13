@@ -332,7 +332,8 @@ fn history_from_headers(
                         value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                     })
                 }),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -483,7 +484,7 @@ fn attempt(
     store.commit(
         Materialized::received(&store.state()?, header.clone(), changes, Vec::new())?,
         extrinsics.encode(),
-        finalized,
+        finalized.justification(),
     )?;
     Ok(())
 }
@@ -663,7 +664,8 @@ fn bootstrapped_from(
                         value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                     })
                 }),
-                &bootstrap,
+                bootstrap.header(),
+                bootstrap.justification(),
                 None,
             )
             .unwrap();
@@ -955,7 +957,9 @@ fn materialized_changes_require_their_parent() {
         let main = vec![(b"b".to_vec(), Some(vec![2]))];
         let result =
             Materialized::received(&store.state().unwrap(), headers[2].clone(), main, Vec::new())
-                .and_then(|block| store.commit(block, Compact(0_u32).encode(), &finalized));
+                .and_then(|block| {
+                    store.commit(block, Compact(0_u32).encode(), finalized.justification())
+                });
         assert!(
             matches!(result, Err(ref error) if error.kind() == ErrorKind::Source),
             "attempt={attempt}: {result:?}"
@@ -970,7 +974,7 @@ fn materialized_changes_require_their_parent() {
     let block =
         Materialized::received(&store.state().unwrap(), headers[2].clone(), main, Vec::new())
             .unwrap();
-    store.commit(block, Compact(0_u32).encode(), &finalized).unwrap();
+    store.commit(block, Compact(0_u32).encode(), finalized.justification()).unwrap();
     let state = store.state().unwrap();
     assert_eq!(state.storage(b"a").unwrap(), None);
     assert_eq!(state.storage(b"b").unwrap(), Some(vec![2]));
@@ -2812,7 +2816,8 @@ fn code_pruning_is_required() {
                         value: StorageBytes::hashed(value.clone()),
                     })
                 }),
-                &proven.blocks()[0],
+                proven.blocks()[0].header(),
+                proven.blocks()[0].justification(),
                 None,
             )
             .unwrap();

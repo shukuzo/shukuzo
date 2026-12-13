@@ -92,6 +92,7 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
                 link: _,
                 consensus: _,
                 head_executing: _,
+                start: _,
             },
     } = shukuzo_node::service::new_partial(&config, Arc::clone(&store), built).unwrap();
     // reason: the client's `finalize_block` pins each block for its finality notification until a

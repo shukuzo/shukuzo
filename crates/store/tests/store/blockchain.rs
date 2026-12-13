@@ -177,7 +177,8 @@ impl History {
                             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                         })
                     }),
-                    &finalized[0],
+                    finalized[0].header(),
+                    finalized[0].justification(),
                     None,
                 )
                 .unwrap();
@@ -204,7 +205,7 @@ impl History {
                 )
                 .unwrap(),
                 self.bodies[index].as_ref().unwrap().encode(),
-                finalized,
+                finalized.justification(),
             )
             .unwrap();
     }
@@ -516,7 +517,8 @@ fn finalized_aux_survives_kill() {
                             value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                         })
                     }),
-                    &finalized[0],
+                    finalized[0].header(),
+                    finalized[0].justification(),
                     None,
                 )
                 .unwrap();
@@ -604,7 +606,8 @@ fn declared_at_second(history: &History, path: &Path) -> Arc<Store> {
                         value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                     })
                 }),
-                &first,
+                first.header(),
+                first.justification(),
                 None,
             )
             .unwrap();

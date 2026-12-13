@@ -114,7 +114,7 @@ fn commit(
     let state = store.state()?;
     let block =
         shukuzo_store::Materialized::received(&state, finalized.header().clone(), main, children)?;
-    store.commit(block, body.encode(), finalized)
+    store.commit(block, body.encode(), finalized.justification())
 }
 
 /// The slice built at `blocks_per_file`: its first state bootstrapped under the declared test
@@ -749,7 +749,9 @@ fn slice_refuses_tampering() {
     value.push(0);
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows(&changed).map(Ok), &finalized, None).unwrap_err();
+        let _ = store
+            .bootstrap(rows(&changed).map(Ok), finalized.header(), finalized.justification(), None)
+            .unwrap_err();
     }
     drop(store);
 

@@ -157,7 +157,9 @@ fn imports_are_chain_bound() {
         assert_eq!(store.chain().hash(), BlakeTwo256::hash(&document));
         {
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(rows.into_iter(), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+                .unwrap();
         }
         documents.push(document);
         stores.push(store);

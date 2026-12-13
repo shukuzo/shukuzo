@@ -207,7 +207,12 @@ fn bootstrap_is_first_snapshot() {
         assert_eq!(crate::code::close(&store).unwrap(), None);
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(rows.into_iter().map(Ok), &finalized, None)
+            store.bootstrap(
+                rows.into_iter().map(Ok),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
         }
         .unwrap();
         assert_eq!(
@@ -230,7 +235,7 @@ fn bootstrap_is_first_snapshot() {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         };

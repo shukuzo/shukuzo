@@ -118,7 +118,7 @@ fn history_begins_after_the_bootstrap_block() {
             )
             .unwrap(),
             shukuzo_test_support::history::empty_body(),
-            finalized,
+            finalized.justification(),
         )
     };
     let pinned = |kind: file::Storage, from: u32| store.pin(&Kind::Storage(kind), from).is_ok();

@@ -374,26 +374,22 @@ macro_rules! commit_history {
     ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $materialize:expr) => {{
         let headers = $headers;
         let justifications = $justifications;
-        let mut authority = $store.authority_set();
-        let finalized = authority
+        let finalized = $store
+            .authority_set()
             .advance(
                 std::slice::from_ref(headers[0]),
                 Some(&parity_scale_codec::Encode::encode(&justifications[0])),
             )
             .unwrap()
             .unwrap();
-        $store.bootstrap($rows.into_iter(), &finalized, None).unwrap();
+        $store
+            .bootstrap($rows.into_iter(), finalized.header(), finalized.justification(), None)
+            .unwrap();
         $store.close_all().unwrap();
         for ((header, justification), changes) in
             headers[1..].iter().zip(&justifications[1..]).zip($transitions)
         {
-            let finalized = authority
-                .advance(
-                    std::slice::from_ref(*header),
-                    Some(&parity_scale_codec::Encode::encode(justification)),
-                )
-                .unwrap()
-                .unwrap();
+            let justification = parity_scale_codec::Encode::encode(justification);
             let (mut main, mut children) = (Vec::new(), Vec::new());
             for (child, changes) in changes {
                 match child {
@@ -403,7 +399,7 @@ macro_rules! commit_history {
             }
             let state = $store.state().unwrap();
             let block = ($materialize)(&state, (*header).clone(), main, children).unwrap();
-            $store.commit(block, $crate::history::empty_body(), &finalized).unwrap();
+            $store.commit(block, $crate::history::empty_body(), Some(&justification)).unwrap();
         }
     }};
 }

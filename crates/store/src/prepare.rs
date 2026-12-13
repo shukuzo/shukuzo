@@ -153,8 +153,35 @@ impl Drop for Results {
 pub(crate) enum Handoff {
     /// A checked execution result for the block's changes.
     Prepared(Prepared),
-    /// The completed reception of the block's state, imported in place of its pairs.
+    /// The state of a sync target, imported in place of its pairs.
+    Target(Target),
+}
+
+/// A declared source of a sync target's state, which its import takes in place of the SDK
+/// client's pairs.
+///
+/// The state received at the target, where history starts there, or the history cursor's target,
+/// materialized over the committed head with its encoded body, which the import commits.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// The completed reception of the target's state.
     Received(Arc<crate::execution::Completed>),
+    /// The history cursor's target.
+    Committed {
+        /// The target, materialized over the committed head.
+        block: Arc<crate::Materialized>,
+        /// The target's encoded body.
+        body: Vec<u8>,
+    },
+}
+impl Target {
+    /// The target's header.
+    pub fn header(&self) -> &shukuzo_core::block::Header {
+        match self {
+            Self::Received(completed) => completed.header(),
+            Self::Committed { block, body: _ } => &block.header,
+        }
+    }
 }
 
 /// The update an execution computed its root with, the one owner of the block's change rows,
@@ -202,13 +229,9 @@ impl Backend {
     pub fn publish(&self, hash: &H256, result: Prepared) -> Handed<'_> {
         self.hand(hash, Handoff::Prepared(result))
     }
-    /// Hands the target's completed reception to the state import of the block `hash` names.
-    pub fn hand_received(
-        &self,
-        hash: &H256,
-        completed: Arc<crate::execution::Completed>,
-    ) -> Handed<'_> {
-        self.hand(hash, Handoff::Received(completed))
+    /// Hands the target's state to the state import of the block `hash` names.
+    pub fn hand_target(&self, hash: &H256, target: Target) -> Handed<'_> {
+        self.hand(hash, Handoff::Target(target))
     }
     fn hand(&self, hash: &H256, handoff: Handoff) -> Handed<'_> {
         let mut handed = self.store.core().prepared.lock();

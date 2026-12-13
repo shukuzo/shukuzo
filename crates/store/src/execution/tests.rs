@@ -70,7 +70,8 @@ pub(crate) fn starting_pruned_at(
         let _ = store
             .bootstrap(
                 crate::genesis::rows(storage.clone(), StateVersion::V1).map(Ok),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -2232,26 +2233,31 @@ fn streamed_target_refuses_missing_or_mismatched_hash() {
         target.state_root
     );
     drop(operation);
-    // A handoff for another hash, other code or other keys refuses.
-    for (hash, storage) in [
-        (sp_core::H256::repeat_byte(9), only(code.clone())),
-        (target.hash(), only(vec![0; 8])),
-        (target.hash(), {
-            let mut storage = only(code.clone());
-            let _ = storage.top.insert(b"extra".to_vec(), vec![1]);
-            storage
-        }),
-    ] {
-        let _handed = preparation.hand_received(&hash, Arc::clone(&completed));
+    // A handoff for another hash refuses; one with other code or other keys refuses, naming what
+    // differed.
+    let received = || crate::prepare::Target::Received(Arc::clone(&completed));
+    {
+        let _handed = preparation.hand_target(&sp_core::H256::repeat_byte(9), received());
         let mut operation = store.begin_operation().unwrap();
         assert!(matches!(
-            operation.reset_storage(storage, StateVersion::V1),
+            operation.reset_storage(only(code.clone()), StateVersion::V1),
             Err(sp_blockchain::Error::InvalidState)
         ));
     }
+    let (block, mut keyed) = (target.number, only(code.clone()));
+    let _ = keyed.top.insert(b"extra".to_vec(), vec![1]);
+    for (storage, refusal) in [
+        (only(vec![0; 8]), crate::StoreError::ImportedCode { block }),
+        (keyed, crate::StoreError::ImportedKeys { block }),
+    ] {
+        let _handed = preparation.hand_target(&target.hash(), received());
+        let mut operation = store.begin_operation().unwrap();
+        let refused = operation.reset_storage(storage, StateVersion::V1).unwrap_err();
+        assert_eq!(refused.to_string(), sp_blockchain::Error::from(refusal).to_string());
+    }
     // A state bound to the target cannot import another block.
     {
-        let _handed = preparation.hand_received(&target.hash(), Arc::clone(&completed));
+        let _handed = preparation.hand_target(&target.hash(), received());
         let mut operation = store.begin_operation().unwrap();
         assert_eq!(
             operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap(),
@@ -2263,7 +2269,7 @@ fn streamed_target_refuses_missing_or_mismatched_hash() {
         assert!(store.commit_operation(operation).is_err());
     }
     assert_eq!(store.info().finalized_state, None);
-    let _handed = preparation.hand_received(&target.hash(), Arc::clone(&completed));
+    let _handed = preparation.hand_target(&target.hash(), received());
     let mut operation = store.begin_operation().unwrap();
     let _ = operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap();
     operation

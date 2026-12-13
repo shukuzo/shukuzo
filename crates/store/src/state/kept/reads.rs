@@ -142,7 +142,9 @@ pub(crate) mod tests {
         {
             let _import = store.import_lock().write();
             let rows = shukuzo_test_support::rows!(crate, &states[0], &[], StateVersion::V1);
-            let _ = store.bootstrap(rows.into_iter(), &first, None).unwrap();
+            let _ = store
+                .bootstrap(rows.into_iter(), first.header(), first.justification(), None)
+                .unwrap();
         }
         for (header, delta) in headers[1..].iter().zip(deltas) {
             store.close_all().unwrap();
@@ -159,7 +161,7 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

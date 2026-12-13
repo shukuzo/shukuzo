@@ -113,7 +113,7 @@ fn head_read_merges_pending_writes() {
     let finalized = authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(bootstrap.into_iter(), &finalized, None)
+        store.bootstrap(bootstrap.into_iter(), finalized.header(), finalized.justification(), None)
     }
     .unwrap();
     {
@@ -143,7 +143,7 @@ fn head_read_merges_pending_writes() {
                 .commit(
                     block,
                     parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32)),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

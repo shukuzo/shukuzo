@@ -220,7 +220,7 @@ fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
             Materialized::received(&store.state().unwrap(), header.clone(), Vec::new(), Vec::new())
                 .unwrap(),
             shukuzo_test_support::history::empty_body(),
-            &finalized,
+            finalized.justification(),
         )
         .unwrap();
 }
@@ -649,7 +649,8 @@ fn archive_coverage_survives_empty_generations_drain_and_reopen() {
                     let hashed = value.len() >= 33;
                     Ok(Row { child: None, key, value: StorageBytes { hashed, bytes: value } })
                 }),
-                &finalized,
+                finalized.header(),
+                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -2171,7 +2172,14 @@ fn state_owns_snapshot_resources() {
     let store = open(directory.path(), &forks);
     {
         let _import_guard = store.import_lock().write();
-        let _ = store.bootstrap(rows.iter().cloned().map(Ok), &finalized, None).unwrap();
+        let _ = store
+            .bootstrap(
+                rows.iter().cloned().map(Ok),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
+            .unwrap();
     }
     let state = store.state().unwrap();
     let owner = Arc::downgrade(&store);
@@ -2239,7 +2247,14 @@ fn flat_state_serves_backend() {
     .unwrap();
     let proven = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows.iter().cloned().map(Ok), &finalized, None).unwrap()
+        store
+            .bootstrap(
+                rows.iter().cloned().map(Ok),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
+            .unwrap()
     };
     assert_eq!(proven.blocks().len(), 1);
     assert_eq!(proven.blocks()[0].header(), header);
@@ -2443,7 +2458,7 @@ fn finalization_keeps_head_readers() {
     let finalized = authority.advance(slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), &finalized, None)
+        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
     }
     .unwrap();
     {
@@ -2512,7 +2527,7 @@ fn finalization_keeps_head_readers() {
             )
             .unwrap(),
             shukuzo_test_support::history::empty_body(),
-            &second_finalized,
+            second_finalized.justification(),
         )
     }
     .unwrap();
@@ -2589,7 +2604,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
     let finalized = authority.advance(slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), &finalized, None)
+        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
     }
     .unwrap();
     {
@@ -2610,7 +2625,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
                 )
                 .unwrap(),
                 shukuzo_test_support::history::empty_body(),
-                &second_finalized,
+                second_finalized.justification(),
             )
         });
         // The commit can end only once the reader releases the tree, so an end before the
@@ -2814,7 +2829,8 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         .chain(children);
     let ((proven, entries), peak) = crate::tests::allocated(|| {
         let _import_guard = store.import_lock().write();
-        let proven = store.bootstrap(rows, &finalized, None).unwrap();
+        let proven =
+            store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
         let entries = proven.values().elements().len();
         (proven, entries)
     });
@@ -2894,7 +2910,7 @@ fn bootstrap_from(
     finalized: &Finalized,
 ) -> Result<Proven, StoreError> {
     let _import_guard = store.import_lock().write();
-    store.bootstrap(rows, finalized, None)
+    store.bootstrap(rows, finalized.header(), finalized.justification(), None)
 }
 
 /// Bootstraps `store` from the rows `rows`, all of which are readable.
@@ -3158,7 +3174,14 @@ fn root_error_names_entry() {
             store.chain().authority_set().advance(slice::from_ref(&header), None).unwrap().unwrap();
         {
             let _import_guard = store.import_lock().write();
-            let _ = store.bootstrap(rows.into_iter().map(Ok), &finalized, None).unwrap();
+            let _ = store
+                .bootstrap(
+                    rows.into_iter().map(Ok),
+                    finalized.header(),
+                    finalized.justification(),
+                    None,
+                )
+                .unwrap();
         }
         let expected = store.state().unwrap().merkle().unwrap().clone();
         let state = store.state().unwrap();
@@ -5118,7 +5141,12 @@ pub(crate) fn keyed_through(path: &Path, last: u32) -> Arc<Store> {
     {
         let _import = store.import_lock().write();
         let _ = store
-            .bootstrap(crate::genesis::rows(storage, StateVersion::V1).map(Ok), &finalized, None)
+            .bootstrap(
+                crate::genesis::rows(storage, StateVersion::V1).map(Ok),
+                finalized.header(),
+                finalized.justification(),
+                None,
+            )
             .unwrap();
     }
     Signed::new().finalize_through(&store, last);

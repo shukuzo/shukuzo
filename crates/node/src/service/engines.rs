@@ -17,6 +17,7 @@ use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_store::Store;
+use shukuzo_store::prepare::Target;
 use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_consensus_aura::sr25519;
 use sp_consensus_babe::{BABE_ENGINE_ID, BabeApi, BabeConfiguration};
@@ -40,8 +41,8 @@ pub struct Engines {
     offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
     aura: Arc<dyn Verifier<Block>>,
     babe: Arc<Babes>,
-    /// The completed reception one warp target import carries, bound to its header's hash.
-    received: Option<Arc<shukuzo_store::execution::Completed>>,
+    /// The state one warp target import carries, bound to its header's hash.
+    received: Option<Target>,
     /// The BABE engines these engines built and selected, which the tests count.
     counts: crate::Counted,
 }
@@ -169,6 +170,28 @@ fn authoring(config: BabeConfiguration) -> Result<BabeConfiguration, EngineError
 }
 
 impl Engines {
+    /// The runtime calls GRANDPA's import executes blocks with.
+    pub(crate) fn calls(&self) -> Arc<crate::prepared::RuntimeCalls> {
+        self.grandpa.calls()
+    }
+
+    /// The engines of one warp target import: its state is this call's input, so BABE's
+    /// configuration and the preparation handoff read it, and BABE's import, built over this
+    /// call's GRANDPA import, stays with the call.
+    pub(crate) fn receiving(&self, target: Target) -> Self {
+        Self {
+            client: Arc::clone(&self.client),
+            executor: self.executor.clone(),
+            select_chain: self.select_chain.clone(),
+            grandpa: self.grandpa.receiving(target.clone()),
+            offchain_tx_pool_factory: self.offchain_tx_pool_factory.clone(),
+            aura: Arc::clone(&self.aura),
+            babe: Arc::default(),
+            received: Some(target),
+            counts: crate::Counted::default(),
+        }
+    }
+
     /// Adds `amount` to the count of `site`, which the tests read through the consensus.
     fn count(&self, site: crate::probe::Site, amount: usize) {
         cfg_select! {
@@ -244,23 +267,6 @@ impl Engines {
         })
     }
 
-    /// The engines of one warp target import: its received state is this call's input, so BABE's
-    /// configuration and the preparation handoff read it, and BABE's import, built over this
-    /// call's GRANDPA import, stays with the call.
-    pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
-        Self {
-            client: Arc::clone(&self.client),
-            executor: self.executor.clone(),
-            select_chain: self.select_chain.clone(),
-            grandpa: self.grandpa.receiving(Arc::clone(&completed)),
-            offchain_tx_pool_factory: self.offchain_tx_pool_factory.clone(),
-            aura: Arc::clone(&self.aura),
-            babe: Arc::default(),
-            received: Some(completed),
-            counts: crate::Counted::default(),
-        }
-    }
-
     /// BABE's verifier and block import under the `BabeApi` configuration at the first BABE
     /// block's parent, the first state whose code authors BABE blocks, so a runtime upgrade
     /// switches engines with no release and no restart; a configuration under which no BABE block
@@ -276,9 +282,7 @@ impl Engines {
         }
         let config =
             if let StateAction::ApplyChanges(StorageChanges::Import(_)) = &block.state_action {
-                let configuration = self.configuration(&block.post_hash())?;
-                BabeConfiguration::decode_all(&mut configuration.as_slice())
-                    .map_err(EngineError::MalformedConfiguration)?
+                self.configuration(block)?
             } else {
                 self.client
                     .runtime_api()
@@ -344,15 +348,27 @@ impl Engines {
         Box::new(verifier)
     }
 
-    /// `BabeApi_configuration` executed by the received state's own `:code` over that state, bound
-    /// to the imported block `hash`, before the client imports it.
-    fn configuration(&self, hash: &H256) -> Result<Vec<u8>, EngineError> {
-        let received =
-            self.received.as_ref().filter(|completed| completed.header().hash() == *hash);
-        let Some(completed) = received else {
-            return Err(EngineError::MissingReceivedState { hash: *hash });
+    /// The BABE configuration of the state import `block`: `BabeApi_configuration` executed by
+    /// the received state's own `:code` over that state, before the client imports it, or, at the
+    /// history cursor's top, the configuration at its parent, as every block over a held parent
+    /// reads it.
+    fn configuration(
+        &self,
+        block: &BlockImportParams<Block>,
+    ) -> Result<BabeConfiguration, EngineError> {
+        let hash = block.post_hash();
+        let state: &shukuzo_store::execution::Completed = match self
+            .received
+            .as_ref()
+            .filter(|target| target.header().hash() == hash)
+        {
+            Some(Target::Received(completed)) => completed,
+            Some(Target::Committed { block: _, body: _ }) => {
+                let parent = *block.header.parent_hash();
+                return Ok(self.client.runtime_api().configuration(parent).map_err(Box::new)?);
+            }
+            None => return Err(EngineError::MissingReceivedState { hash }),
         };
-        let state: &shukuzo_store::execution::Completed = completed;
         let Some(code) =
             sp_state_machine::Backend::storage(state, CODE).map_err(EngineError::ReadCode)?
         else {
@@ -361,7 +377,8 @@ impl Engines {
         let blob = RuntimeBlob::uncompress_if_needed(&code).map_err(EngineError::DecompressCode)?;
         let mut overlay =
             sp_state_machine::OverlayedChanges::<sp_runtime::traits::BlakeTwo256>::default();
-        self.executor
+        let configuration = self
+            .executor
             .uncached_call(
                 blob,
                 &mut sp_state_machine::Ext::new(&mut overlay, state, None),
@@ -369,7 +386,9 @@ impl Engines {
                 "BabeApi_configuration",
                 &[],
             )
-            .map_err(EngineError::CallRuntime)
+            .map_err(EngineError::CallRuntime)?;
+        BabeConfiguration::decode_all(&mut configuration.as_slice())
+            .map_err(EngineError::MalformedConfiguration)
     }
 }
 

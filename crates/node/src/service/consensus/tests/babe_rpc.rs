@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
@@ -132,7 +133,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
         let store = shukuzo_store::testing::open(
             &crate::service::store_directory(&config.data_path),
             chain,
-            None,
+            Some(shukuzo_store::pruning::Pruning { states: NonZeroU32::new(32), blocks: None }),
             shukuzo_store::sync::testing::observed,
         );
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
@@ -197,7 +198,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     .unwrap();
     let completed = Arc::new(pool.complete().unwrap());
     let received = Arc::downgrade(&completed);
-    let receiving = engines.receiving(completed);
+    let receiving = engines.receiving(shukuzo_store::prepare::Target::Received(completed));
     let mut block = sc_consensus::BlockImportParams::new(
         sp_consensus::BlockOrigin::NetworkInitialSync,
         target.clone(),

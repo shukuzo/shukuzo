@@ -176,7 +176,7 @@ fn setup_keeping_blocks_per_file(
                 )
                 .unwrap(),
                 history::empty_body(),
-                &finalized,
+                finalized.justification(),
             )
             .unwrap();
     }

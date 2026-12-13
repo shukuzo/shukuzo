@@ -146,6 +146,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
     let body = shukuzo_test_support::history::empty_body();
     {
         let _import = store.import_lock().write();
+        let first = finalized.next().unwrap();
         let _ = store
             .bootstrap(
                 initial.into_iter().map(|(key, value)| {
@@ -155,7 +156,8 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
                         value: StorageBytes { hashed: value.len() >= 33, bytes: value },
                     })
                 }),
-                &finalized.next().unwrap(),
+                first.header(),
+                first.justification(),
                 Some(&body),
             )
             .unwrap();
@@ -173,7 +175,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
                 )
                 .unwrap(),
                 body.clone(),
-                &finalized,
+                finalized.justification(),
             )
             .unwrap();
     }

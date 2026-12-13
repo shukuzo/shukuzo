@@ -785,7 +785,8 @@ fn history(
         let _ = source
             .bootstrap(
                 crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
-                &first,
+                first.header(),
+                first.justification(),
                 None,
             )
             .unwrap();
@@ -817,7 +818,7 @@ fn history(
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }
@@ -1139,7 +1140,8 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
         let _ = store
             .bootstrap(
                 crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
-                &first,
+                first.header(),
+                first.justification(),
                 None,
             )
             .unwrap();
@@ -1168,7 +1170,7 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
                     )
                     .unwrap(),
                     shukuzo_test_support::history::empty_body(),
-                    &finalized,
+                    finalized.justification(),
                 )
                 .unwrap();
         }

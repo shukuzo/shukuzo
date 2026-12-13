@@ -379,15 +379,9 @@ fn accept_errors_do_not_end_service() {
     // reason: the RPC listener can hold more sockets than the process's descriptor limit; Flight's
     // per-peer share cannot prevent genuine descriptor exhaustion.
     let (mut process, lines) = limited(&chain, &base, descriptors_limit);
-    // reason: the execution worker reports its first status once it has opened its request
-    // counts, whose directory synchronization aborts the process when no descriptor is left.
-    let [rpc, flight_address, _] = announcements(
+    let [rpc, flight_address] = announcements(
         &lines,
-        [
-            " INFO shukuzo::serve: RPC addresses=\"",
-            " INFO shukuzo::serve: Flight SQL addresses=\"",
-            "DEBUG shukuzo::sync: Execution ",
-        ],
+        [" INFO shukuzo::serve: RPC addresses=\"", " INFO shukuzo::serve: Flight SQL addresses=\""],
     );
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
@@ -1439,10 +1433,9 @@ fn damaged_checkpoint() -> (shukuzo_test_utils::directory::Scratch, PathBuf, Pat
 
 /// A damaged execution checkpoint is derived state the node discards: `check-store` warns once
 /// that the next start discards and recomputes it, changes nothing, checks the store's databases
-/// and passes, and the node warns that it discards it, with its path and cause, and removes it.
-/// Standard error is no terminal here, so each warning is the logfmt line.
+/// and passes. Standard error is no terminal here, so the warning is the logfmt line.
 #[test]
-fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning() {
+fn a_damaged_checkpoint_is_reported_by_check_store() {
     let (_directory, chain, base, accepted) = damaged_checkpoint();
     let database = accepted.join("state.redb");
 
@@ -1467,26 +1460,6 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
     );
     assert!(!stderr.contains("sync into a new base path"), "{stderr}");
     assert!(database.exists(), "check-store changes nothing");
-
-    let (running, lines) = node(&chain, &base);
-    let deadline = wait::Deadline::new(wait::START);
-    let mut seen = Vec::new();
-    let warning = loop {
-        let line = line(&lines, &deadline, "the damaged checkpoint's warning", &seen);
-        if line.contains(" WARN shukuzo::sync: Checkpoint discarded=") {
-            break line;
-        }
-        seen.push(line);
-    };
-    assert!(
-        warning.ends_with(&format!(
-            "discarded=\"{}\" cause=\"database file is empty\" recomputing=true",
-            accepted.display()
-        )),
-        "{warning}"
-    );
-    let _ = running.stop("-INT", wait::START);
-    assert!(!accepted.exists(), "the node removes the checkpoint it discards");
 }
 
 /// A damaged request ledger is no state the node recomputes: `check-store` refuses it with its

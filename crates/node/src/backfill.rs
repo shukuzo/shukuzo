@@ -7,23 +7,23 @@
 
 use core::time::Duration;
 use core::{error, fmt};
-use futures::stream::{BoxStream, FuturesUnordered};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::DecodeAll as _;
-use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
-use sc_network_common::sync::message::{BlockAttributes, BlockRequest, Direction, FromBlock};
+use sc_network::{PeerId, ReputationChange};
+use sc_network_common::sync::message::{BlockAttributes, Direction};
 use sc_network_sync::SyncEvent;
-use sc_network_sync::block_relay_protocol::BlockResponseError;
-use shukuzo_core::block::Block;
 use shukuzo_store::{Ancestry, ErrorKind, Settlement, Store};
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use sp_runtime::Justifications;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::request::{Downloader, failed, rep, select_peer};
+use crate::fetch::{Answer, Delivery, Fetch, Hold, Reply, Served, Target, Window};
+use crate::request::{Downloader, rep};
 
 #[cfg(test)]
 mod tests;
@@ -154,35 +154,6 @@ impl Response {
     }
 }
 
-/// Each connected peer's response time to its last authenticated response, kept while it stays
-/// connected.
-type Latencies = BTreeMap<PeerId, Option<Duration>>;
-
-fn holders(connected: &Latencies) -> impl Iterator<Item = (PeerId, Option<Duration>)> {
-    connected.iter().map(|(&peer, &elapsed)| (peer, elapsed))
-}
-
-/// The run of `blocks` blocks whose highest block is the window's key.
-struct Window {
-    blocks: u32,
-    state: Delivery,
-    /// The peers asked for this window since each last connected.
-    asked: BTreeSet<PeerId>,
-}
-
-enum Delivery {
-    Wanted,
-    Requested(PeerId),
-    /// The response of the peer, kept by the store once the block above it is.
-    Held(Response),
-}
-
-impl Window {
-    fn wanted(blocks: u32) -> Self {
-        Self { blocks, state: Delivery::Wanted, asked: BTreeSet::new() }
-    }
-}
-
 /// The ranges fetch plans across: the one it authenticates and the one below it.
 const FETCHED: usize = 2;
 /// The block positions backfill owns or reserves, in file ranges: the one it records and those
@@ -208,7 +179,7 @@ pub struct Watches {
 }
 
 /// `Handlers` as the running backfill holds them, so its answering code has one instantiation.
-type Reporting<'run> = Handlers<
+pub(crate) type Reporting<'run> = Handlers<
     &'run (dyn Fn(PeerId, ReputationChange) + Send + Sync),
     &'run (dyn Fn(PeerId) + Send + Sync),
 >;
@@ -267,7 +238,7 @@ pub async fn backfill<
         committed.await?;
     }
     let mut peers = subscribe();
-    let mut connected = Latencies::new();
+    let mut connected = crate::fetch::Latencies::new();
     loop {
         let committed = store.changed()?;
         let reading = Arc::clone(&store);
@@ -277,28 +248,23 @@ pub async fn backfill<
         tokio::select! {
             result = committed => result?,
             event = peers.next() => {
-                let _ = track(event, &mut connected)?;
+                let _ = crate::fetch::track(event, &mut connected)?;
             }
         }
     }
     let mut backfill = Backfill {
         store,
         downloader,
-        connected,
+        fetch: Fetch::new(Direction::Descending, blocks_per_request, timeout, connected),
         held: JustificationsHeld::new(),
-        windows: BTreeMap::new(),
         required: None,
-        requests: FuturesUnordered::new(),
         fetching: None,
         queued: VecDeque::new(),
         body_through: None,
         recording: false,
         settling: true,
         job: None,
-        blocks_per_request,
         justifications,
-        timeout,
-        holds: crate::request::Backoff::default(),
     };
     let result = backfill
         .run(
@@ -329,6 +295,15 @@ fn refuse(
     report(*peer, *change);
 }
 
+/// Counts the bytes of a peer's answer in `response`.
+fn received(response: &Reply, counts: &watch::Sender<Counts>) {
+    if let Ok(Ok((bytes, _))) = response {
+        counts.send_modify(|counts| {
+            counts.bytes += u64::try_from(bytes.len()).expect("a length fits in u64");
+        });
+    }
+}
+
 /// The range fetch authenticates, from its lowest block down to `floor`.
 struct Fetching {
     ancestry: Ancestry,
@@ -352,7 +327,7 @@ fn push(
 
 /// Whether the window at `top` stays after the history start moves to `start`; a wanted window
 /// is shortened to it, and its exclusions no longer apply.
-fn keeps(top: u32, window: &mut Window, start: u32) -> bool {
+fn keeps(top: u32, window: &mut Window<Response>, start: u32) -> bool {
     if matches!(window.state, Delivery::Requested(_)) {
         return true;
     }
@@ -367,6 +342,12 @@ fn keeps(top: u32, window: &mut Window, start: u32) -> bool {
         }
     }
     true
+}
+
+/// The first block of the file range holding `top`, from `start`.
+fn floor(store: &Store, top: u32, start: u32) -> u32 {
+    let blocks_per_file = store.chain().blocks_per_file();
+    start.max(top / blocks_per_file * blocks_per_file)
 }
 
 /// Settles the held proof of `hash` alone against the warp target.
@@ -394,31 +375,6 @@ enum Proof {
     Wanted,
     Requested(Box<PeerId>),
     Verifying,
-}
-
-/// A request's target: a data window by its top block, or a required proof by its block.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Target {
-    Window(u32),
-    Proof(u32),
-}
-
-/// Whether a request's failure is one the peer may recover from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Failure {
-    Transient,
-    Lasting,
-}
-
-/// A peer's answer to the request for `target`, after `elapsed`.
-struct Answer {
-    target: Target,
-    peer: PeerId,
-    response: Result<
-        Result<(Vec<u8>, ProtocolName), RequestFailure>,
-        futures::channel::oneshot::Canceled,
-    >,
-    elapsed: Duration,
 }
 
 /// What the one record task finished.
@@ -450,12 +406,12 @@ type Job = core::pin::Pin<Box<dyn Future<Output = Result<Done, BackfillError>> +
 struct Backfill {
     store: Arc<Store>,
     downloader: Arc<Downloader>,
-    connected: Latencies,
+    /// The windows below the fetched range, each held once answered until the store keeps the
+    /// block above it.
+    fetch: Fetch<Response>,
     /// Authenticated justifications awaiting settlement.
     held: JustificationsHeld,
-    windows: BTreeMap<u32, Window>,
     required: Option<Required>,
-    requests: FuturesUnordered<futures::future::BoxFuture<'static, Answer>>,
     fetching: Option<Fetching>,
     /// Completed ranges awaiting the record task, highest first.
     queued: VecDeque<Ancestry>,
@@ -465,10 +421,7 @@ struct Backfill {
     /// Whether recorded ranges may hold justifications settlement has not reached.
     settling: bool,
     job: Option<Job>,
-    blocks_per_request: u32,
     justifications: usize,
-    timeout: Duration,
-    holds: crate::request::Backoff<(Target, PeerId, u32)>,
 }
 
 impl Backfill {
@@ -498,7 +451,7 @@ impl Backfill {
             self.request(counts).await?;
             // Drain queued connection facts before publishing the missing block. A transient
             // request hold also supplies its own wake-up, without another connection event.
-            if self.requests.is_empty() {
+            if self.fetch.requests.is_empty() {
                 if let Some(event) = peers.next().now_or_never() {
                     self.connect(event)?;
                     continue;
@@ -508,13 +461,13 @@ impl Backfill {
                 }
             }
             let turn = tokio::select! {
-                Some(answer) = self.requests.next() => Turn::Answer(answer),
+                Some(answer) = self.fetch.requests.next() => Turn::Answer(answer),
                 event = peers.next() => Turn::Event(event),
                 Some(done) = futures::future::OptionFuture::from(self.job.as_mut()) => {
                     Turn::Done(done)
                 },
                 changed = committed => Turn::Changed(changed),
-                () = self.holds.lapsed() => Turn::Retry,
+                () = self.fetch.holds.lapsed() => Turn::Retry,
             };
             match turn {
                 Turn::Answer(answer) => self.answered(answer, counts, handlers),
@@ -532,12 +485,6 @@ impl Backfill {
     /// The next block fetch must authenticate, while it fetches.
     fn next_block(&self) -> Option<u32> {
         self.fetching.as_ref()?.ancestry.next_number()
-    }
-
-    /// The first block of the file range holding `top`, from `start`.
-    fn floor(&self, top: u32, start: u32) -> u32 {
-        let blocks_per_file = self.store.chain().blocks_per_file();
-        start.max(top / blocks_per_file * blocks_per_file)
     }
 
     /// Follows the current history start without changing any request already sent.
@@ -559,7 +506,7 @@ impl Backfill {
             fetching.ancestry.prune(floor);
         }
         let first = self.fetching.as_ref().map(|fetching| fetching.start).unwrap_or(start);
-        self.windows.retain(|top, window| keeps(*top, window, first));
+        self.fetch.windows.retain(|top, window| keeps(*top, window, first));
         self.completed()
     }
 
@@ -569,8 +516,10 @@ impl Backfill {
         &mut self,
         report: &(dyn Fn(PeerId, ReputationChange) + Send + Sync),
     ) -> Result<(), BackfillError> {
+        // Bound: each pass consumes the held window at the next block, and a block not held
+        // ends it.
         while let Some(next) = self.next_block() {
-            let Some(mut entry) = self.windows.last_entry() else { break };
+            let Some(mut entry) = self.fetch.windows.last_entry() else { break };
             if *entry.key() != next || !matches!(entry.get().state, Delivery::Held(..)) {
                 break;
             }
@@ -589,7 +538,7 @@ impl Backfill {
             match kept {
                 Ok(kept) => {
                     if entry.get().asked.contains(&peer)
-                        && let Some(elapsed) = self.connected.get_mut(&peer)
+                        && let Some(elapsed) = self.fetch.connected.get_mut(&peer)
                     {
                         *elapsed = Some(response.elapsed);
                     }
@@ -601,7 +550,7 @@ impl Backfill {
                     let (top, window) = entry.remove_entry();
                     let floor = (top - (window.blocks - 1)).max(start);
                     if kept > floor {
-                        let _ = self.windows.insert(kept - 1, Window::wanted(kept - floor));
+                        let _ = self.fetch.windows.insert(kept - 1, Window::wanted(kept - floor));
                     }
                     self.completed()?;
                 }
@@ -625,7 +574,7 @@ impl Backfill {
             self.body_through = Some(fetching.ancestry.floor().saturating_sub(1));
         } else if lowest > start && lowest != 0 {
             self.fetching = Some(Fetching {
-                ancestry: fetching.ancestry.next(self.floor(lowest - 1, start))?,
+                ancestry: fetching.ancestry.next(floor(&self.store, lowest - 1, start))?,
                 start,
             });
         }
@@ -684,14 +633,14 @@ impl Backfill {
         let start = self.store.window().floor();
         let lowest = self.store.lowest_number().ok_or(shukuzo_store::StoreError::MissingHead)?;
         if lowest > start && lowest != 0 {
-            let floor = self.floor(lowest - 1, start);
+            let floor = floor(&self.store, lowest - 1, start);
             self.fetching = Some(Fetching { ancestry: self.store.ancestry(floor)?, start });
             return Ok(true);
         }
         let hole = self.store.body_hole(self.body_through)?;
         if let Some(ancestry) = hole {
-            self.windows.retain(|_, window| matches!(window.state, Delivery::Requested(_)));
-            if self.requests.is_empty() {
+            self.fetch.windows.retain(|_, window| matches!(window.state, Delivery::Requested(_)));
+            if self.fetch.requests.is_empty() {
                 let body_floor = ancestry.floor();
                 self.fetching = Some(Fetching { ancestry, start: body_floor });
             }
@@ -779,7 +728,7 @@ impl Backfill {
             Done::Proof { number, peer, elapsed, kept } => match kept {
                 Ok(_) => {
                     if self.required.as_ref().is_some_and(|required| required.asked.contains(&peer))
-                        && let Some(latency) = self.connected.get_mut(&peer)
+                        && let Some(latency) = self.fetch.connected.get_mut(&peer)
                     {
                         *latency = Some(elapsed);
                     }
@@ -817,79 +766,54 @@ impl Backfill {
             if horizon <= fetching.start || horizon == 0 {
                 break;
             }
-            horizon = self.floor(horizon - 1, fetching.start);
+            horizon = floor(&self.store, horizon - 1, fetching.start);
         }
-        let next_block = fetching.ancestry.next_number();
-        loop {
-            // reason: the windows run contiguously down from the block below `below`; planning
-            // stops at the horizon, whose last window may end at genesis.
-            let next = match self.windows.first_key_value() {
-                Some((top, window)) => top.checked_sub(window.blocks),
-                None => next_block,
-            };
-            let Some(top) = next.filter(|top| *top >= horizon) else { break };
-            let floor = self.floor(top, fetching.start);
-            let _ = self
-                .windows
-                .insert(top, Window::wanted(self.blocks_per_request.min(top - floor + 1)));
-        }
-    }
-
-    /// Releases the exclusions of the holds that expired, after dropping those of peers that
-    /// are no longer connected.
-    fn release_expired(&mut self) {
-        self.holds.retain(|(_, peer, _)| self.connected.contains_key(peer));
-        // Expiry releases this peer's exclusion even while another peer owns the request.
-        // Its durable send count remains independent of both the hold and the downloader.
-        for (target, peer, blocks) in self.holds.expired() {
-            match target {
-                Target::Window(top) => {
-                    if let Some(window) = self.windows.get_mut(&top)
-                        && window.blocks == blocks
-                    {
-                        let _ = window.asked.remove(&peer);
-                    }
-                }
-                Target::Proof(number) => {
-                    if let Some(required) = &mut self.required
-                        && required.number == number
-                    {
-                        let _ = required.asked.remove(&peer);
-                    }
-                }
-            }
-        }
+        // reason: the windows run contiguously down from the block below the fetched range's
+        // lowest; planning stops at the horizon, whose last window may end at genesis.
+        let (next, start, store) = (fetching.ancestry.next_number(), fetching.start, &self.store);
+        self.fetch.plan(next, horizon, |top| floor(store, top, start));
     }
 
     /// Asks each idle connected peer for the required proof, then for the nearest wanted window
     /// it has not failed, one request per peer.
     async fn request(&mut self, counts: &watch::Sender<Counts>) -> Result<(), BackfillError> {
-        self.release_expired();
-        let mut busy: BTreeSet<_> = self
-            .windows
-            .values()
-            .filter_map(|window| match window.state {
-                Delivery::Requested(peer) => Some(peer),
-                Delivery::Wanted | Delivery::Held(..) => None,
-            })
-            .chain(self.required.as_ref().and_then(|required| match &required.state {
-                Proof::Requested(peer) => Some(**peer),
-                Proof::Wanted | Proof::Verifying => None,
-            }))
-            .collect();
-        let mut asks = Vec::new();
+        let proof = &mut self.required;
+        self.fetch.release_expired(|number, peer| {
+            if let Some(required) = proof.as_mut()
+                && required.number == number
+            {
+                let _ = required.asked.remove(&peer);
+            }
+        });
+        let mut busy = self.fetch.busy();
+        busy.extend(self.required.as_ref().and_then(|required| match &required.state {
+            Proof::Requested(peer) => Some(**peer),
+            Proof::Wanted | Proof::Verifying => None,
+        }));
         if let Some(required) = &mut self.required
             && matches!(required.state, Proof::Wanted)
         {
-            while let Some(peer) = select_peer(holders(&self.connected), &busy, &required.asked) {
+            // Bound: each pass adds the selected peer to `asked`, which the next selection
+            // excludes, so the connected peers bound the passes.
+            while let Some(peer) = crate::request::select_peer(
+                crate::fetch::holders(&self.fetch.connected),
+                &busy,
+                &required.asked,
+            ) {
                 let _ = required.asked.insert(peer);
-                let request = block_request(required.number, 1, BlockAttributes::JUSTIFICATION);
+                let request = crate::fetch::block_request(
+                    required.number,
+                    1,
+                    BlockAttributes::JUSTIFICATION,
+                    Direction::Descending,
+                );
                 let Some(reserved) = self.downloader.reserve(&peer, request).await? else {
                     continue;
                 };
                 let _ = busy.insert(peer);
                 required.state = Proof::Requested(Box::new(peer));
-                asks.push((Target::Proof(required.number), peer, reserved));
+                counts.send_modify(|counts| counts.requested += 1);
+                self.fetch.send(Target::Proof(required.number), &peer, reserved);
                 break;
             }
         }
@@ -897,30 +821,10 @@ impl Backfill {
         if self.fetching.as_ref().is_none_or(|fetching| !fetching.ancestry.repairs_bodies()) {
             fields |= BlockAttributes::JUSTIFICATION;
         }
-        for (top, window) in self.windows.iter_mut().rev() {
-            if !matches!(window.state, Delivery::Wanted) {
-                continue;
-            }
-            while let Some(peer) = select_peer(holders(&self.connected), &busy, &window.asked) {
-                let _ = window.asked.insert(peer);
-                let request = block_request(*top, window.blocks, fields);
-                let Some(reserved) = self.downloader.reserve(&peer, request).await? else {
-                    continue;
-                };
-                let _ = busy.insert(peer);
-                window.state = Delivery::Requested(peer);
-                asks.push((Target::Window(*top), peer, reserved));
-                break;
-            }
-        }
-        for (target, peer, reserved) in asks {
-            counts.send_modify(|counts| counts.requested += 1);
-            self.requests.push(Box::pin(async move {
-                let started = tokio::time::Instant::now();
-                let response = reserved.send().await;
-                Answer { target, peer, response, elapsed: started.elapsed() }
-            }));
-        }
+        let sent = self.fetch.request(&self.downloader, &mut busy, fields).await?;
+        counts.send_modify(|counts| {
+            counts.requested += u64::try_from(sent).expect("a count fits in u64");
+        });
         Ok(())
     }
 
@@ -933,7 +837,12 @@ impl Backfill {
             return Some(required.number);
         }
         let next = self.next_block()?;
-        if self.windows.get(&next).is_some_and(|window| matches!(window.state, Delivery::Wanted)) {
+        if self
+            .fetch
+            .windows
+            .get(&next)
+            .is_some_and(|window| matches!(window.state, Delivery::Wanted))
+        {
             Some(next)
         } else {
             None
@@ -945,15 +854,9 @@ impl Backfill {
     /// peer leaves with what was learned of it. Durable send counts still bound identical
     /// requests after reconnecting. A closed subscription is an error rather than an end of backfill.
     fn connect(&mut self, event: Option<SyncEvent>) -> Result<(), BackfillError> {
-        let disconnected = match &event {
-            Some(SyncEvent::PeerDisconnected(peer)) => Some(*peer),
-            Some(SyncEvent::PeerConnected(_)) | None => None,
-        };
-        let Some(peer) = track(event, &mut self.connected)?.or(disconnected) else { return Ok(()) };
-        for window in self.windows.values_mut() {
-            let _ = window.asked.remove(&peer);
-        }
-        if let Some(required) = &mut self.required {
+        if let Some(peer) = self.fetch.connect(event)?
+            && let Some(required) = &mut self.required
+        {
             let _ = required.asked.remove(&peer);
         }
         Ok(())
@@ -967,16 +870,9 @@ impl Backfill {
         counts: &watch::Sender<Counts>,
         handlers: &Reporting<'_>,
     ) {
-        let failure = match &answer.response {
-            Ok(Err(failure)) if crate::request::transient(failure) => Failure::Transient,
-            Err(_) => Failure::Transient,
-            Ok(Err(_) | Ok(_)) => Failure::Lasting,
-        };
         match answer.target {
-            Target::Window(top) => self.answered_window(top, answer, failure, counts, handlers),
-            Target::Proof(number) => {
-                self.answered_proof(number, answer, failure, counts, handlers);
-            }
+            Target::Window(top) => self.answered_window(top, answer, counts, handlers),
+            Target::Proof(number) => self.answered_proof(number, answer, counts, handlers),
         }
     }
 
@@ -986,28 +882,17 @@ impl Backfill {
         &mut self,
         top: u32,
         answer: Answer,
-        failure: Failure,
         counts: &watch::Sender<Counts>,
         handlers: &Reporting<'_>,
     ) {
-        let Answer { target, peer, response, elapsed } = answer;
         let Handlers { report, disconnect: _ } = *handlers;
-        let mut window = match self.windows.entry(top) {
-            std::collections::btree_map::Entry::Occupied(entry) if matches!(entry.get().state, Delivery::Requested(asked) if asked == peer) => {
-                entry.remove()
-            }
-            std::collections::btree_map::Entry::Occupied(_)
-            | std::collections::btree_map::Entry::Vacant(_) => return,
-        };
-        window.state = Delivery::Wanted;
-        self.holds.remove(&(target, peer, window.blocks));
-        if failure == Failure::Transient {
-            self.holds.hold((target, peer, window.blocks), self.timeout.saturating_sub(elapsed));
-        }
-        let (waiting, waiting_bytes) = waiting_proofs(&self.windows);
+        let Some(mut window) = self.fetch.answered(top, &answer) else { return };
+        let Answer { target: _, peer, response, elapsed } = answer;
+        let (waiting, waiting_bytes) = waiting_proofs(&self.fetch.windows);
         let holding = self.held.len() + waiting;
         let holding_bytes = justification_bytes(&self.held) + waiting_bytes;
-        match served(response, &peer, window.blocks, counts, handlers) {
+        received(&response, counts);
+        match crate::fetch::served(response, &peer, window.blocks, handlers) {
             Served::Blocks(blocks) => match Response::new(
                 &peer,
                 blocks,
@@ -1024,7 +909,7 @@ impl Backfill {
             Served::Empty | Served::Failed(None) => {}
             Served::Failed(Some(change)) => report(peer, change),
         }
-        let _ = self.windows.insert(top, window);
+        let _ = self.fetch.windows.insert(top, window);
     }
 
     /// Applies the answer to the request for the required proof of block `number`: it is
@@ -1033,23 +918,20 @@ impl Backfill {
         &mut self,
         number: u32,
         answer: Answer,
-        failure: Failure,
         counts: &watch::Sender<Counts>,
         handlers: &Reporting<'_>,
     ) {
-        let Answer { target, peer, response, elapsed } = answer;
         let Handlers { report, disconnect: _ } = *handlers;
         let Some(required) = self.required.as_mut().filter(|required| {
             required.number == number
-                && matches!(&required.state, Proof::Requested(asked) if **asked == peer)
+                && matches!(&required.state, Proof::Requested(asked) if **asked == answer.peer)
         }) else {
             return;
         };
-        self.holds.remove(&(target, peer, 1));
-        if failure == Failure::Transient {
-            self.holds.hold((target, peer, 1), self.timeout.saturating_sub(elapsed));
-        }
-        match served(response, &peer, 1, counts, handlers) {
+        self.fetch.hold(&Hold { target: answer.target, peer: answer.peer, blocks: 1 }, &answer);
+        let Answer { target: _, peer, response, elapsed } = answer;
+        received(&response, counts);
+        match crate::fetch::served(response, &peer, 1, handlers) {
             Served::Blocks(blocks) => {
                 counts.send_modify(|counts| counts.held += 1);
                 required.state = Proof::Verifying;
@@ -1075,67 +957,6 @@ enum Turn {
     Done(Result<Done, BackfillError>),
     Changed(Result<(), shukuzo_store::StoreError>),
     Retry,
-}
-
-fn block_request(number: u32, blocks: u32, fields: BlockAttributes) -> BlockRequest<Block> {
-    BlockRequest::<Block> {
-        id: 0,
-        fields,
-        from: FromBlock::Number(number),
-        direction: Direction::Descending,
-        max: Some(blocks),
-    }
-}
-
-/// What a peer's answer to a request gave.
-enum Served {
-    Blocks(Vec<sc_network_sync::BlockData>),
-    /// No block: the SDK's block request handler answers so for a block it holds no header or
-    /// requested body of (`block_request_handler.rs:368-407`).
-    Empty,
-    /// Nothing to keep, and the reputation change of the peer that answered, if it was at fault.
-    Failed(Option<ReputationChange>),
-}
-
-/// What a response to a request for at most `blocks` blocks gave: request failures report sync's
-/// penalties and disconnect sync's failure set through `disconnect`.
-fn served(
-    response: Result<
-        Result<(Vec<u8>, ProtocolName), RequestFailure>,
-        futures::channel::oneshot::Canceled,
-    >,
-    peer: &PeerId,
-    blocks: u32,
-    counts: &watch::Sender<Counts>,
-    handlers: &Reporting<'_>,
-) -> Served {
-    let Handlers { report, disconnect } = *handlers;
-    match response {
-        Ok(Ok((bytes, _))) => {
-            counts.send_modify(|counts| {
-                counts.bytes += u64::try_from(bytes.len()).expect("a length fits in u64")
-            });
-            match crate::request::block_response(&bytes, blocks) {
-                Ok(decoded) if decoded.blocks.is_empty() => Served::Empty,
-                Err(BlockResponseError::ExtractionFailed(_)) => {
-                    Served::Failed(Some(rep::NOT_REQUESTED))
-                }
-                Ok(decoded) => Served::Blocks(decoded.blocks),
-                Err(BlockResponseError::DecodeFailed(_)) => Served::Failed(Some(rep::BAD_MESSAGE)),
-            }
-        }
-        Ok(Err(failure)) => {
-            let (change, disconnecting) = failed(&failure);
-            if let Some(change) = change {
-                report(*peer, change);
-            }
-            if disconnecting {
-                disconnect(*peer);
-            }
-            Served::Failed(None)
-        }
-        Err(_) => Served::Failed(None),
-    }
 }
 
 /// Settles the held proofs of `blocks` from `floor` on the blocking pool.
@@ -1205,27 +1026,6 @@ fn with_proofs(
     Ok(proven)
 }
 
-/// Applies sync's `event` to the `connected` peers, returning a peer that connected.
-fn track(
-    event: Option<SyncEvent>,
-    connected: &mut Latencies,
-) -> Result<Option<PeerId>, BackfillError> {
-    let event = event.ok_or(BackfillError::PeerEvents)?;
-    Ok(match event {
-        SyncEvent::PeerConnected(peer) => match connected.entry(peer) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let _ = entry.insert(None);
-                Some(peer)
-            }
-            std::collections::btree_map::Entry::Occupied(_) => None,
-        },
-        SyncEvent::PeerDisconnected(peer) => {
-            let _ = connected.remove(&peer);
-            None
-        }
-    })
-}
-
 /// A store result, with an input the store refuses as its source's fault handed back as the
 /// reputation change of the peer that served it.
 fn refused<T>(
@@ -1242,12 +1042,12 @@ fn refused<T>(
             );
             Ok(Err(rep::VERIFICATION_FAIL))
         }
-        Err(error) => Err(BackfillError::from(error)),
+        Err(failure) => Err(BackfillError::from(failure)),
     }
 }
 
 /// The count and bytes of justifications waiting for the block above their response.
-fn waiting_proofs(windows: &BTreeMap<u32, Window>) -> (usize, usize) {
+fn waiting_proofs(windows: &BTreeMap<u32, Window<Response>>) -> (usize, usize) {
     windows.values().fold((0, 0), |(count, bytes), window| match &window.state {
         Delivery::Held(response) => (
             count + response.justifications.len(),
@@ -1261,7 +1061,7 @@ fn justification_bytes(proofs: &JustificationsHeld) -> usize {
     proofs.values().map(|(_, proof, _)| proof.len()).sum()
 }
 
-fn header(
+pub(crate) fn header(
     block: &sc_network_sync::BlockData,
 ) -> Result<shukuzo_core::block::Header, ReputationChange> {
     if block.header.is_empty() {
@@ -1276,7 +1076,7 @@ fn header(
 /// A served block's justifications, taken out of `block`; a peer that does not support multiple
 /// justifications sends GRANDPA's alone, as sync maps it (`chain_sync.rs`
 /// `legacy_justification_mapping`).
-fn legacy(
+pub(crate) fn legacy(
     block: &mut sc_network_sync::BlockData,
 ) -> Result<Option<Justifications>, ReputationChange> {
     let justifications = core::mem::take(&mut block.justifications);

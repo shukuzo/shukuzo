@@ -440,7 +440,9 @@ impl Replay {
             let block = timed(&mut self.stages.trie, || {
                 Materialized::received(&target.state()?, header, main, children)
             })?;
-            timed(&mut self.stages.commit, || target.commit(block, body, &finalized))?;
+            timed(&mut self.stages.commit, || {
+                target.commit(block, body, finalized.justification())
+            })?;
             drop(import_guard);
             // reason: a commit waits for closing to drain the segments before it, so closing runs
             // after each commit, as the node's closing worker does.

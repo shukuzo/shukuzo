@@ -301,6 +301,17 @@ pub enum StoreError {
         /// The genesis hash found.
         found: H256,
     },
+    /// The SDK client's state for the import of target `block` holds another `:code` than the
+    /// target's state.
+    ImportedCode {
+        /// The target's number.
+        block: u32,
+    },
+    /// The SDK client's state for the import of target `block` holds keys besides `:code`.
+    ImportedKeys {
+        /// The target's number.
+        block: u32,
+    },
     /// The rows received for `block` are not its state difference: canonicalizing them rewrites
     /// a row.
     InexactBlock {
@@ -804,6 +815,8 @@ impl StoreError {
             | Self::ChainMismatch { genesis: _ }
             | Self::ChainSpecMismatch { input: _, used: _ }
             | Self::CheckpointMismatch { block: _ }
+            | Self::ImportedCode { block: _ }
+            | Self::ImportedKeys { block: _ }
             | Self::InvalidBlock { hash: _ }
             | Self::InvalidBlocksPerFile
             | Self::InvalidCursor
@@ -1099,6 +1112,12 @@ impl StoreError {
             ),
             Self::GenesisMismatch { found } => {
                 write!(out, "genesis {found:#x} differs from the chain's")
+            }
+            Self::ImportedCode { block } => {
+                write!(out, "the state import of block {block} holds another :code than its state")
+            }
+            Self::ImportedKeys { block } => {
+                write!(out, "the state import of block {block} holds keys besides :code")
             }
             Self::InexactBlock { block } => {
                 write!(out, "block {block}'s received rows are not its state difference")
@@ -1446,6 +1465,8 @@ impl error::Error for StoreError {
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileLengthMismatch { file: _ }
             | Self::GenesisMismatch { found: _ }
+            | Self::ImportedCode { block: _ }
+            | Self::ImportedKeys { block: _ }
             | Self::InexactBlock { block: _ }
             | Self::InsufficientMemory
             | Self::InvalidAuthorities
