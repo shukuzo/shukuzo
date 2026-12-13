@@ -23,96 +23,29 @@ use std::collections::BTreeMap;
 static ALLOCATOR: Counting<System> = Counting(System);
 
 std::thread_local! {
-    /// The calls each method received on this test thread, by method name.
-    #[expect(clippy::disallowed_types, reason = "a per-thread count read by this thread's tests")]
-    static CALLS: Cell<BTreeMap<String, usize>> = const { Cell::new(BTreeMap::new()) };
     /// The modules created on this test thread, by the BLAKE2-256 hash of their binary.
     #[expect(clippy::disallowed_types, reason = "a per-thread count read by this thread's tests")]
     static MODULES: Cell<BTreeMap<[u8; 32], usize>> = const { Cell::new(BTreeMap::new()) };
     /// Specialized host wrappers entered by runtime calls on this test thread.
     #[expect(clippy::disallowed_types, reason = "a per-thread count read by its own hot-path test")]
     static HOST_CALLS: Cell<usize> = const { Cell::new(0) };
-    /// The target and name of each span the host functions of this thread's runtime calls opened
-    /// while this thread records them, `None` while it does not.
-    #[expect(clippy::disallowed_types, reason = "a per-thread record of one thread, read only by its test")]
-    static SPANS: Cell<Option<Vec<(&'static str, &'static str)>>> = const { Cell::new(None) };
 }
 
 /// Adds `amount` to the count of `site` on this thread.
-pub(crate) fn count(site: &Site<'_>, amount: usize) {
-    match *site {
-        // reason: a method this thread counted before takes no allocation, which the allocation
-        // tests of a call would see.
-        Site::Called(method) => CALLS.with(|calls| {
-            let mut held = calls.take();
-            match held.get_mut(method) {
-                Some(count) => *count += amount,
-                None => {
-                    let _ = held.insert(method.to_owned(), amount);
-                }
-            }
-            calls.set(held);
+pub(crate) fn count(site: Site<'_>, amount: usize) {
+    match site {
+        Site::Created(binary) => MODULES.with(|counts| {
+            let mut held = counts.take();
+            *held.entry(sp_crypto_hashing::blake2_256(binary)).or_default() += amount;
+            counts.set(held);
         }),
-        Site::Created(binary) => add(&MODULES, sp_crypto_hashing::blake2_256(binary), amount),
         Site::HostCall => HOST_CALLS.set(HOST_CALLS.get() + amount),
     }
-}
-
-/// Adds `amount` to the count of `key` in one of this thread's counts.
-fn add<K: Ord>(
-    counts: &'static std::thread::LocalKey<Cell<BTreeMap<K, usize>>>,
-    key: K,
-    amount: usize,
-) {
-    counts.with(|counts| {
-        let mut held = counts.take();
-        *held.entry(key).or_default() += amount;
-        counts.set(held);
-    });
-}
-
-/// The count of `key` in one of this thread's counts.
-fn count_of<K: Ord>(
-    counts: &'static std::thread::LocalKey<Cell<BTreeMap<K, usize>>>,
-    key: &K,
-) -> usize {
-    counts.with(|counts| {
-        let held = counts.take();
-        let count = held.get(key).copied().unwrap_or(0);
-        counts.set(held);
-        count
-    })
-}
-
-/// The calls `method` received on this thread so far.
-fn calls(method: &str) -> usize {
-    count_of(&CALLS, &method.to_owned())
 }
 
 /// The specialized host wrappers entered on this thread so far.
 fn host_calls() -> usize {
     HOST_CALLS.get()
-}
-
-/// Records the target and name of the span `span` builds, which no subscriber sees, while this
-/// thread records spans.
-pub(crate) fn spanned(span: &dyn Fn() -> tracing::Span) {
-    SPANS.with(|spans| {
-        let Some(mut recorded) = spans.take() else { return };
-        let span =
-            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), span);
-        let metadata = span.metadata().expect("a host function's span has its callsite's metadata");
-        recorded.push((metadata.target(), metadata.name()));
-        spans.set(Some(recorded));
-    });
-}
-
-/// Records the spans the host functions of this thread's runtime calls open during `calls`, and
-/// returns their targets and names in order.
-fn spans(calls: impl FnOnce()) -> Vec<(&'static str, &'static str)> {
-    SPANS.with(|spans| spans.set(Some(Vec::new())));
-    calls();
-    SPANS.with(Cell::take).expect("the spans of this thread are recorded until the calls return")
 }
 
 const MODULE: &str = r#"(module
@@ -149,14 +82,6 @@ fn code<'a>(fetcher: &'a WrappedRuntimeCode<'a>) -> RuntimeCode<'a> {
         hash: sp_core::hashing::blake2_256(&fetcher.0).to_vec(),
         heap_pages: None,
     }
-}
-
-/// The engine self-test passes on every target Shukuzo runs on, so the engine initializes
-/// memory copy-on-write, as the SDK's does there.
-#[test]
-fn reused_slots_present_the_initial_image() {
-    let config = crate::config(None).expect("config");
-    assert!(crate::reuse_restores_memory(&config).expect("self-test"));
 }
 
 #[test]
@@ -254,7 +179,12 @@ fn made(wasm: &[u8]) -> usize {
     let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm)
         .expect("a runtime the executor prepares is a blob");
     let binary = crate::sized(blob, 2).expect("a runtime the executor prepares is sized");
-    count_of(&MODULES, &sp_crypto_hashing::blake2_256(&binary))
+    MODULES.with(|counts| {
+        let held = counts.take();
+        let count = held.get(&sp_crypto_hashing::blake2_256(&binary)).copied().unwrap_or(0);
+        counts.set(held);
+        count
+    })
 }
 
 /// An importer runs the runtime it ran last again without the cache: however many runtimes readers
@@ -298,84 +228,6 @@ fn readers_never_make_an_importer_prepare_its_runtime_again() {
     assert_eq!(made(&new), 1, "the upgrade prepared the new runtime once");
     run(&importer, &old);
     assert_eq!(made(&old), 3, "the importer let the old runtime go");
-}
-
-/// Each call through `CodeExecutor::call` counts once for its method: one that runs, one whose
-/// export the runtime lacks, and one refused before it enters Wasm, for an on-chain heap past Wasm's
-/// memory limit.
-#[test]
-fn every_call_counts_once_whether_it_runs_fails_or_is_refused() {
-    let executor = executor();
-    let wasm = wat::parse_str(MODULE).expect("module");
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    for (method, heap_pages, runs) in
-        [("empty", None, true), ("absent", None, false), ("empty", Some(1_u64 << 20), false)]
-    {
-        let runtime = RuntimeCode {
-            code_fetcher: &fetcher,
-            hash: sp_core::hashing::blake2_256(&wasm).to_vec(),
-            heap_pages,
-        };
-        let before = calls(method);
-        let answer = executor
-            .call(&mut BasicExternalities::new_empty(), &runtime, method, &[], CallContext::Onchain)
-            .0;
-        assert_eq!(answer.is_ok(), runs, "{method} {heap_pages:?}: {answer:?}");
-        assert_eq!(calls(method) - before, 1, "{method} {heap_pages:?}");
-    }
-}
-
-/// The host functions open sp-io's spans, in the order the runtime calls them, as the SDK's
-/// generated host functions do, in every profile: the probe records each span's target and name
-/// where the host function builds it, whether or not a subscriber enables the trace level. The
-/// SDK's executor runs sp-io's own host functions, which open these spans where the trace level is
-/// on, and passes no probe.
-#[test]
-fn host_functions_open_the_sdk_spans() {
-    let sdk = sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
-    let ours = executor();
-    let wasm = wat::parse_str(
-        r#"(module
-            (import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))
-            (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
-            (import "env" "ext_hashing_twox_128_version_1" (func $twox_128 (param i64) (result i32)))
-            (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
-            (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-            (memory (export "memory") 1)
-            (global (export "__heap_base") i32 (i32.const 1024))
-            (func (export "spans") (param i32 i32) (result i64)
-                (call $free (call $malloc (i32.const 8)))
-                (drop (call $twox_128 (i64.const 0x400000000)))
-                (drop (call $get (i64.const 0)))
-                (call $set (i64.const 0) (i64.const 0))
-                (i64.const 0)))"#,
-    )
-    .expect("module");
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    let code = code(&fetcher);
-    let sdk = spans(|| {
-        let answer = sdk
-            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
-            .0;
-        assert_eq!(format!("{answer:?}"), "Ok([])");
-    });
-    let ours = spans(|| {
-        let answer = ours
-            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
-            .0;
-        assert_eq!(format!("{answer:?}"), "Ok([])");
-    });
-    assert!(sdk.is_empty(), "{sdk:?}");
-    assert_eq!(
-        ours,
-        [
-            ("sp_io::allocator", "malloc_version_1"),
-            ("sp_io::allocator", "free_version_1"),
-            ("sp_io::hashing", "twox_128_version_1"),
-            ("sp_io::storage", "get_version_1"),
-            ("sp_io::storage", "set_version_1"),
-        ]
-    );
 }
 
 #[test]
@@ -1023,78 +875,107 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
     }
 
     let executor = executor();
-    let (entered, preparing) = sync_channel(1);
-    let (release, released) = sync_channel(1);
-    let fetcher = Arc::new(Fetch {
-        wasm: wat::parse_str(
-            r#"(module
-                (memory (export "memory") 1)
-                (global (export "__heap_base") i32 (i32.const 1024))
-                (func (export "Core_version") (param i32 i32) (result i64) (i64.const 0)))"#,
-        )
-        .expect("module"),
-        count: AtomicUsize::new(0),
-        entered,
-        released: parking_lot::Mutex::new(released),
-    });
-    let id = crate::Id {
-        code_hash: sp_core::hashing::blake2_256(&fetcher.wasm).to_vec(),
-        heap_pages: 2,
-    };
-    let start = || {
-        let executor = executor.clone();
-        let fetcher = Arc::clone(&fetcher);
-        let hash = id.code_hash.clone();
-        let (send, receive) = sync_channel(1);
-        let _worker = std::thread::spawn(move || {
-            let answer = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let code = RuntimeCode { code_fetcher: fetcher.as_ref(), hash, heap_pages: None };
-                executor.runtime(&mut BasicExternalities::default(), &code, 2).map(|_| ())
-            }));
-            let _sent = send.send(answer);
+    let invalid = r#"(module
+        (memory (export "memory") 1)
+        (global (export "__heap_base") i32 (i32.const 1024))
+        (func (export "Core_version") (param i32 i32) (result i64) (i64.const 0)))"#;
+    let held = MODULE.replace("empty", "held");
+    for (module, succeeds) in [(invalid, false), (held.as_str(), true)] {
+        let (entered, preparing) = sync_channel(1);
+        let (release, released) = sync_channel(1);
+        let fetcher = Arc::new(Fetch {
+            wasm: wat::parse_str(module).expect("module"),
+            count: AtomicUsize::new(0),
+            entered,
+            released: parking_lot::Mutex::new(released),
         });
-        receive
-    };
-    let first = start();
-    assert_eq!(preparing.recv_timeout(DEADLINE).expect("first preparation entered"), 1);
-    let second = start();
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        // The map and both callers must hold the same pending cell before the first fetch returns.
-        let joined = executor.shared.runtimes.try_lock().is_some_and(|runtimes| {
-            runtimes.preparing.get(&id).is_some_and(|prepared| {
-                prepared.runtime.get().is_none() && Arc::strong_count(prepared) == 3
-            })
-        });
-        if joined {
-            break;
-        }
-        assert!(Instant::now() < deadline, "second caller did not join the pending preparation");
-        std::thread::yield_now();
-    }
-    assert_eq!(fetcher.count.load(Ordering::SeqCst), 1);
-    release.send(()).expect("first preparation released");
-    for (number, result) in (1..=2).zip([first, second]) {
-        let answer = match result.recv_timeout(DEADLINE).expect("caller completed") {
-            Ok(answer) => answer,
-            Err(panic) => std::panic::resume_unwind(panic),
+        let id = crate::Id {
+            code_hash: sp_core::hashing::blake2_256(&fetcher.wasm).to_vec(),
+            heap_pages: 2,
         };
-        let error = answer.unwrap_err();
-        assert!(
-            matches!(error, CallError::Prepare(sc_executor::error::WasmError::Instantiation(ref message))
-                if message == "failed to decode \"Core_version\" result using old runtime version"),
-            "{error:?}"
-        );
-        if number == 1 {
-            assert_eq!(
-                preparing.recv_timeout(DEADLINE).expect("waiting caller retries preparation"),
-                2
+        let start = || {
+            let executor = executor.clone();
+            let fetcher = Arc::clone(&fetcher);
+            let hash = id.code_hash.clone();
+            let (send, receive) = sync_channel(1);
+            let _worker = std::thread::spawn(move || {
+                let answer = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let code =
+                        RuntimeCode { code_fetcher: fetcher.as_ref(), hash, heap_pages: None };
+                    executor.runtime(&mut BasicExternalities::default(), &code, 2)
+                }));
+                let _sent = send.send(answer);
+            });
+            receive
+        };
+        let first = start();
+        assert_eq!(preparing.recv_timeout(DEADLINE).expect("first preparation entered"), 1);
+        let second = start();
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            // The map and both callers must hold the same pending cell before the first fetch returns.
+            let joined = executor.shared.runtimes.try_lock().is_some_and(|runtimes| {
+                runtimes.preparing.get(&id).is_some_and(|prepared| {
+                    prepared.runtime.get().is_none() && Arc::strong_count(prepared) == 3
+                })
+            });
+            if joined {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second caller did not join the pending preparation"
             );
-            release.send(()).expect("second preparation released");
+            std::thread::yield_now();
         }
+        assert_eq!(fetcher.count.load(Ordering::SeqCst), 1);
+        if succeeds {
+            let wasm = wat::parse_str(MODULE).expect("other module");
+            let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+            let other = executor
+                .call(
+                    &mut BasicExternalities::default(),
+                    &code(&fetcher),
+                    "empty",
+                    &[],
+                    CallContext::Onchain,
+                )
+                .0
+                .expect("other runtime completes while both callers wait");
+            assert_eq!(other, b"");
+        }
+        release.send(()).expect("first preparation released");
+        let mut shared = None;
+        for (number, result) in (1..=2).zip([first, second]) {
+            let answer = match result.recv_timeout(DEADLINE).expect("caller completed") {
+                Ok(answer) => answer,
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+            if succeeds {
+                let runtime = answer.expect("shared preparation");
+                if let Some(first) = &shared {
+                    assert!(Arc::ptr_eq(first, &runtime));
+                }
+                shared = Some(runtime);
+                continue;
+            }
+            let Err(error) = answer else { panic!("invalid version accepted") };
+            assert!(
+                matches!(error, CallError::Prepare(sc_executor::error::WasmError::Instantiation(ref message))
+                    if message == "failed to decode \"Core_version\" result using old runtime version"),
+                "{error:?}"
+            );
+            if number == 1 {
+                assert_eq!(
+                    preparing.recv_timeout(DEADLINE).expect("waiting caller retries preparation"),
+                    2
+                );
+                release.send(()).expect("second preparation released");
+            }
+        }
+        assert_eq!(fetcher.count.load(Ordering::SeqCst), if succeeds { 1 } else { 2 });
+        assert!(executor.shared.runtimes.lock().preparing.is_empty());
     }
-    assert_eq!(fetcher.count.load(Ordering::SeqCst), 2);
-    assert!(executor.shared.runtimes.lock().preparing.is_empty());
     let (send, completion) = sync_channel(1);
     let _worker = std::thread::spawn(move || {
         let wasm = wat::parse_str(MODULE).expect("module");

@@ -920,14 +920,14 @@ pub(crate) fn entry(input: &str) -> Result<Entry, ArgumentError> {
         // pallet's construct_runtime name and the item's storage prefix, in every runtime.
         return Ok(Entry::Main(Entry::of(&encode_storage_key_prefix(prefix, entry)).into_owned()));
     }
-    let Some(path) = shukuzo_sql::identifier::type_path(input) else {
+    let Some(path) = shukuzo_core::identifier::type_path(input) else {
         return Err(ArgumentError::Entry);
     };
     Ok(Entry::Index(path))
 }
 
 pub(crate) fn block(input: &str) -> Result<BlockId<Block>, ArgumentError> {
-    shukuzo_sql::identifier::block_id(input).ok_or(ArgumentError::Block)
+    shukuzo_core::identifier::block_id(input).ok_or(ArgumentError::Block)
 }
 
 #[cfg(test)]

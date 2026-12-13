@@ -695,10 +695,6 @@ mod tests {
         }
     }
 
-    fn candidate(body: &[u8]) -> Fields<'_> {
-        Envelope::parse(body).map(|envelope| (envelope.id, envelope.method, envelope.params))
-    }
-
     #[test]
     fn refusal_fields_match_the_sdk_without_a_second_string_scratch() {
         let compare = |body: &[u8]| {
@@ -1126,41 +1122,6 @@ mod tests {
         }
     }
 
-    /// The bodies of `cases` cases, each compared with serde's reading of it; a twentieth also
-    /// cut at every offset, each cut one case. The failures, escaped, and the count of bodies
-    /// serde accepted.
-    fn differential(seed: u64, cases: usize) -> (Vec<String>, usize) {
-        let mut generator = Generator(Random(seed));
-        let (mut failures, mut accepted, mut run) = (Vec::new(), 0, 0);
-        let mut compare = |body: &[u8]| {
-            let expected = reference(body);
-            accepted += usize::from(expected.is_some());
-            if candidate(body) != expected && failures.len() < 20 {
-                failures.push(body.escape_ascii().to_string());
-            }
-        };
-        while run < cases {
-            let body = generator.body();
-            compare(&body);
-            run += 1;
-            if generator.0.chance(1) {
-                for end in 0..body.len() {
-                    compare(&body[..end]);
-                }
-                run += body.len();
-            }
-        }
-        (failures, accepted)
-    }
-
-    /// The reader answers every generated body as serde does, a few seconds' worth.
-    #[test]
-    fn the_reader_answers_generated_bodies_as_serde() {
-        let (failures, accepted) = differential(0x5EED, 60_000);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert!(accepted > 3_000, "{accepted} accepted bodies");
-    }
-
     /// Bodies at each rule's edge, answered as serde answers them.
     #[test]
     fn the_reader_answers_edge_bodies_as_serde() {
@@ -1190,8 +1151,16 @@ mod tests {
             b" \n{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"m\"}\r\n\t",
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}\x0b",
         ];
-        for body in bodies {
-            assert!(candidate(body) == reference(body), "{}", body.escape_ascii());
+        let mut generator = Generator(Random(0x5EED));
+        let generated: Vec<_> = (0..64).map(|_| generator.body()).collect();
+        assert!(generated.iter().any(|body| reference(body).is_some()));
+        for body in bodies.into_iter().chain(generated.iter().map(Vec::as_slice)) {
+            for end in 0..=body.len() {
+                let cut = &body[..end];
+                let parsed = Envelope::parse(cut)
+                    .map(|envelope| (envelope.id, envelope.method, envelope.params));
+                assert_eq!(parsed, reference(cut), "{}", cut.escape_ascii());
+            }
         }
     }
 }

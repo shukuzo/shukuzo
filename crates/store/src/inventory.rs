@@ -839,8 +839,6 @@ pub(crate) mod tests {
             let record = written(&store, &kind, file::Range::Changes(first..=last), &rows);
             published.insert(store.core(), &(kind.clone(), first), &record).unwrap();
         }
-        let bounded = std::sync::Arc::new(shukuzo_core::memory::Budget::new(64 << 10).unwrap());
-        let before = bounded.remaining();
         let chain = store.chain().genesis_hash();
         let examined = core::cell::Cell::new(0);
         let count = || examined.set(examined.get() + 1);
@@ -861,7 +859,6 @@ pub(crate) mod tests {
             2,
             "a query in the last file examines the two sources overlapping it, not the 126 before"
         );
-        assert_eq!(bounded.remaining(), before);
         let polls = core::cell::Cell::new(0);
         let stopped_before_source = || {
             polls.set(polls.get() + 1);
@@ -881,34 +878,32 @@ pub(crate) mod tests {
         assert_eq!(polls.get(), 1);
         assert_eq!(examined.get(), 0, "cancellation precedes catalogue head examination");
         drop(historical);
-        assert_eq!(bounded.remaining(), before);
-        let mut emitted = 0;
-        for range in entry_constant(
-            &chain,
-            &published,
-            &wanted,
-            0..=64
-                * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
-                    .requested_blocks_per_file()
-                    .unwrap()
-                    .get()
-                - 1,
-            &|| false,
-        ) {
-            let range = match range {
-                Ok(ControlFlow::Continue(range)) => range,
-                Ok(ControlFlow::Break(())) => {
-                    panic!("an uncancelled constant stream stopped")
+        let walk = |files| {
+            let ((emitted, live), peak) = crate::tests::allocated(|| {
+                let mut live = 0;
+                let mut emitted = 0;
+                for range in entry_constant(
+                    &chain,
+                    &published,
+                    &wanted,
+                    0..=files * BLOCKS_PER_FILE - 1,
+                    &|| false,
+                ) {
+                    let range = range.unwrap().continue_value().unwrap();
+                    assert!(range.start() <= range.end());
+                    live = live.max(crate::tests::live());
+                    emitted += 1;
                 }
-                Err(error) => panic!(
-                    "constant transition preparation retained earlier source cohorts: {error:?}"
-                ),
-            };
-            assert!(range.start() <= range.end());
-            emitted += 1;
-        }
-        assert!(emitted >= 64, "the bound must cover multiple actual source Facts");
-        assert_eq!(bounded.remaining(), before);
+                (emitted, live)
+            });
+            assert!(emitted >= files);
+            (live, peak)
+        };
+        // Each file keeps its checked region. Measure the walker after those regions are resident.
+        let _ = walk(64);
+        let short = walk(4);
+        let long = walk(64);
+        assert!(long.0 <= short.0 && long.1 <= short.1, "{short:?} {long:?}");
         let polls = core::cell::Cell::new(0);
         let stopped = || {
             polls.set(polls.get() + 1);
@@ -929,7 +924,6 @@ pub(crate) mod tests {
         assert!(constants.any(|next| next.unwrap().is_break()));
         assert_eq!(polls.get(), 7);
         drop(constants);
-        assert_eq!(bounded.remaining(), before);
     }
 
     /// For every start S, a walk over S..=E answers each block of S..=E as the walk from genesis

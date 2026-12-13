@@ -39,9 +39,14 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
         }
         for (key, named) in [(b'a', true), (b'b', block < 40), (b'c', block >= 70)] {
             let wanted = entry(key);
-            let rows =
-                super::read(store, &published, block..=block, &BTreeSet::from([wanted.clone()]))
-                    .unwrap();
+            let rows = super::read(
+                store,
+                &published,
+                block..=block,
+                3 * BLOCKS_PER_FILE - 1,
+                &BTreeSet::from([wanted.clone()]),
+            )
+            .unwrap();
             assert_eq!(
                 super::at(&rows, block).absent.contains(&wanted),
                 !named,
@@ -190,9 +195,9 @@ fn bounded_projection_answers_as_the_walk_from_the_first_block() {
     for (at, write) in script.iter().enumerate() {
         apply(&store, write);
         let published = store.core().published.load_full();
-        let whole = super::read(&store, &published, 1..=end, &requested).unwrap();
+        let whole = super::read(&store, &published, 1..=end, end, &requested).unwrap();
         for start in 2..=end {
-            let rows = super::read(&store, &published, start..=end, &requested).unwrap();
+            let rows = super::read(&store, &published, start..=end, end, &requested).unwrap();
             for block in start..=end {
                 let (bounded, walked) = (super::at(&rows, block), super::at(&whole, block));
                 assert!(

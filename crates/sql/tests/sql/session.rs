@@ -103,7 +103,7 @@ async fn session_planning_is_read_only() {
         "CREATE TABLE example AS SELECT 1",
         "SET datafusion.execution.target_partitions = 200",
         "COPY (SELECT 1) TO '/not-opened-by-planning' STORED AS CSV",
-        "COPY (SELECT * FROM storage_diff(0, 1)) TO '/not-opened-by-planning' STORED AS CSV",
+        "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/not-opened-by-planning' STORED AS CSV",
         "CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/not-opened-by-planning'",
         "RESET datafusion.execution.target_partitions",
     ] {
@@ -134,8 +134,8 @@ const STATEMENT_ANSWERS: [(&str, &str); 24] = [
         r#"Diagnostic(Diagnostic { kind: Error, message: "table 'missing_table' not found", span: Some(Span(Location(1,21)..Location(1,34))), notes: [], helps: [] }, Plan("table 'datafusion.public.missing_table' not found"))"#,
     ),
     (
-        "COPY (SELECT * FROM storage_diff(0, 1)) TO '/x' STORED AS CSV",
-        r#"Plan("table function 'storage_diff' not found")"#,
+        "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/x' STORED AS CSV",
+        r#"Plan("table function 'table_changes' not found")"#,
     ),
     (
         "COPY missing_table TO '/x' STORED AS CSV",

@@ -507,62 +507,60 @@ fn ranged_reads_are_admitted_and_counted() {
 }
 
 #[test]
-fn damaged_file_is_refused_and_repaired() {
-    repair(false);
-}
-
-#[test]
 fn repair_excludes_an_open_of_the_replaced_inode() {
-    repair(true);
-}
-
-fn repair(hold_descriptor: bool) {
-    let directory = scratch();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let key = [0x10; 32];
-    let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(&key).into_owned())));
-    let range = crate::file::Range::Snapshot(0);
-    let rows =
-        [crate::file::raw::storage(&key, 0, Some(StorageBytes::inline(&[1; 8])), WORK).unwrap()];
-    let file = record(&store, &kind, range.clone(), &rows).file();
-    let path = directory.path().join(file.name());
-    let bytes = std::fs::read(&path).unwrap();
-    drop(store);
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let mut damaged = bytes.clone();
-    *damaged.last_mut().unwrap() ^= 1;
-    std::fs::write(&path, &damaged).unwrap();
-    // A capture opens its identity's descriptor, which the identity keeps.
-    let opened = || Arc::clone(store.pin(&kind, 0).unwrap().identity());
-    let previous = hold_descriptor.then(opened);
-    let read = || store.pin(&kind, 0).and_then(|pin| pin.into_raw(WORK));
-    let error = read().err().expect("reader must refuse damaged footer");
-    assert_eq!(error.kind(), crate::ErrorKind::Damaged);
-    assert!(
-        matches!(error, crate::StoreError::MalformedFile { file: found } if found == file),
-        "{error:?}"
-    );
-    assert_eq!(read().err().unwrap().to_string(), error.to_string());
-    assert_eq!(std::fs::read(&path).unwrap(), damaged);
-    assert!(!store.files(None, 0, u32::MAX).unwrap().contains(&crate::testing::KeptFile {
-        kind: kind.clone(),
-        from: 0,
-        file
-    }));
-    assert_eq!(record(&store, &kind, range, &rows).file(), file);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    if let Some(previous) = previous {
-        let replacement = opened();
-        assert!(!Arc::ptr_eq(&previous, &replacement));
+    for hold_descriptor in [false, true] {
+        let directory = scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let key = [0x10; 32];
+        let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(&key).into_owned())));
+        let range = crate::file::Range::Snapshot(0);
+        let rows =
+            [crate::file::raw::storage(&key, 0, Some(StorageBytes::inline(&[1; 8])), WORK)
+                .unwrap()];
+        let file = record(&store, &kind, range.clone(), &rows).file();
+        let path = directory.path().join(file.name());
+        let bytes = std::fs::read(&path).unwrap();
+        drop(store);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        // A capture opens its identity's descriptor, which the identity keeps.
+        let opened = || Arc::clone(store.pin(&kind, 0).unwrap().identity());
+        let previous = hold_descriptor.then(opened);
+        let read = || store.pin(&kind, 0).and_then(|pin| pin.into_raw(WORK));
+        let error = read().err().expect("reader must refuse damaged footer");
+        assert_eq!(error.kind(), crate::ErrorKind::Damaged);
+        assert!(
+            matches!(error, crate::StoreError::MalformedFile { file: found } if found == file),
+            "{error:?}"
+        );
+        assert_eq!(read().err().unwrap().to_string(), error.to_string());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        assert!(!store.files(None, 0, u32::MAX).unwrap().contains(&crate::testing::KeptFile {
+            kind: kind.clone(),
+            from: 0,
+            file
+        }));
+        assert_eq!(record(&store, &kind, range, &rows).file(), file);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        if let Some(previous) = previous {
+            let replacement = opened();
+            assert!(!Arc::ptr_eq(&previous, &replacement));
+        }
+        let _ = read().expect("closing replacement must reopen its new descriptor");
+        assert!(store.files(None, 0, u32::MAX).unwrap().contains(&crate::testing::KeptFile {
+            kind,
+            from: 0,
+            file
+        }));
     }
-    let _ = read().expect("closing replacement must reopen its new descriptor");
-    assert!(store.files(None, 0, u32::MAX).unwrap().contains(&crate::testing::KeptFile {
-        kind,
-        from: 0,
-        file
-    }));
 }
 
 /// A per-call point read releases the publication it loaded once its selected file borrows the

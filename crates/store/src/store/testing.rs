@@ -11,6 +11,7 @@ use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
+use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::file::{Kind, Record};
 use crate::finality::Finalized;
@@ -314,24 +315,22 @@ impl Store {
         self.pin(&Kind::Storage(file::Storage::Changes(physical)), from)
     }
 
-    /// Computes available history over files kept against closing and pruning.
+    /// Computes available history of every entry over files kept against closing and pruning:
+    /// each entry a file of `blocks` keeps, each entry the open state writes through `head`, and
+    /// bodies.
     pub fn availability(
         self: &Arc<Self>,
         blocks: RangeInclusive<u32>,
+        head: u32,
     ) -> Result<availability::Rows, StoreError> {
         availability::nonempty(&blocks)?;
         let published = {
             let _files_guard = self.core.files.read();
             self.core.published.load_full()
         };
-        let mut charge = import::charge(None, 0)?;
-        let (firsts, _) = availability::selection::files(
-            &published.file_catalogue(crate::store::FileAccess::Physical),
-            None,
-            *blocks.start(),
-            *blocks.end(),
-            &mut charge,
-        )?;
+        let mut names = BTreeSet::from([Entry::Extrinsics]);
+        filed(&published.file_catalogue(crate::store::FileAccess::Physical), &blocks, &mut names)?;
+        written(&published, &blocks, &mut names)?;
         let origin = close::start_at(
             &published.read,
             published.published.committed.as_ref(),
@@ -342,11 +341,8 @@ impl Store {
             self.core(),
             &published,
             &blocks,
-            availability::Request {
-                requested: &BTreeSet::new(),
-                report: availability::Report::All,
-            },
-            &firsts,
+            head,
+            &names,
             origin,
             None,
         )?;
@@ -424,6 +420,71 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Adds each storage entry a file visible through the end of `blocks` keeps, and each index of
+/// keys in its logical spelling.
+fn filed(
+    catalogue: &crate::store::FileCatalogue<'_>,
+    blocks: &RangeInclusive<u32>,
+    names: &mut BTreeSet<Entry>,
+) -> Result<(), StoreError> {
+    for kind in catalogue.candidates().kinds() {
+        let Kind::Storage(file::Storage::Snapshot(entry) | file::Storage::Changes(entry)) = kind
+        else {
+            break;
+        };
+        if catalogue.first_visible(kind, ..=*blocks.end()).is_none() {
+            continue;
+        }
+        let Entry::Index(_) = entry else {
+            let _ = names.insert(entry.clone());
+            continue;
+        };
+        let (occurrence, path) = import::index::identity::decode(entry)?;
+        if occurrence == import::Occurrence::Keys {
+            let _ = names.insert(Entry::Index(scale_info::Path { segments: Vec::from(path) }));
+        }
+    }
+    Ok(())
+}
+
+/// Adds each entry the captured flat commitment and open writes through the end of `blocks`
+/// hold.
+fn written(
+    published: &Committed,
+    blocks: &RangeInclusive<u32>,
+    names: &mut BTreeSet<Entry>,
+) -> Result<(), StoreError> {
+    if published.published.drained() > *blocks.end() {
+        return Ok(());
+    }
+    // reason: an initial bootstrap reports its named storage as filed only after the
+    // first snapshot publishes.
+    let pending = crate::store::metadata_row(published.metadata()?, crate::store::SNAPSHOT)?;
+    if pending.is_some() && pending == published.published.complete {
+        return Ok(());
+    }
+    for element in published.published.drained_merkle.elements() {
+        let _ = names.insert(Entry::Main(Entry::of(element.key()).into_owned()));
+    }
+    for changes in published.sources.iter().flat_map(|(_, _, source)| source.changes()) {
+        if changes.number() > *blocks.end() {
+            break;
+        }
+        for row in changes.merkle_rows() {
+            let _ = names.insert(Entry::Main(Entry::of(row.key).into_owned()));
+        }
+        for (child, _) in changes.children() {
+            let _ = names.insert(Entry::Child(Box::from(child)));
+        }
+        for (key, _) in changes.main().iter() {
+            if let Some(child) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+                let _ = names.insert(Entry::Child(Box::from(child)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rewrites the chain row in `write` in the form a binary before chain database version 8 wrote,

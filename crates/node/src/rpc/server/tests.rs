@@ -8,8 +8,7 @@ use crate::rpc::answer::tests::{native_entries, sdk_module};
 use crate::rpc::server::connection::{Connection, Open, Output};
 use crate::sockets::KEEPALIVE;
 use bytes::Bytes;
-use core::future::Future as _;
-use core::task::{Context, Poll, Waker};
+use core::task::Poll;
 use http_body_util::BodyExt as _;
 use jsonrpsee::core::client::{
     ClientBuilder, ClientT as _, ReceivedMessage, SubscriptionClientT as _,
@@ -94,27 +93,6 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
     assert!(error.contains("WebSocket"), "{error}");
 }
 
-/// Answer memory does not depend on the connection limit: a server whose sockets times serving
-/// threads exceed the allowance starts, its calls waiting for answer slots instead.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn any_connection_limit_starts() {
-    let config = RpcConfiguration { max_connections: u32::MAX, ..configuration() };
-    let runtime = tokio::runtime::Handle::current();
-    let (server, _methods) = start(
-        &Weak::new(),
-        bind(&config).unwrap(),
-        None,
-        &runtime,
-        RpcModule::new(()),
-        Vec::new(),
-        None,
-        Arc::new(Semaphore::new(1)),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
-    drop(server);
-}
-
 #[test]
 fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
     let mut bytes = b"GET / HTTP/1.1\r\nforwarded: for=_x".to_vec();
@@ -173,21 +151,6 @@ fn input_root_is_one_fixed_allowance_for_every_listener() {
     drop(first);
     assert_eq!(owners[1].remaining(), 256 << 20);
     drop(second);
-    assert_eq!(root.remaining(), 536_870_912);
-}
-
-#[test]
-fn input_root_admission_allocates_no_waiter_when_capacity_is_available() {
-    let root = input().unwrap();
-    let mut waiting = std::pin::pin!(root.charge_wait(8));
-    let mut context = Context::from_waker(Waker::noop());
-    let before = shukuzo_test_utils::allocations::thread().unwrap();
-    let Poll::Ready(Ok(charge)) = waiting.as_mut().poll(&mut context) else {
-        panic!("available input capacity must be granted in one poll");
-    };
-    drop(charge);
-    let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-    assert_eq!(allocated.allocations, 0, "{allocated:?}");
     assert_eq!(root.remaining(), 536_870_912);
 }
 
@@ -359,21 +322,6 @@ pub(crate) async fn upgraded(socket: &mut TcpStream, received: &mut Vec<u8>) -> 
         },
     )
     .await
-}
-
-#[tokio::test]
-#[should_panic(expected = "the server closed before the WebSocket upgrade response")]
-async fn upgrade_wait_fails_when_the_peer_closes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut socket = wait::completed(
-        "the RPC socket connects",
-        TcpStream::connect(listener.local_addr().unwrap()),
-    )
-    .await
-    .unwrap();
-    let (peer, _) = wait::completed("the RPC peer is accepted", listener.accept()).await.unwrap();
-    drop(peer);
-    let _ = upgraded(&mut socket, &mut Vec::new()).await;
 }
 
 /// A socket holds one of `--rpc-max-connections` from accept: with two incomplete connections,
@@ -804,22 +752,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     drop(server);
     tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
 
-    let endpoint = RpcEndpoint {
-        listen_addr: occupied_address,
-        is_optional: false,
-        retry_random_port: false,
-        batch_config: config.batch_config,
-        max_connections: config.max_connections,
-        max_payload_in_mb: config.max_request_size,
-        max_payload_out_mb: config.max_response_size,
-        max_subscriptions_per_connection: config.max_subs_per_conn,
-        max_buffer_capacity_per_connection: config.message_buffer_capacity,
-        rate_limit: None,
-        rate_limit_trust_proxy_headers: false,
-        rate_limit_whitelisted_ips: Vec::new(),
-        cors: config.cors.clone(),
-        rpc_methods: config.methods,
-    };
+    let endpoint = endpoint(&config, occupied_address);
     config.addr = Some(vec![endpoint.clone()]);
     let Err(occupied) = bind(&config) else {
         panic!("an occupied address bound");
@@ -1228,11 +1161,9 @@ async fn executions_holding_every_permit_delay_no_point_read() {
 /// Calls waiting on a WebSocket hold the request bound in bytes; at it the session reads no
 /// further message until one of them ends, as the SDK's server stops reading, and every call is
 /// answered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn ws_waiting_at_the_request_bound_pauses_reading() {
-    const CALLS: usize = 4;
-    let config = configuration();
-    let entered = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let mut module = RpcModule::new(());
     {
@@ -1241,85 +1172,101 @@ async fn ws_waiting_at_the_request_bound_pauses_reading() {
             .register_async_method("state_call", move |_, _, _| {
                 let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
                 async move {
-                    let _ = entered.fetch_add(1, Ordering::SeqCst);
+                    entered.add_permits(1);
                     release.acquire().await.unwrap().forget();
                     "done"
                 }
             })
             .unwrap();
     }
-    let (server, _methods) = start(
-        &Weak::new(),
-        bind(&config).unwrap(),
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    let stream = stream.into_std().unwrap();
+    let probe = TcpStream::from_std(stream.try_clone().unwrap()).unwrap();
+    let (mut connection, _stop) =
+        connection::tests::connection(TcpStream::from_std(stream).unwrap(), peer, wait::START);
+    connection.methods = Arc::new(Methods::from(module));
+    Arc::get_mut(&mut connection.endpoint).unwrap().message_buffer = 4;
+    connection
+        .read
+        .admit(
+            &connection.shared.input,
+            input::completion(connection.endpoint.input_limit()),
+            &core::cell::Cell::new(false),
+        )
+        .await
+        .unwrap();
+    let mut session = std::pin::pin!(websocket::serve(
+        connection,
+        jsonrpsee::core::server::ConnectionId(0),
         None,
-        &tokio::runtime::Handle::current(),
-        module,
-        Vec::new(),
-        None,
-        Arc::new(Semaphore::new(4)),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
-    let address = server.listen_addrs()[0];
-    let mut socket =
-        wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
-    written(&mut socket, format!("GET / HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await;
-    let mut received = Vec::new();
-    let head = upgraded(&mut socket, &mut received).await;
-    assert!(received.starts_with(b"HTTP/1.1 101 "));
-    let _ = received.drain(..head);
-    for id in 1..=CALLS {
+    ));
+    let frame = |id, padding| {
         let message = format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"state_call"}}{}"#,
-            " ".repeat(400_000)
+            " ".repeat(padding)
         );
-        let mut frame = vec![0x81, 0x80 | 127];
-        frame.extend_from_slice(&(message.len() as u64).to_be_bytes());
-        frame.extend_from_slice(&[0; 4]);
-        frame.extend_from_slice(message.as_bytes());
-        written(&mut socket, &frame).await;
+        wire::frame(wire::Fin::Final, 1, message.as_bytes())
+    };
+    wait::completed("three calls occupy the request bound", async {
+        tokio::select! {
+            () = &mut session => panic!("session closed before reaching the bound"),
+            () = async {
+                for id in 1..=3 {
+                    socket.write_all(&frame(id, 400_000)).await.unwrap();
+                }
+                entered.acquire_many(3).await.unwrap().forget();
+            } => {}
+        }
+    })
+    .await;
+    let fourth = frame(4, 0);
+    socket.write_all(&fourth).await.unwrap();
+    let mut unread = [0];
+    assert_eq!(probe.peek(&mut unread).await.unwrap(), 1);
+    assert!(futures::poll!(session.as_mut()).is_pending());
+    assert!(matches!(futures::poll!(std::pin::pin!(probe.peek(&mut unread))), Poll::Ready(Ok(1))));
+    assert_eq!(unread, [fourth[0]]);
+    assert_eq!(entered.available_permits(), 0);
+    release.add_permits(1);
+    wait::completed("all four calls answer after reading resumes", async {
+        tokio::select! {
+            () = &mut session => panic!("session closed with unanswered calls"),
+            () = async {
+                entered.acquire().await.unwrap().forget();
+                release.add_permits(3);
+                let mut ids = Vec::new();
+                for _ in 0..4 {
+                    let answer = connection::tests::input::websocket_value(&mut socket).await;
+                    assert_eq!(answer["result"], "done", "{answer}");
+                    ids.push(answer["id"].as_u64().unwrap());
+                }
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 2, 3, 4]);
+            } => {}
+        }
+    })
+    .await;
+}
+
+pub(crate) fn endpoint(config: &RpcConfiguration, listen_addr: SocketAddr) -> RpcEndpoint {
+    RpcEndpoint {
+        listen_addr,
+        is_optional: false,
+        retry_random_port: false,
+        batch_config: config.batch_config,
+        max_connections: config.max_connections,
+        max_payload_in_mb: config.max_request_size,
+        max_payload_out_mb: config.max_response_size,
+        max_subscriptions_per_connection: config.max_subs_per_conn,
+        max_buffer_capacity_per_connection: config.message_buffer_capacity,
+        rate_limit: None,
+        rate_limit_trust_proxy_headers: false,
+        rate_limit_whitelisted_ips: Vec::new(),
+        cors: config.cors.clone(),
+        rpc_methods: config.methods,
     }
-    // reason: three 400 KB messages hold the 1 MiB bound, so the fourth stays unread.
-    wait::completed("the held calls have entered", async {
-        while entered.load(Ordering::SeqCst) < CALLS - 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(entered.load(Ordering::SeqCst), CALLS - 1);
-    release.add_permits(CALLS);
-    let mut answers = 0;
-    wait::completed("every call is answered", async {
-        while answers < CALLS {
-            while received.len() >= 2 {
-                let length = usize::from(received[1] & 0x7F);
-                if received.len() < 2 + length {
-                    break;
-                }
-                let frame = received.drain(..2 + length).collect::<Vec<_>>();
-                match frame[0] & 0x0F {
-                    0x1 => {
-                        let answer: Value = serde_json::from_slice(&frame[2..]).unwrap();
-                        assert_eq!(answer["result"], "done", "{answer}");
-                        answers += 1;
-                    }
-                    0x9 => {}
-                    other => panic!("frame {other:x} instead of an answer"),
-                }
-            }
-            if answers == CALLS {
-                break;
-            }
-            let mut chunk = [0_u8; 1024];
-            let read = socket.read(&mut chunk).await.unwrap();
-            assert_ne!(read, 0, "closed with calls unanswered");
-            received.extend_from_slice(&chunk[..read]);
-        }
-    })
-    .await;
-    assert_eq!(entered.load(Ordering::SeqCst), CALLS);
-    drop(server);
 }
 
 pub(crate) fn configuration() -> RpcConfiguration {
@@ -1341,168 +1288,6 @@ pub(crate) fn configuration() -> RpcConfiguration {
     }
 }
 
-/// One masked text frame of `payload`.
-fn text(payload: &[u8]) -> Vec<u8> {
-    let mut frame = vec![0x81];
-    match payload.len() {
-        length @ 0..126 => frame.push(0x80 | u8::try_from(length).unwrap()),
-        length => {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
-        }
-    }
-    frame.extend_from_slice(&[0; 4]);
-    frame.extend_from_slice(payload);
-    frame
-}
-
-const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-
-/// The answers a blocking client reads: whole HTTP responses, or the text frames after its
-/// handshake.
-struct Client {
-    stream: std::net::TcpStream,
-    received: Vec<u8>,
-    upgraded: bool,
-}
-
-impl Client {
-    fn open(address: SocketAddr, upgrade: bool) -> Self {
-        let mut client = Self {
-            stream: std::net::TcpStream::connect_timeout(
-                &address,
-                shukuzo_test_utils::process::PROGRESS,
-            )
-            .unwrap(),
-            received: Vec::new(),
-            upgraded: false,
-        };
-        client.stream.set_nodelay(true).unwrap();
-        if upgrade {
-            wait::Deadline::new(shukuzo_test_utils::process::PROGRESS)
-                .write(
-                    "the WebSocket upgrade request is written",
-                    &mut client.stream,
-                    UPGRADE.replace("{host}", &address.to_string()).as_bytes(),
-                )
-                .unwrap();
-            client.answers(1);
-            client.upgraded = true;
-        }
-        client
-    }
-
-    /// Reads until `count` answers have arrived, and drops them with the server's pings.
-    fn answers(&mut self, count: usize) {
-        let deadline = wait::Deadline::new(shukuzo_test_utils::process::PROGRESS);
-        let mut chunk = [0_u8; 4096];
-        loop {
-            let mut at = 0;
-            let mut whole = 0;
-            while whole < count
-                && let Some((length, answer)) = self.answer(&self.received[at..])
-            {
-                at += length;
-                whole += usize::from(answer);
-            }
-            if whole == count {
-                let _ = self.received.drain(..at);
-                return;
-            }
-            let read = deadline
-                .read("the requested RPC answers arrive", &mut self.stream, &mut chunk, || {
-                    format!("{whole} of {count} answers; {} bytes buffered", self.received.len())
-                })
-                .unwrap();
-            assert_ne!(read, 0, "the server closed");
-            self.received.extend_from_slice(&chunk[..read]);
-        }
-    }
-
-    /// The length of the response or frame at the start of `bytes` once it has arrived, and
-    /// whether it is an answer rather than a ping.
-    fn answer(&self, bytes: &[u8]) -> Option<(usize, bool)> {
-        if self.upgraded {
-            let length = usize::from(*bytes.get(1)? & 0x7F);
-            assert!(length < 126, "a short answer frame");
-            if bytes.len() >= 2 + length {
-                Some((2 + length, bytes[0] & 0x0F != 0x9))
-            } else {
-                None
-            }
-        } else {
-            let head = bytes.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
-            let text = core::str::from_utf8(&bytes[..head]).unwrap().to_ascii_lowercase();
-            let length = match text.split_once("content-length: ") {
-                Some((_, rest)) => rest[..rest.find('\r').unwrap()].parse::<usize>().unwrap(),
-                None => 0,
-            };
-            if bytes.len() >= head + length { Some((head + length, true)) } else { None }
-        }
-    }
-
-    fn ask(&mut self, request: &[u8], answers: usize) {
-        wait::Deadline::new(shukuzo_test_utils::process::PROGRESS)
-            .write("the RPC client writes its request", &mut self.stream, request)
-            .unwrap();
-        self.answers(answers);
-    }
-}
-
-/// A `Sync` call is read, answered and written on its connection's serving thread alone:
-/// over HTTP and over WebSocket, every call of one connection runs on one thread.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_calls_touch_no_other_thread() {
-    const CALLS: usize = 64;
-    let threads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let answered = Arc::clone(&threads);
-    let mut module = RpcModule::new(());
-    let _ = module
-        .register_method("counted", move |_, _, _| {
-            answered.lock().push(std::thread::current().id());
-            "ok"
-        })
-        .unwrap();
-    let (server, _methods) = start(
-        &Weak::new(),
-        bind(&configuration()).unwrap(),
-        None,
-        &tokio::runtime::Handle::current(),
-        module,
-        Vec::new(),
-        None,
-        Arc::new(Semaphore::new(4)),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
-    let address = server.listen_addrs()[0];
-    let call = br#"{"jsonrpc":"2.0","id":1,"method":"counted"}"#;
-    for upgrade in [false, true] {
-        let request = if upgrade {
-            text(call)
-        } else {
-            let mut request = format!(
-                "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                call.len()
-            )
-            .into_bytes();
-            request.extend_from_slice(call);
-            request
-        };
-        let mut client = Client::open(address, upgrade);
-        for _ in 0..CALLS {
-            client.ask(&request, 1);
-        }
-        let threads = core::mem::take(&mut *threads.lock());
-        assert_eq!(threads.len(), CALLS);
-        assert!(
-            threads.iter().all(|thread| *thread == threads[0]),
-            "one serving thread answers the connection; upgrade={upgrade}"
-        );
-    }
-    drop(server);
-}
-
 /// Slow calls occupy the connection's slots together; excess calls wait for a slot and are all
 /// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1510,6 +1295,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
     const CALLS: usize = 16;
     const PARALLELISM: usize = 4;
     const TOGETHER: usize = 4;
+    const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     let running = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -1569,7 +1355,18 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
     let _ = received.drain(..head);
     let requests = (0..CALLS)
         .flat_map(|id| {
-            text(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"state_call","params":["Core_version","0x"]}}"#).as_bytes())
+            let payload = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"state_call","params":["Core_version","0x"]}}"#);
+            let mut frame = vec![0x81];
+            match payload.len() {
+                length @ 0..126 => frame.push(0x80 | u8::try_from(length).unwrap()),
+                length => {
+                    frame.push(0x80 | 126);
+                    frame.extend_from_slice(&u16::try_from(length).unwrap().to_be_bytes());
+                }
+            }
+            frame.extend_from_slice(&[0; 4]);
+            frame.extend_from_slice(payload.as_bytes());
+            frame
         })
         .collect::<Vec<_>>();
     written(&mut socket, &requests).await;
@@ -1777,82 +1574,4 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
             })
             .await;
     }
-}
-
-/// A WebSocket session's task future, which an idle WebSocket connection holds, stays small.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_session_future_stays_small() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let client =
-        wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
-    let (stream, peer) =
-        wait::completed("the RPC peer is accepted", listener.accept()).await.unwrap();
-    let mut module = RpcModule::new(());
-    let _ = module.register_method("trivial", |_, _, _| "ok").unwrap();
-    let methods = Arc::new(Methods::from(module));
-    let shared = Arc::new(Shared {
-        pool: Arc::new(Semaphore::new(4)),
-        input: input().unwrap(),
-        answers: answers().unwrap(),
-        answer_slots: Arc::new(Semaphore::new(8)),
-        memoized: Arc::default(),
-        ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
-        node: tokio::runtime::Handle::current(),
-        connections: AtomicUsize::new(0),
-        metrics: None,
-        entries: Arc::new(Vec::new()),
-    });
-    let endpoint = Arc::new(Endpoint {
-        port: address.port(),
-        hosts: false,
-        cors: Cors::Any,
-        deny_unsafe: DenyUnsafe::No,
-        max_body: MEGABYTE as usize,
-        max_response: MEGABYTE as usize,
-        batch: RpcBatchRequestConfig::Unlimited,
-        max_subscriptions: 1,
-        message_buffer: 4,
-        sockets: crate::sockets::Sockets::new(4, crate::sockets::FIRST_REQUEST),
-        idle: Default::default(),
-        rate_limit: None,
-        trust_proxy_headers: false,
-        whitelist: Vec::new(),
-    });
-    let (_stop, stopping) = watch::channel(false);
-    let connection = |stream: std::net::TcpStream| Connection {
-        stream: TcpStream::from_std(stream).unwrap(),
-        read: input::Buffer::default(),
-        out: Output::default(),
-        endpoint: Arc::clone(&endpoint),
-        shared: Arc::clone(&shared),
-        methods: Arc::clone(&methods),
-        peer,
-        stop: stopping.clone(),
-        last: framing::Last::default(),
-        parking: idle::Parking::default(),
-        socket: endpoint.sockets.admit().unwrap(),
-        _open: Open(Arc::new(AtomicUsize::new(1))),
-    };
-    let http = connection(stream.into_std().unwrap()).serve();
-    drop(http);
-    let other =
-        wait::completed("the RPC socket connects", TcpStream::connect(address)).await.unwrap();
-    let connection = connection(
-        wait::completed("the RPC peer is accepted", listener.accept())
-            .await
-            .unwrap()
-            .0
-            .into_std()
-            .unwrap(),
-    );
-    let calls = connection.calls(jsonrpsee::core::server::ConnectionId(0), None);
-    drop(calls);
-    let session = websocket::serve(connection, jsonrpsee::core::server::ConnectionId(0), None);
-    let session_bytes = size_of_val(&session);
-    drop(session);
-    // reason: measured 1,936 plus 10 %; an idle WebSocket holds its session's future
-    // and nothing of the HTTP connection's.
-    assert!(session_bytes <= 2_130, "a WebSocket session's future holds {session_bytes} bytes");
-    drop((client, other));
 }

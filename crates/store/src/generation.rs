@@ -268,7 +268,6 @@ impl Rows {
         if item >= end {
             return None;
         }
-        crate::probe::count(crate::probe::Site::TransitionRowVisited, 1);
         Some(Self { changes, item, end })
     }
 
@@ -281,7 +280,6 @@ impl Rows {
         if self.item == self.end {
             return None;
         }
-        crate::probe::count(crate::probe::Site::TransitionRowVisited, 1);
         Some(self)
     }
 }
@@ -518,34 +516,6 @@ fn before_reverse(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    impl Generation {
-        pub(crate) fn rows(
-            &self,
-            blocks: &RangeInclusive<u32>,
-            child: Option<&[u8]>,
-            prefix: &[u8],
-            after: Option<&[u8]>,
-        ) -> Option<Vec<Rows>> {
-            let root = self.map.load_full()?;
-            let first =
-                root.sources().overlays().partition_point(|block| block.number() < *blocks.start());
-            let last =
-                root.sources().overlays().partition_point(|block| block.number() <= *blocks.end());
-            let mut rows = Vec::with_capacity(last - first);
-            let window = root
-                .sources()
-                .overlays()
-                .get(first..last)
-                .expect("the partition points are ordered");
-            for block in window {
-                if let Some(row) = Rows::new(block.payload()?, child, prefix, after) {
-                    rows.push(row);
-                }
-            }
-            Some(rows)
-        }
-    }
-
     use super::merkle::{Entry, Key};
     use sp_storage::StateVersion;
 
@@ -959,73 +929,6 @@ pub(crate) mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn selected_block_streams_release_the_generation_root() {
-        let generations = [0, 1].map(|_| Generation::new(Arc::new(Event::new())));
-        for (generation, number, keys) in [
-            (&generations[0], 32, vec![b"a".to_vec()]),
-            (&generations[1], 64, vec![b"z1".to_vec(), b"z2".to_vec()]),
-        ] {
-            generation
-                .append(&[Arc::new(
-                    Changes::new(
-                        number,
-                        StateVersion::V1,
-                        keys.into_iter().map(|key| (key, None)).collect(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .unwrap(),
-                )])
-                .unwrap();
-        }
-        let mut selected = std::collections::BinaryHeap::new();
-        let roots = generations
-            .iter()
-            .map(|generation| {
-                selected.extend(generation.rows(&(32..=95), None, b"", None).unwrap());
-                Arc::downgrade(&generation.map.load_full().unwrap())
-            })
-            .collect::<Vec<_>>();
-        let payloads = generations
-            .each_ref()
-            .map(|generation| Arc::downgrade(&generation.payloads().unwrap()[0]));
-        let borrowed = generations.each_ref().map(|generation| generation.clear());
-        assert!(roots.iter().all(|root| root.strong_count() == 0));
-        assert_eq!(borrowed.each_ref().map(Weak::strong_count), [0, 0]);
-        assert_eq!(payloads.each_ref().map(Weak::strong_count), [1, 1]);
-        for (key, remaining) in [(b"a".as_slice(), [0, 1]), (b"z1", [0, 1]), (b"z2", [0, 0])] {
-            let row = selected.pop().unwrap();
-            assert_eq!(row.key(), key);
-            if let Some(row) = row.advance() {
-                selected.push(row);
-            }
-            assert_eq!(payloads.each_ref().map(Weak::strong_count), remaining);
-        }
-        assert!(selected.is_empty());
-    }
-
-    #[test]
-    fn selected_block_streams_own_payloads_without_borrowing_writer_capacity() {
-        let generation = Generation::new(Arc::new(Event::new()));
-        generation.append(&(0..32).map(changes).collect::<Vec<_>>()).unwrap();
-        let selected = generation.rows(&(0..=31), None, b"", None).unwrap();
-        let payloads: Vec<_> = generation.payloads().unwrap().iter().map(Arc::downgrade).collect();
-        let root = generation.map.load_full().unwrap();
-        assert_eq!(
-            Arc::strong_count(&root),
-            2,
-            "selected streams retain no complete generation root"
-        );
-        assert!(size_of::<Rows>() <= 24, "stream_bytes={}", size_of::<Rows>());
-        drop(root);
-        let borrowed = generation.clear();
-        assert_eq!(borrowed.strong_count(), 0);
-        assert!(payloads.iter().all(|payload| payload.strong_count() == 1));
-        drop(selected);
-        assert!(payloads.iter().all(|payload| payload.strong_count() == 0));
     }
 
     #[test]

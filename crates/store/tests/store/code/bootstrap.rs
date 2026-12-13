@@ -211,7 +211,7 @@ fn bootstrap_is_first_snapshot() {
         }
         .unwrap();
         assert_eq!(
-            store.availability(number..=number).unwrap().as_slice()[0].available.as_slice(),
+            store.availability(number..=number, number).unwrap().as_slice()[0].available.as_slice(),
             []
         );
         assert_eq!(crate::code::close(&store).unwrap(), Some(number..=number));
@@ -290,7 +290,7 @@ fn bootstrap_is_first_snapshot() {
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
         let expected: BTreeSet<_> = entries.iter().cloned().collect();
-        let availability = store.availability(0..=point + 1).unwrap();
+        let availability = store.availability(0..=point + 1, point).unwrap();
         for block in 0..=point + 1 {
             let shukuzo_store::availability::Row { available, at: _, absent: _ } =
                 availability.as_slice().iter().rev().find(|row| row.at <= block).unwrap();
@@ -323,7 +323,7 @@ fn bootstrap_is_first_snapshot() {
             assert_eq!(imported.kind(), &Storage::try_from(kind.clone()).unwrap());
         }
         // reason: a standalone proof checks each storage file; inventory stays unknown until its Merkle file is kept.
-        let received = remote.availability(0..=point + 1).unwrap();
+        let received = remote.availability(0..=point + 1, point).unwrap();
         for block in 0..=point + 1 {
             let shukuzo_store::availability::Row { available: kept, absent, at: _ } =
                 received.as_slice().iter().rev().find(|row| row.at <= block).unwrap();
@@ -353,7 +353,7 @@ fn bootstrap_is_first_snapshot() {
         drop(store);
         let store = crate::code::open(directory.path(), &document, Some(pruning));
         assert_eq!(store.head(), head);
-        assert_eq!(store.availability(0..=point + 1).unwrap(), availability);
+        assert_eq!(store.availability(0..=point + 1, point).unwrap(), availability);
         for ((kind, from), file) in files {
             assert_eq!(store.changes(&kind, from).unwrap().file(), file);
         }
@@ -365,7 +365,7 @@ fn bootstrap_is_first_snapshot() {
             // The first range keeps the merkle values and body of the first history point.
             commit(&store, &last, &mut authority);
             assert_eq!(crate::code::close(&store).unwrap(), Some(last.number..=last.number));
-            let available = store.availability(point..=last.number).unwrap();
+            let available = store.availability(point..=last.number, last.number).unwrap();
             assert!(
                 available
                     .as_slice()

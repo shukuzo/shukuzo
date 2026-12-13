@@ -314,7 +314,7 @@ fn prepare_index_range(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive
             .history(
                 &head,
                 &[shukuzo_store::import::Requested {
-                    entries: Some(BTreeSet::from([entry.clone()])),
+                    entries: BTreeSet::from([entry.clone()]),
                     blocks: blocks.clone(),
                 }],
                 Some(&budget),
@@ -332,7 +332,7 @@ fn native_index_ranges(store: &Arc<Store>, entry: &Entry) -> Vec<RangeInclusive<
         .history(
             &head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: 2..=5,
             }],
             None,
@@ -719,7 +719,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     assert_eq!(keyed.num_rows(), 58 + 10_000);
     assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
 
-    let statement = tests::statement(&session);
+    let statement = events_statement(&session);
     let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
     let budget = Arc::new(Budget::new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
@@ -781,7 +781,7 @@ async fn a_posted_event_needs_a_stored_value() {
             .to_vec();
         let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
-        let statement = tests::statement(&session);
+        let statement = events_statement(&session);
         let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
         let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
@@ -818,7 +818,7 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let (_directory, store, _, _) =
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
-    let statement = tests::statement(&session);
+    let statement = events_statement(&session);
     let reader = crate::events::Reader::new(&statement, 4093..=4094).unwrap();
     let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
@@ -1641,4 +1641,10 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             .await
             .unwrap();
     }
+}
+
+/// A statement capturing the events entry, which an events reader reads.
+fn events_statement(session: &Session) -> crate::tables::Statement {
+    let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+    tests::statement(session, [events])
 }

@@ -30,7 +30,7 @@ async fn reader_preserves_pool_and_logical_lease() {
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: 4093..=4093,
             }],
             None,
@@ -67,7 +67,7 @@ async fn reader_preserves_pool_and_logical_lease() {
     };
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();
     let (_, plan) = history::read(
-        &tests::statement(&session),
+        &tests::statement(&session, [entry.clone()]),
         entry,
         4093..=4093,
         4093,

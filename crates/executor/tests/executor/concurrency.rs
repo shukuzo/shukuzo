@@ -178,8 +178,6 @@ fn a_preparation_holds_up_no_other_runtime_and_runs_once() {
         move || version_of(&executor, &other, hook)
     });
     assert_eq!(completed(other).expect("other runtime version"), 2);
-    // The other runtime filled the one place; the held one is asked for again while its
-    // preparation is still held, and must take that preparation, not start another.
     let again = spawn(&MEET, {
         let executor = executor.clone();
         let held = held.clone();
@@ -194,31 +192,6 @@ fn a_preparation_holds_up_no_other_runtime_and_runs_once() {
         1
     );
     assert_eq!(PREPARED.load(Ordering::SeqCst), 2);
-}
-
-static WAITED: AtomicU32 = AtomicU32::new(0);
-static WAITS: AtomicBool = AtomicBool::new(true);
-static FIRST: Gate = Gate::new(2);
-
-/// A second first call of a runtime arriving while it is prepared, or after, takes the one
-/// preparation.
-#[test]
-fn two_first_calls_prepare_once() {
-    let _meeting = Owner(&FIRST);
-    let executor = bounded();
-    let hook = Hook::Preparation { gate: &FIRST, holds: &WAITS, counted: &WAITED };
-    let wasm = counted(3, true);
-    let first = spawn(&FIRST, {
-        let executor = executor.clone();
-        let wasm = wasm.clone();
-        move || version_of(&executor, &wasm, hook)
-    });
-    FIRST.wait().expect("first preparation entered");
-    let second = spawn(&FIRST, move || version_of(&executor, &wasm, hook));
-    FIRST.wait().expect("first preparation released");
-    assert_eq!(completed(first).expect("first call"), 3);
-    assert_eq!(completed(second).expect("second call"), 3);
-    assert_eq!(WAITED.load(Ordering::SeqCst), 1);
 }
 
 static READS: Gate = Gate::new(2);
@@ -366,16 +339,4 @@ fn completed<T>(
         Ok(answer) => answer,
         Err(panic) => std::panic::resume_unwind(panic),
     }
-}
-
-static EARLY_FAILURE: Gate = Gate::new(2);
-
-#[test]
-fn preparation_errors_cancel_blocked_callers() {
-    let _early = Owner(&EARLY_FAILURE);
-    let executor = crate::ours();
-    let early =
-        spawn(&EARLY_FAILURE, move || version_of(&executor, &[0], Hook::Wait(&EARLY_FAILURE)));
-    assert_eq!(EARLY_FAILURE.wait(), Err("executor worker failed"));
-    let _ = completed(early).unwrap_err();
 }

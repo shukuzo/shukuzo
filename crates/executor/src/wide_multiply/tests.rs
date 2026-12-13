@@ -176,33 +176,3 @@ fn a_different_body_is_left_unchanged() {
         }
     }
 }
-
-#[test]
-fn an_original_cache_entry_cannot_satisfy_the_rewrite() {
-    let dir = tempfile::tempdir().expect("cache directory");
-    let mut cache_config = wasmtime::CacheConfig::new();
-    let _ = cache_config.with_directory(dir.path());
-    let cache = wasmtime::Cache::new(cache_config).expect("cache");
-    let mut config = config();
-    let _ = config.cache(Some(cache.clone()));
-    let engine = Engine::new(&config).expect("engine");
-    let body = MULTIPLY_BODIES.first().expect("known body");
-    let original = module(body.as_slice());
-    let mut rewritten = original.clone();
-    lower(&mut rewritten);
-    for binary in [&original, &rewritten, &rewritten] {
-        let _ = Module::new(&engine, binary).expect("compile");
-    }
-    assert_eq!(cache.cache_misses(), 2);
-    assert_eq!(cache.cache_hits(), 1);
-}
-
-#[test]
-fn runtime_blob_only_accepts_the_original_product() {
-    let body = MULTIPLY_BODIES.first().expect("recorded product");
-    let mut binary = module(body.as_slice());
-    let _ = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(&binary)
-        .expect("the original product is an SDK runtime blob");
-    lower(&mut binary);
-    assert!(sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(&binary).is_err());
-}

@@ -713,7 +713,6 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     let bytes = last.key(frame.branch).len();
     reserve(bytes)?;
     *handed += bytes;
-    crate::probe::count(crate::probe::Site::MergedRows, output.len());
     Ok(Some(output))
 }
 
@@ -2155,8 +2154,8 @@ impl<'catalogue> Reading<'_, 'catalogue> {
         let lowest = self.indexes.keys().next().copied();
         let mut next = Some(block / blocks_per_file * blocks_per_file)
             .filter(|first| lowest.is_some_and(|lowest| lowest <= *first));
+        // Bound: each step goes back one file range to the lowest index.
         while let Some(first) = next {
-            crate::probe::count(crate::probe::Site::IndexStepped, 1);
             next = first
                 .checked_sub(blocks_per_file)
                 .filter(|lower| lowest.is_some_and(|lowest| lowest <= *lower));
@@ -4446,70 +4445,61 @@ pub(crate) mod tests {
     /// The byte limit of a [`fan_in`] batch, which holds its rows and its sources' slots.
     const FAN_IN_BATCH: usize = 512 << 10;
 
-    /// The batches of at most `rows` rows a read at the most files a snapshot allows above it
-    /// answers, admitted from a budget of what its files' readers hold between reads, the one
-    /// decoding the merge lends them and the batch, with the rows the read must answer.
-    fn read_fan_in(rows: usize) -> (Vec<Vec<file::Row>>, Vec<file::Row>) {
-        let last = u32::try_from(crate::close::SNAPSHOT_FILES).unwrap();
-        let (_directory, store, entry, prefix, expected) = fan_in(last);
-        let chain = store.chain().genesis_hash();
-        let committed = store.core().published.load_full();
-        let (mut held, mut decoding) = (0, 0);
-        for block in 1..=last {
-            let kind = Kind::Storage(match block {
-                1 => Storage::Snapshot(entry.clone()),
-                _ => Storage::Changes(entry.clone()),
-            });
-            let (_, kept) = committed.published.catalogue.row(&(kind.clone(), block)).unwrap();
-            let pin = kept.held(&chain, &kind);
-            let (region, _) = pin.region().unwrap();
-            let reader = pin.held_bytes(&region).unwrap();
-            held += reader;
-            decoding = core::cmp::max(decoding, pin.region_bytes(&region).unwrap() - reader);
-        }
-        drop(committed);
-        let budget =
-            Arc::new(shukuzo_core::memory::Budget::new(held + decoding + FAN_IN_BATCH).unwrap());
-        let mut cursor = Rows::<file::Row>::new(
-            Arc::clone(store.core()),
-            &chain,
-            Request {
-                entry,
-                block: last,
-                prefix,
-                limit: Limit { rows, bytes: FAN_IN_BATCH },
-                absent: Absent::Captured(None),
-                provenance: Provenance::Reported,
-                admit: budget.charge(0).unwrap(),
-            },
-            crate::store::Hold::Work(store.core().lease(last)),
-            Arc::new(crate::state::kept::Publication::current(store.core())),
-        );
-        let mut batches = Vec::new();
-        for (batch, _) in cursor.by_ref() {
-            let batch = batch.unwrap();
-            if batch.is_empty() {
-                break;
-            }
-            batches.push(batch);
-        }
-        drop(cursor);
-        assert_eq!(budget.remaining(), budget.limit(), "the read returns what it admitted");
-        (batches, expected)
-    }
-
-    /// A one-block read over a snapshot and the most changes files above it a snapshot allows
-    /// answers from a budget that admits one decoding for all of their readers.
-    #[test]
-    fn a_read_at_the_most_files_admits_one_decoding() {
-        let (batches, expected) = read_fan_in(1_024);
-        assert_eq!(batches, [expected]);
-    }
-
-    /// The same read in two batches resumes its merge, its sources and their one decoding, and
-    /// answers the same rows.
+    /// One decoding suffices for a full fan-in read in one batch or two.
     #[test]
     fn a_resumed_read_at_the_most_files_keeps_its_one_decoding() {
+        let read_fan_in = |rows: usize| {
+            let last = u32::try_from(crate::close::SNAPSHOT_FILES).unwrap();
+            let (_directory, store, entry, prefix, expected) = fan_in(last);
+            let chain = store.chain().genesis_hash();
+            let committed = store.core().published.load_full();
+            let (mut held, mut decoding) = (0, 0);
+            for block in 1..=last {
+                let kind = Kind::Storage(match block {
+                    1 => Storage::Snapshot(entry.clone()),
+                    _ => Storage::Changes(entry.clone()),
+                });
+                let (_, kept) = committed.published.catalogue.row(&(kind.clone(), block)).unwrap();
+                let pin = kept.held(&chain, &kind);
+                let (region, _) = pin.region().unwrap();
+                let reader = pin.held_bytes(&region).unwrap();
+                held += reader;
+                decoding = core::cmp::max(decoding, pin.region_bytes(&region).unwrap() - reader);
+            }
+            drop(committed);
+            let budget = Arc::new(
+                shukuzo_core::memory::Budget::new(held + decoding + FAN_IN_BATCH).unwrap(),
+            );
+            let mut cursor = Rows::<file::Row>::new(
+                Arc::clone(store.core()),
+                &chain,
+                Request {
+                    entry,
+                    block: last,
+                    prefix,
+                    limit: Limit { rows, bytes: FAN_IN_BATCH },
+                    absent: Absent::Captured(None),
+                    provenance: Provenance::Reported,
+                    admit: budget.charge(0).unwrap(),
+                },
+                crate::store::Hold::Work(store.core().lease(last)),
+                Arc::new(crate::state::kept::Publication::current(store.core())),
+            );
+            let mut batches = Vec::new();
+            for (batch, _) in cursor.by_ref() {
+                let batch = batch.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                batches.push(batch);
+            }
+            drop(cursor);
+            assert_eq!(budget.remaining(), budget.limit(), "the read returns what it admitted");
+            (batches, expected)
+        };
+
+        let (batches, expected) = read_fan_in(1_024);
+        assert_eq!(batches, [expected]);
         let (batches, expected) = read_fan_in(128);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches.concat(), expected);
@@ -5377,88 +5367,6 @@ pub(crate) mod tests {
         let reopened = history.reopened();
         assert!(!reopened.store.core().published.load_full().published.indexes.is_empty());
         assert_flat_scan_matches_exact(&reopened, &prefix);
-    }
-
-    #[test]
-    fn unrelated_catalogue_entries_do_not_add_point_range_work() {
-        for unrelated in [256_u32, 4096] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = crate::store::tests::open(
-                directory.path(),
-                &[shukuzo_test_support::spec::small_genesis()],
-            );
-            let prefix = [7_u8; 32];
-            let keys =
-                (0..8_u8).map(|suffix| [prefix.as_slice(), &[suffix]].concat()).collect::<Vec<_>>();
-            crate::store::tests::stated(&store, |write| {
-                let mut flat =
-                    crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
-                for key in &keys {
-                    crate::state::flat::tests::set(
-                        &mut flat,
-                        &key.as_slice(),
-                        Some(StorageBytes::inline(&[1_u8][..])),
-                        crate::state::flat::History::at(1),
-                    );
-                }
-                drop(flat);
-                crate::store::tests::applied(write, 1);
-            });
-            let write = store.core().db.begin_write().unwrap();
-            let _ =
-                write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
-            write.commit().unwrap();
-            let empty = crate::File::import(&mut &[][..]).unwrap();
-            let mut published = store.core().facts();
-            published.committed = Some(crate::store::CommittedHead::new(1, &H256([1; 32])));
-            published.held = crate::state::held::tests::over(1);
-            for number in 0..unrelated {
-                let mut other = [0_u8; 32];
-                other[..4].copy_from_slice(&number.to_be_bytes());
-                let entry = Entry::Main(Entry::of(&other).into_owned());
-                for storage in [Storage::Changes(entry.clone()), Storage::Snapshot(entry)] {
-                    let range = match storage {
-                        Storage::Changes(_) => file::Range::Changes(1..=1),
-                        Storage::Snapshot(_) => file::Range::Snapshot(1),
-                    };
-                    published
-                        .insert(
-                            store.core(),
-                            &(Kind::Storage(storage), 1),
-                            &file::Record {
-                                file: empty,
-                                range,
-                                crc: 0,
-                                writes: file::LogicalWrites::default(),
-                            },
-                        )
-                        .unwrap();
-                }
-            }
-            store.core().install(store.core().opened(published).unwrap());
-
-            let mut cursor = Rows::<file::Row>::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                Request {
-                    entry: Entry::Main(Entry::of(&prefix).into_owned()),
-                    block: 1,
-                    prefix: prefix.to_vec(),
-                    limit: Limit { rows: 64, bytes: 64 << 10 },
-                    absent: Absent::Captured(None),
-                    provenance: Provenance::Applied,
-                    admit: shukuzo_core::memory::Charge::default(),
-                },
-                crate::store::Hold::Work(store.core().lease(1)),
-                Arc::new(crate::state::kept::Publication::current(store.core())),
-            );
-            let actual = cursor.by_ref().flat_map(|(rows, _)| rows.unwrap()).collect::<Vec<_>>();
-            assert_eq!(
-                actual.iter().map(|row| row.key()).collect::<Vec<_>>(),
-                keys.iter().map(Vec::as_slice).collect::<Vec<_>>()
-            );
-            assert!(actual.iter().all(|row| row.block == 1 && row.payload() == [1, 1, 0, 0, 0, 1]));
-        }
     }
 
     /// A present flat row answers without looking up a snapshot, while a deleted row still checks

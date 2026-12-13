@@ -493,7 +493,7 @@ fn answers(store: &Arc<Store>) -> Answers {
     }
     proofs.push(narrow(store).unwrap().encode());
     (
-        store.availability(4087..=4095).unwrap(),
+        store.availability(4087..=4095, store.head().unwrap().0).unwrap(),
         shukuzo_store::testing::archive_history_complete(store).unwrap(),
         [changes(None, &prefix), changes(Some(&child), b"key")],
         candidates,

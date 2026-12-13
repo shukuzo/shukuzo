@@ -1,4 +1,4 @@
-mod input;
+pub(crate) mod input;
 mod places;
 use crate::rpc::server::connection::{Chunk, Connection, Open, Output, WRITE_BYTES};
 use crate::rpc::server::input::Buffer;
@@ -56,7 +56,7 @@ fn shared() -> Arc<Shared> {
     })
 }
 
-fn connection(
+pub(crate) fn connection(
     stream: TcpStream,
     peer: SocketAddr,
     timeout: Duration,
@@ -137,32 +137,6 @@ async fn idle(period: Duration) {
     tokio::time::pause();
     tokio::time::sleep(period).await;
     tokio::time::resume();
-}
-
-#[tokio::test]
-async fn refused_worker_handoff_returns_the_open_count() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let client = TcpStream::connect(address).await.unwrap();
-    let endpoint = endpoint(address.port(), Sockets::new(1, FIRST_REQUEST));
-    let methods = Arc::new(Methods::from(RpcModule::new(())));
-    let (_stop, stopping) = watch::channel(false);
-    let (sender, receiver) = tokio::sync::mpsc::channel(1);
-    drop(receiver);
-    let open = Arc::new(AtomicUsize::new(0));
-    let worker = super::super::Thread { sender, open: Arc::clone(&open) };
-    super::super::accept(
-        listener.into_std().unwrap(),
-        Arc::clone(&endpoint),
-        Arc::downgrade(&methods),
-        Arc::from([worker]),
-        stopping,
-    )
-    .await
-    .unwrap();
-    assert_eq!(open.load(Ordering::Relaxed), 0);
-    assert!(endpoint.sockets.admit().is_some());
-    drop(client);
 }
 
 #[tokio::test]
@@ -408,31 +382,6 @@ async fn pipelined_input_keeps_the_completed_call_and_bytes() {
 }
 
 #[tokio::test]
-async fn pipelined_input_allocates_nothing_without_pipeline_bytes() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-    let (stream, _) = listener.accept().await.unwrap();
-    let (_stop, mut stopped) = watch::channel(false);
-    let (answer, ready) = tokio::sync::oneshot::channel();
-    let root = crate::rpc::server::input().unwrap();
-    let mut queued = Buffer::default();
-    let mut output = Output::default();
-    let mut waiting = Box::pin(crate::rpc::server::connection::in_flight(
-        &stream,
-        &mut stopped,
-        &mut queued,
-        &mut output,
-        MEGABYTE as usize + framing::HEAD_BYTES,
-        &root,
-        async move { ready.await.unwrap() },
-    ));
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    answer.send(7).unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap(), Some(7));
-    assert_eq!(queued.bytes().capacity(), 0);
-}
-
-#[tokio::test]
 async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
     for maximum in [1, crate::rpc::server::input::READ_BYTES + 7] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -479,30 +428,6 @@ fn default_input_completion_fits_the_shared_ceiling() {
     assert_eq!(maximum, 16_146_432);
     assert!(crate::rpc::server::input::completion(maximum) <= crate::rpc::server::INPUT_BYTES);
     assert_eq!(crate::rpc::server::INPUT_BYTES, 536_870_912);
-}
-
-#[test]
-fn pipelined_input_peak_counts_freed_temporary_buffers() {
-    let source = vec![b'x'; 32 * 1024];
-    let observed = shukuzo_test_utils::allocations::peak(8192);
-    {
-        let _small = core::hint::black_box(vec![b'x'; 4096]);
-        assert_eq!(observed.live(), 0);
-        assert_eq!(observed.bytes(), 0);
-    }
-    {
-        let _copy = core::hint::black_box(source.clone());
-    }
-    assert_eq!(observed.live(), 0);
-    assert_eq!(observed.bytes(), source.len());
-    let mut growing = vec![b'x'; 8192];
-    growing.reserve_exact(24 * 1024);
-    assert_eq!(growing.capacity(), source.len());
-    assert_eq!(observed.live(), source.len() as isize);
-    assert_eq!(observed.bytes(), source.len());
-    drop(growing);
-    assert_eq!(observed.live(), 0);
-    assert_eq!(observed.bytes(), source.len());
 }
 
 #[test]

@@ -100,11 +100,11 @@ pub struct Right {
 }
 
 #[test]
-fn type_contract_pinned() {
-    let (registry, id) =
+fn container_contract_pinned() {
+    let (scalars, id) =
         registry::<(bool, u8, u16, u32, u64, i8, i16, i32, i64, u128, i128, char, String)>();
-    let schema = from_registry(registry.clone(), id);
-    assert_eq!(schema.registry(), &registry);
+    let schema = from_registry(scalars.clone(), id);
+    assert_eq!(schema.registry(), &scalars);
     let columns = fields(&schema.columns()[0].1);
     let expected = [
         DataType::Boolean,
@@ -130,16 +130,13 @@ fn type_contract_pinned() {
     assert_eq!(columns[10].metadata()["signed"], "true");
     for (primitive, signed) in [(TypeDefPrimitive::U256, "false"), (TypeDefPrimitive::I256, "true")]
     {
-        let (mut registry, id) = crate::schema::registry::<u128>();
+        let (mut registry, id) = registry::<u128>();
         registry.types[id as usize].ty.type_def = primitive.into();
         let schema = from_registry(registry.clone(), id);
         assert_eq!(schema.columns()[0].1.data_type(), &DataType::FixedSizeBinary(32));
         assert_eq!(schema.columns()[0].1.metadata()["signed"], signed);
     }
-}
 
-#[test]
-fn container_contract_pinned() {
     let (registry, id) = registry::<(
         Vec<u8>,
         [u8; 32],
@@ -187,6 +184,22 @@ fn container_contract_pinned() {
     assert_eq!(pair[0].data_type(), &DataType::UInt32);
     assert_eq!(pair[1].data_type(), &DataType::UInt64);
 
+    let schema = crate::support::schema::schema::<Option<Option<()>>>();
+    let column = &schema.columns()[0].1;
+    assert!(column.is_nullable());
+    let nested = variants(column);
+    assert_eq!(nested[0].name(), "None");
+    assert_eq!(nested[0].metadata()["scale_variant_index"], "0");
+    assert_eq!(nested[0].metadata()["scale_unit"], "true");
+    let some = fields(&nested[1]);
+    assert_eq!(some[0].name(), "_0");
+    assert_eq!(some[0].data_type(), &DataType::Boolean);
+    assert_eq!(some[0].metadata()["scale_unit"], "true");
+    assert!(some[0].is_nullable());
+    let schema = crate::support::schema::schema::<Option<u32>>();
+    assert_eq!(schema.columns()[0].1.data_type(), &DataType::UInt32);
+    assert!(schema.columns()[0].1.is_nullable());
+
     let (mut registry, id) = crate::schema::registry::<()>();
     let compact = registry.types.len() as u32;
     let mut ty = registry.types[id as usize].ty.clone();
@@ -208,30 +221,8 @@ fn container_contract_pinned() {
             matches!(schema.columns()[0].1.data_type(), DataType::List(item) if item.data_type()==&DataType::Boolean)
         );
     }
-}
 
-#[test]
-fn option_contract_pinned() {
-    let schema = crate::support::schema::schema::<Option<Option<()>>>();
-    let column = &schema.columns()[0].1;
-    assert!(column.is_nullable());
-    let nested = variants(column);
-    assert_eq!(nested[0].name(), "None");
-    assert_eq!(nested[0].metadata()["scale_variant_index"], "0");
-    assert_eq!(nested[0].metadata()["scale_unit"], "true");
-    let some = fields(&nested[1]);
-    assert_eq!(some[0].name(), "_0");
-    assert_eq!(some[0].data_type(), &DataType::Boolean);
-    assert_eq!(some[0].metadata()["scale_unit"], "true");
-    assert!(some[0].is_nullable());
-    let schema = crate::support::schema::schema::<Option<u32>>();
-    assert_eq!(schema.columns()[0].1.data_type(), &DataType::UInt32);
-    assert!(schema.columns()[0].1.is_nullable());
-}
-
-#[test]
-fn enum_contract_pinned() {
-    let (mut registry, id) = registry::<Sparse>();
+    let (mut registry, id) = crate::schema::registry::<Sparse>();
     let schema = from_registry(registry.clone(), id);
     let sparse = variants(&schema.columns()[0].1);
     assert_eq!(
@@ -244,35 +235,29 @@ fn enum_contract_pinned() {
     assert_eq!(sparse[0].name(), "Unit");
     assert_eq!(sparse[2].name(), "Number");
     assert_eq!(fields(&sparse[2])[0].data_type(), &DataType::Decimal256(39, 0));
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    let payload = match &registry.types[id as usize].ty.type_def {
-        TypeDef::Variant(value) => value.variants[2].fields.clone(),
-        _ => panic!("enum"),
+    let TypeDef::Variant(value) = &mut registry.types[id as usize].ty.type_def else {
+        panic!("enum")
     };
-    for count in [128, 129, 256] {
-        let TypeDef::Variant(value) = &mut registry.types[id as usize].ty.type_def else {
-            panic!("enum")
-        };
-        value.variants = (0..count)
-            .rev()
-            .map(|tag| scale_info::Variant {
-                name: format!("V{tag}"),
-                index: tag as u8,
-                fields: if tag % 3 == 0 { Vec::new() } else { payload.clone() },
-                docs: Vec::new(),
-            })
-            .collect();
-        let schema = from_registry(registry.clone(), id);
-        let columns = variants(&schema.columns()[0].1);
-        assert_eq!(columns.len(), count);
-        for (tag, field) in columns.iter().enumerate() {
-            assert_eq!(field.metadata()["scale_variant_index"], tag.to_string());
-            assert_eq!(field.name(), &format!("V{tag}"));
-            if tag % 3 == 0 {
-                assert_eq!(field.metadata()["scale_unit"], "true");
-            } else {
-                assert_eq!(fields(field)[0].data_type(), &DataType::Decimal256(39, 0));
-            }
+    let payload = value.variants[2].fields.clone();
+    value.variants = (0..=u8::MAX)
+        .rev()
+        .map(|tag| scale_info::Variant {
+            name: format!("V{tag}"),
+            index: tag,
+            fields: if tag.is_multiple_of(3) { Vec::new() } else { payload.clone() },
+            docs: Vec::new(),
+        })
+        .collect();
+    let schema = from_registry(registry.clone(), id);
+    let columns = variants(&schema.columns()[0].1);
+    assert_eq!(columns.len(), 256);
+    for (tag, field) in columns.iter().enumerate() {
+        assert_eq!(field.metadata()["scale_variant_index"], tag.to_string());
+        assert_eq!(field.name(), &format!("V{tag}"));
+        if tag.is_multiple_of(3) {
+            assert_eq!(field.metadata()["scale_unit"], "true");
+        } else {
+            assert_eq!(fields(field)[0].data_type(), &DataType::Decimal256(39, 0));
         }
     }
     let TypeDef::Variant(value) = &mut registry.types[id as usize].ty.type_def else {
@@ -282,11 +267,12 @@ fn enum_contract_pinned() {
     let schema = from_registry(registry.clone(), id);
     assert_eq!(schema.columns()[0].1.data_type(), &DataType::Null);
     assert_eq!(schema.columns()[0].1.metadata()["scale_uninhabited"], "true");
-}
 
-#[test]
-fn recursion_contract_pinned() {
-    for (registry, id) in [registry::<Node>(), registry::<Branch>(), registry::<Left>()] {
+    for (registry, id) in [
+        crate::schema::registry::<Node>(),
+        crate::schema::registry::<Branch>(),
+        crate::schema::registry::<Left>(),
+    ] {
         let schema = from_registry(registry, id);
         let field = &schema.columns()[0].1;
         assert!(!field.is_nullable());

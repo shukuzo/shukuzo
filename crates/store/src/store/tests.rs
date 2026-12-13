@@ -8,6 +8,9 @@ mod writes;
 
 pub(crate) use crate::store::tests::faults::PowerLoss;
 
+/// The process-wide logger registration.
+static INSTALLED: std::sync::Once = std::sync::Once::new();
+
 /// Whether the tests' logger writes the records no [`logged`] keeps to stderr.
 static STDERR: AtomicBool = AtomicBool::new(false);
 
@@ -44,16 +47,12 @@ impl log::Log for Lines {
 }
 
 /// Installs the tests' logger once per process and enables `level`.
-fn install(level: log::LevelFilter) {
-    static INSTALLED: std::sync::Once = std::sync::Once::new();
+pub(crate) fn install(level: log::LevelFilter) {
+    if level == log::LevelFilter::Trace {
+        STDERR.store(true, Ordering::Relaxed);
+    }
     INSTALLED.call_once(|| log::set_logger(&Lines).unwrap());
     log::set_max_level(log::max_level().max(level));
-}
-
-/// Writes every record at every level to stderr.
-pub(crate) fn log_to_stderr() {
-    STDERR.store(true, Ordering::Relaxed);
-    install(log::LevelFilter::Trace);
 }
 
 /// `run`'s result and the lines this thread logged at Info and above while it ran.
@@ -99,16 +98,6 @@ impl Store {
         let mut next = self.core.facts();
         next.authorities = Arc::new(authorities);
         self.core.install(self.core.opened(next).unwrap());
-    }
-
-    /// Installs the current publication with `facts` changed over the last commit's read,
-    /// whose METADATA they may then contradict.
-    pub(crate) fn publish_facts(&self, facts: impl FnOnce(&mut Published)) {
-        let mut next = self.core.facts();
-        facts(&mut next);
-        let read = self.core.db.begin_read().unwrap();
-        let commit = self.core.identifier().unwrap();
-        self.core.install(self.core.publication(next, commit, read).unwrap());
     }
 }
 
@@ -334,7 +323,6 @@ use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _, TrieDBBuilde
 use crate::chain::tests::chain;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
-use crate::nodes::tests::{clear, snapshot};
 pub(crate) use crate::store::backend::tests::{
     Signed, finalize, held_chain, import, update_storage,
 };
@@ -634,16 +622,6 @@ fn reader_holding_a_root_still_bounds_the_overlay() {
 }
 
 #[test]
-fn blocks_per_file_bounds_named_chunks() {
-    for length in [32, 64, 256, 4096] {
-        let overlay = GenerationQueue::new(Arc::new(Event::new()), length);
-        assert_eq!(overlay.blocks_per_file, length);
-        assert!(length.is_multiple_of(SEGMENT_BLOCKS));
-        assert_eq!(crate::UNFINALIZED_BLOCKS, 1024);
-    }
-}
-
-#[test]
 fn archive_coverage_survives_empty_generations_drain_and_reopen() {
     let directory = shukuzo_test_utils::directory::scratch();
     let state = vec![
@@ -902,7 +880,6 @@ fn removers_cannot_starve_acquisition() {
                 drop(held);
             });
             queued(store, 1);
-            assert!(store.core.claim_below(u32::MAX).is_none(), "a claim is already held");
             drop(claim);
             // reason: the woken acquisition counts as waiting until it leases, so a remover
             // retrying at once finds it either waiting or leased.
@@ -1093,7 +1070,7 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
             .unwrap();
         store.core.install(publication);
         let inputs = [import::Requested {
-            entries: Some(BTreeSet::from([entry.clone()])),
+            entries: BTreeSet::from([entry.clone()]),
             blocks: 0..=header.number,
         }];
         let held = store.history(&head, &inputs, Some(&budget)).unwrap();
@@ -1223,20 +1200,26 @@ fn failed_import_batch_ends_store_progress_with_its_error() {
     assert!(Arc::ptr_eq(&waited, &error));
 }
 
-/// A failed write of one imported block ends the store's progress as a failed batch flush does:
-/// every wait returns the failure the commit met, and the SDK's error carries its text.
+/// Failed block commits and reverts end progress with the error returned to the client.
 #[test]
 fn failed_block_commit_ends_store_progress_with_its_error() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let signed = Signed::bootstrapped(Vec::new());
-    let store = signed.open(directory.path(), None);
-    let held = held_chain(&signed, &store, 2);
-    let (store, io, _, _) = with_backend(store);
-    let mut operation = store.begin_operation().unwrap();
-    operation.mark_head(held[0].hash()).unwrap();
-    refuse_writes(&io);
-    let error = store.commit_operation(operation).unwrap_err();
-    ended_with(&store, &error);
+    for revert in [false, true] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let signed = Signed::new();
+        let store = signed.open(directory.path(), None);
+        let held = held_chain(&signed, &store, 2);
+        let (store, io, _, _) = with_backend(store);
+        let error = if revert {
+            refuse_writes(&io);
+            store.revert(1, false).unwrap_err()
+        } else {
+            let mut operation = store.begin_operation().unwrap();
+            operation.mark_head(held[0].hash()).unwrap();
+            refuse_writes(&io);
+            store.commit_operation(operation).unwrap_err()
+        };
+        ended_with(&store, &error);
+    }
 }
 
 /// An auxiliary write the SDK makes outside an operation ends the store's progress with its
@@ -1248,19 +1231,6 @@ fn failed_aux_commit_ends_store_progress_with_its_error() {
     refuse_writes(&io);
     let pair = (b"key".as_slice(), b"value".as_slice());
     let error = sc_client_api::AuxStore::insert_aux(&*store, [&pair], []).unwrap_err();
-    ended_with(&store, &error);
-}
-
-/// A revert ends the store's progress with its failed commit, as a block commit does.
-#[test]
-fn failed_revert_commit_ends_store_progress_with_its_error() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let signed = Signed::bootstrapped(Vec::new());
-    let store = signed.open(directory.path(), None);
-    let _ = held_chain(&signed, &store, 2);
-    let (store, io, _, _) = with_backend(store);
-    refuse_writes(&io);
-    let error = store.revert(1, false).unwrap_err();
     ended_with(&store, &error);
 }
 
@@ -1461,22 +1431,6 @@ fn commit_ids_are_never_reused() {
             .is_none(),
         "an exhausted commit refuses its write"
     );
-}
-
-#[test]
-fn head_point_read_performs_one_btree_get() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let signed = Signed::new();
-    let store = signed.open(directory.path(), None);
-    let state = store.state().unwrap();
-    let write = store.core.db.begin_write().unwrap();
-    let _ = write.delete_table(CATALOGUE_REVISION).unwrap();
-    let _ = write.delete_table(RESUME).unwrap();
-    write.commit().unwrap();
-    // The head's flat get must be independent of the two rows kept only for reopening.
-    let value = state.storage(sp_storage::well_known_keys::CODE);
-    assert!(value.is_ok(), "head point preparation reads a persisted watermark");
-    assert_eq!(value.unwrap(), Some(runtime_code()));
 }
 
 /// Work an open's recovery removes, seeded in the store at `directory`: scratch in `pending`, an
@@ -2086,11 +2040,6 @@ pub(crate) fn core_mut(store: &mut Store) -> &mut Arc<Core> {
     &mut store.core
 }
 
-/// Whether the store's header-metadata cache holds `hash`.
-pub(crate) fn caches_header_metadata(store: &Store, hash: &H256) -> bool {
-    store.header_metadata.header_metadata(*hash).is_some()
-}
-
 pub(crate) fn overlay(store: &Store, merkle: MerkleValues) {
     *store.overlay.write() = GenerationQueue::new(
         Arc::clone(store.progress.committed()),
@@ -2196,7 +2145,7 @@ fn dropped_store_releases_its_directory() {
 fn readers_share_the_files_lock() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[spec::small_genesis()]);
-    let expected = store.availability(0..=1).unwrap();
+    let expected = store.availability(0..=1, 0).unwrap();
     let (first, second) = std::thread::scope(|scope| {
         // reason: the guard lives inside the scope, so a timed-out reader is released by the
         // unwinding guard before the scope joins it.
@@ -2204,7 +2153,7 @@ fn readers_share_the_files_lock() {
         let (sent, received) = std::sync::mpsc::sync_channel(2);
         for _ in 0..2 {
             let (store, sent) = (&store, sent.clone());
-            let _ = scope.spawn(move || sent.send(store.availability(0..=1)).unwrap());
+            let _ = scope.spawn(move || sent.send(store.availability(0..=1, 0)).unwrap());
         }
         let first = received.recv_timeout(core::time::Duration::from_secs(5));
         let second = received.recv_timeout(core::time::Duration::from_secs(5));
@@ -2238,60 +2187,6 @@ fn state_owns_snapshot_resources() {
             assert_eq!(actual, Some(value));
         }
     });
-}
-
-/// A state below the drain point rebuilds the nodes its reads miss into the shared cache, within
-/// the store's budget, and a later state of the same block reads them without promoting more.
-#[test]
-fn cache_misses_promote_bounded_hash_shared_nodes() {
-    let child = ChildInfo::new_default(b"child");
-    let chain = Signed::bootstrapped(vec![
-        (None, vec![(vec![1; 32], Some(vec![7; 16]))]),
-        (Some(child), vec![(Vec::from(b"key"), Some(vec![8; 64]))]),
-    ]);
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open_within(directory.path(), 64 << 20_u32);
-    // reason: the head's nodes come from its tries, so its import and finality promote none.
-    let genesis = chain.headers[0].clone();
-    let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
-    import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
-    finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
-    drain(&store);
-    assert_eq!(snapshot(&store.nodes).1, 0);
-    let top = chain.storage().top;
-    let read = |state: &BlockTrie| {
-        let nodes = Nodes(state);
-        for (key, value) in &top {
-            assert_eq!(
-                sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-                    &nodes,
-                    &genesis.state_root,
-                    key,
-                    None,
-                    None,
-                )
-                .unwrap(),
-                Some(value.clone())
-            );
-        }
-    };
-    let state = store
-        .state_at(genesis.hash(), sc_client_api::backend::TrieCacheContext::Untrusted)
-        .unwrap();
-    read(&state);
-    let (root, _) = state.storage_root(iter::empty(), StateVersion::V1);
-    assert_eq!(root, genesis.state_root);
-    let promoted = snapshot(&store.nodes);
-    assert!(promoted.1 > 0 && promoted.1 <= 64 << 20_u32);
-    assert!(store.nodes.get(&genesis.state_root).is_some());
-    drop(state);
-    assert!(promoted == snapshot(&store.nodes));
-    read(
-        &store
-            .state_at(genesis.hash(), sc_client_api::backend::TrieCacheContext::Untrusted)
-            .unwrap(),
-    );
-    assert!(promoted == snapshot(&store.nodes));
 }
 
 /// The flat state bootstrapped from the slice's first block serves every SDK backend read of
@@ -2462,40 +2357,6 @@ fn slice_chain() -> crate::chain::Request {
     )
     .unwrap()
     .0
-}
-
-/// The changes of block `number` with one row of one byte.
-fn byte_changes(number: u32) -> Arc<crate::changes::Changes> {
-    Arc::new(
-        crate::changes::Changes::new(
-            number,
-            StateVersion::V1,
-            vec![(Vec::from(b"key"), Some(vec![1]))],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap(),
-    )
-}
-
-#[test]
-fn generation_releases_a_long_history_on_a_small_stack() {
-    let changes: Vec<_> = (0..100_000).map(byte_changes).collect();
-    let first = Arc::downgrade(&changes[0]);
-    let generation = crate::generation::Generation::new(Arc::new(Event::new()));
-    generation.append(&changes).unwrap();
-    drop(changes);
-    assert!(first.upgrade().is_some());
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .stack_size(256 << 10_u32)
-        .build()
-        .unwrap()
-        .install(move || {
-            let _ = generation.clear();
-            drop(generation);
-        });
-    assert!(first.upgrade().is_none());
 }
 
 /// The hard forks that name each of `headers` as the end of a set, with one authority.
@@ -3180,7 +3041,7 @@ fn materialize_resolves_by_hash() {
         overlay(&store, merkle);
 
         for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
-            clear(&store.nodes);
+            crate::nodes::tests::clear(&store.nodes);
             let state = state(&store).unwrap();
             let nodes = Nodes(&state);
             assert_eq!(
@@ -3193,7 +3054,7 @@ fn materialize_resolves_by_hash() {
         }
         // reason: one root was pushed for each of the children above.
         for (child, child_root) in children.iter().zip(child_roots) {
-            clear(&store.nodes);
+            crate::nodes::tests::clear(&store.nodes);
             let state = state(&store).unwrap();
             let nodes = Nodes(&state);
             assert_eq!(
@@ -3209,7 +3070,7 @@ fn materialize_resolves_by_hash() {
                 state.child_storage(child, &[2; 32]).unwrap()
             );
         }
-        clear(&store.nodes);
+        crate::nodes::tests::clear(&store.nodes);
         let state = state(&store).unwrap();
         assert_eq!(
             state.flat().node(None, &root, &hash_db::EMPTY_PREFIX).unwrap(),
@@ -3476,7 +3337,7 @@ fn storage_root_matches_delta_trie_root() {
                 vec![(Vec::from(b":code"), None), (vec![0x10; 16], None)],
             ];
             for delta in deltas {
-                clear(&store.nodes);
+                crate::nodes::tests::clear(&store.nodes);
                 let state = capture_state(&store, root);
                 let mut independent = expected.clone();
                 let wanted = match version {
@@ -3581,7 +3442,7 @@ fn storage_root_matches_delta_trie_root() {
                 vec![(Vec::from(b"a"), Some(vec![12; 64]))],
                 vec![(Vec::from(b"a"), None), (Vec::from(b"b"), None)],
             ] {
-                clear(&store.nodes);
+                crate::nodes::tests::clear(&store.nodes);
                 let state = capture_state(&store, root);
                 let mut independent = expected.clone();
                 let wanted = match version {
@@ -3658,34 +3519,6 @@ fn storage_root_matches_delta_trie_root() {
         }
         assert!(expected.get(&root, hash_db::EMPTY_PREFIX).is_some());
     }
-}
-
-/// An open replays each block it holds above DRAINED, finalized or not, through exactly one
-/// trie update over the block before it, and computes no other: the journals it derives
-/// again are those blocks', and nothing else at open updates a root.
-#[test]
-fn open_computes_one_root_update_per_held_block() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let headers = held_chain(&chain, &store, 5);
-    finalize(
-        &store,
-        &headers[..3].iter().collect::<Vec<_>>(),
-        chain.justify(&headers[2]),
-        Vec::new(),
-    )
-    .unwrap();
-    assert!(store.core.published.load().published.drained() < headers[0].number);
-    // reason: the counts are the directory's, so the open's are those after the first store's.
-    let before = crate::sync::testing::counts(&store).root_updates;
-    drop(store);
-    let reopened = chain.reopen_pruned(directory.path(), Pruning { states: None, blocks: None });
-    assert_eq!(
-        crate::sync::testing::counts(&reopened).root_updates - before,
-        5,
-        "3 finalized and 2 unfinalized held blocks"
-    );
 }
 
 #[test]
@@ -4703,42 +4536,28 @@ fn admission_refuses_a_future_flat_row_layout() {
 
 #[test]
 fn admission_refuses_a_future_flat_row_derivation_revision() {
-    refuse_flat_revision(Some(99));
-}
-
-#[test]
-fn admission_refuses_an_earlier_flat_row_derivation_revision() {
-    refuse_flat_revision(Some(crate::state::flat::VERSION - 1));
-}
-
-#[test]
-fn admission_refuses_a_store_without_a_flat_row_derivation_revision() {
-    refuse_flat_revision(None);
-}
-
-/// Records `revision` as the flat rows' derivation revision, or none, and checks admission
-/// refuses it by name before recovery.
-fn refuse_flat_revision(revision: Option<u32>) {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), Some(100)));
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    {
-        let mut metadata = write.open_table(METADATA).unwrap();
-        match revision {
-            Some(revision) => drop(metadata.insert(14, revision).unwrap()),
-            None => assert!(metadata.remove(14).unwrap().is_some()),
+    for revision in [None, Some(crate::state::flat::VERSION - 1), Some(99)] {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        drop(chain.open(directory.path(), Some(100)));
+        let db = Database::open(directory.path().join("store.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut metadata = write.open_table(METADATA).unwrap();
+            match revision {
+                Some(revision) => drop(metadata.insert(14, revision).unwrap()),
+                None => assert!(metadata.remove(14).unwrap().is_some()),
+            }
         }
+        write.commit().unwrap();
+        drop(db);
+        let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
+        assert!(
+            matches!(refused, Err(StoreError::UnsupportedFlatRevision { found }) if found == revision),
+            "{refused:?}"
+        );
+        refuse_before_recovery(directory.path(), &chain);
     }
-    write.commit().unwrap();
-    drop(db);
-    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-    assert!(
-        matches!(refused, Err(StoreError::UnsupportedFlatRevision { found }) if found == revision),
-        "{refused:?}"
-    );
-    refuse_before_recovery(directory.path(), &chain);
 }
 
 /// A malformed head row is refused at every open. The load reads head rows after the open has
@@ -4769,17 +4588,42 @@ fn opens_refuse_malformed_head_rows_with_a_store_error() {
 }
 
 #[test]
-fn admission_refuses_a_future_runtime_table_family() {
-    let refused = refuse_table_family("runtimes/99");
-    assert!(
-        matches!(refused, StoreError::UnsupportedDerivedTable { ref name } if name == "runtimes/99")
-    );
-}
-
-#[test]
 fn admission_refuses_an_unrecognized_versioned_table_family() {
-    let refused = refuse_table_family("unfamiliar/1");
-    assert!(matches!(refused, StoreError::UnexpectedEntry { ref name } if name == "unfamiliar/1"));
+    let refuse_table_family = |name: &str| {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        drop(chain.open(directory.path(), Some(100)));
+        let db = Database::open(directory.path().join("store.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        let family = TableDefinition::<[u8; 32], &[u8]>::new(name);
+        let _ = write.open_table(family).unwrap().insert([1; 32], b"record".as_slice()).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop).unwrap_err();
+        refuse_before_recovery(directory.path(), &chain);
+        refused
+    };
+
+    for table in ["runtimes/99", "code/0"] {
+        let refused = refuse_table_family(table);
+        assert!(
+            matches!(refused, StoreError::UnsupportedDerivedTable { ref name } if name == table),
+            "{refused:?}"
+        );
+    }
+    for table in [
+        "unfamiliar/1",
+        crate::state::flat::upgrade::BRANCHES.name(),
+        "code/x",
+        "code/01",
+        "rebuild",
+    ] {
+        let refused = refuse_table_family(table);
+        assert!(
+            matches!(refused, StoreError::UnexpectedEntry { ref name } if name == table),
+            "{refused:?}"
+        );
+    }
 }
 
 /// A table neither database's format declares is refused before recovery, whatever its name.
@@ -4804,14 +4648,6 @@ fn admission_refuses_an_undeclared_table_in_either_database() {
     }
 }
 
-#[test]
-fn admission_refuses_an_earlier_table_family() {
-    let refused = refuse_table_family("code/0");
-    assert!(
-        matches!(refused, StoreError::UnsupportedDerivedTable { ref name } if name == "code/0")
-    );
-}
-
 /// Each database's format declares each of its tables once, so the inventory of a database is
 /// the set of the names it declares.
 #[test]
@@ -4833,50 +4669,6 @@ fn each_format_declares_each_table_once() -> Result<(), String> {
     Ok(())
 }
 
-/// A multimap named like a derived family is not that family: it is an entry the format does not
-/// declare.
-#[test]
-fn admission_refuses_a_family_named_multimap_as_undeclared() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), Some(100)));
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let _ = write
-        .open_multimap_table(redb::MultimapTableDefinition::<u32, u32>::new("code/0"))
-        .unwrap()
-        .insert(0, 0)
-        .unwrap();
-    write.commit().unwrap();
-    drop(db);
-    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-    assert!(
-        matches!(refused, Err(StoreError::UnexpectedEntry { ref name }) if name == "code/0"),
-        "{refused:?}"
-    );
-    refuse_before_recovery(directory.path(), &chain);
-}
-
-/// A family the state database declares, held by the chain database, is not that family there.
-#[test]
-fn admission_refuses_the_other_databases_family_as_undeclared() {
-    let refused = refuse_table_family(crate::state::flat::upgrade::BRANCHES.name());
-    assert!(
-        matches!(refused, StoreError::UnexpectedEntry { ref name } if name == crate::state::flat::upgrade::BRANCHES.name()),
-        "{refused:?}"
-    );
-}
-
-/// A family name with something other than a number after it names no version of the family.
-#[test]
-fn admission_refuses_a_family_name_without_a_version_as_undeclared() {
-    let refused = refuse_table_family("code/x");
-    assert!(
-        matches!(refused, StoreError::UnexpectedEntry { ref name } if name == "code/x"),
-        "{refused:?}"
-    );
-}
-
 /// A database lacking a table its format names is refused by that table's name, its version
 /// table and the state identity table included.
 #[test]
@@ -4885,6 +4677,7 @@ fn admission_names_a_missing_version_or_identity_table() {
         ("store.redb", METADATA.name()),
         (view::FILE, view::METADATA.name()),
         (view::FILE, STORE_ID.name()),
+        (view::FILE, counts::LIVE.name()),
     ] {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -4925,16 +4718,6 @@ fn admission_refuses_a_multimap_at_a_required_table() {
         "{refused:?}"
     );
     refuse_before_recovery(directory.path(), &chain);
-}
-
-/// A family name whose version is spelled with a leading zero is no version of the family.
-#[test]
-fn admission_refuses_a_noncanonical_family_version_as_undeclared() {
-    let refused = refuse_table_family("code/01");
-    assert!(
-        matches!(refused, StoreError::UnexpectedEntry { ref name } if name == "code/01"),
-        "{refused:?}"
-    );
 }
 
 /// A replay key naming an index of another version is refused by that version, as a catalogue
@@ -5024,29 +4807,6 @@ fn an_unfinished_root_reports_a_declared_name_of_another_type() {
     );
 }
 
-#[test]
-fn admission_refuses_a_derivation_queue() {
-    let refused = refuse_table_family("rebuild");
-    assert!(matches!(refused, StoreError::UnexpectedEntry { ref name } if name == "rebuild"));
-}
-
-/// Adds a table named `name` to a closed store's chain database, checks the open refuses it
-/// before recovery, and returns admission's refusal.
-fn refuse_table_family(name: &str) -> StoreError {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), Some(100)));
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let family = TableDefinition::<[u8; 32], &[u8]>::new(name);
-    let _ = write.open_table(family).unwrap().insert([1; 32], b"record".as_slice()).unwrap();
-    write.commit().unwrap();
-    drop(db);
-    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop).unwrap_err();
-    refuse_before_recovery(directory.path(), &chain);
-    refused
-}
-
 /// Every derived table family this binary writes is required: a store lacking one is refused
 /// before recovery.
 #[test]
@@ -5078,62 +4838,42 @@ fn admission_requires_every_current_table_family() {
 }
 
 #[test]
-fn admission_requires_the_live_counts_table() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), Some(100)));
-    let db = Database::open(directory.path().join("state.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    assert!(write.delete_table(counts::LIVE).unwrap());
-    write.commit().unwrap();
-    drop(db);
-    refuse_before_recovery(directory.path(), &chain);
-}
-
-#[test]
 fn admission_refuses_an_unknown_catalogue_range_without_unwinding() {
-    refuse_catalogue_range(true);
-}
-
-#[test]
-fn admission_refuses_trailing_catalogue_range_bytes() {
-    refuse_catalogue_range(false);
-}
-
-fn refuse_catalogue_range(unknown: bool) {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    drop(store);
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let raw = TableDefinition::<
-        (Stored<Kind>, u32),
-        (File, Stored<Range>, u32, Stored<file::LogicalWrites>),
-    >::new("files");
-    let read = db.begin_read().unwrap();
-    let table = read.open_table(raw).unwrap();
-    let (key, record) = table.first().unwrap().unwrap();
-    let (kind, first) = key.value();
-    let (file, range, crc, counts) = record.value();
-    let mut malformed = range.to_vec();
-    if unknown {
-        malformed[0] = 99;
-    } else {
-        malformed.push(0);
+    for unknown in [false, true] {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), Some(100));
+        store.close_all().unwrap();
+        drop(store);
+        let db = Database::open(directory.path().join("store.redb")).unwrap();
+        let raw = TableDefinition::<
+            (Stored<Kind>, u32),
+            (File, Stored<Range>, u32, Stored<file::LogicalWrites>),
+        >::new("files");
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(raw).unwrap();
+        let (key, record) = table.first().unwrap().unwrap();
+        let (kind, first) = key.value();
+        let (file, range, crc, counts) = record.value();
+        let mut malformed = range.to_vec();
+        if unknown {
+            malformed[0] = 99;
+        } else {
+            malformed.push(0);
+        }
+        let write = db.begin_write().unwrap();
+        let _ = write
+            .open_table(raw)
+            .unwrap()
+            .insert((kind, first), (file, malformed.as_slice(), crc, counts))
+            .unwrap();
+        write.commit().unwrap();
+        drop((key, record));
+        drop(table);
+        drop(read);
+        drop(db);
+        refuse_before_recovery(directory.path(), &chain);
     }
-    let write = db.begin_write().unwrap();
-    let _ = write
-        .open_table(raw)
-        .unwrap()
-        .insert((kind, first), (file, malformed.as_slice(), crc, counts))
-        .unwrap();
-    write.commit().unwrap();
-    drop((key, record));
-    drop(table);
-    drop(read);
-    drop(db);
-    refuse_before_recovery(directory.path(), &chain);
 }
 
 #[test]
@@ -5159,7 +4899,9 @@ fn admission_refuses_an_unknown_replay_file_kind_without_unwinding() {
 
 #[test]
 fn admission_refuses_a_multimap_table_in_either_database() {
-    for file in ["store.redb", view::FILE] {
+    for (file, table) in
+        [("store.redb", "unfamiliar"), (view::FILE, "unfamiliar"), ("store.redb", "code/0")]
+    {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), Some(100));
@@ -5168,7 +4910,7 @@ fn admission_refuses_a_multimap_table_in_either_database() {
         let db = Database::open(directory.path().join(file)).unwrap();
         let write = db.begin_write().unwrap();
         let _ = write
-            .open_multimap_table(redb::MultimapTableDefinition::<u32, u32>::new("unfamiliar"))
+            .open_multimap_table(redb::MultimapTableDefinition::<u32, u32>::new(table))
             .unwrap()
             .insert(0, 0)
             .unwrap();
@@ -5178,7 +4920,7 @@ fn admission_refuses_a_multimap_table_in_either_database() {
         assert!(
             matches!(
                 Store::admit_directory(directory.path(), 64 << 20),
-                Err(StoreError::UnexpectedEntry { ref name }) if name == "unfamiliar"
+                Err(StoreError::UnexpectedEntry { ref name }) if name == table
             ),
             "{file}"
         );

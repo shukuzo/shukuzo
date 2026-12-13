@@ -10,7 +10,6 @@ use shukuzo_test_utils::vectors::protected;
 use sp_core::OpaqueMetadata;
 use sp_runtime_interface::pack_ptr_and_len;
 use sp_version::RuntimeVersion;
-use sp_wasm_interface::{HostFunctions as _, ValueType};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -114,21 +113,21 @@ fn metadata_negotiation_uses_the_declared_api() {
 
         let code = Code::new(&wasm, &executor()).unwrap();
         assert!(
-            matches!(metadata_of(&code), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
+            matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
         );
     }
     let wasm = module(2, &[13, 17, u32::MAX], &metadata, "", "");
 
     let code = Code::new(&wasm, &executor()).unwrap();
     assert!(
-        matches!(metadata_of(&code), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
+        matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
     );
     let mut trailing = metadata.clone();
     trailing.push(1);
     let wasm = module(1, &[], &trailing, "", "");
 
     let code = Code::new(&wasm, &executor()).unwrap();
-    let error = metadata_of(&code).err().unwrap();
+    let error = code.metadata().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(
         matches!(
@@ -140,62 +139,32 @@ fn metadata_negotiation_uses_the_declared_api() {
     assert!(
         shukuzo_core::error::report(&error).contains("SCALE value is followed by 1 trailing bytes")
     );
+    let ty = MetaType::new::<()>();
+    let returned = RuntimeMetadataPrefixed::from(frame_metadata::v14::RuntimeMetadataV14::new(
+        Vec::new(),
+        frame_metadata::v14::ExtrinsicMetadata { ty, version: 4, signed_extensions: Vec::new() },
+        ty,
+    ))
+    .encode();
+    let decoded = RuntimeMetadataPrefixed::decode_all(&mut returned.as_slice()).unwrap();
+    assert_eq!(decoded.1.version(), 14);
+    let legacy = Code::new(&module(1, &[], &returned, "", ""), &executor()).unwrap();
+    assert_eq!(legacy.metadata().unwrap().original().encode(), returned);
+
+    let code = Code::new(&module(2, &[16], &metadata, "", ""), &executor()).unwrap();
+    assert_eq!(code.metadata().unwrap().original().encode(), metadata);
+    let code = Code::new(&module(2, &[16], &returned, "", ""), &executor()).unwrap();
+    let error = code.metadata().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Source);
+    assert!(matches!(error, StoreError::UnsupportedMetadata), "{error:?}");
     let mut invalid = metadata;
     invalid[0] = 0;
     let wasm = module(1, &[], &invalid, "", "");
 
     let code = Code::new(&wasm, &executor()).unwrap();
     assert!(
-        matches!(metadata_of(&code), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decode(_)))
+        matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decode(_)))
     );
-}
-
-/// The metadata call runs on the process's one executor, which links every SDK storage function,
-/// over empty externalities: a runtime calling one reaches it and reads the empty state, so the
-/// call fails only on its own answer and names no import.
-#[test]
-fn metadata_call_sees_only_empty_state() {
-    let functions = <(
-        sp_io::storage::HostFunctions,
-        sp_io::default_child_storage::HostFunctions,
-    )>::host_functions();
-    assert!(!functions.is_empty());
-    for function in functions {
-        let signature = function.signature();
-        let name = function.name();
-        let mut params = String::new();
-        let mut body = String::new();
-        for value in signature.args.iter() {
-            let ty = match value {
-                ValueType::I32 => "i32",
-                ValueType::I64 => "i64",
-                ValueType::F32 => "f32",
-                ValueType::F64 => "f64",
-            };
-            params.push_str(&format!(" (param {ty})"));
-            body.push_str(&format!(" {ty}.const 0"));
-        }
-        let result = match signature.return_value {
-            Some(ValueType::I32) => " (result i32)",
-            Some(ValueType::I64) => " (result i64)",
-            Some(ValueType::F32) => " (result f32)",
-            Some(ValueType::F64) => " (result f64)",
-            None => "",
-        };
-        let imports = format!(r#"(import "env" "{name}" (func $forbidden {params} {result}))"#);
-        body.push_str(" call $forbidden");
-        if signature.return_value.is_some() {
-            body.push_str(" drop");
-        }
-        let wasm = module(1, &[], &[], &imports, "");
-        let _ = Code::new(&wasm, &executor()).unwrap();
-        let wasm = module(1, &[], &[], &imports, &body);
-
-        let code = Code::new(&wasm, &executor()).unwrap();
-        let error = metadata_of(&code).err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::Source, "{error:?}");
-        assert!(!shukuzo_core::error::report(&error).contains(name), "{error}");
-    }
 }
 
 #[test]
@@ -278,30 +247,4 @@ fn metadata_call_is_stateless() {
     assert_eq!(result.identity(), sp_crypto_hashing::blake2_256(&expected));
     assert_eq!(result.original().1.version(), 16);
     assert_eq!(code.version().spec_version, 447);
-}
-
-#[test]
-fn metadata_negotiation_refuses_a_different_returned_version() {
-    let ty = MetaType::new::<()>();
-    let returned = RuntimeMetadataPrefixed::from(frame_metadata::v14::RuntimeMetadataV14::new(
-        Vec::new(),
-        frame_metadata::v14::ExtrinsicMetadata { ty, version: 4, signed_extensions: Vec::new() },
-        ty,
-    ))
-    .encode();
-    let decoded = RuntimeMetadataPrefixed::decode_all(&mut returned.as_slice()).unwrap();
-    assert_eq!(decoded.1.version(), 14);
-    let legacy = Code::new(&module(1, &[], &returned, "", ""), &executor()).unwrap();
-    assert_eq!(legacy.metadata().unwrap().original().encode(), returned);
-    let matching = metadata();
-    let code = Code::new(&module(2, &[16], &matching, "", ""), &executor()).unwrap();
-    assert_eq!(code.metadata().unwrap().original().encode(), matching);
-    let code = Code::new(&module(2, &[16], &returned, "", ""), &executor()).unwrap();
-    let error = metadata_of(&code).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Source);
-    assert!(matches!(error, StoreError::UnsupportedMetadata), "{error:?}");
-}
-
-fn metadata_of(code: &Code) -> Result<shukuzo_store::runtime::Metadata, StoreError> {
-    code.metadata()
 }

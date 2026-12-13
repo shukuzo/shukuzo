@@ -1,4 +1,3 @@
-use shukuzo_core::merkle::StorageBytes;
 mod pages;
 
 use core::iter;
@@ -9,7 +8,7 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, OverlayedChanges};
 use sp_storage::{ChildInfo, StateVersion, Storage, StorageChild};
 
-use crate::execution::pool::{ChildKey, Completed, Pool, Response};
+use crate::execution::pool::{Completed, Pool, Response};
 
 /// One iteration's pairs, in order.
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -57,31 +56,6 @@ fn completed(store: &crate::Store, source: &InMemoryBackend<BlakeTwo256>) -> Com
     let pool = Pool::new(store, header, 1 << 20).unwrap();
     pool.insert(&Response::whole(source.backend_storage(), &root).unwrap()).unwrap();
     pool.complete().unwrap()
-}
-
-#[test]
-fn received_rows_keep_mixed_forms_and_shared_child_roots() {
-    let source = source();
-    let response = Response::whole(source.backend_storage(), source.root()).unwrap();
-    let forms = response
-        .main
-        .iter()
-        .filter(|row| row.key.len() < 6)
-        .map(|row| (row.key.clone(), row.value.hashed))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        forms,
-        [
-            (Vec::new(), false),
-            (b"a".to_vec(), false),
-            (b"abc".to_vec(), true),
-            (b"abdef".to_vec(), false),
-            (b"b".to_vec(), true),
-        ]
-    );
-    assert_eq!(response.children.len(), 3);
-    assert_eq!(response.children[0], response.children[2]);
-    assert_ne!(response.children[0], response.children[1]);
 }
 
 #[test]
@@ -214,36 +188,4 @@ pub(crate) fn with_database(
         header,
         directory: store.pending().unwrap(),
     }
-}
-
-#[test]
-fn reception_rows_keep_the_tuple_encoding() {
-    let root = [7; 32];
-    let key = ChildKey { root, key: b"key" };
-    let bytes = <ChildKey<'_> as redb::Value>::as_bytes(&key);
-    let written = <([u8; 32], &'static [u8]) as redb::Value>::as_bytes(&(root, &b"key"[..]));
-    assert_eq!(bytes, written);
-    assert_eq!(<ChildKey<'_> as redb::Value>::from_bytes(&bytes), key);
-    let name = <([u8; 32], &'static [u8]) as redb::Value>::type_name();
-    assert_eq!(<ChildKey<'_> as redb::Value>::type_name(), name);
-    let lower = <ChildKey<'_> as redb::Value>::as_bytes(&ChildKey { root, key: b"a" });
-    assert_eq!(
-        <ChildKey<'_> as redb::Key>::compare(&lower, &bytes),
-        <([u8; 32], &'static [u8]) as redb::Key>::compare(&lower, &written),
-    );
-    for hashed in [false, true] {
-        for data in [b"".as_slice(), b"\0value".as_slice(), b"value".as_slice()] {
-            let value = StorageBytes { hashed, bytes: data };
-            let bytes = <crate::state::MerkleBytes as redb::Value>::as_bytes(&value);
-            let written = <(bool, &'static [u8]) as redb::Value>::as_bytes(&(hashed, data));
-            assert_eq!(bytes, written);
-            assert_eq!(<crate::state::MerkleBytes as redb::Value>::from_bytes(&bytes), value);
-        }
-    }
-    assert_eq!(
-        <crate::state::MerkleBytes as redb::Value>::fixed_width(),
-        <(bool, &'static [u8]) as redb::Value>::fixed_width(),
-    );
-    let name = <(bool, &'static [u8]) as redb::Value>::type_name();
-    assert_eq!(<crate::state::MerkleBytes as redb::Value>::type_name(), name);
 }

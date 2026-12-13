@@ -70,7 +70,7 @@ fn mapping(session: &Session, entry: &str) -> Arc<shukuzo_store::schema::Storage
     let code = session
         .tables()
         .store
-        .code_at(session.head(), sp_core::traits::CallContext::Offchain)
+        .code_at(&session.tables().head, sp_core::traits::CallContext::Offchain)
         .unwrap();
     let metadata = code.code().metadata().unwrap();
     session

@@ -555,7 +555,7 @@ fn token_bound_statements_fit_the_work_budget() {
             ")",
             "",
         ),
-        at_bound("SELECT key FROM storage_diff(1", "+0", ",2) d", ""),
+        at_bound("SELECT key_0 FROM table_changes('Ledger.Map', 1", "+0", ",2) d", ""),
     ];
     for (opening, closing) in [("- ", ""), ("(", ")")] {
         let nested = |depth: usize| {

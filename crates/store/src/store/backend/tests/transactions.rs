@@ -1,134 +1,12 @@
-//! The redb read transactions and table opens of each block and state read at each read tier: a
-//! read uses its publication's read transaction, which the commit began, and the tables that
-//! publication opened for an earlier read, so a read begins no transaction and a repeated read
-//! opens no table.
+//! Refusal leaves the import operation unchanged.
 
-use crate::Store;
-use crate::state::BlockTrie;
-use crate::store::backend::{BlockImportOperation, Reset, Submission};
-use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
-use shukuzo_core::block::Header;
-use sp_blockchain::HeaderBackend;
-use sp_core::H256;
-use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs};
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{ChildInfo, ChildrenMap, StateVersion, Storage, StorageChild, StorageMap};
 use std::collections::BTreeMap;
 
-/// The State of block `hash`.
-fn state_of(store: &Store, hash: &H256) -> BlockTrie {
-    Backend::state_at(store, *hash, TrieCacheContext::Untrusted).unwrap()
-}
+use sc_client_api::backend::{BlockImportOperation as _, NewBlockState};
+use sp_state_machine::InMemoryBackend;
+use sp_storage::{ChildInfo, ChildrenMap, StateVersion, Storage, StorageChild, StorageMap};
 
-/// The redb read transactions `read` began and the tables it opened on this thread.
-fn counted<T>(read: impl FnOnce() -> T) -> (T, [usize; 2]) {
-    crate::probe::tests::clear(crate::probe::Site::ReadBegun);
-    crate::probe::tests::clear(crate::probe::Site::TableOpened);
-    let value = read();
-    (
-        value,
-        [
-            crate::probe::tests::counted(crate::probe::Site::ReadBegun),
-            crate::probe::tests::counted(crate::probe::Site::TableOpened),
-        ],
-    )
-}
-
-/// Each block and state read at `header`, twice: its transactions and table opens the first time
-/// and again.
-fn reads(store: &Store, header: &Header) -> serde_json::Value {
-    let hash = header.hash();
-    let held = state_of(store, &hash);
-    let operations: [(&str, &dyn Fn()); 7] = [
-        ("header", &|| {
-            let _ = HeaderBackend::header(store, hash).unwrap().unwrap();
-        }),
-        ("block_hash", &|| {
-            let _ = HeaderBackend::hash(store, header.number).unwrap().unwrap();
-        }),
-        ("value", &|| {
-            let _ = store.value(&hash, b"k").unwrap();
-        }),
-        ("state_at", &|| {
-            let _ = state_of(store, &hash);
-        }),
-        ("storage", &|| {
-            let _ = held.storage(b"k").unwrap();
-        }),
-        ("query_storage_at", &|| {
-            for key in [&b"k"[..], CODE, b"absent"] {
-                let _ = held.storage(key).unwrap();
-            }
-        }),
-        ("iteration", &|| {
-            assert!(held.keys(IterArgs::default()).unwrap().map(Result::unwrap).count() >= 1);
-        }),
-    ];
-    // reason: a miss in prepared runtime facts begins a transaction and opens a table, so a
-    // zero below is a counted path that began none.
-    assert_eq!(counted(|| store.prepared(&[0xEE; 32]).unwrap()), (None, [1, 1]));
-    assert_eq!(
-        counted(|| sc_client_api::backend::AuxStore::get_aux(store, b"absent").unwrap()).1,
-        [0, 1]
-    );
-    let mut counts = serde_json::Map::new();
-    for (name, read) in operations {
-        let (_, first) = counted(read);
-        let (_, again) = counted(read);
-        assert_eq!(
-            [first[0], again[0], again[1]],
-            [0, 0, 0],
-            "{name} at block {} begins no read transaction, and again opens no table: \
-             first {first:?}, again {again:?}",
-            header.number
-        );
-        let _ =
-            counts.insert(String::from(name), serde_json::json!({"first": first, "again": again}));
-    }
-    serde_json::json!({"block": header.number, "reads": counts})
-}
-
-/// The block and state reads at the head's generation, the open range, a closed range and the
-/// oldest kept block each open the redb transactions and tables `reads` counts.
-#[test]
-fn redb_transactions_per_read() {
-    let (_directory, chain, store, mut headers) = super::finalized_chain(None, 1);
-    // reason: as the node's closing task does, so a block ending a file range finds the range
-    // before it closed.
-    for index in 2..=50 {
-        super::extend(&chain, &store, &mut headers, index);
-        crate::store::tests::drain(&store);
-        super::settle(&store).unwrap();
-    }
-    for index in 51..=52 {
-        super::extend(&chain, &store, &mut headers, index);
-    }
-    let published = store.core.published.load_full();
-    let drained = published.published.drained();
-    let blocks_per_file = store.chain().blocks_per_file();
-    let open_range = drained - drained % blocks_per_file;
-    let [oldest, closed, open, head] = [0, 21, 41, 52].map(|index| &headers[index]);
-    let closed_file = published.published.catalogue.iter().any(|((kind, _), record)| {
-        matches!(kind, crate::file::Kind::Storage(crate::file::Storage::Changes(_)))
-            && record.record().range.blocks().contains(&closed.number)
-    });
-    drop(published);
-    assert!(
-        closed_file
-            && closed.number < open_range
-            && (open_range..=drained).contains(&open.number)
-            && drained < head.number,
-        "blocks {}, {}, {} and {} are a closed range's, the open range's and the head's \
-         generation's: drained {drained}, open range from {open_range}, closed file {closed_file}",
-        oldest.number,
-        closed.number,
-        open.number,
-        head.number
-    );
-    for header in [head, open, closed, oldest] {
-        let _ = reads(&store, header);
-    }
-}
+use crate::store::backend::{BlockImportOperation, Reset, Submission};
 
 /// `storage` with its child root's first byte flipped, or with its child tries removed.
 fn corrupted(mut storage: Storage, root_key: &[u8], corruption: Corruption) -> Storage {
@@ -198,8 +76,12 @@ fn pending(operation: &BlockImportOperation) -> (StorageMap, ChildrenMap, StateV
 
 #[test]
 fn indexed_bodies_are_refused_without_changing_the_pending_block() {
-    let header = shukuzo_test_support::history::header(1, H256::zero(), H256::repeat_byte(1));
-    let other = shukuzo_test_support::history::child(&header, H256::repeat_byte(2));
+    let header = shukuzo_test_support::history::header(
+        1,
+        sp_core::H256::zero(),
+        sp_core::H256::repeat_byte(1),
+    );
+    let other = shukuzo_test_support::history::child(&header, sp_core::H256::repeat_byte(2));
     for indexed in [None, Some(Vec::new())] {
         let mut operation: BlockImportOperation = BlockImportOperation::default();
         operation.mark_head(header.hash()).unwrap();

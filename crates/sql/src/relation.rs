@@ -1,5 +1,5 @@
+use crate::runtime;
 use crate::session::Depth;
-use crate::{runtime, storage};
 use arrow::datatypes::SchemaRef;
 use core::cmp::{max_by, min_by};
 use core::ops::Bound;
@@ -137,17 +137,15 @@ fn high_key<T>(bound: &Bound<T>) -> (bool, Option<(&T, bool)>) {
 /// per statement; `blocks`, `events`, `chains` and `extrinsics` are declared beside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fixed {
-    State,
     Runtimes,
     RuntimeHistory,
 }
 
 impl Fixed {
-    pub(crate) const ALL: [Self; 3] = [Self::State, Self::Runtimes, Self::RuntimeHistory];
+    pub(crate) const ALL: [Self; 2] = [Self::Runtimes, Self::RuntimeHistory];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::State => "state",
             Self::Runtimes => "runtimes",
             Self::RuntimeHistory => "runtime_history",
         }
@@ -159,7 +157,6 @@ impl Fixed {
 
     pub(crate) fn fields(self) -> SchemaRef {
         match self {
-            Self::State => storage::fields(),
             Self::Runtimes => runtime::fields(),
             Self::RuntimeHistory => runtime::history_fields(),
         }

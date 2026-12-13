@@ -13,7 +13,7 @@ use scale_info::meta_type;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
-use sp_core::{H256, Pair as _};
+use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_state_machine::Backend as _;
@@ -33,17 +33,9 @@ const BLOCKS_PER_FILE: u32 = 32;
 
 mod bodies;
 pub(crate) mod files;
-mod reads;
 mod replacement;
 mod reverse;
 mod vectors;
-
-/// Closing reads back none of the files it writes, through `close::close` and a historical
-/// execution's closing.
-#[test]
-fn closing_reads_no_written_file() {
-    reads::closing_reads_no_written_file();
-}
 
 #[test]
 fn replacement_captures_partial_sources_without_retiring_them() {
@@ -365,7 +357,7 @@ pub(crate) fn selected_pages(
     let crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
     let (_, binding) =
         file::packed::Directory::declared(&output, &identity, crc, 64 << 20).unwrap();
-    let chain = H256::from_slice(&binding[..32]);
+    let chain = sp_core::H256::from_slice(&binding[..32]);
     let blocks_per_file = u32::from_le_bytes(binding[binding.len() - 4..].try_into().unwrap());
     let mut charge = crate::store::tests::budget().charge(0).unwrap();
     file::testing::native_at(output, &identity, &chain, &mut charge, blocks_per_file, source)
@@ -388,7 +380,7 @@ fn body_reader_is_bounded() {
     crate::block::insert(
         &mut transaction.open_table(BLOCKS).unwrap(),
         &mut transaction.open_table(crate::block::BODIES).unwrap(),
-        &H256::zero(),
+        &sp_core::H256::zero(),
         &header,
         Some(&(StateVersion::V0, &body.as_slice().encode())),
         [],
@@ -461,7 +453,7 @@ fn merkle(rows: &[RawRow]) -> MerkleValues {
     merkle
 }
 fn seeded_headers() -> Vec<Header> {
-    let mut parent = H256::zero();
+    let mut parent = sp_core::H256::zero();
     (28u32..=31)
         .map(|number| {
             let first = if number == 28 { b"old".to_vec() } else { number.to_le_bytes().to_vec() };
@@ -1117,7 +1109,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         assert_eq!(
             read.open_table(RESUME).unwrap().get(0).unwrap().map(|row| {
                 let (number, hash) = row.value();
-                (number, H256::from(hash))
+                (number, sp_core::H256::from(hash))
             }),
             head
         );
@@ -1210,7 +1202,7 @@ fn advance_with(
     drop(state);
     let transaction = store.core().db.begin_write().unwrap();
     let (previous, hash) = transaction.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value();
-    let mut parent = H256::from(hash);
+    let mut parent = sp_core::H256::from(hash);
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![42_u8].encode()).unwrap()];
     let mut headers = Vec::new();
     for number in previous + 1..=end {
@@ -1490,7 +1482,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                 clippy::disallowed_methods,
                 reason = "the first test header has no predecessor; later headers link to the previous header"
             )]
-            parent_hash: headers.last().map_or(H256::zero(), Header::hash),
+            parent_hash: headers.last().map_or(sp_core::H256::zero(), Header::hash),
             state_root: merkle(&state_rows(value)).root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
             digest: Default::default(),
@@ -1626,14 +1618,33 @@ fn merkle_replacement_preserves_one_block_predecessor() {
     assert_eq!(recovered, merkle(&state_rows(values[0])));
 }
 
-/// A justification that arrives while closing writes its block's range waits for that closing,
-/// which keeps the facts it captured; the proof then lands in a replacement block file that a
-/// capture taken before it omits.
+/// Records the replacement file and database syncs under the same closing slot.
+pub(crate) fn observe_closing(
+    store: &Arc<Store>,
+    flushed: &Arc<parking_lot::Mutex<(bool, bool)>>,
+) -> crate::sync::testing::Observing {
+    let writer = Arc::clone(store);
+    let seen = Arc::clone(flushed);
+    let database = store.core().directory.join("store.redb");
+    let pending = store.core().directory.join("pending");
+    crate::sync::testing::observe(
+        &store.core().directory,
+        Arc::new(move |_, path, _| {
+            if path.starts_with(&pending) {
+                assert!(writer.closing().is_locked(), "closing protects proof preparation");
+                seen.lock().0 = true;
+            }
+            if path == database {
+                assert!(writer.closing().is_locked(), "closing protects the proof commit");
+                seen.lock().1 = true;
+            }
+        }),
+    )
+}
+
+/// Closing and the late proof's replacement each hold the closing slot through publication.
+/// A capture from before them keeps its original bodies and omits the new proof.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the thread that appends the late proof while it holds the closing slot"
-)]
 fn late_justification_waits_for_closing_without_changing_captured_facts() {
     use sp_core::crypto::AccountId32;
     use sp_runtime::generic::Preamble;
@@ -1644,23 +1655,6 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let store = chain.open(directory.path(), None);
-    let pending = Arc::new(parking_lot::Mutex::new(None::<(H256, Vec<u8>)>));
-    let (arrived, arrival) = std::sync::mpsc::sync_channel(1);
-    // Closing synchronizes its first written file after capturing its facts.
-    let observer: crate::sync::testing::Observer = Arc::new({
-        let pending = Arc::clone(&pending);
-        let store = Arc::clone(&store);
-        move |_, _, _| {
-            let files_available = store.core().files.try_write().is_some();
-            let writing_available = store.core().writing.try_lock().is_some();
-            if files_available && writing_available {
-                let ready = { pending.lock().take() };
-                if let Some(late) = ready {
-                    arrived.send(late).unwrap();
-                }
-            }
-        }
-    });
     let point =
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
     import(&store, &point, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
@@ -1708,43 +1702,32 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         &finality_grandpa::voter_set::VoterSet::new([(chain.key.public(), 1)]).unwrap(),
     )
     .unwrap();
-    *pending.lock() = Some((header.hash(), proof.to_vec()));
-    std::thread::scope(|scope| {
-        let appending = scope.spawn({
-            let store = &store;
-            move || {
-                let (hash, proof) = arrival.recv().unwrap();
-                sc_client_api::backend::Backend::append_justification(
-                    store.as_ref(),
-                    hash,
-                    (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof),
-                )
-                .unwrap();
-            }
-        });
-        let closing = store.closing().lock();
-        while store.drain(&closing, None).unwrap() {}
-        let observing = crate::sync::testing::observe(&store.core().directory, observer);
-        let closed = close::close(&store);
-        drop(observing);
-        assert_eq!(closed.unwrap(), Some(file::Range::Changes(header.number..=header.number)));
-        assert!(pending.lock().is_none(), "the late proof arrived while closing wrote its range");
-        assert!(!appending.is_finished(), "the late proof waits for closing");
-        assert!(
-            store
-                .core()
-                .db
-                .begin_read()
-                .unwrap()
-                .open_table(BLOCKS)
-                .unwrap()
-                .get(key)
-                .unwrap()
-                .is_none()
-        );
-        drop(closing);
-        appending.join().unwrap();
-    });
+    let flushed = Arc::new(parking_lot::Mutex::new((false, false)));
+    let observing = observe_closing(&store, &flushed);
+    assert_eq!(store.close().unwrap(), Some(header.number..=header.number));
+    assert_eq!(core::mem::take(&mut *flushed.lock()), (true, true));
+    assert!(
+        store
+            .core()
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(BLOCKS)
+            .unwrap()
+            .get(key)
+            .unwrap()
+            .is_none()
+    );
+    let revision = store.core().published.load().published.appended;
+    sc_client_api::backend::Backend::append_justification(
+        store.as_ref(),
+        header.hash(),
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.to_vec()),
+    )
+    .unwrap();
+    assert_eq!(*flushed.lock(), (true, true));
+    assert_eq!(store.core().published.load().published.appended, revision + 1);
+    drop(observing);
     assert_eq!(
         before.bodies(before.blocks(), &mut shukuzo_core::memory::Charge::default()).unwrap(),
         before_bodies
@@ -2273,7 +2256,7 @@ fn items_first_written_in_a_range_close_behind_finality() {
         .history(
             &head,
             &[crate::import::Requested {
-                entries: Some(BTreeSet::from([Entry::Main(Entry::of(&events).into_owned())])),
+                entries: BTreeSet::from([Entry::Main(Entry::of(&events).into_owned())]),
                 blocks: first..=3 * BLOCKS_PER_FILE - 1,
             }],
             None,
@@ -2484,7 +2467,8 @@ fn packed_index_keeps_disconnected_declaration_domains() {
     assert_eq!(ranges, [32..=39, 48..=63]);
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
-    let binding = (H256::zero(), 5_u8, 1_u8, file::Range::Changes(32..=63), 32_u32).encode();
+    let binding =
+        (sp_core::H256::zero(), 5_u8, 1_u8, file::Range::Changes(32..=63), 32_u32).encode();
     let mut writer = Packed::new(
         &mut output,
         pending.path(),
@@ -2581,6 +2565,17 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
     let first = chain.headers[0].number + 1;
     let per_file = chain.blocks_per_file;
     let index = kept_account_index();
+    let written = |block: u32| {
+        let mut changes = Vec::new();
+        if block.is_multiple_of(per_file / 4) {
+            let value = (block / (per_file / 4)).is_multiple_of(2).then(|| block.encode());
+            changes.extend(names.map(|name| (kept_key(name), value.clone())));
+        }
+        (changes, Vec::new())
+    };
+    let archived = shukuzo_test_utils::directory::scratch();
+    let archive = chain.open(archived.path(), None);
+    let _ = close_behind_finality_every(&chain, &archive, 24, per_file / 8, written, |_, _| {});
     for period in [per_file / 8, 8 * per_file] {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), Some(4 * per_file));
@@ -2588,8 +2583,21 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
             let head = store.finalized(None).unwrap().unwrap();
             let window = store.window();
             let last = window.head.unwrap();
+            let floor = window.start.max(first);
+            let start = floor.max(crate::import::keys_after(first));
+            if start <= last {
+                // Closed files and the open range can deliver the same postings in different groups.
+                let postings = |store| {
+                    let mut rows = keys_rows(store, &index, start..=last);
+                    rows.sort_unstable_by(|left, right| {
+                        (left.key(), left.block).cmp(&(right.key(), right.block))
+                    });
+                    rows
+                };
+                assert_eq!(postings(store), postings(&archive), "blocks {start}..={last}");
+            }
             let mut refused = Vec::new();
-            for start in (window.start.max(first)..=last).step_by(3) {
+            for start in (floor..=last).step_by(3) {
                 for end in [last, last / per_file * per_file - 1] {
                     if end < start {
                         continue;
@@ -2598,7 +2606,7 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
                         .history(
                             &head,
                             &[crate::import::Requested {
-                                entries: Some(BTreeSet::from([index.clone()])),
+                                entries: BTreeSet::from([index.clone()]),
                                 blocks: start..=end,
                             }],
                             None,
@@ -2612,23 +2620,10 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
             refused
         };
         let mut closes = Vec::new();
-        let _ = close_behind_finality_every(
-            &chain,
-            &store,
-            24,
-            period,
-            |block| {
-                let mut changes = Vec::new();
-                if block.is_multiple_of(per_file / 4) {
-                    changes.extend(names.map(|name| (kept_key(name), Some(block.encode()))));
-                }
-                (changes, Vec::new())
-            },
-            |_, blocks| {
-                // reason: the pass after the previous close has run; this close's runs next.
-                closes.push((blocks, refused(&store)));
-            },
-        );
+        let _ = close_behind_finality_every(&chain, &store, 24, period, written, |_, blocks| {
+            // reason: the pass after the previous close has run; this close's runs next.
+            closes.push((blocks, refused(&store)));
+        });
         closes.push((0..=0, refused(&store)));
         let refusals =
             closes.into_iter().filter(|(_, refused)| !refused.is_empty()).collect::<Vec<_>>();
@@ -2682,7 +2677,7 @@ fn keys_rows(
 ) -> Vec<file::raw::Row> {
     let finalized = store.finalized(None).unwrap().unwrap();
     let requested = crate::import::Requested {
-        entries: Some(BTreeSet::from([index.clone()])),
+        entries: BTreeSet::from([index.clone()]),
         blocks: blocks.clone(),
     };
     let history = Arc::new(store.history(&finalized, &[requested], None).unwrap());
@@ -2881,7 +2876,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         .history(
             &head,
             &[crate::import::Requested {
-                entries: Some(BTreeSet::from([index.clone()])),
+                entries: BTreeSet::from([index.clone()]),
                 blocks: at..=at,
             }],
             Some(&budget),
@@ -3151,84 +3146,67 @@ fn closing_bootstrap_prefix_ends_before_the_next_file_range() {
     assert_eq!(close::complete_range(start, 31, 16), Some(15..=15));
 }
 
-/// Closing writes the same files whatever other closing commits between a block's finality and
-/// its range's closing: two stores take the same blocks and justifications, one closing the
-/// preceding range before the next range's justified block is finalized and one after it.
-#[test]
-fn closed_files_do_not_depend_on_when_the_preceding_range_closes() {
-    let [early, late] = [true, false].map(|early| closed_files(early, false));
-    assert_same_files(&early, &late);
-}
-
 /// A proof appended to a finalized block closes into the same block file whatever other closing
 /// commits before the append: two stores append it to the same block, one after closing the
 /// preceding range and one before.
 #[test]
 fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
-    let [early, late] = [true, false].map(|early| closed_files(early, true));
-    assert_same_files(&early, &late);
-}
-
-type ClosedFiles = BTreeMap<(Kind, u32), (File, file::Range)>;
-
-/// The files a store keeps after taking a fixed chain through its second file range, closing the
-/// preceding range before the range's first finality where `early`, and appending a proof to the
-/// range's first block where `appended`.
-fn closed_files(early: bool, appended: bool) -> ClosedFiles {
-    let chain = Signed::new();
-    let first = chain.headers[0].number + 1;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let mut headers = vec![chain.headers[0].clone()];
-    for number in first..2 * chain.blocks_per_file {
-        let parent = headers.last().unwrap();
-        let (header, changes) = chain.child(&store, parent, (b"key", number.encode()), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        headers.push(header);
+    for appended in [false, true] {
+        let [early, late] = [true, false].map(|early| {
+            let chain = Signed::new();
+            let first = chain.headers[0].number + 1;
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = chain.open(directory.path(), None);
+            let mut headers = vec![chain.headers[0].clone()];
+            for number in first..2 * chain.blocks_per_file {
+                let parent = headers.last().unwrap();
+                let (header, changes) = chain.child(&store, parent, (b"key", number.encode()), &[]);
+                import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+                headers.push(header);
+            }
+            let headers = headers[1..].iter().collect::<Vec<_>>();
+            let (preceding, range) = headers.split_at((chain.blocks_per_file - first) as usize);
+            let (justified, rest) = range.split_at(2);
+            finalize(&store, preceding, chain.justify(preceding[preceding.len() - 1]), Vec::new())
+                .unwrap();
+            if early {
+                store.close_all().unwrap();
+            }
+            finalize(&store, justified, chain.justify(justified[1]), Vec::new()).unwrap();
+            if appended {
+                store
+                    .append_justification(
+                        justified[0].hash(),
+                        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(justified[0])),
+                    )
+                    .unwrap();
+            }
+            store.close_all().unwrap();
+            finalize(&store, rest, chain.justify(rest[rest.len() - 1]), Vec::new()).unwrap();
+            store.close_all().unwrap();
+            crate::availability::tests::assert_intervals(&store);
+            let read = store.core().db.begin_read().unwrap();
+            let files = read
+                .open_table(FILES)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, record) = row.unwrap();
+                    let record = record.value();
+                    (key.value(), (record.file, record.range))
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert!(files.contains_key(&(Kind::Chain(file::Chain::Block), chain.blocks_per_file)));
+            files
+        });
+        let differing =
+            early.iter().filter(|(key, file)| late.get(*key) != Some(*file)).collect::<Vec<_>>();
+        assert!(
+            differing.is_empty() && early.len() == late.len(),
+            "files differing by when the preceding range closed: {differing:?}"
+        );
     }
-    let headers = headers[1..].iter().collect::<Vec<_>>();
-    let (preceding, range) = headers.split_at((chain.blocks_per_file - first) as usize);
-    let (justified, rest) = range.split_at(2);
-    finalize(&store, preceding, chain.justify(preceding[preceding.len() - 1]), Vec::new()).unwrap();
-    if early {
-        store.close_all().unwrap();
-    }
-    finalize(&store, justified, chain.justify(justified[1]), Vec::new()).unwrap();
-    if appended {
-        store
-            .append_justification(
-                justified[0].hash(),
-                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(justified[0])),
-            )
-            .unwrap();
-    }
-    store.close_all().unwrap();
-    finalize(&store, rest, chain.justify(rest[rest.len() - 1]), Vec::new()).unwrap();
-    store.close_all().unwrap();
-    crate::availability::tests::assert_intervals(&store);
-    let read = store.core().db.begin_read().unwrap();
-    let files = read
-        .open_table(FILES)
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, record) = row.unwrap();
-            let record = record.value();
-            (key.value(), (record.file, record.range))
-        })
-        .collect::<ClosedFiles>();
-    assert!(files.contains_key(&(Kind::Chain(file::Chain::Block), chain.blocks_per_file)));
-    files
-}
-
-fn assert_same_files(early: &ClosedFiles, late: &ClosedFiles) {
-    let differing =
-        early.iter().filter(|(key, file)| late.get(*key) != Some(*file)).collect::<Vec<_>>();
-    assert!(
-        differing.is_empty() && early.len() == late.len(),
-        "files differing by when the preceding range closed: {differing:?}"
-    );
 }
 
 /// A file range's closing merge reads its kept segments one place at a time: at 1, 32 and 127

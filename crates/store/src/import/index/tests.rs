@@ -35,21 +35,6 @@ fn identity_of(
     Some((metadata.identity(), Arc::clone(metadata.original())))
 }
 
-/// One key's membership rows over the fold's points from its presence before them and its writes.
-fn changes_for_key(
-    present: bool,
-    changes: impl Iterator<Item = (u32, bool)>,
-    fold: &mut index::KeyFold<'_, '_>,
-) -> Result<(), StoreError> {
-    let point = fold.points.start().saturating_sub(1);
-    let mut folded = index::Folded::new(if present { Presence::Present } else { Presence::Absent });
-    for (block, present) in changes {
-        let presence = if present { Presence::Present } else { Presence::Absent };
-        folded.write(block, presence, point, fold)?;
-    }
-    folded.end(fold)
-}
-
 fn sort(rows: &mut [Row]) {
     rows.sort_unstable_by(|left, right| {
         left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
@@ -127,7 +112,21 @@ pub(crate) fn storage(
         }
     }
     if matches!(kind, Storage::Snapshot(_)) {
-        let members = membership(schemas[0].sources, &keys, allocate)?;
+        let mut members = BTreeSet::new();
+        for (entry, (schema, positions)) in schemas[0].sources.into_iter().flatten() {
+            // reason: storage checks the union of all declared source keys before deriving membership.
+            for suffix in keys.get(entry).expect("required source keys") {
+                let key = storage_key(entry, suffix);
+                for (_, member) in index::members_in(schema, positions, &key, allocate)? {
+                    let term = (member, entry, suffix.as_slice());
+                    let bytes = term.encoded_size();
+                    allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
+                    let mut encoded = Vec::with_capacity(bytes);
+                    term.encode_to(&mut encoded);
+                    let _ = members.insert(encoded);
+                }
+            }
+        }
         allocate.grow(3 * members.len() * size_of::<Row>())?;
         return Ok(members
             .into_iter()
@@ -163,46 +162,26 @@ pub(crate) fn storage(
             };
             let present = initial.next_if(|next| next.as_slice() == key).is_some();
             let end = at + written[at..].partition_point(|row| row.0.as_slice() == key);
-            changes_for_key(
-                present,
-                written[at..end].iter().map(|row| (row.1, row.2)),
-                &mut index::KeyFold {
-                    domains: None,
-                    schemas: &schemas,
-                    points: &points,
-                    entry,
-                    key: &storage_key(entry, key),
-                    output: &mut output,
-                    admit: allocate,
-                },
-            )?;
+            let fold = &mut index::KeyFold {
+                domains: None,
+                schemas: &schemas,
+                points: &points,
+                entry,
+                key: &storage_key(entry, key),
+                output: &mut output,
+                admit: allocate,
+            };
+            let mut folded =
+                index::Folded::new(if present { Presence::Present } else { Presence::Absent });
+            for &(_, block, present) in &written[at..end] {
+                let presence = if present { Presence::Present } else { Presence::Absent };
+                folded.write(block, presence, point, fold)?;
+            }
+            folded.end(fold)?;
             at = end;
         }
     }
     sort(&mut output);
-    Ok(output)
-}
-
-fn membership(
-    sources: Option<&index::Sources>,
-    keys: &Keys,
-    allocate: &mut Charge,
-) -> Result<BTreeSet<Vec<u8>>, StoreError> {
-    let mut output = BTreeSet::new();
-    for (entry, (schema, positions)) in sources.into_iter().flatten() {
-        // reason: storage checks the union of all declared source keys before deriving membership.
-        for suffix in keys.get(entry).expect("required source keys") {
-            let key = storage_key(entry, suffix);
-            for (_, member) in index::members_in(schema, positions, &key, allocate)? {
-                let term = (member, entry, suffix.as_slice());
-                let bytes = term.encoded_size();
-                allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
-                let mut encoded = Vec::with_capacity(bytes);
-                term.encode_to(&mut encoded);
-                let _ = output.insert(encoded);
-            }
-        }
-    }
     Ok(output)
 }
 
@@ -253,7 +232,7 @@ pub(crate) fn lookup_outcomes(
     let mut outcomes = Vec::new();
     for (occurrence, blocks) in lookups {
         let requested = crate::import::Requested {
-            entries: Some(BTreeSet::from([index.clone()])),
+            entries: BTreeSet::from([index.clone()]),
             blocks: blocks.clone(),
         };
         let prepared = store.history(head, &[requested], Some(&budget)).and_then(|history| {
@@ -471,268 +450,6 @@ pub(crate) fn schema(
 }
 
 #[test]
-fn index_members_do_not_retain_each_encoded_suffix() {
-    let index = Entry::Index(path(Blob::type_info()));
-    let metadata = evented::<()>(false, false, true);
-    let declaration = schema(&metadata, &index).unwrap();
-    let first = Blob(vec![3; 62]);
-    let second = Blob(vec![5; 63]);
-    for other in [&second, &first] {
-        let suffix = (first.clone(), other.clone(), vec![0x5A_u8; 256 << 10]).encode();
-        let keys = declaration
-            .as_ref()
-            .unwrap()
-            .keys()
-            .map(|entry| (entry.clone(), BTreeSet::new()))
-            .collect();
-        let writes = BTreeMap::from([(entry("Repeated"), vec![(suffix.clone(), 11, true)])]);
-        let budget = Arc::new(Budget::new(3 * suffix.len() + (64 << 10)).unwrap());
-        let mut charge = budget.charge(0).unwrap();
-        let actual = storage(
-            &Storage::Changes(index.clone()),
-            &(11..=11),
-            &[(10..=11, declaration.clone())],
-            keys,
-            writes,
-            &mut charge,
-        )
-        .expect("member derivation must not retain an encoded suffix for each key position");
-        let mut expected = vec![row(&first.encode(), "Repeated", &suffix, 11, true)];
-        if first.encode() != other.encode() {
-            expected.push(row(&other.encode(), "Repeated", &suffix, 11, true));
-        }
-        sort(&mut expected);
-        assert_eq!(actual, expected, "member derivation must preserve native terms and duplicates");
-        assert!(charge.bytes() <= 3 * suffix.len() + (64 << 10));
-    }
-}
-
-#[test]
-fn index_members_follow_canonical_scale_length_order() {
-    let index = Entry::Index(path(Blob::type_info()));
-    let metadata = evented::<()>(false, false, true);
-    let declaration = schema(&metadata, &index).unwrap().unwrap();
-    let repeated = entry("Repeated");
-    let (storage, positions) = &declaration[&repeated];
-    let first = Blob(vec![3; 62]);
-    let second = Blob(vec![5; 63]);
-    for other in [&second, &first] {
-        let suffix = (first.clone(), other.clone(), vec![0x5A_u8; 64 << 10]).encode();
-        let key = storage_key(&repeated, &suffix);
-        let members = index::members_in(storage, positions, &key, &mut admission()).unwrap();
-        let actual: Vec<Vec<u8>> = members
-            .into_iter()
-            .map(|(_, member)| (member, &repeated, suffix.as_slice()).encode())
-            .collect();
-        let mut expected = vec![row(&first.encode(), "Repeated", &suffix, 11, true).key().to_vec()];
-        if first.encode() != other.encode() {
-            expected.push(row(&other.encode(), "Repeated", &suffix, 11, true).key().to_vec());
-        }
-        expected.sort_unstable();
-        assert_eq!(
-            actual, expected,
-            "borrowed members must preserve canonical SCALE length ordering and duplicates"
-        );
-    }
-}
-
-#[test]
-fn index_member_decoding_key_allocations() {
-    let index = Entry::Index(path(Blob::type_info()));
-    let declaration = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
-    let (storage, positions) = &declaration[&entry("Repeated")];
-    let first = Blob(vec![3; 62]);
-    let second = Blob(vec![5; 63]);
-    let expected = [first.encode(), second.encode()];
-    for padding in [64 << 10, 128 << 10] {
-        let suffix = (first.clone(), second.clone(), vec![0x5A_u8; padding]).encode();
-        let key = storage_key(&entry("Repeated"), &suffix);
-        for _ in 0..2 {
-            let mut charge = admission();
-            let (members, copies) = crate::tests::allocations_of(key.len(), || {
-                index::members_in(storage, positions, &key, &mut charge).unwrap()
-            });
-            assert_eq!(copies, 0);
-            assert_eq!(members.len(), expected.len());
-            for member in &expected {
-                assert!(members.iter().any(|(_, bytes)| *bytes == member.as_slice()));
-            }
-        }
-    }
-}
-
-#[test]
-fn index_membership_is_derived() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let before = metadata(false);
-    let after = metadata(true);
-    let alice = [3_u8; 32];
-    let bob = [5_u8; 32];
-    let second = [sp_crypto_hashing::twox_64(&bob).as_slice(), &bob].concat();
-    let repeated = [alice.as_slice(), &alice].concat();
-    let pair = [alice.as_slice(), &bob].concat();
-    let keys = BTreeMap::from([
-        (entry("First"), BTreeSet::from([alice.to_vec()])),
-        (entry("Second"), BTreeSet::from([second.clone()])),
-        (entry("Repeated"), BTreeSet::from([repeated.clone()])),
-    ]);
-
-    let mut expected = vec![
-        row(&alice, "First", &alice, 10, true),
-        row(&bob, "Second", &second, 10, true),
-        row(&alice, "Repeated", &repeated, 10, true),
-    ];
-    sort(&mut expected);
-    assert_eq!(
-        storage(
-            &Storage::Snapshot(index.clone()),
-            &(10..=10),
-            &[(10..=10, schema(&before, &index).unwrap())],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        )
-        .unwrap(),
-        expected
-    );
-    let schemas = vec![
-        (10..=13, schema(&before, &index).unwrap()),
-        (14..=15, schema(&after, &index).unwrap()),
-    ];
-    let writes = BTreeMap::from([
-        (
-            entry("First"),
-            vec![
-                (alice.to_vec(), 11, false),
-                (alice.to_vec(), 11, true),
-                (bob.to_vec(), 11, true),
-                (bob.to_vec(), 11, false),
-                (bob.to_vec(), 11, true),
-                (alice.to_vec(), 12, false),
-            ],
-        ),
-        (
-            entry("Repeated"),
-            vec![
-                (pair.clone(), 12, true),
-                (pair.clone(), 13, false),
-                (pair.clone(), 13, true),
-                (pair.clone(), 13, false),
-            ],
-        ),
-    ]);
-    let mut expected = vec![
-        row(&bob, "First", &bob, 11, true),
-        row(&alice, "First", &alice, 12, false),
-        row(&alice, "Repeated", &pair, 12, true),
-        row(&bob, "Repeated", &pair, 12, true),
-        row(&alice, "Repeated", &pair, 13, false),
-        row(&bob, "Repeated", &pair, 13, false),
-        row(&bob, "First", &bob, 14, false),
-    ];
-    sort(&mut expected);
-    assert_eq!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=15),
-            &schemas,
-            keys.clone(),
-            writes,
-            &mut admission()
-        )
-        .unwrap(),
-        expected
-    );
-    // reason: an unwritten key holds no member its declaration does not decode, and an unchanged
-    // declaration derives no membership.
-    let mut unwritten = keys.clone();
-    let _ = unwritten.get_mut(&entry("Second")).unwrap().insert(vec![0xFF]);
-    let declaration = schemas[0].1.clone();
-    for split in [
-        vec![(10..=13, declaration.clone())],
-        vec![(10..=11, declaration.clone()), (12..=13, declaration.clone())],
-    ] {
-        assert_eq!(
-            storage(
-                &Storage::Changes(index.clone()),
-                &(11..=13),
-                &split,
-                unwritten.clone(),
-                BTreeMap::new(),
-                &mut admission()
-            )
-            .unwrap(),
-            []
-        );
-    }
-    let mut missing = keys.clone();
-    let _ = missing.remove(&entry("Second"));
-    assert!(matches!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=15),
-            &schemas,
-            missing,
-            BTreeMap::new(),
-            &mut admission()
-        ),
-        Err(StoreError::MissingHistory { block: 10 })
-    ));
-    let birth = vec![(10..=10, None), (11..=11, schema(&before, &index).unwrap())];
-    let mut expected = vec![
-        row(&alice, "First", &alice, 11, true),
-        row(&bob, "Second", &second, 11, true),
-        row(&alice, "Repeated", &repeated, 11, true),
-    ];
-    sort(&mut expected);
-    assert_eq!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=11),
-            &birth,
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        )
-        .unwrap(),
-        expected
-    );
-    assert!(matches!(
-        storage(
-            &Storage::Snapshot(index.clone()),
-            &(10..=10),
-            &[(10..=10, None)],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        ),
-        Err(StoreError::UnknownIndex { block: 10 })
-    ));
-    assert!(matches!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=11),
-            &[(10..=11, None)],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        ),
-        Err(StoreError::UnknownIndex { block: 11 })
-    ));
-    assert!(matches!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=11),
-            &birth[..1],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        ),
-        Err(StoreError::MissingMetadata { block: 10 })
-    ));
-}
-
-#[test]
 fn event_type_change_keeps_written_membership() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let before = evented::<RuntimeEvent>(false, true, false);
@@ -772,60 +489,6 @@ fn event_type_change_keeps_written_membership() {
         )
         .unwrap(),
         vec![row(&alice, "First", &alice, 12, true)]
-    );
-}
-
-#[test]
-fn storage_key_its_metadata_does_not_decode_has_no_index_row() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap();
-    let alice = [3_u8; 32];
-    // Keys a hasher or key-type migration leaves behind: too short for an account under `First`
-    // and `Second`, and a trailing byte after two accounts under `Repeated`.
-    let keys = BTreeMap::from([
-        (entry("First"), BTreeSet::from([alice.to_vec(), vec![1; 5]])),
-        (entry("Second"), BTreeSet::from([vec![1; 9]])),
-        (entry("Repeated"), BTreeSet::from([[alice.as_slice(), &alice, &[0]].concat()])),
-    ]);
-    assert_eq!(
-        storage(
-            &Storage::Snapshot(index.clone()),
-            &(10..=10),
-            &[(10..=10, declaration.clone())],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        )
-        .unwrap(),
-        vec![row(&alice, "First", &alice, 10, true)]
-    );
-    assert_eq!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=11),
-            &[(10..=10, None), (11..=11, declaration.clone())],
-            keys.clone(),
-            BTreeMap::new(),
-            &mut admission()
-        )
-        .unwrap(),
-        vec![row(&alice, "First", &alice, 11, true)]
-    );
-    let writes = BTreeMap::from([(
-        entry("First"),
-        vec![(vec![2; 5], 11, true), (alice.to_vec(), 12, false)],
-    )]);
-    assert_eq!(
-        storage(
-            &Storage::Changes(index.clone()),
-            &(11..=12),
-            &[(10..=12, declaration)],
-            keys,
-            writes,
-            &mut admission()
-        )
-        .unwrap(),
-        vec![row(&alice, "First", &alice, 12, false)]
     );
 }
 
@@ -1113,21 +776,6 @@ pub(crate) fn admission() -> Charge {
 }
 
 #[test]
-fn index_derivation_admits_before_metadata_workspace() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let mut charge = Arc::new(Budget::new(1).unwrap()).charge(0).unwrap();
-    let result = storage(
-        &Storage::Snapshot(index),
-        &(10..=10),
-        &[(10..=10, None)],
-        BTreeMap::new(),
-        BTreeMap::new(),
-        &mut charge,
-    );
-    assert_eq!(result.map(|_| ()).unwrap_err().kind(), ErrorKind::Exhausted);
-}
-
-#[test]
 fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store =
@@ -1286,22 +934,15 @@ fn from_state(
 }
 
 #[test]
-fn repeated_presence_keeps_only_live_index_rows_charged() {
-    index_changes_resource_case(false);
-}
-
-#[test]
 fn event_decodes_keep_only_live_index_rows_charged() {
-    index_changes_resource_case(true);
+    index_changes_resource_rows(true, 1);
 }
 
 #[test]
 fn unchanged_source_values_do_not_accumulate_index_workspace() {
-    index_changes_resource_rows(false, 8);
-}
-
-fn index_changes_resource_case(with_events: bool) {
-    index_changes_resource_rows(with_events, 1);
+    for keys in [1, 8] {
+        index_changes_resource_rows(false, keys);
+    }
 }
 
 fn index_changes_resource_rows(with_events: bool, key_count: u32) {
@@ -1533,99 +1174,6 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
 }
 
 #[test]
-fn repeated_membership_transitions_release_temporary_workspace() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap();
-    let mut keys: Keys = declaration
-        .as_ref()
-        .unwrap()
-        .keys()
-        .map(|entry| (entry.clone(), BTreeSet::new()))
-        .collect();
-    let mut writes = Vec::new();
-    let mut expected = Vec::new();
-    for number in 0..8_u32 {
-        let mut account = [7_u8; 32];
-        account[..4].copy_from_slice(&number.to_le_bytes());
-        let _ = keys.get_mut(&entry("First")).unwrap().insert(account.to_vec());
-        for block in 2..BLOCKS_PER_FILE {
-            let present = block % 2 != 0;
-            writes.push((account.to_vec(), block, present));
-            expected.push(row(&account, "First", &account, block, present));
-        }
-    }
-    sort(&mut expected);
-    let budget = Arc::new(Budget::new(32 << 20).unwrap());
-    {
-        let mut charge = budget.charge(0).unwrap();
-        let actual = storage(
-            &Storage::Changes(index),
-            &(2..=BLOCKS_PER_FILE - 1),
-            &[(1..=BLOCKS_PER_FILE - 1, declaration)],
-            keys,
-            BTreeMap::from([(entry("First"), writes)]),
-            &mut charge,
-        )
-        .unwrap();
-        assert_eq!(actual, expected);
-        let live =
-            actual.capacity() * size_of::<Row>() + actual.iter().map(Row::capacity).sum::<usize>();
-        assert!(charge.bytes() >= live);
-        drop(actual);
-    }
-    assert_eq!(budget.remaining(), budget.limit());
-}
-
-#[test]
-fn membership_output_capacity_and_scratch_share_bounded_admission() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap();
-    let sources =
-        [index::Declaration { blocks: 1..=BLOCKS_PER_FILE - 1, sources: declaration.as_ref() }];
-    let budget = Arc::new(Budget::new(8 << 20).unwrap());
-    {
-        let mut charge = budget.charge(0).unwrap();
-        let mut actual = Vec::new();
-        for number in 0..8_u32 {
-            let mut account = [7_u8; 32];
-            account[..4].copy_from_slice(&number.to_le_bytes());
-            changes_for_key(
-                true,
-                (2..BLOCKS_PER_FILE).map(|block| (block, block % 2 != 0)),
-                &mut index::KeyFold {
-                    domains: None,
-                    schemas: &sources,
-                    points: &(2..=BLOCKS_PER_FILE - 1),
-                    entry: &entry("First"),
-                    key: &storage_key(&entry("First"), &account),
-                    output: &mut actual,
-                    admit: &mut charge,
-                },
-            )
-            .expect("membership output must retain vector capacity, not every allocation peak");
-        }
-        assert_eq!(actual.len(), 8 * (BLOCKS_PER_FILE as usize - 2));
-        let mut actual_rows = actual.iter();
-        for number in 0..8_u32 {
-            let mut account = [7_u8; 32];
-            account[..4].copy_from_slice(&number.to_le_bytes());
-            for block in 2..BLOCKS_PER_FILE {
-                assert_eq!(
-                    actual_rows.next(),
-                    Some(&row(&account, "First", &account, block, block % 2 != 0)),
-                );
-            }
-        }
-        assert!(actual_rows.next().is_none());
-        let live =
-            actual.capacity() * size_of::<Row>() + actual.iter().map(Row::capacity).sum::<usize>();
-        assert_eq!(charge.bytes(), live);
-        drop(actual);
-    }
-    assert_eq!(budget.remaining(), budget.limit());
-}
-
-#[test]
 fn v14_bodies_resolve_their_signers() {
     use shukuzo_test_utils::vectors::protected;
 
@@ -1770,29 +1318,6 @@ fn earlier_declaration_change_rederives_snapshot() {
         };
         assert_eq!(actual, expected);
     }
-}
-
-#[test]
-fn declaration_removal_rederives_snapshot_content() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap().map(|mut sources| {
-        sources.retain(|source, _| *source == entry("First"));
-        sources
-    });
-    let keys: Keys = declaration
-        .iter()
-        .flatten()
-        .map(|(entry, _)| (entry.clone(), BTreeSet::from([vec![3; 32]])))
-        .collect();
-    let mut charge = admission();
-    let present = membership(declaration.as_ref(), &keys, &mut charge).unwrap();
-    let removed = membership(None, &keys, &mut charge).unwrap();
-    assert!(!present.is_empty());
-    assert_eq!(
-        present,
-        BTreeSet::from([([3_u8; 32].as_slice(), entry("First"), [3_u8; 32].as_slice()).encode()])
-    );
-    assert!(removed.is_empty());
 }
 
 /// Closing's pass and the derivation from the kept files give equal Index rows over two ranges

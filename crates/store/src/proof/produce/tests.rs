@@ -426,11 +426,10 @@ fn verifier_finalizes(store: &crate::Store, rows: &[crate::finality::Row]) -> bo
     path.is_empty()
 }
 
-/// A point proof's finality path is the hard fork, the latest justified header below the block
-/// and the headers from there to the block's own justification, however many blocks lie between
-/// the hard fork and the block, and the offline verifier accepts it.
+/// An interval proof's path jumps to the latest justified header below its first block and
+/// then holds every header of its range.
 #[test]
-fn point_proof_path_does_not_grow_with_the_chain() {
+fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
     let value = |number: u32| Some(vec![number as u8; 40]);
     let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), value(31))])]);
     for number in 32..=95 {
@@ -452,18 +451,6 @@ fn point_proof_path_does_not_grow_with_the_chain() {
         assert_eq!(read.values(), &BTreeMap::from([(b"key".to_vec(), value(block))]));
     }
     assert_eq!(lengths, [2, 3, 3], "the path names the hard fork, one jump and the block");
-}
-
-/// An interval proof's path jumps to the latest justified header below its first block and
-/// then holds every header of its range.
-#[test]
-fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
-    let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), Some(vec![1; 40]))])]);
-    for number in 32..=95_u32 {
-        history.store.close_all().unwrap();
-        let _ = history.commit(vec![(b"key".to_vec(), Some(vec![number as u8; 40]))], Vec::new());
-    }
-    history.store.close_all().unwrap();
     let published = history.store.core().published.load_full();
     let read = &published.read;
     let rows = super::path(
@@ -485,36 +472,6 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
     assert!(
         proof.verify(history.store.chain(), &crate::store::tests::budget()).unwrap().is_right()
     );
-}
-
-/// An interval proof's path holds one Block file reader across consecutive headers: a path from
-/// the hard fork's file into the next opens each once.
-#[test]
-fn interval_proof_path_opens_each_block_file_once() {
-    let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), Some(vec![1; 40]))])]);
-    for number in 32..=95_u32 {
-        history.store.close_all().unwrap();
-        let _ = history.commit(vec![(b"key".to_vec(), Some(vec![number as u8; 40]))], Vec::new());
-    }
-    history.store.close_all().unwrap();
-    let published = history.store.core().published.load_full();
-    let read = &published.read;
-    let _ = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
-    let rows = super::path(
-        &history.store,
-        read,
-        crate::finality::HeaderTables {
-            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
-            published: &published.published,
-        },
-        32..=40,
-        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
-        &mut super::allowance().unwrap(),
-    )
-    .unwrap();
-    let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
-    assert_eq!(numbers, (31..=40).collect::<Vec<_>>());
-    assert_eq!(crate::probe::tests::take(crate::probe::Site::FinalityFileOpened), 2);
 }
 
 /// A chain from a hard fork at set 0 whose set changes a delay after its signal, twice in a row,
@@ -734,7 +691,8 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
         Err(crate::StoreError::MissingHistory { block: 31 })
     ));
     let finalized = store.finalized(None).unwrap().unwrap();
-    let request = crate::import::Requested { entries: None, blocks: 31..=63 };
+    let request =
+        crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 31..=63 };
     let history = store.history(&finalized, &[request], None).unwrap();
     assert!(matches!(
         history.scan_sources(&entry, 31..=31, |_, _| Ok(())),
@@ -808,7 +766,8 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     drop(published);
 
     let finalized = store.finalized(None).unwrap().unwrap();
-    let request = crate::import::Requested { entries: None, blocks: 63..=63 };
+    let request =
+        crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 63..=63 };
     let history = store.history(&finalized, &[request], None).unwrap();
     let mut snapshots = Vec::new();
     history

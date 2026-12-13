@@ -61,28 +61,14 @@ fn stored(key: &[u8]) -> Row {
 
 #[test]
 fn empty_body_preserves_its_false_hash_flag() {
-    let batch = batch(
-        &Entry::Extrinsics,
-        &bodies(&[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()]),
-        Keys::Suffix,
-        Empty::Include,
-    )
-    .unwrap();
+    let body = [Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()];
+    let versions = bodies(&body);
+    let read = |empty| batch(&Entry::Extrinsics, &versions, Keys::Suffix, empty).unwrap();
+    assert_eq!(read(Empty::Exclude).num_rows(), 0);
+    let batch = read(Empty::Include);
     assert!(batch.column(0).is_null(0));
     let hashed = batch.column(2).as_boolean();
     assert!(hashed.is_valid(0));
     assert!(!hashed.value(0));
     assert!(batch.column(3).is_null(0));
-}
-
-#[test]
-fn excluded_empty_body_maps_to_no_rows() {
-    let batch = batch(
-        &Entry::Extrinsics,
-        &bodies(&[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()]),
-        Keys::Suffix,
-        Empty::Exclude,
-    )
-    .unwrap();
-    assert_eq!(batch.num_rows(), 0);
 }

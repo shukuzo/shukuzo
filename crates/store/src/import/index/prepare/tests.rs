@@ -19,11 +19,16 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
     let foreign = chain.open(foreign_directory.path(), None);
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = head.header().number..=head.header().number;
+    let index =
+        Entry::Index(scale_info::Path { segments: vec!["example".into(), "AccountId".into()] });
     let history = Arc::new(
         store
             .history(
                 &head,
-                &[crate::import::Requested { entries: None, blocks: blocks.clone() }],
+                &[crate::import::Requested {
+                    entries: std::collections::BTreeSet::from([index.clone()]),
+                    blocks: blocks.clone(),
+                }],
                 None,
             )
             .unwrap(),
@@ -32,13 +37,14 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         foreign
             .history(
                 &head,
-                &[crate::import::Requested { entries: None, blocks: blocks.clone() }],
+                &[crate::import::Requested {
+                    entries: std::collections::BTreeSet::from([index.clone()]),
+                    blocks: blocks.clone(),
+                }],
                 None,
             )
             .unwrap(),
     );
-    let index =
-        Entry::Index(scale_info::Path { segments: vec!["example".into(), "AccountId".into()] });
     let budget = Arc::new(Budget::new(1 << 20).unwrap());
     let before = (snapshot(&store), snapshot(&foreign));
     let published = (store.core().published.load_full(), foreign.core().published.load_full());
@@ -140,7 +146,7 @@ fn captured(first: u32, count: u32) -> Captured {
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([entry.clone()])),
+                    entries: BTreeSet::from([entry.clone()]),
                     blocks: blocks.clone(),
                 }],
                 Some(&budget),

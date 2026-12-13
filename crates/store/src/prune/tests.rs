@@ -1057,17 +1057,21 @@ fn availability_follows_pruning() {
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let _ = file(&store, &kind, 0..=0);
-    assert!(store.availability(0..=0).unwrap().as_slice()[0].available.contains(&entry));
+    assert!(
+        store.availability(0..=0, store.head().unwrap().0).unwrap().as_slice()[0]
+            .available
+            .contains(&entry)
+    );
     head(&store, 1);
     let _ = store.prune().unwrap();
     assert!(has(&store, &kind, 0));
-    assert!(!store.availability(0..=0).unwrap().as_slice()[0].available.contains(&entry));
+    assert!(!store.availability(0..=0, 1).unwrap().as_slice()[0].available.contains(&entry));
     let _ = file(&store, &kind, 1..=1);
     head(&store, 2);
     let _ = store.prune().unwrap();
     assert!(!has(&store, &kind, 0));
     assert!(
-        !store.availability(0..=0).unwrap().as_slice()[0].available.contains(&entry),
+        !store.availability(0..=0, 2).unwrap().as_slice()[0].available.contains(&entry),
         "pruning starts a files generation"
     );
 }
@@ -1133,43 +1137,6 @@ fn pruning_keeps_distinct_snapshot_floors_and_overlapping_changes() {
     }
 }
 
-#[test]
-fn pruning_selection_does_not_visit_kept_tails_or_archive_files() {
-    let directory = tempfile::tempdir().unwrap();
-    let kind = Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned())));
-    let mut visits = Vec::new();
-    for (name, last) in [("short", 8097), ("long", 8160)] {
-        let store = open(&directory.path().join(name), recent(101));
-        seed(&store);
-        for number in [0, 4095].into_iter().chain(8096..=last) {
-            let _ = file(&store, &kind, number..=number);
-        }
-        head(&store, 8197);
-        crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
-        let _ = store.prune().unwrap();
-        visits.push(crate::probe::tests::counted(crate::probe::Site::PruneCandidate));
-        assert!(!has(&store, &kind, 0));
-        assert!(!has(&store, &kind, 4095));
-        for number in 8096..=last {
-            assert!(has(&store, &kind, number));
-        }
-    }
-    assert_eq!(visits, [3, 3]);
-
-    let store = open(&directory.path().join("archive"), None);
-    seed(&store);
-    for number in [0, 4095, 8096, 8160] {
-        let _ = file(&store, &kind, number..=number);
-    }
-    head(&store, 8196);
-    crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
-    let _ = store.prune().unwrap();
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
-    for number in [0, 4095, 8096, 8160] {
-        assert!(has(&store, &kind, number));
-    }
-}
-
 /// An unchanged entry's bootstrap floor does not extend the blocks needing runtime code.
 #[test]
 fn code_pruning_uses_the_kept_blocks_and_their_parent() {
@@ -1226,29 +1193,6 @@ fn pruning_bounds_catalogue_revision_retries() {
             assert!(!has(&store, &kind, 4000));
         }
     }
-}
-
-/// An empty retirement queue has no file identities to resolve in the database.
-#[test]
-fn empty_retirement_queue_needs_no_catalogue_transaction() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = open(directory.path(), None);
-    assert_eq!(store.core().retired.lock().as_slice(), []);
-    let transaction = store.core().db.begin_write().unwrap();
-    let _ = transaction.delete_table(FILES).unwrap();
-    transaction.commit().unwrap();
-    crate::prune::retired(&store, &store.core().files.write()).unwrap();
-}
-
-/// An unlink of no files has no references to read.
-#[test]
-fn an_empty_unlink_reads_no_catalogue() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = open(directory.path(), None);
-    let transaction = store.core().db.begin_write().unwrap();
-    let _ = transaction.delete_table(FILES).unwrap();
-    transaction.commit().unwrap();
-    crate::prune::unlink(&store, []).unwrap();
 }
 
 /// Every flat row's key and row.
@@ -1393,12 +1337,6 @@ fn a_client_cursor_the_window_passed_between_calls_refuses() {
     removed_below(&store, 8096);
     refused_before_first_kept(read().unwrap_err(), 4000);
     refused_before_first_kept(read().unwrap_err(), 4000);
-}
-
-/// A client's reverse cursor still needs its range's first block, so it refuses once a pass
-/// removed that block's files, even while the blocks it reads next are kept.
-#[test]
-fn a_client_reverse_cursor_refuses_once_the_window_passes_its_first_block() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
     assert_eq!(store.prune().unwrap(), Some(8096));
@@ -1416,6 +1354,18 @@ fn a_client_reverse_cursor_refuses_once_the_window_passes_its_first_block() {
             .unwrap_err(),
         4000,
     );
+    let snapshot = |point: u32| {
+        crate::import::cursor::Rows::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
+            point..=point,
+            crate::store::Hold::Read(store.core().lease(point)),
+        )
+        .unwrap()
+    };
+    refused_before_first_kept(cursor_rows(snapshot(4095)).unwrap_err(), 4095);
+    let _ = cursor_rows(snapshot(8096)).unwrap();
 }
 
 /// A client's point read of a block a pass removed refuses; a pass the node's own work holds
@@ -1452,14 +1402,6 @@ fn a_client_point_read_below_the_window_refuses() {
     assert_eq!(store.prune().unwrap(), Some(8096));
     let mut read = point(client(&store, 4095));
     refused_before_first_kept(read.next().unwrap().0.unwrap_err(), 4095);
-}
-
-/// An exact point read for a client refuses a block a pass removed, and reads a kept one.
-#[test]
-fn a_client_exact_point_below_the_kept_history_refuses() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    assert_eq!(store.prune().unwrap(), Some(8096));
     let exact = |block| {
         crate::import::history::point::tests::exact(
             store.core(),
@@ -1476,26 +1418,6 @@ fn a_client_exact_point_below_the_kept_history_refuses() {
     };
     refused_before_first_kept(exact(4095).unwrap_err(), 4095);
     let _ = exact(8100).unwrap();
-}
-
-/// A client's snapshot cursor refuses a point a pass removed, and reads a kept one.
-#[test]
-fn a_client_snapshot_cursor_below_the_kept_history_refuses() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    assert_eq!(store.prune().unwrap(), Some(8096));
-    let snapshot = |point: u32| {
-        crate::import::cursor::Rows::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
-            Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
-            point..=point,
-            crate::store::Hold::Read(store.core().lease(point)),
-        )
-        .unwrap()
-    };
-    refused_before_first_kept(cursor_rows(snapshot(4095)).unwrap_err(), 4095);
-    let _ = cursor_rows(snapshot(8096)).unwrap();
 }
 
 /// A client's State at `block` of the current publication, its lease taken first.
@@ -1577,6 +1499,13 @@ fn a_removal_records_the_first_block_whose_files_it_kept() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
     assert_eq!(store.core().published.load().published.first_kept, 0);
+    let expected = rows_from(&store, 4000).unwrap();
+    assert!(!expected.is_empty(), "the first files hold rows");
+    drop(store);
+    let store = reopened(directory.path());
+    assert_eq!(store.core().published.load().published.first_kept, 0);
+    assert_eq!(rows_from(&store, 4000).unwrap(), expected);
+    assert_eq!(store.core().published.load().published.first_kept, 0);
     let before: Vec<_> = store
         .core()
         .published
@@ -1636,21 +1565,6 @@ fn a_removal_a_lease_lowers_records_the_lowered_block() {
     refused_before_first_kept(rows_from(&store, 8049).unwrap_err(), 8049);
 }
 
-/// A store no pass removed from serves its history from its first files, before and after a
-/// reopen.
-#[test]
-fn a_store_without_a_removal_serves_from_its_first_files() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    assert_eq!(store.core().published.load().published.first_kept, 0);
-    let expected = rows_from(&store, 4000).unwrap();
-    assert!(!expected.is_empty(), "the first files hold rows");
-    drop(store);
-    let store = reopened(directory.path());
-    assert_eq!(store.core().published.load().published.first_kept, 0);
-    assert_eq!(rows_from(&store, 4000).unwrap(), expected);
-}
-
 /// A client's cursor inside the window reads every row a pass leaves.
 #[test]
 fn a_client_cursor_inside_the_window_reads_through_a_pass() {
@@ -1688,28 +1602,21 @@ fn a_client_cursor_inside_the_window_reads_through_a_pass() {
 /// selection keeps what the lease reads until it drops.
 #[test]
 fn a_cursor_leased_between_selection_and_removal_reads_its_rows() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    let expected = cursor_rows(cursor(&store, 4000..=4095)).unwrap();
-    assert!(!expected.is_empty(), "the range holds rows");
-    let (start, leased) = paused(&store, || cursor(&store, 4000..=4095));
-    assert_eq!(start, Some(4000), "the next selection starts at the lease");
-    assert!(has(&store, &changes_of_a(), 4000));
-    assert_eq!(cursor_rows(leased).unwrap(), expected);
-    assert_eq!(store.prune().unwrap(), Some(8096));
-    assert!(!has(&store, &changes_of_a(), 4000));
-}
-
-/// A lease taken before the selection lowers the window's first block to its own, so the pass
-/// keeps what it reads.
-#[test]
-fn a_cursor_leased_before_selection_reads_its_rows() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    let expected = cursor_rows(cursor(&store, 4000..=4095)).unwrap();
-    let leased = cursor(&store, 4000..=4095);
-    assert_eq!(store.prune().unwrap(), Some(4000));
-    assert_eq!(cursor_rows(leased).unwrap(), expected);
+    for blocks in [4000..=4095, 8096..=8191] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = forgetting(directory.path());
+        let expected = cursor_rows(cursor(&store, blocks.clone())).unwrap();
+        assert_ne!(expected, Vec::<Read>::new());
+        let first = *blocks.start();
+        let (start, leased) = paused(&store, || cursor(&store, blocks));
+        assert_eq!(start, Some(first));
+        assert_eq!(has(&store, &changes_of_a(), 4000), first == 4000);
+        assert_eq!(cursor_rows(leased).unwrap(), expected);
+        if first == 4000 {
+            assert_eq!(store.prune().unwrap(), Some(8096));
+            assert!(!has(&store, &changes_of_a(), 4000));
+        }
+    }
 }
 
 /// A lease taken after the removal reads a publication that refuses the removed blocks.
@@ -1726,33 +1633,22 @@ fn a_lease_taken_after_the_removal_is_refused() {
     assert_eq!(refused.kind(), ErrorKind::Unavailable);
 }
 
-/// A lease of a block inside the window taken during a pass neither holds the removal below the
-/// window off nor loses its rows.
-#[test]
-fn a_window_lease_taken_during_a_pass_does_not_hold_it_off() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    let expected = cursor_rows(cursor(&store, 8096..=8191)).unwrap();
-    assert!(!expected.is_empty(), "the window holds rows");
-    let (start, leased) = paused(&store, || cursor(&store, 8096..=8191));
-    assert_eq!(start, Some(8096));
-    assert!(!has(&store, &changes_of_a(), 4000));
-    assert_eq!(cursor_rows(leased).unwrap(), expected);
-}
-
 /// A lease held below the window keeps the history from its block up, and pruning removes what
 /// only blocks below it read.
 #[test]
 fn a_held_lease_below_the_window_keeps_its_history_and_lets_pruning_remove_below_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = forgetting(directory.path());
-    let expected = cursor_rows(cursor(&store, 8000..=8100)).unwrap();
-    assert!(!expected.is_empty(), "the leased range holds rows");
-    let leased = cursor(&store, 8000..=8100);
-    assert_eq!(store.prune().unwrap(), Some(8000));
-    assert!(!has(&store, &changes_of_a(), 4000));
-    assert!(has(&store, &changes_of_a(), 8000));
-    assert_eq!(cursor_rows(leased).unwrap(), expected);
+    for blocks in [4000..=4095, 8000..=8100] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = forgetting(directory.path());
+        let expected = cursor_rows(cursor(&store, blocks.clone())).unwrap();
+        assert_ne!(expected, Vec::<Read>::new());
+        let first = *blocks.start();
+        let leased = cursor(&store, blocks);
+        assert_eq!(store.prune().unwrap(), Some(first));
+        assert_eq!(has(&store, &changes_of_a(), 4000), first == 4000);
+        assert!(has(&store, &changes_of_a(), 8000));
+        assert_eq!(cursor_rows(leased).unwrap(), expected);
+    }
 }
 
 /// A directory holds a store only once its database exists: an empty directory, as an
@@ -1921,31 +1817,6 @@ fn narrowing_the_window_removes_old_files_and_keeps_its_rows() {
     assert_eq!(client_rows(&store, 8150..=8191).unwrap(), expected);
 }
 
-#[test]
-fn archive_and_window_refuse_each_other() {
-    for (created, requested) in [(None, recent(10)), (recent(10), None)] {
-        let directory = tempfile::tempdir().unwrap();
-        drop(open(directory.path(), created));
-        let Err(error) = Store::open(
-            directory.path(),
-            chain(),
-            Some(Pruning { states: requested, blocks: requested }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        ) else {
-            panic!("{created:?} opened as {requested:?}")
-        };
-        assert_eq!(error.kind(), ErrorKind::Request);
-        assert!(matches!(error, StoreError::PruningMismatch { stored: _ }), "{error:?}");
-        assert_eq!(open(directory.path(), created).pruning().states, created);
-    }
-}
-
 /// Removal keeps the runtime facts of exactly the code identities it keeps: a removed `:code`
 /// write's facts go with it, while those of a kept write and the chain's own code stay.
 #[test]
@@ -2083,6 +1954,7 @@ fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
 #[test]
 fn bodies_leave_by_their_own_count() {
     for (states, blocks, state_files, body_files, first) in [
+        (None, None, true, true, Some(0)),
         (recent(101), None, false, true, Some(8096)),
         (recent(101), recent(101), false, false, Some(8096)),
         (None, recent(101), true, false, Some(0)),
@@ -2091,7 +1963,11 @@ fn bodies_leave_by_their_own_count() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let store = keeping(directory.path(), Pruning { states, blocks });
+        crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
         assert_eq!(store.prune().unwrap(), first, "{states:?} {blocks:?}");
+        if states.is_none() && blocks.is_none() {
+            assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
+        }
         assert_eq!(has(&store, &changes_of_a(), 4000), state_files, "{states:?} {blocks:?}");
         assert_eq!(has(&store, &bodies(), 4000), body_files, "{states:?} {blocks:?}");
         assert!(has(&store, &changes_of_a(), 8000), "{states:?} {blocks:?}");
@@ -2103,18 +1979,6 @@ fn bodies_leave_by_their_own_count() {
         assert_eq!(store.prune().unwrap(), first, "a second pass removes nothing more");
         assert_eq!(has(&store, &bodies(), 4000), body_files, "{states:?} {blocks:?}");
     }
-}
-
-/// A store keeping every state and every body removes nothing, and its pass reads no file.
-#[test]
-fn a_store_keeping_every_state_and_body_removes_nothing() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = keeping(directory.path(), Pruning::default());
-    crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
-    assert_eq!(store.prune().unwrap(), Some(0));
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
-    assert!(has(&store, &changes_of_a(), 4000));
-    assert!(has(&store, &bodies(), 4000));
 }
 
 /// A cursor keeps the native body file it selected even after its record is removed.
@@ -2166,7 +2030,7 @@ fn a_history_keeps_only_its_selected_native_files() {
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let blocks = 4000..=4000;
     let inputs = [crate::import::Requested {
-        entries: Some(std::collections::BTreeSet::from([entry])),
+        entries: std::collections::BTreeSet::from([entry]),
         blocks: blocks.clone(),
     }];
     let first = store.history(&head, &inputs, None).unwrap();

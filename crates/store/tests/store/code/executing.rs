@@ -1,7 +1,6 @@
 //! Post-state n is typed by the code that executed block n, read at its parent post-state; a store
 //! bootstrapped above genesis at B keeps state B raw and begins its typed history at B + 1.
 
-use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -207,30 +206,29 @@ fn first_range_reads_the_first_history_point() {
         let history = store
             .history(
                 &head,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 4094..=4095 }],
+                &[shukuzo_store::import::Requested {
+                    entries: std::collections::BTreeSet::from([
+                        entry.clone(),
+                        code.clone(),
+                        Entry::Extrinsics,
+                    ]),
+                    blocks: 4094..=4095,
+                }],
                 None,
             )
             .unwrap();
         // The open rows answer the first history point's storage over the bootstrap state.
         if !closed {
-            let mut requested = [(stable.clone().into_boxed_slice(), None)];
-            let visited: ControlFlow<core::convert::Infallible> = history
-                .values(
-                    &entry,
-                    4094,
-                    &mut requested,
-                    Option::is_none,
-                    |row, value| {
-                        *row = Some(value.map(Vec::from));
-                        ControlFlow::Continue(())
-                    },
-                    &mut crate::admission(),
-                )
-                .unwrap();
-            assert_eq!(visited, ControlFlow::Continue(()));
+            let (row, _) = history.point_row(
+                &entry,
+                4094,
+                &stable,
+                shukuzo_store::availability::Provenance::Applied,
+                &mut crate::admission(),
+            );
             assert_eq!(
-                requested,
-                [(stable.clone().into_boxed_slice(), Some(Some(2_u32.encode())))]
+                file::storage(row.unwrap().unwrap().payload()).unwrap().unwrap().bytes,
+                2_u32.encode()
             );
         }
         // `:code` changes from the first history point, after its snapshot at the bootstrap block.

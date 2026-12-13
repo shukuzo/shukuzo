@@ -44,7 +44,6 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 zstd.workspace = true
-tempfile.workspace = true
 wat.workspace = true
 
 [lints]

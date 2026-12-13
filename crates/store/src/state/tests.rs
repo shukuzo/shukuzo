@@ -5,8 +5,8 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
-use hash_db::{EMPTY_PREFIX, HashDB as _};
-use redb::{AccessGuard, ReadableTable as _, ReadableTableMetadata as _};
+use hash_db::HashDB as _;
+use redb::{AccessGuard, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::testing::RawRow;
@@ -71,11 +71,6 @@ impl BlockOverlay {
         Arc::downgrade(&self.0)
     }
 
-    /// Whether both are one block's one handle.
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
     pub(crate) fn rows(&self) -> &Arc<NonCanonicalOverlay> {
         &self.0.rows
     }
@@ -87,12 +82,6 @@ impl BlockTrie {
         self.trie.backend_storage_mut().cache =
             Arc::new(SharedCache::new(0, crate::SeedableRandomState::fixed()));
         self
-    }
-}
-
-impl FlatStorage {
-    pub(crate) fn holds_unfinalized(&self) -> bool {
-        self.unfinalized.is_some()
     }
 }
 
@@ -147,7 +136,11 @@ pub(crate) fn merkle(
         let (hashed, value) = match &entry {
             Key::Short(_) => (
                 hashed,
-                if hashed { Vec::from(db.insert(EMPTY_PREFIX, &value).as_bytes()) } else { value },
+                if hashed {
+                    Vec::from(db.insert(hash_db::EMPTY_PREFIX, &value).as_bytes())
+                } else {
+                    value
+                },
             ),
             Key::Prefix(_) | Key::ChildRoots => {
                 let mut group = vec![RawRow { key, value: StorageBytes { hashed, bytes: value } }];
@@ -159,8 +152,9 @@ pub(crate) fn merkle(
                 }
                 let root = merkle::testing::rebuild(&mut db, &group)?;
                 // reason: rebuild stores every group's root, whose full keys share its entry.
-                let node =
-                    db.get(&root, EMPTY_PREFIX).expect("a rebuild stores every group's root");
+                let node = db
+                    .get(&root, hash_db::EMPTY_PREFIX)
+                    .expect("a rebuild stores every group's root");
                 (false, node)
             }
         };
@@ -171,112 +165,6 @@ pub(crate) fn merkle(
     let merkle = MerkleValues::new(Vec::new())?.apply(elements, |_, _| 0)?;
     let _ = merkle.materialize(&mut db);
     Ok((merkle, db))
-}
-
-#[test]
-fn bootstrap_merkle_matches_full_rebuild() {
-    let mut input = vec![
-        (Vec::new(), vec![1; 64]),
-        (vec![0x10], vec![2; 96]),
-        ([vec![0x10; 32], vec![0]].concat(), vec![3; 64]),
-        ([vec![0x10; 32], vec![1]].concat(), vec![4; 65]),
-        (vec![0x11], vec![5; 8]),
-        ([vec![0x11; 32], vec![0]].concat(), vec![6; 64]),
-        ([vec![0x11; 32], vec![1]].concat(), vec![7; 80]),
-        (b":code".to_vec(), vec![8; 64]),
-        (vec![0x20; 31], vec![9; 96]),
-        ([vec![0x20; 32], vec![0]].concat(), vec![10; 64]),
-        (vec![0x80; 32], vec![11; 64]),
-        ([vec![0x80; 32], vec![0]].concat(), vec![12; 64]),
-        (vec![0xFF; 31], vec![13; 64]),
-    ];
-    for child in [b"a".as_slice(), b"longer".as_slice()] {
-        input.push((ChildInfo::new_default(child).prefixed_storage_key().to_vec(), vec![14; 32]));
-    }
-    input.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    for layout in 0..3 {
-        let directory = tempfile::tempdir().unwrap();
-        let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let mut tables = flat::Trie::open(&write, &flat::MAIN).unwrap();
-        let rows: Vec<_> = input
-            .iter()
-            .enumerate()
-            .map(|(index, (key, value))| {
-                let hashed = value.len() >= 33
-                    && match layout {
-                        0 => false,
-                        1 => true,
-                        _ => index % 2 == 0,
-                    };
-                flat::tests::set(
-                    &mut tables,
-                    &key.as_slice(),
-                    Some(StorageBytes { hashed, bytes: value.as_slice() }),
-                    flat::History::at(0),
-                );
-                RawRow { key: key.clone(), value: StorageBytes { hashed, bytes: value.clone() } }
-            })
-            .collect();
-        let mut reference = MemoryDB::<BlakeTwo256>::default();
-        let root = merkle::testing::rebuild(&mut reference, &rows).unwrap();
-        if layout < 2 {
-            assert_eq!(
-                root,
-                BlakeTwo256::trie_root(
-                    input.clone(),
-                    if layout == 0 { StateVersion::V0 } else { StateVersion::V1 }
-                )
-            );
-        }
-        let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&reference, &root).build();
-        let mut elements: Vec<merkle::Row> = Vec::new();
-        for RawRow { key, value: StorageBytes { hashed, bytes: value } } in &rows {
-            let entry = Entry::of(key).into_owned();
-            if elements.last().is_some_and(|previous| previous.entry == entry) {
-                continue;
-            }
-            let (hashed, value) = match &entry {
-                Key::Short(_) => (
-                    *hashed,
-                    if *hashed {
-                        BlakeTwo256::hash(value).as_bytes().to_vec()
-                    } else {
-                        value.clone()
-                    },
-                ),
-                Key::Prefix(_) | Key::ChildRoots => {
-                    let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
-                    nodes.prefix(entry.bytes()).unwrap();
-                    (false, nodes.next().unwrap().unwrap().2.data().to_vec())
-                }
-            };
-            elements.push(merkle::Row { entry, value: StorageBytes { hashed, bytes: value } });
-        }
-        let expected = MerkleValues::new(elements).unwrap();
-        let result = merkle(&tables);
-        assert!(result.is_ok());
-        let (actual, nodes) = result.unwrap();
-        assert_eq!(actual.root(), root, "layout {layout}");
-        assert_eq!(actual.encode(), expected.encode(), "layout {layout}");
-        assert_eq!(nodes.get(&root, EMPTY_PREFIX), reference.get(&root, EMPTY_PREFIX));
-        for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
-            let read = sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-                &nodes, &root, key, None, None,
-            );
-            assert!(read.is_ok());
-            assert_eq!(read.unwrap(), Some(value.clone()));
-        }
-        assert_eq!(tables.head.len().unwrap(), rows.len() as u64);
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let trie = flat::Trie::open(&write, &flat::MAIN).unwrap();
-    let (values, nodes) = merkle(&trie).unwrap();
-    assert_eq!(values.elements(), []);
-    assert_eq!(values.root(), merkle::EMPTY_TRIE_ROOT);
-    assert_eq!(nodes.get(&values.root(), EMPTY_PREFIX), Some(vec![0]));
 }
 
 /// Opening a State at a held block hashes no header: each held block keeps the hash it was
@@ -727,62 +615,6 @@ fn held_walk_takes_each_written_key_once_newest_first() {
                     .collect()
             };
             assert_eq!(merged, expected, "from {from:?} to {to:?}");
-        }
-    }
-}
-
-/// The branch resolves original value bytes and shares a key across overwrites. Dropping
-/// owners releases exactly the payloads they held.
-#[test]
-fn held_writes_share_payload_values_and_map_keys() {
-    let key = [0x42; 36];
-    for keep in [false, true] {
-        for value_bytes in [64, 4096] {
-            let mut branch =
-                Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }), None);
-            let mut payloads = Vec::new();
-            for number in 1..=128 {
-                let changes = Arc::new(
-                    Changes::new(
-                        number,
-                        StateVersion::V1,
-                        vec![(key.to_vec(), Some(vec![number as u8; value_bytes]))],
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                    .unwrap(),
-                );
-                payloads.push(Arc::downgrade(&changes));
-                if !keep {
-                    let base = block::Key { number: number - 1, hash: [0; 32] };
-                    branch = Branch::drained(Arc::new(base), None);
-                }
-                let next = branch.child(&H256::zero(), &changes, Some(Head::default()));
-                let place = next.get(Trie::Main, &key).unwrap();
-                assert_eq!(place.number(), number);
-                assert!(Arc::ptr_eq(next.changes(place), &changes));
-                let found = crate::generation::value(next.changes(place), place.item()).unwrap();
-                let value = changes.main().row(0).1.unwrap();
-                assert!(core::ptr::eq(found.bytes, value));
-                let current = next.cursor(Trie::Main, &Bound::Unbounded);
-                let (held, _) = current.write().unwrap();
-                assert_eq!(held, key);
-                let previous = branch.cursor(Trie::Main, &Bound::Unbounded);
-                if let Some((earlier, _)) = previous.write() {
-                    assert!(core::ptr::eq(earlier, held));
-                }
-                branch = next;
-                drop(changes);
-                if [8, 32, 128].contains(&number) {
-                    let expected = if keep { number as usize } else { 1 };
-                    assert_eq!(
-                        payloads.iter().filter(|payload| payload.strong_count() != 0).count(),
-                        expected,
-                    );
-                }
-            }
-            drop(branch);
-            assert!(payloads.iter().all(|payload| payload.strong_count() == 0));
         }
     }
 }

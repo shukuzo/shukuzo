@@ -148,7 +148,7 @@ async fn raw_extrinsics_preserve_sql_bytes() {
     assert_eq!(found.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094]);
     assert_eq!(found.column(1).as_primitive::<UInt32Type>().values(), &[0, 1]);
     let (_, source) = tests::table(
-        &tests::statement(&session),
+        &tests::statement(&session, [Entry::Extrinsics]),
         Entry::Extrinsics,
         4093..=4094,
         tests::fields(session.tables(), Entry::Extrinsics, 4093..=4094),
@@ -407,9 +407,9 @@ async fn events_and_extrinsics_preserve_values() {
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(std::collections::BTreeSet::from([Entry::Main(
+                entries: std::collections::BTreeSet::from([Entry::Main(
                     Entry::of(&key).into_owned(),
-                )])),
+                )]),
                 blocks: 4094..=4095,
             }],
             None,
@@ -439,7 +439,7 @@ async fn events_and_extrinsics_preserve_values() {
     drop(files);
     let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
     let (_, source) = tests::table(
-        &tests::statement(&session),
+        &tests::statement(&session, [events.clone()]),
         events.clone(),
         4094..=4095,
         tests::fields(session.tables(), events, 4094..=4095),
@@ -486,7 +486,7 @@ async fn events_and_extrinsics_preserve_values() {
         ]
     );
     let (_, history) = tests::table(
-        &tests::statement(&session),
+        &tests::statement(&session, [Entry::Extrinsics]),
         Entry::Extrinsics,
         4094..=4095,
         tests::fields(session.tables(), Entry::Extrinsics, 4094..=4095),

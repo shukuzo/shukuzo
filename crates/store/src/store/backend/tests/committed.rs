@@ -491,7 +491,7 @@ fn a_file_the_bound_commit_closes_serves_reads_through_the_finalized_head() {
         [(finalized..=finalized, None), (finalized..=committed, Some(committed))]
     {
         let requested =
-            crate::import::Requested { entries: Some(entries.clone()), blocks: blocks.clone() };
+            crate::import::Requested { entries: entries.clone(), blocks: blocks.clone() };
         // reason: a capture clamps its blocks at the head it reads at, and the reads it serves
         // refuse what lies above.
         let history = view.history(&head, &[requested], None, BlockTimes::Omitted).unwrap();

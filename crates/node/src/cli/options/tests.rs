@@ -194,24 +194,11 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
         "--name",
         "my-node",
         "--db-cache=1024",
-        "--in-peers",
-        "16",
+        "--in-peers=16",
         "--name=again",
         "--no-telemetry",
         "--port",
         "30334",
-    ])
-    .unwrap();
-    assert_eq!(cli.decided, ["name", "db-cache", "in-peers", "no-telemetry"]);
-    let Command::Run(run) = cli.command else { panic!("the service command") };
-    assert_eq!(run.ports.p2p, 30334);
-}
-
-#[test]
-fn a_decided_option_reads_exactly_its_values() {
-    let cli = parsed(&[
-        "--port",
-        "1",
         "--warm-up-trie-cache",
         "--rpc-port",
         "2",
@@ -221,9 +208,20 @@ fn a_decided_option_reads_exactly_its_values() {
         "--discover-local",
     ])
     .unwrap();
-    assert_eq!(cli.decided, ["warm-up-trie-cache", "execution", "discover-local"]);
+    assert_eq!(
+        cli.decided,
+        [
+            "name",
+            "db-cache",
+            "in-peers",
+            "no-telemetry",
+            "warm-up-trie-cache",
+            "execution",
+            "discover-local"
+        ]
+    );
     let Command::Run(run) = cli.command else { panic!("the service command") };
-    assert_eq!((run.ports.p2p, run.ports.rpc), (1, 2));
+    assert_eq!((run.ports.p2p, run.ports.rpc), (30334, 2));
     assert_eq!(misuse(&["--execution"]), Misuse::MissingValue(String::from("--execution")));
     assert_eq!(misuse(&["--no-mdns=yes"]), Misuse::UnexpectedValue(String::from("--no-mdns")));
 }
@@ -268,14 +266,6 @@ fn no_text_names_another_node() {
         let lower = refusal.to_lowercase();
         assert!(!lower.contains("subtensor") && !lower.contains("stock"), "{name}: {refusal}");
     }
-}
-
-#[test]
-fn a_misspelled_or_foreign_option_is_unknown() {
-    for option in ["--state-prunning", "--sealing", "--blocks-per-file", "--history-executions"] {
-        assert_eq!(misuse(&[option, "1"]), Misuse::Unexpected(OsString::from(option)));
-    }
-    assert_eq!(misuse(&["-x"]), Misuse::Unexpected(OsString::from("-x")));
 }
 
 #[test]
@@ -328,10 +318,16 @@ fn an_option_given_twice_is_refused_where_it_states_one_fact() {
 
 #[test]
 fn a_subcommand_comes_first() {
-    assert_eq!(misuse(&["--port", "1", "query"]), Misuse::Unexpected(OsString::from("query")));
-    assert_eq!(misuse(&["--name", "x", "status"]), Misuse::Unexpected(OsString::from("status")));
-    assert_eq!(misuse(&["serve"]), Misuse::Unexpected(OsString::from("serve")));
-    assert_eq!(misuse(&["status", "--port", "1"]), Misuse::Unexpected(OsString::from("--port")));
+    let unexpected = |word: &str| Misuse::Unexpected(OsString::from(word));
+    assert_eq!(misuse(&["--port", "1", "query"]), unexpected("query"));
+    assert_eq!(misuse(&["--name", "x", "status"]), unexpected("status"));
+    assert_eq!(misuse(&["status", "--port", "1"]), unexpected("--port"));
+    for word in ["serve", "-x"] {
+        assert_eq!(misuse(&[word]), unexpected(word));
+    }
+    for option in ["--state-prunning", "--sealing", "--blocks-per-file", "--history-executions"] {
+        assert_eq!(misuse(&[option, "1"]), unexpected(option));
+    }
 }
 
 #[test]

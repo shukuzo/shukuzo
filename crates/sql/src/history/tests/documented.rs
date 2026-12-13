@@ -8,10 +8,7 @@ use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
-use parity_scale_codec::{DecodeAll as _, Encode as _};
-use shukuzo_store::testing::RANDOMNESS;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
+use parity_scale_codec::DecodeAll as _;
 use std::sync::Arc;
 
 #[path = "../../../tests/sql/slice.rs"]
@@ -21,7 +18,7 @@ mod slice;
 /// directory goes with the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slice_at_32_blocks_per_file() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = slice::build(32);
     metagraph_discovery_distinguishes_bootstrap_from_typed_history(&built).await;
     statements_answer_alike_whatever_the_filters(&built).await;
     scans_keep_sql_rows_and_global_limits(&built).await;
@@ -578,67 +575,4 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn state_keeps_each_keys_versions_in_one_fold() {
-    let code = super::code(Vec::new());
-    let states = (0..68_u32)
-        .map(|block| {
-            let mut state = BTreeMap::from([(Vec::from(CODE), code.clone())]);
-            for tag in 1..=72_u8 {
-                if tag % 3 != 0 || block < 32 {
-                    let _ = state.insert(vec![tag; 33], (block / 32).encode());
-                }
-            }
-            // Many successive writes under the first namespace, with deletes at shared files' edges.
-            for item in 0..32_u8 {
-                if (u32::from(item) + block) % 3 != 0 {
-                    let _ = state.insert([vec![1_u8; 32], vec![item + 2]].concat(), block.encode());
-                }
-            }
-            state
-        })
-        .collect::<Vec<_>>();
-    let (_directory, store, headers, mut authority, _) =
-        super::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    super::runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let session = super::session(&store, 64 << 20).await;
-    for query in [
-        "SELECT encode(key, 'hex') AS key, from_block, to_block, encode(value, 'hex') AS value FROM state ORDER BY key, from_block",
-        "SELECT encode(key, 'hex') AS key, encode(previous_value, 'hex') AS previous_value, encode(value, 'hex') AS value FROM storage_diff(0, 67) ORDER BY key",
-    ] {
-        assert!(partitions(&session, query).await.contains(&(String::from("State"), 1)));
-        let (rows, _) = answer(&session, query).await;
-        assert!(rows.len() > 64);
-    }
-    let fetch = "SELECT key, value FROM state LIMIT 1";
-    assert!(partitions(&session, fetch).await.contains(&(String::from("State"), 1)));
-    let (rows, _) = answer(&session, fetch).await;
-    assert_eq!(rows.len(), 1);
-
-    Box::pin(assert_state_stream_lifetime(session)).await;
-}
-
-async fn assert_state_stream_lifetime(mut session: Session) {
-    let sql = "SELECT key, value FROM state";
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let observed = Arc::new(crate::table::tests::Observations::default());
-    let config = session.state_mut().config_mut();
-    config.set_extension(Arc::clone(&observed));
-    let mut stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
-    let batch = stream.next().await.unwrap().unwrap();
-    assert!(batch.num_rows() > 0);
-    drop(stream);
-    assert!(pool.reserved() > 0);
-    drop(batch);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.reserved() > 0
-            || observed.completions.load(Ordering::SeqCst) != observed.starts.load(Ordering::SeqCst)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
 }

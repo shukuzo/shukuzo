@@ -1,7 +1,6 @@
 use crate::error::external;
 use crate::tables::Statement;
 use crate::{arguments, history, status};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use core::ops::RangeInclusive;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
@@ -217,15 +216,4 @@ pub(crate) fn table(
         history::point(statement, entry.clone(), block, declared, Some(aligned), prefix)?
     };
     status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)
-}
-
-pub(crate) fn fields() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("genesis_hash", DataType::FixedSizeBinary(32), false),
-        Field::new("child_trie_key", DataType::Binary, false),
-        Field::new("key", DataType::Binary, false),
-        Field::new("from_block", DataType::UInt64, true),
-        Field::new("to_block", DataType::UInt64, true),
-        Field::new("value", DataType::Binary, true),
-    ]))
 }

@@ -24,7 +24,10 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         store
             .history(
                 &session.tables().head,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 4093..=4095 }],
+                &[shukuzo_store::import::Requested {
+                    entries: std::collections::BTreeSet::from([entry.clone()]),
+                    blocks: 4093..=4095,
+                }],
                 None,
             )
             .unwrap(),

@@ -635,6 +635,18 @@ const fn code_substitute(
 }
 
 impl<N> Spec<N> {
+    /// Genesis and inputs used to interpret history through the supplied finalized height.
+    pub fn identity(&self, at: u32) -> (H256, H256) {
+        (
+            self.genesis_hash,
+            BlakeTwo256::hash_of(&(
+                self.extension.inputs(at),
+                self.substitute_hashes(at),
+                self.checkpoint.filter(|(_, number)| *number <= at),
+            )),
+        )
+    }
+
     pub(crate) fn with_blocks_per_file<M>(self, blocks_per_file: M) -> Spec<M> {
         Spec {
             blocks_per_file,
@@ -685,19 +697,6 @@ impl<N> Spec<N> {
     /// The hash of the raw chain spec document.
     pub fn hash(&self) -> H256 {
         self.hash
-    }
-
-    /// Genesis and inputs used to interpret history through the supplied finalized height.
-    pub fn identity(&self, at: u32) -> (H256, H256) {
-        crate::probe::count(crate::probe::Site::ChainInputHashed, 1);
-        (
-            self.genesis_hash,
-            BlakeTwo256::hash_of(&(
-                self.extension.inputs(at),
-                self.substitute_hashes(at),
-                self.checkpoint.filter(|(_, number)| *number <= at),
-            )),
-        )
     }
 
     /// The genesis block hash.
@@ -797,7 +796,6 @@ impl Chain {
     /// Keeps the complete configured inputs once, including future hard forks. Public identities
     /// still bind only the prefix consumed through their requested height.
     pub(crate) fn write(&self, write: &WriteTransaction) -> Result<bool, StoreError> {
-        crate::probe::count(crate::probe::Site::ChainInputEncoded, 1);
         let mut bytes = self.blocks_per_file.get().encode();
         self.genesis_hash.encode_to(&mut bytes);
         self.extension.inputs(u32::MAX).encode_to(&mut bytes);

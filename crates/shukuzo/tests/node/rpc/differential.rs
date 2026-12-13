@@ -288,6 +288,7 @@ fn exchange(
         match stream.read(&mut chunk) {
             Ok(0) => return parse(&received, Connection::Closed),
             Ok(read) => received.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
                 return parse(&received, Connection::Closed);
             }
@@ -831,6 +832,7 @@ fn session_until(address: SocketAddr, steps: &[Step], deadline: Instant) -> Answ
                 received.extend_from_slice(&chunk[..read]);
                 true
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => true,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
             Err(error) => {
                 panic!("{address}: {error} after {:?}", parse(received, Connection::Open))

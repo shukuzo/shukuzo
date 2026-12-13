@@ -8,12 +8,9 @@ mod allocator;
 mod blocks;
 mod bodies;
 mod catalog;
-#[path = "../../counts.rs"]
-mod counts;
 mod csv_output;
 mod defaults;
 mod description;
-mod differences;
 mod discovery;
 mod exports;
 mod flight;
@@ -21,13 +18,11 @@ mod frontend;
 mod functions;
 mod history;
 mod in_memory;
-mod intervals;
 mod inventory;
 mod json_output;
 mod lookup;
 mod maps;
 mod memory;
-mod mutations;
 mod ordering;
 mod output;
 mod parquet_output;
@@ -47,6 +42,10 @@ mod versions;
 
 use shukuzo_store::testing::RANDOMNESS;
 
+/// The `System.Account` entries at the committed slice's final block: the accounts of its first
+/// state with every block's recorded changes applied.
+const ACCOUNTS: usize = 999;
+
 fn main() -> std::process::ExitCode {
     #[expect(
         clippy::disallowed_methods,
@@ -58,7 +57,7 @@ fn main() -> std::process::ExitCode {
         std::io::stdout().lock(),
         std::io::stderr().lock(),
     );
-    let catalogue = counts::Catalogue::new(
+    let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
             ("actions", actions::run),
             ("prefixes", prefixes::run),
@@ -82,8 +81,6 @@ fn main() -> std::process::ExitCode {
             ("history", history::run),
             ("lookup", lookup::run),
             ("maps", maps::run),
-            ("intervals", intervals::run),
-            ("differences", differences::run),
             ("inventory", inventory::run),
             ("versions", versions::run),
             ("catalog", catalog::run),
@@ -95,5 +92,5 @@ fn main() -> std::process::ExitCode {
         ],
         &[],
     );
-    counts::main(&arguments, program, output, errors, &catalogue)
+    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
 }

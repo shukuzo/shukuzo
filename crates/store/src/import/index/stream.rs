@@ -512,6 +512,7 @@ mod tests {
     use sp_core::H256;
     use sp_core::crypto::AccountId32;
 
+    use crate::StoreError;
     use crate::file::{self, Kind};
     use crate::import::index::identity::Occurrence;
     use crate::import::index::tests::{Blob, entry, evented, metadata, path, schema};
@@ -643,6 +644,30 @@ mod tests {
             Some(sources)
         };
         let schemas = [(0..=2, selected(false)), (3..=4, selected(true)), (5..=6, selected(false))];
+        let snapshot = file::Storage::Snapshot(index.clone());
+        let changes = file::Storage::Changes(index.clone());
+        let absent = [(0..=1, None)];
+        let mut charge = Charge::default();
+        assert!(matches!(
+            crate::import::index::declarations(&snapshot, &(0..=0), &absent, &mut charge),
+            Err(StoreError::UnknownIndex { block: 0 })
+        ));
+        assert!(matches!(
+            crate::import::index::declarations(&changes, &(1..=1), &absent, &mut charge),
+            Err(StoreError::UnknownIndex { block: 1 })
+        ));
+        assert!(matches!(
+            crate::import::index::declarations(&changes, &(1..=6), &schemas[..2], &mut charge),
+            Err(StoreError::MissingMetadata { block: 0 })
+        ));
+        let birth = [(0..=0, None), (1..=1, schema(&metadata(false), &index).unwrap())];
+        let selected =
+            crate::import::index::declarations(&changes, &(1..=1), &birth, &mut charge).unwrap();
+        assert_eq!(
+            selected.required,
+            [entry("First"), entry("Second"), entry("Repeated")].into_iter().collect()
+        );
+
         let mut expected: Vec<crate::import::Row> = [
             (&bob, 1, true),
             (&alice, 2, false),
@@ -1318,7 +1343,14 @@ mod tests {
         let (index, schemas) = accounts(&[&source], 2);
         let published = store.core().published.load_full();
         let captured = Arc::new(
-            published.history(None, &(1..=1), store.chain().blocks_per_file(), None).unwrap(),
+            published
+                .history(
+                    &[index.clone(), source.clone()],
+                    &(1..=1),
+                    store.chain().blocks_per_file(),
+                    None,
+                )
+                .unwrap(),
         );
         let mut actual = Vec::new();
         super::rows(

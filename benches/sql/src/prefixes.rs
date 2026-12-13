@@ -99,7 +99,7 @@ fn verify(store: &Arc<Store>, head: &Finalized, input: &BTreeMap<Vec<u8>, Vec<u8
         .history(
             head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
             None,
@@ -148,7 +148,7 @@ fn direct(
         .history(
             head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
             Some(&memory::budget(&pool)),

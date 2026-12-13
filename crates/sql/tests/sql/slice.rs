@@ -7,11 +7,11 @@
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{Randomness, Store};
 use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_utils::directory::Scratch;
@@ -29,12 +29,12 @@ pub(crate) struct Built {
 }
 
 /// The slice committed into a new store at `blocks_per_file`.
-pub(crate) fn build(blocks_per_file: u32, randomness: &Randomness) -> Built {
-    imported(blocks_per_file, None, randomness)
+pub(crate) fn build(blocks_per_file: u32) -> Built {
+    imported(blocks_per_file, None)
 }
 
 /// Commits the slice, optionally stopping at a finalized block before closing its range.
-pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Randomness) -> Built {
+pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
     let slice = slice::slice();
     let executor = shukuzo_test_support::runtime::executor();
     let code = slice
@@ -54,7 +54,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
         None,
     )
     .expect("the slice document builds a chain");
-    let (store, directory) = open(chain, randomness);
+    let (store, directory) = open(chain);
     let mut authorities = store.authority_set();
     let (first, justification) = &slice.first;
     let genesis = authorities
@@ -110,7 +110,7 @@ fn bootstrap(store: &Store, slice: &slice::Slice, threshold: Option<u32>, genesi
 }
 
 /// A new store in a scratch directory, with the node's effects and capacities.
-fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
+fn open(chain: Request) -> (Arc<Store>, Scratch) {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(
         directory.path(),
@@ -122,7 +122,7 @@ fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
             budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
         },
         None,
-        randomness,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .expect("the store opens");
     (store, directory)

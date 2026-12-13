@@ -1,11 +1,15 @@
 //! Closing recorded Finney values into typed files.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use frame_decode::storage::encode_storage_key_prefix;
+use arrow::array::{Array as _, AsArray as _};
+use arrow::datatypes::{UInt8Type, UInt32Type};
+use frame_decode::helpers;
+use frame_decode::helpers::scale_decode::visitor::IgnoreVisitor;
+use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use serde_json::Value;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::schema::OuterEnum;
 use shukuzo_test_utils::vectors::protected;
 use sp_storage::TRIE_VALUE_NODE_THRESHOLD;
 
@@ -16,7 +20,6 @@ use crate::file::{Kind, Storage};
 use crate::generation::KeyRef;
 use crate::pruning::Pruning;
 use crate::runtime::Metadata;
-use crate::schema::FileSchema;
 
 #[test]
 fn typed_rows_follow_arrow_shape() {
@@ -27,67 +30,9 @@ fn typed_rows_follow_arrow_shape() {
         "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae"
     );
     let metadata = Metadata::new(&bytes).unwrap();
-    let names: BTreeMap<_, _> = [("MevShield", "AuthorKeys"), ("System", "Events")]
-        .into_iter()
-        .map(|(pallet, name)| {
-            (
-                Entry::Main(Entry::of(&encode_storage_key_prefix(pallet, name)).into_owned()),
-                format!("{pallet}.{name}"),
-            )
-        })
-        .collect();
-    let recorded: Value = serde_json::from_slice(&protected("shapes/finney/closing.json")).unwrap();
-    assert_eq!(recorded["number"], number);
-    let mut values = BTreeMap::new();
-    for row in recorded["values"].as_array().unwrap() {
-        let key = hex::decode(row["key"].as_str().unwrap()).unwrap();
-        let entry = Entry::Main(Entry::of(&key).into_owned());
-        assert_eq!(names[&entry], row["name"].as_str().unwrap());
-        assert!(
-            values
-                .insert(entry, (key, hex::decode(row["value"].as_str().unwrap()).unwrap()))
-                .is_none()
-        );
-    }
-    assert_eq!(values.len(), names.len());
     let directory = tempfile::tempdir().unwrap();
-    let store = open(directory.path());
-    segment_rows(
-        &store,
-        values
-            .values()
-            .map(|(key, value)| {
-                crate::close::tests::change(
-                    KeyRef::Storage { child: None, key },
-                    number,
-                    Some(StorageBytes {
-                        hashed: value.len()
-                            >= usize::try_from(TRIE_VALUE_NODE_THRESHOLD)
-                                .expect("the threshold fits usize"),
-                        bytes: value,
-                    }),
-                )
-                .unwrap()
-            })
-            .collect(),
-    )
-    .unwrap();
-    for entry in values.keys() {
-        let (typed, logical, physical) = file(
-            &store,
-            &Kind::Storage(Storage::Changes(entry.clone())),
-            number..=number,
-            &metadata,
-        );
-        assert!(typed, "{}", names[entry]);
-        assert_eq!(logical, 1);
-        assert_eq!(physical, 1, "{}", names[entry]);
-    }
-}
-
-fn open(directory: &std::path::Path) -> Arc<Store> {
-    Store::open(
-        directory,
+    let store = Store::open(
+        directory.path(),
         finney(&[shukuzo_test_support::spec::finney_genesis()]),
         Some(Pruning::default()),
         crate::Resources {
@@ -98,117 +43,153 @@ fn open(directory: &std::path::Path) -> Arc<Store> {
         None,
         &crate::testing::RANDOMNESS,
     )
-    .unwrap()
-}
+    .unwrap();
+    let facts = store.facts(&metadata).unwrap().unwrap();
+    let recorded: Value = serde_json::from_slice(&protected("shapes/finney/closing.json")).unwrap();
+    assert_eq!(recorded["number"], number);
+    let threshold = usize::try_from(TRIE_VALUE_NODE_THRESHOLD).unwrap();
+    let mut values = BTreeMap::new();
+    for row in recorded["values"].as_array().unwrap() {
+        let key = hex::decode(row["key"].as_str().unwrap()).unwrap();
+        let entry = Entry::Main(Entry::of(&key).into_owned());
+        let name = facts
+            .pallets()
+            .unwrap()
+            .iter()
+            .find_map(|pallet| {
+                pallet
+                    .entries()
+                    .find(|(_, declared, _)| *declared == &entry)
+                    .map(|(name, _, _)| format!("{}.{name}", pallet.name()))
+            })
+            .unwrap();
+        assert_eq!(name, row["name"]);
+        assert!(
+            values
+                .insert(entry, (key, hex::decode(row["value"].as_str().unwrap()).unwrap()))
+                .is_none()
+        );
+    }
+    assert_eq!(values.len(), 2);
+    assert!(values.contains_key(metadata.events().unwrap()));
+    segment_rows(
+        &store,
+        values
+            .values()
+            .map(|(key, value)| {
+                crate::close::tests::change(
+                    KeyRef::Storage { child: None, key },
+                    number,
+                    Some(StorageBytes { hashed: value.len() >= threshold, bytes: value }),
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    for (entry, (key, value)) in values {
+        let storage = store.storage(&metadata, &entry).unwrap().unwrap();
+        let kind = Kind::Storage(Storage::Changes(entry.clone()));
+        let raw = written(&store, &kind, number..=number).unwrap().unwrap();
+        assert_eq!(written(&store, &kind, number..=number).unwrap().unwrap(), raw);
+        let rows = crate::close::tests::selected_native(&raw, None).2;
+        let versions = crate::tests::versions(&rows);
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].key, key);
+        assert_eq!(versions[0].block, number);
+        assert_eq!(versions[0].value.unwrap().bytes, value);
+        let hashed = value.len() >= threshold;
+        let mut charge = shukuzo_core::memory::Charge::default();
+        charge.grow(crate::import::batch_bytes(&entry, &versions).unwrap()).unwrap();
+        let batch = crate::import::batch(
+            &entry,
+            &versions,
+            crate::import::Keys::Suffix,
+            crate::import::Empty::Include,
+        )
+        .unwrap();
+        let mut batches =
+            crate::close::changes::storage_batch(batch, &storage, None, None, charge.split(0))
+                .unwrap();
+        let typed = batches.next().unwrap().unwrap();
+        assert!(batches.next().is_none());
+        assert_eq!(typed.num_rows(), 1);
+        assert_eq!(typed.schema(), storage.fields());
+        assert_eq!(
+            typed.column_by_name("block").unwrap().as_primitive::<UInt32Type>().iter().next(),
+            Some(Some(number))
+        );
+        assert_eq!(
+            typed.column_by_name("hashed").unwrap().as_boolean().iter().next(),
+            Some(Some(hashed))
+        );
+        let actual = typed.column_by_name("value").unwrap();
+        assert!(actual.is_valid(0));
+        if metadata.events() != Some(&entry) {
+            let keys = Vec::<u8>::decode_all(&mut &value[..]).unwrap();
+            assert_eq!(actual.as_binary::<i32>().value(0), keys);
+            continue;
+        }
 
-/// Writes `kind` over `blocks` raw and in its selected form, checks that both decode to the same
-/// logical rows, and returns whether the selected form is typed, with its logical and physical
-/// row counts.
-fn file(
-    store: &Store,
-    kind: &Kind,
-    blocks: core::ops::RangeInclusive<u32>,
-    metadata: &Metadata,
-) -> (bool, u64, i64) {
-    let entry = match kind {
-        Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) => entry,
-        Kind::Chain(_) => unreachable!("only storage files are closed into typed rows here"),
-    };
-    let schema = store.storage(metadata, entry).unwrap().map(FileSchema::Storage);
-    let raw = written(store, kind, blocks.clone()).unwrap().unwrap();
-    let repeated = written(store, kind, blocks.clone()).unwrap().unwrap();
-    assert_eq!(raw, repeated, "native writes of the same rows have one identity");
-    let rows = stored_rows(&raw);
-    let logical = u64::try_from(rows.len()).expect("a row count fits u64");
-    let physical = if let Some(schema) = schema {
-        let refs: Vec<_> = rows.iter().collect();
-        let page_rows = usize::try_from(crate::file::PAGE_ROWS).expect("a page's rows fit usize");
-        let mut admit = shukuzo_core::memory::Charge::default();
-        let mut total = 0_i64;
-        #[expect(clippy::disallowed_methods, reason = "PAGE_ROWS is the constant 512, never zero")]
-        let pages = refs.chunks(page_rows);
-        for page in pages {
-            let encoded: Vec<_> = page
-                .iter()
-                .map(|((key, block), value)| {
-                    crate::file::raw::storage(
-                        key,
-                        *block,
-                        value.as_ref().map(StorageBytes::as_slice),
-                        crate::import::BATCH_BYTES,
-                    )
-                    .unwrap()
-                })
-                .collect();
-            let encoded = crate::tests::versions(&encoded);
-            admit.grow(crate::import::batch_bytes(entry, &encoded).unwrap()).unwrap();
-            let batch = crate::import::batch(
-                entry,
-                &encoded,
-                crate::import::Keys::Suffix,
-                crate::import::Empty::Include,
+        let records = actual.as_list::<i32>().value(0);
+        let records = records.as_struct();
+        let phase = records.column_by_name("phase").unwrap().as_struct();
+        let tag = phase.column(0).as_primitive::<UInt8Type>();
+        let variants = phase.column(1).as_struct();
+        let applied = variants.column_by_name("ApplyExtrinsic").unwrap().as_struct();
+        let index = applied.column(0).as_primitive::<UInt32Type>();
+        let event = records.column_by_name("event").unwrap().as_struct();
+        let topics = records.column_by_name("topics").unwrap().as_list::<i32>();
+        let mut input = value.as_slice();
+        let Compact(count) = Compact::<u32>::decode(&mut input).unwrap();
+        assert_eq!(records.len(), count as usize);
+        for row in 0..records.len() {
+            assert!(records.is_valid(row) && phase.is_valid(row) && tag.is_valid(row));
+            let which = u8::decode(&mut input).unwrap();
+            assert_eq!(tag.value(row), which);
+            assert!(variants.is_valid(row));
+            assert_eq!(applied.is_valid(row), which == 0);
+            assert_eq!(index.is_valid(row), which == 0);
+            if which == 0 {
+                assert_eq!(index.value(row), u32::decode(&mut input).unwrap());
+            }
+            for (name, variant) in [("Finalization", 1), ("Initialization", 2)] {
+                let unit = variants.column_by_name(name).unwrap().as_boolean();
+                assert_eq!(unit.is_valid(row), which == variant);
+                if which == variant {
+                    assert!(unit.value(row));
+                }
+            }
+
+            let types = storage.types();
+            let encoded = input;
+            helpers::decode_with_visitor(
+                &mut input,
+                types.outer()[1].unwrap(),
+                types.registry(),
+                IgnoreVisitor::new(),
             )
             .unwrap();
-            total += match &schema {
-                FileSchema::Storage(storage) => count(
-                    crate::close::changes::storage_batch(
-                        batch,
-                        storage,
-                        None,
-                        None,
-                        admit.split(0),
-                    )
-                    .unwrap(),
-                ),
-                FileSchema::Extrinsics { table, .. } => count(
-                    crate::close::changes::extrinsics_batch(
-                        batch,
-                        table,
-                        None,
-                        None,
-                        admit.split(0),
-                    )
-                    .unwrap(),
-                ),
-            };
+            let encoded = &encoded[..encoded.len() - input.len()];
+            assert!(event.is_valid(row) && event.columns().iter().all(|field| field.is_valid(row)));
+            let pallet = event.column(0).as_string_view().value(row);
+            let name = event.column(1).as_string_view().value(row);
+            assert_eq!(
+                types.outer_variant(OuterEnum::Event, pallet, name).unwrap().0,
+                encoded[..2]
+            );
+            assert_eq!(event.column(2).as_binary::<i32>().value(row), encoded);
+            assert_eq!(event.column(3).as_fixed_size_binary().value(row), metadata.identity());
+            assert!(topics.is_valid(row));
+            let expected = Vec::<[u8; 32]>::decode(&mut input).unwrap();
+            let hashes = topics.value(row);
+            assert!(
+                hashes
+                    .as_fixed_size_binary()
+                    .iter()
+                    .eq(expected.iter().map(|hash| Some(hash.as_slice())))
+            );
         }
-        total
-    } else {
-        logical.cast_signed()
-    };
-    (store.storage(metadata, entry).unwrap().is_some(), logical, physical)
-}
-
-/// The rows in `batches`, which all decoded.
-fn count<E: core::fmt::Debug>(
-    batches: impl Iterator<Item = Result<arrow::record_batch::RecordBatch, E>>,
-) -> i64 {
-    let rows: usize = batches.map(|batch| batch.unwrap().num_rows()).sum();
-    i64::try_from(rows).expect("a row count fits i64")
-}
-
-type Change = Option<StorageBytes<Vec<u8>>>;
-type Rows = BTreeMap<(Vec<u8>, u32), Change>;
-
-fn stored_rows(bytes: &[u8]) -> Rows {
-    let mut rows = Rows::new();
-    for row in crate::close::tests::selected_native(bytes, None).2 {
-        let value = match row.payload()[0] {
-            0 => {
-                assert_eq!(row.payload().len(), 1);
-                None
-            }
-            tag @ (1 | 2) => {
-                let declared = u32::from_le_bytes(
-                    <[u8; size_of::<u32>()]>::try_from(&row.payload()[1..5]).unwrap(),
-                );
-                let length = usize::try_from(declared).expect("a payload length fits usize");
-                assert_eq!(row.payload().len(), length + 5);
-                Some(StorageBytes { hashed: tag == 2, bytes: Vec::from(&row.payload()[5..]) })
-            }
-            _ => panic!("native storage payload"),
-        };
-        let _ = rows.insert((Vec::from(row.key()), row.block), value);
+        assert_eq!(input, b"");
     }
-    rows
 }

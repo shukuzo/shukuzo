@@ -35,7 +35,7 @@ const BLOCKS_PER_FILE: u32 = 32;
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _entered = runtime.enter();
-    let built = slice::build(BLOCKS_PER_FILE, &crate::RANDOMNESS);
+    let built = slice::build(BLOCKS_PER_FILE);
     let document = shukuzo_test_support::slice::document();
     let (_, genesis) = Request::new(
         &document,

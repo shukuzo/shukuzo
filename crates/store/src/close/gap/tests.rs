@@ -133,25 +133,12 @@ fn appended_proofs_record_their_appended_count() {
     kept(&store, &headers, Some(&captured), &proof);
 }
 
-/// A proof an SDK operation reimports beside finality is prepared under closing, which the
-/// operation holds through its commit: an append queued meanwhile commits after it, so each proof
-/// records the appended count of the commit that added it, in an open row and in a replacement
-/// block file.
+/// Reimport and append each hold closing through their commit, so their proofs record
+/// successive counts in both open rows and replacement files.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "detached threads and bounded completion values let a deadlock fail without an unbounded join"
-)]
 fn reimported_proofs_beside_finality_record_their_commit_count() {
-    use core::sync::atomic::{AtomicBool, Ordering};
-    use core::time::Duration;
-    use std::sync::mpsc::sync_channel;
-
-    let timeout = Duration::from_secs(10);
-    for closed in [false, true] {
+    for (closed, append_closed) in [(false, false), (true, false), (true, true)] {
         let (_directory, store, chain, from, [first, last], proof) = finalized_rows();
-        // reason: the appended block opens the next file range, so its open row lies apart from
-        // the block file the reimport replaces.
         let next = shukuzo_test_support::history::child(&last, last.state_root);
         let after = shukuzo_test_support::history::child(&next, next.state_root);
         let beyond = shukuzo_test_support::history::child(&after, after.state_root);
@@ -162,55 +149,31 @@ fn reimported_proofs_beside_finality_record_their_commit_count() {
         if closed {
             assert!(crate::testing::close_gap_blocks(&store, from..=last.number).unwrap());
         }
+        if append_closed {
+            assert!(crate::testing::close_gap_blocks(&store, next.number..=after.number).unwrap());
+        }
         let held = u64::from(store.core().published.load().published.appended);
-        let (entered, entering) = sync_channel(1);
-        let (resume, resumed) = sync_channel(1);
-        let resumed = parking_lot::Mutex::new(resumed);
-        let observed = AtomicBool::new(false);
-        let writer = Arc::clone(&store);
-        let path = store.core().directory.join("store.redb");
-        let observer: crate::sync::testing::Observer = Arc::new(move |_, syncing, _| {
-            if syncing == path && !observed.swap(true, Ordering::SeqCst) {
-                entered.send(writer.closing().try_lock().is_none()).unwrap();
-                resumed.lock().recv_timeout(timeout).unwrap();
-            }
-        });
-        let observing = crate::sync::testing::observe(&store.core().directory, observer);
-        let (reimported, reimport) = sync_channel(1);
-        let writer = Arc::clone(&store);
-        let reimported_header = first.clone();
-        let finality = chain.justify(&beyond);
-        let _ = std::thread::spawn(move || {
-            let result = (|| -> Result<(), crate::StoreError> {
-                let mut operation = writer.begin_operation()?;
-                operation.set_block_data(
-                    reimported_header,
-                    None,
-                    None,
-                    Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof))),
-                    NewBlockState::Normal,
-                )?;
-                operation.mark_finalized(beyond.hash(), Some((GRANDPA_ENGINE_ID, finality)))?;
-                Ok(writer.commit_operation(operation)?)
-            })();
-            reimported.send(result).unwrap();
-        });
-        let closing_held = entering.recv_timeout(timeout);
-        let (appended, append) = sync_channel(1);
-        let writer = Arc::clone(&store);
-        let hash = next.hash();
-        let proof = chain.justify(&next);
-        let _ = std::thread::spawn(move || {
-            appended.send(writer.append_justification(hash, (GRANDPA_ENGINE_ID, proof))).unwrap();
-        });
-        resume.send(()).unwrap();
-        reimport.recv_timeout(timeout).unwrap().unwrap();
-        append.recv_timeout(timeout).unwrap().unwrap();
+        let flushed = Arc::new(parking_lot::Mutex::new((false, false)));
+        let observing = crate::close::tests::observe_closing(&store, &flushed);
+        let mut operation = store.begin_operation().unwrap();
+        operation
+            .set_block_data(
+                first.clone(),
+                None,
+                None,
+                Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof))),
+                NewBlockState::Normal,
+            )
+            .unwrap();
+        operation
+            .mark_finalized(beyond.hash(), Some((GRANDPA_ENGINE_ID, chain.justify(&beyond))))
+            .unwrap();
+        store.commit_operation(operation).unwrap();
+        assert_eq!(core::mem::take(&mut *flushed.lock()), (closed, true));
+        assert_eq!(u64::from(store.core().published.load().published.appended), held + 1);
+        store.append_justification(next.hash(), (GRANDPA_ENGINE_ID, chain.justify(&next))).unwrap();
+        assert_eq!(*flushed.lock(), (append_closed, true));
         drop(observing);
-        assert!(
-            closing_held.unwrap(),
-            "closed={closed}: reimport holds closing through its database flush"
-        );
         let reimported =
             if closed { file_proofs(&store, first.number) } else { row_proofs(&store, &first) };
         assert_eq!(
@@ -218,10 +181,15 @@ fn reimported_proofs_beside_finality_record_their_commit_count() {
             [held + 1],
             "closed={closed}: the reimport commits first, at the count its proof records"
         );
+        let appended = if append_closed {
+            file_proofs(&store, next.number)
+        } else {
+            row_proofs(&store, &next)
+        };
         assert_eq!(
-            proof_counts(&row_proofs(&store, &next)),
+            proof_counts(&appended),
             [held + 2],
-            "closed={closed}: the append waits for the reimport's commit"
+            "closed={closed}: the append records the next revision"
         );
         assert_eq!(u64::from(store.core().published.load().published.appended), held + 2);
     }
@@ -805,7 +773,13 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     let response = |top: usize, bottom: usize| {
         (bottom..=top).rev().map(|number| (headers[number].clone(), Vec::new())).collect::<Vec<_>>()
     };
-    let (_watch, written) = file::raw::tests::watch_written();
+    let (_watch, written) = crate::probe::tests::Everywhere::watch(|count: &mut usize, site, _| {
+        if let crate::probe::Site::LogicalWalked(crate::probe::Seen(pages)) = site
+            && pages.writer_returned()
+        {
+            *count += 1;
+        }
+    });
     let _ = crate::testing::record_ancestry(&store, response(LAST - 1, FORK)).unwrap();
     assert_eq!(
         store.settle_justifications(FORK as u32, &[]).unwrap(),
@@ -818,7 +792,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     // reason: checked bodies below the window are discarded while their headers remain.
     let _ = crate::testing::record_ancestry(&store, response(START as usize - 1, 1)).unwrap();
     assert_eq!(store.lowest_block().unwrap().map(|lowest| lowest.number), Some(0));
-    assert_eq!(written.lock()[1], 0, "the gap writer counted a file it had just written");
+    assert_eq!(*written.lock(), 0, "the gap writer counted a file it had just written");
     drop(store);
     let (store, _) = open();
     assert_eq!(store.window().start, START);

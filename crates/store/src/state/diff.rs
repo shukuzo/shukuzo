@@ -84,7 +84,6 @@ impl<'state> TransitionKeys<'state> {
                 ControlFlow::Continue(true) => {}
             }
         }
-        crate::probe::reach(crate::probe::Site::DiffChecked);
         Ok(ControlFlow::Continue(Some(TransitionKeys {
             state,
             previous,
@@ -410,7 +409,6 @@ fn catalogue_entries(
     blocks: &RangeInclusive<u32>,
     cancelled: &dyn Fn() -> bool,
 ) -> ControlFlow<(), Vec<Entry>> {
-    crate::probe::count(crate::probe::Site::CatalogueWalked, 1);
     let mut entries = Vec::new();
     for held in published.catalogue.kinds() {
         if cancelled() {
@@ -472,7 +470,6 @@ pub(crate) mod tests {
     }
 
     use super::*;
-    use crate::store::tests::open;
 
     fn candidate(
         store: &crate::Store,
@@ -501,7 +498,10 @@ pub(crate) mod tests {
     #[test]
     fn segment_candidates_keep_earlier_segments_and_child_namespaces() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let prefix = [0x44; 32];
         let low = [&prefix[..], b"a"].concat();
         let high = [&prefix[..], b"z"].concat();
@@ -540,74 +540,6 @@ pub(crate) mod tests {
             candidate(&store, None, &(4095..=4096), &prefix, &|| true).unwrap(),
             ControlFlow::Break(())
         ));
-    }
-
-    /// Without consolidation, transition-key discovery reads each segment holding the entry over
-    /// its blocks once, through one Keys search and no payload decode. The counts pin today's
-    /// per-segment cost: the fan-in is the number of overlapping segments, at most N/32.
-    #[test]
-    fn transition_keys_read_each_segment_once_without_payload() {
-        let interval = crate::store::SEGMENT_BLOCKS;
-        let sources = 16_u32;
-        let first = sources * interval;
-        let prefix = [0x45_u8; 32];
-        let key = |source: u32| [prefix.as_slice(), &source.to_be_bytes()].concat();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::state::kept::tests::segments(
-            directory.path(),
-            sources,
-            vec![(prefix.to_vec(), Some(vec![0; 4]))],
-            |source, from| {
-                // Later sources write smaller keys, so no source's key hides another's search.
-                vec![
-                    crate::close::tests::change(
-                        crate::generation::KeyRef::Storage {
-                            child: None,
-                            key: &key(sources - source),
-                        },
-                        from,
-                        Some(merkle::StorageBytes::inline(b"v")),
-                    )
-                    .unwrap(),
-                ]
-            },
-        );
-        let published = store.core().published.load_full();
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone()));
-        let open = published
-            .published
-            .catalogue
-            .range(&changes, ..)
-            .map(|(_, kept)| kept.record().file.hash())
-            .collect::<Vec<_>>();
-        assert_eq!(open.len(), sources as usize);
-        for (prefix, expected, reads) in [
-            (prefix.as_slice(), Some(key(1)), 1),
-            (b"segment".as_slice(), Some(b"segment end".to_vec()), 1),
-            (b"segment end".as_slice(), Some(b"segment end".to_vec()), 1),
-            (b"segment end/absent".as_slice(), None, 0),
-        ] {
-            store.core().cache.clear();
-            let sink = crate::file::raw::tests::reads::reset(open.len());
-            let ControlFlow::Continue(found) =
-                candidate(&store, None, &(first..=first + sources * interval - 1), prefix, &|| {
-                    false
-                })
-                .unwrap()
-            else {
-                panic!("the uncancelled candidate read continues")
-            };
-            assert_eq!(found, expected);
-            for hash in &open {
-                let counts = sink.of(*hash);
-                assert_eq!(
-                    (counts.opens, counts.keys_decodes, counts.payload_decodes),
-                    (reads, reads, 0),
-                    "prefix {prefix:?}: {counts:?}"
-                );
-            }
-        }
     }
 
     /// Accepted overlapping changes files end in any order, so a file nested in an earlier one

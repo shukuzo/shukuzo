@@ -2085,7 +2085,10 @@ fn main_and_child_light_proofs_survive_closing() {
             parent = header;
         }
         pair.store.close_all().unwrap();
-        let availability = pair.store.availability(first.number..=first.number).unwrap();
+        let availability = pair
+            .store
+            .availability(first.number..=first.number, pair.store.head().unwrap().0)
+            .unwrap();
         let [row] = availability.as_slice() else { panic!("one historical state") };
         let main =
             shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&key).into_owned());
@@ -2271,7 +2274,10 @@ fn incomplete_imported_history_returns_no_light_proofs() {
             pair.client.block_status(checkpoint.hash()).unwrap(),
             sp_consensus::BlockStatus::InChainWithState
         );
-        let availability = pair.store.availability(ancestor.number..=ancestor.number).unwrap();
+        let availability = pair
+            .store
+            .availability(ancestor.number..=ancestor.number, pair.store.head().unwrap().0)
+            .unwrap();
         assert!(availability.as_slice().iter().any(
             |shukuzo_store::availability::Row { available, at: _, absent: _ }| {
                 available.contains(&shukuzo_core::merkle::Entry::Extrinsics)

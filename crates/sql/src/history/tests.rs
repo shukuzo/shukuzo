@@ -199,7 +199,7 @@ async fn three_relations_plan_once() {
     *session.state_mut() = SessionStateBuilder::new_from_existing(session.state().clone())
         .with_expr_planners(planners)
         .build();
-    let plan = session.prepare("SELECT 'A27-left' || 'A27-right' AS marker FROM blocks b CROSS JOIN extrinsics e CROSS JOIN state c WHERE e.block >= 1 LIMIT 0", ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan).unwrap();
+    let plan = session.prepare("SELECT 'A27-left' || 'A27-right' AS marker FROM blocks b CROSS JOIN extrinsics e CROSS JOIN Ledger.Map c WHERE e.block >= 1 LIMIT 0", ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan).unwrap();
     assert_eq!(passes.load(core::sync::atomic::Ordering::Relaxed), 1);
     let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -346,15 +346,18 @@ fn prepared(
     )
 }
 
-/// A statement capturing every kept entry through the session head, so a provider called
-/// directly reads what a planned statement would.
-fn statement(session: &Session) -> crate::tables::Statement {
+/// A statement capturing `entries` through the session head, so a provider called directly
+/// reads what a planned statement would.
+fn statement(
+    session: &Session,
+    entries: impl IntoIterator<Item = Entry>,
+) -> crate::tables::Statement {
     crate::tables::Statement::capture(
         session.tables(),
         &session.state().runtime_env().memory_pool,
         &[shukuzo_store::import::Requested {
-            entries: None,
-            blocks: 0..=session.head().header().number,
+            entries: entries.into_iter().collect(),
+            blocks: 0..=session.tables().head.header().number,
         }],
     )
 }
@@ -505,20 +508,24 @@ fn stored(
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    closed(raw_states(count, 2), Default::default(), format, snapshots)
+    closed(raw_states(&code(Vec::new()), &[7; 32], count, 2), Default::default(), format, snapshots)
 }
 
-fn raw_states(count: u32, last: u32) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
-    let code = code(Vec::new());
+/// `count` keys under `prefix` at blocks 0 through `last`, each holding `block * count + key`;
+/// block 2 deletes every fourth.
+fn raw_states(
+    code: &[u8],
+    prefix: &[u8],
+    count: u32,
+    last: u32,
+) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
     (0..=last)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+            let mut state = BTreeMap::from([(CODE.to_vec(), code.to_vec())]);
             for key in 0..count {
                 if block != 2 || key % 4 != 0 {
-                    let _ = state.insert(
-                        [&[7; 32][..], &key.encode()].concat(),
-                        (block * count + key).encode(),
-                    );
+                    let _ = state
+                        .insert([prefix, &key.encode()].concat(), (block * count + key).encode());
                 }
             }
             state
@@ -526,12 +533,42 @@ fn raw_states(count: u32, last: u32) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
         .collect()
 }
 
+/// A runtime declaring `Ledger.Map`, a map of u32 to u32, and `Ledger.Blobs`, a map of u32 to
+/// bytes.
+fn ledger_map() -> Vec<u8> {
+    let map = |name, value| v14::StorageEntryMetadata {
+        name,
+        modifier: v14::StorageEntryModifier::Optional,
+        ty: v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Identity],
+            key: meta_type::<u32>(),
+            value,
+        },
+        default: Vec::new(),
+        docs: Vec::new(),
+    };
+    code(vec![v14::PalletMetadata {
+        name: "Ledger",
+        storage: Some(v14::PalletStorageMetadata {
+            prefix: "Ledger",
+            entries: vec![map("Map", meta_type::<u32>()), map("Blobs", meta_type::<Vec<u8>>())],
+        }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 0,
+    }])
+}
+
 pub(crate) fn genesis_store(count: u32) -> (Scratch, Arc<Store>) {
     genesis_store_at(count, 2)
 }
 
+/// `Ledger.Map` holding `count` keys from genesis through block `last`.
 pub(crate) fn genesis_store_at(count: u32, last: u32) -> (Scratch, Arc<Store>) {
-    let states = raw_states(count, last);
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
+    let states = raw_states(&ledger_map(), &prefix, count, last);
     let (directory, store, headers, mut authority, _) =
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
@@ -575,12 +612,22 @@ fn bootstrapped<const N: usize>(
     bodies: [Vec<OpaqueExtrinsic>; N],
     setup: &Setup<'_>,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    let &Setup { format, snapshots, close } = setup;
-    assert_eq!(states.len(), bodies.len());
-    assert_eq!(bodies[0], []);
     // reason: history begins after the bootstrap block, so 4092 bootstraps the state 4093 keeps.
     let mut bootstrap = states[0].clone();
     let _ = bootstrap.insert(CODE.to_vec(), parent);
+    from_bootstrap(bootstrap, states, bodies, setup)
+}
+
+/// [`bootstrapped`] over the whole state `bootstrap` of the bootstrap block 4092.
+fn from_bootstrap<const N: usize>(
+    bootstrap: BTreeMap<Vec<u8>, Vec<u8>>,
+    states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
+    bodies: [Vec<OpaqueExtrinsic>; N],
+    setup: &Setup<'_>,
+) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
+    let &Setup { format, snapshots, close } = setup;
+    assert_eq!(states.len(), bodies.len());
+    assert_eq!(bodies[0], []);
     let states: Vec<_> = core::iter::once(bootstrap).chain(states).collect();
     let bodies: Vec<_> = core::iter::once(Vec::new()).chain(bodies).collect();
     let headers = shukuzo_test_support::history::headers(
@@ -782,7 +829,7 @@ async fn uncovered_range_is_refused() {
     let session = session(&store, 64 << 20).await;
     // reason: the bootstrap block 4092 keeps its state; the block before it is not kept.
     let error = table(
-        &statement(&session),
+        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4091..=4095,
         shukuzo_store::schema::raw("suffix", "value"),
@@ -794,7 +841,7 @@ async fn uncovered_range_is_refused() {
         "{error}"
     );
     let error = table(
-        &statement(&session),
+        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4093..=4096,
         shukuzo_store::schema::raw("suffix", "value"),
@@ -814,7 +861,7 @@ async fn history_stream_owns_core_and_memory() {
     let session = session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let (_, table) = table(
-        &statement(&session),
+        &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4093..=4095,
         fields(session.tables(), Entry::Main(Entry::of(&[7; 32]).into_owned()), 4093..=4095),
@@ -857,7 +904,7 @@ async fn dropped_stream_stops_producer() {
         .build();
     let context = context(&session);
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let history = statement(&session).captured();
+    let history = statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]).captured();
     let owner = Arc::downgrade(&history);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
@@ -905,10 +952,14 @@ async fn session_survives_dropped_query() {
     let count = 16_384;
     let (_directory, store) = genesis_store(count);
     let mut session = session(&store, 256 << 20).await;
-    let head = session.head().header().clone();
+    let head = session.tables().head.header().clone();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let plan = session
-        .prepare("SELECT * FROM state", ParamValues::List(Vec::new()), false)
+        .prepare(
+            "SELECT * FROM table_changes('Ledger.Map', 0, 2)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -923,19 +974,12 @@ async fn session_survives_dropped_query() {
     .await
     .unwrap();
     for (sql, expected) in [
-        (
-            "SELECT count(*) FROM state WHERE from_block <= 2 AND to_block > 2 AND value IS NOT NULL",
-            i64::from(count / 4 * 3 + 1),
-        ),
-        ("SELECT count(*) FROM storage_diff(0, 2)", i64::from(count)),
-        (
-            "SELECT count(*) FROM state WHERE genesis_hash NOT IN (SELECT genesis_hash FROM chains)",
-            0,
-        ),
+        ("SELECT count(*) FROM Ledger.Map VERSION AS OF 2", i64::from(count / 4 * 3)),
+        ("SELECT count(*) FROM table_changes('Ledger.Map', 2, 2)", i64::from(count)),
     ] {
         let batch = rows(&mut session, sql).await;
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), expected);
-        assert_eq!(session.head().header(), &head);
+        assert_eq!(session.tables().head.header(), &head);
     }
     assert_eq!(pool.reserved(), 0);
 }
@@ -970,7 +1014,7 @@ async fn history_reads_hold_bounded_native_batches() {
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, POOL).await;
     let (_, table) = table(
-        &statement(&session),
+        &statement(&session, [entry.clone()]),
         entry.clone(),
         4093..=4095,
         fields(session.tables(), entry, 4093..=4095),
@@ -989,36 +1033,6 @@ async fn history_reads_hold_bounded_native_batches() {
         .unwrap();
     assert!(snapshot.file().bytes() > POOL as u64);
     drop(snapshot);
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let (_, limited_state) =
-        crate::state::table(&statement(&session), 4092..=session.head().header().number).unwrap();
-    let context = tests::context(&session);
-    let _ = context.register_table("state", Arc::new(limited_state)).unwrap();
-    let result = context.sql("SELECT count(value) FROM state").await.unwrap().collect().await;
-    let error = result.expect_err("raw state reconstruction must fit the query pool");
-    let root = error.find_root();
-    assert!(matches!(root, DataFusionError::ResourcesExhausted(_)), "{root}");
-    assert!(root.to_string().contains(" of them in state, when state asked for "), "{root}");
-    drop(context);
-    drop(session);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(pool.reserved(), 0);
-
-    let session = tests::session(&store, 64 << 20).await;
-    let (_, complete_state) =
-        crate::state::table(&statement(&session), 4092..=session.head().header().number).unwrap();
-    let context = tests::context(&session);
-    let _ = context.register_table("state", Arc::new(complete_state)).unwrap();
-    assert_eq!(
-        count(&context, "SELECT count(*) FROM state WHERE from_block=4092").await,
-        i64::from(keys) + 1
-    );
 }
 
 #[tokio::test]
@@ -1089,7 +1103,7 @@ async fn storage_points_apply_writes_and_tombstones() {
         (4095, vec![(1, 21, 4092), (2, 33, 4095), (3, 41, 4092)]),
     ] {
         let plan = history::point(
-            &statement(&session),
+            &statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]),
             Entry::Main(Entry::of(&[7; 32]).into_owned()),
             block,
             None,
@@ -1144,9 +1158,9 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let key = [&later[..], &1_u32.encode()].concat();
     let captured = store
         .history(
-            session.head(),
+            &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: 4093..=4095,
             }],
             None,
@@ -1155,12 +1169,19 @@ async fn an_entry_before_its_first_file_reads_absent() {
     let expected = 4093..=4095;
     assert_eq!(captured.kept(&entry, 4093..=4095).unwrap(), [expected]);
     for (block, expected) in [(4093, 0), (4094, 0), (4095, 1)] {
-        let plan =
-            history::point(&statement(&session), entry.clone(), block, None, None, None).unwrap();
+        let plan = history::point(
+            &statement(&session, [entry.clone()]),
+            entry.clone(),
+            block,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
-        let (row, _) = store.require_point(session.head(), &entry, block).unwrap().row(
+        let (row, _) = store.require_point(&session.tables().head, &entry, block).unwrap().row(
             &key,
             shukuzo_store::availability::Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
@@ -1263,7 +1284,7 @@ async fn history_keeps_writes_at_snapshot_point() {
         closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)]);
     let session = session(&store, 64 << 20).await;
     let (_, table) = table(
-        &statement(&session),
+        &statement(&session, [entry.clone()]),
         entry.clone(),
         4095..=4095,
         fields(session.tables(), entry, 4095..=4095),
@@ -1518,7 +1539,7 @@ async fn typed_points_preserve_values() {
         .unwrap()
         .identity();
     let (_, plan) = history::read(
-        &statement(&session),
+        &statement(&session, [Entry::Main(Entry::of(&recursive).into_owned())]),
         Entry::Main(Entry::of(&recursive).into_owned()),
         4093..=4095,
         0,
@@ -1567,7 +1588,7 @@ async fn typed_points_preserve_values() {
         assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE hashed IS NULL").await, 0);
     }
     let (_, history) = tests::table(
-        &statement(&session),
+        &statement(&session, [Entry::Main(Entry::of(&vectors).into_owned())]),
         Entry::Main(Entry::of(&vectors).into_owned()),
         4093..=4095,
         fields(session.tables(), Entry::Main(Entry::of(&vectors).into_owned()), 4093..=4095),
@@ -1801,7 +1822,7 @@ async fn typed_extremes_survive_native_sql() {
         assert_eq!(tags, (0..variants).map(|tag| tag as u8).collect::<Vec<_>>());
         assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value.variants.\"Some\"._0.variants.\"V0\" = true").await, 1);
         let (_, table) = tests::table(
-            &statement(&session),
+            &statement(&session, [Entry::Main(Entry::of(&choices).into_owned())]),
             Entry::Main(Entry::of(&choices).into_owned()),
             4093..=4095,
             tests::fields(
@@ -1836,66 +1857,81 @@ async fn typed_point(
         let storage = session.tables().store.storage(&metadata, &entry).unwrap().unwrap();
         (metadata.identity(), storage)
     };
-    let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
+    let plan = history::point(
+        &statement(session, [entry.clone()]),
+        entry,
+        block,
+        Some(storage),
+        None,
+        None,
+    )?;
     let view = ViewTable::new(plan, None);
     Ok((block..=block, view))
 }
 
 mod native;
 
-const DIFF_KEYS: u32 = 32;
-const DIFF_VALUE_BYTES: usize = 8 << 10;
+const CHANGED_KEYS: u32 = 32;
+const CHANGED_VALUE_BYTES: usize = 8 << 10;
+
+/// The key of `key` in `Ledger.Blobs`.
+fn blob(key: u32) -> Vec<u8> {
+    [&frame_decode::storage::encode_storage_key_prefix("Ledger", "Blobs")[..], &key.encode()]
+        .concat()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn open_diff_replacements_fit_the_retained_working_set() {
+async fn open_change_replacements_fit_the_retained_working_set() {
     let states = (0..3_u8)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
+            let mut state = BTreeMap::from([(CODE.to_vec(), ledger_map())]);
             if block > 0 {
-                for key in 0..DIFF_KEYS {
-                    let _ = state.insert(
-                        [&[7; 32][..], &key.encode()].concat(),
-                        vec![block; DIFF_VALUE_BYTES],
-                    );
+                for key in 0..CHANGED_KEYS {
+                    let _ = state.insert(blob(key), vec![block; CHANGED_VALUE_BYTES].encode());
                 }
             }
             state
         })
         .collect();
     let (directory, store, _, _) = imported(states, Default::default(), None, &[], false);
-    let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
+    let payload_bytes = usize::try_from(CHANGED_KEYS).unwrap() * CHANGED_VALUE_BYTES;
     // reason: one version of each value plus workspace fits; two versions cannot fit.
-    let batches = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap();
-    assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), i64::from(DIFF_KEYS));
+    let batches = bounded_changes(&store, payload_bytes * 25 / 16).await.unwrap();
+    // reason: blocks 4094 and 4095 each write every key.
+    assert_eq!(
+        batches[0].column(0).as_primitive::<Int64Type>().value(0),
+        2 * i64::from(CHANGED_KEYS)
+    );
     drop(Arc::into_inner(store).unwrap());
     drop(directory);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn closed_diff_predecessors_are_charged_to_the_query_pool() {
+async fn closed_change_predecessors_are_charged_to_the_query_pool() {
     let states = (0..3_u8)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
-            for key in 0..DIFF_KEYS {
-                let _ = state.insert(
-                    [&[7; 32][..], &key.encode()].concat(),
-                    vec![block + 1; DIFF_VALUE_BYTES],
-                );
+            let mut state = BTreeMap::from([(CODE.to_vec(), ledger_map())]);
+            for key in 0..CHANGED_KEYS {
+                let _ = state.insert(blob(key), vec![block + 1; CHANGED_VALUE_BYTES].encode());
             }
             state
         })
         .collect();
     let (directory, store, _, _) = closed(states, Default::default(), None, &[]);
-    let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
-    let error = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap_err();
+    let payload_bytes = usize::try_from(CHANGED_KEYS).unwrap() * CHANGED_VALUE_BYTES;
+    let error = bounded_changes(&store, payload_bytes * 25 / 16).await.unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)), "{error}");
-    let batches = bounded_diff(&store, payload_bytes * 8).await.unwrap();
-    assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), i64::from(DIFF_KEYS));
+    let batches = bounded_changes(&store, payload_bytes * 8).await.unwrap();
+    // reason: blocks 4094 and 4095 each write every key.
+    assert_eq!(
+        batches[0].column(0).as_primitive::<Int64Type>().value(0),
+        2 * i64::from(CHANGED_KEYS)
+    );
     drop(Arc::into_inner(store).unwrap());
     drop(directory);
 }
 
-async fn bounded_diff(
+async fn bounded_changes(
     store: &Arc<Store>,
     limit: usize,
 ) -> datafusion::common::Result<Vec<RecordBatch>> {
@@ -1906,7 +1942,7 @@ async fn bounded_diff(
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let plan = session
         .prepare(
-            "SELECT count(*) FROM storage_diff(4093, 4095)",
+            "SELECT count(*) FROM table_changes('Ledger.Blobs', 4093, 4095)",
             ParamValues::List(Vec::new()),
             false,
         )

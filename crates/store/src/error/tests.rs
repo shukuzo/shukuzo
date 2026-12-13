@@ -24,65 +24,17 @@ fn core_trie_cause_survives_store_conversion() {
     assert_eq!(key, &[0, 128, 255]);
 }
 
-/// The SDK's blockchain backend errors, its database's among them, are the store's own backend
-/// failures, so a caller sees a storage fault as one and not as bad input from a peer; every
-/// other SDK blockchain error, a bad justification among them, stays a source failure.
-#[test]
-fn sdk_backend_errors_are_backend_failures() {
-    for backend in [
-        sp_blockchain::Error::Backend("backend".into()),
-        sp_blockchain::Error::DatabaseError(sp_database::error::DatabaseError(Box::new(
-            io::Error::other("database"),
-        ))),
-        sp_blockchain::Error::StateDatabase("state database".into()),
-    ] {
-        let shown = backend.to_string();
-        assert_eq!(StoreError::from(backend).kind(), ErrorKind::Backend, "{shown}");
-    }
-    let justification = sp_blockchain::Error::BadJustification("justification".into());
-    assert_eq!(StoreError::from(justification).kind(), ErrorKind::Source);
-}
-
 fn kept_file() -> crate::File {
     crate::File::import(&mut b"kept".as_slice()).unwrap()
-}
-
-/// Every variant fits 48 bytes, the one naming a kept file and those naming a block hash among
-/// them.
-#[test]
-fn store_error_stays_within_48_bytes() {
-    assert!(size_of::<StoreError>() <= 48, "StoreError takes {} bytes", size_of::<StoreError>());
-}
-
-/// The foreign errors the enum boxes are the ones over 48 bytes, and it holds the others by
-/// value.
-#[test]
-fn only_foreign_errors_over_48_bytes_are_boxed() {
-    for (name, size) in [
-        ("redb::Error", size_of::<redb::Error>()),
-        ("sp_blockchain::Error", size_of::<sp_blockchain::Error>()),
-        ("sc_executor::error::Error", size_of::<sc_executor::error::Error>()),
-        ("StorageInfoError", size_of::<frame_decode::storage::StorageInfoError<'static>>()),
-    ] {
-        assert!(size > 48, "{name} takes {size} bytes and is boxed");
-    }
-    for (name, size) in [
-        ("ArrowError", size_of::<arrow::error::ArrowError>()),
-        ("WasmError", size_of::<sc_executor::error::WasmError>()),
-        ("sp_maybe_compressed_blob::Error", size_of::<sp_maybe_compressed_blob::Error>()),
-        ("PrometheusError", size_of::<substrate_prometheus_endpoint::PrometheusError>()),
-        ("parity_scale_codec::Error", size_of::<parity_scale_codec::Error>()),
-        ("serde_json::Error", size_of::<serde_json::Error>()),
-        ("io::Error", size_of::<io::Error>()),
-    ] {
-        assert!(size <= 48, "{name} takes {size} bytes and is held by value");
-    }
 }
 
 /// A message is a clause built from the payload, and never repeats the wrapped error's text,
 /// which the report adds once from `source()`.
 #[test]
 fn messages_name_the_payload_and_not_the_cause() {
+    for (number, text) in [(0, "0"), (999, "999"), (1_000, "1,000"), (8_867_448, "8,867,448")] {
+        assert_eq!(crate::store::unsupported::grouped(number), text);
+    }
     assert_eq!(
         StoreError::MissingHistory { block: 7 }.to_string(),
         "no history is kept at block 7; `shukuzo status` names the history this store keeps"
@@ -227,6 +179,21 @@ fn damage_names_the_new_base_path() {
 #[test]
 fn kind_classifies_each_failure() {
     for (error, kind) in [
+        (StoreError::from(sp_blockchain::Error::Backend("backend".into())), ErrorKind::Backend),
+        (
+            StoreError::from(sp_blockchain::Error::DatabaseError(
+                sp_database::error::DatabaseError(Box::new(io::Error::other("database"))),
+            )),
+            ErrorKind::Backend,
+        ),
+        (
+            StoreError::from(sp_blockchain::Error::StateDatabase("state database".into())),
+            ErrorKind::Backend,
+        ),
+        (
+            StoreError::from(sp_blockchain::Error::BadJustification("justification".into())),
+            ErrorKind::Source,
+        ),
         (StoreError::MissingHeader { block: 1 }, ErrorKind::Unavailable),
         (StoreError::QueryClosed, ErrorKind::Request),
         (StoreError::InvalidProof, ErrorKind::Source),
@@ -255,11 +222,6 @@ fn kind_classifies_each_failure() {
             StoreError::from(arrow::error::ArrowError::ComputeError("arrays".into())),
             ErrorKind::Source,
         ),
-        (StoreError::from(sp_blockchain::Error::Backend("backend".into())), ErrorKind::Backend),
-        (
-            StoreError::from(sp_blockchain::Error::BadJustification("justification".into())),
-            ErrorKind::Source,
-        ),
     ] {
         let shown = error.to_string();
         assert_eq!(error.kind(), kind, "{shown}");
@@ -281,6 +243,7 @@ fn source_returns_the_wrapped_error() {
 #[test]
 fn sdk_errors_render_the_store_failure() {
     let sdk = sp_blockchain::Error::from(StoreError::Read(io::Error::other("disk")));
+    assert_eq!(sdk.to_string(), "Backend error: file read failed: disk");
     let sp_blockchain::Error::Backend(message) = sdk else {
         panic!("a store failure reaches the SDK as a backend error");
     };

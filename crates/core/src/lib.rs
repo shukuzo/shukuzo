@@ -30,6 +30,7 @@ pub mod encode;
 pub mod error;
 /// Extrinsic decoding and the Arrow table of a block's extrinsics.
 pub mod extrinsic;
+pub mod identifier;
 /// Byte limits and ownership of charged allocations.
 pub mod memory;
 /// Merkle values: trie nodes, state roots and the proofs that commit a state.

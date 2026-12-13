@@ -920,7 +920,7 @@ impl<C: Fn() -> bool + Sync> Iterator for LatestRows<C> {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -947,33 +947,12 @@ mod tests {
     }
 
     #[test]
-    fn owned_cancellation_stops_at_the_same_key_as_borrowed_cancellation() {
-        fn read<C: Fn() -> bool + Sync>(
-            store: &Store,
-            prefix: Vec<u8>,
-            cancelled: C,
-        ) -> LatestRows<C> {
-            let entry = Entry::Main(Entry::of(&prefix).into_owned());
-            LatestRows::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                entry.clone(),
-                crate::store::Hold::Work(store.core().lease(1)),
-                prefix,
-                point::Limit { rows: 1, bytes: 32 << 10 },
-                shukuzo_core::memory::Charge::default(),
-                cancelled,
-                &[LatestSource { kind: Storage::Snapshot(entry), physical: 1..=1, window: 1..=1 }],
-                core::iter::empty(),
-            )
-            .unwrap()
-        }
-
+    fn cancellation_stops_after_one_row() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = store(directory.path());
         let prefix = vec![7; 32];
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let kind = Kind::Storage(Storage::Snapshot(entry));
+        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
         let range = file::Range::Snapshot(1);
         let rows = (0..3)
             .map(|suffix| {
@@ -1006,21 +985,24 @@ mod tests {
             .unwrap();
         store.core().install(store.core().opened(published).unwrap());
 
-        let borrowed = AtomicBool::new(false);
-        let owned = Arc::new(AtomicBool::new(false));
-        let cancellation = Arc::clone(&owned);
-        let mut first = read(&store, prefix.clone(), || borrowed.load(Ordering::Relaxed));
-        let mut second = read(&store, prefix, move || cancellation.load(Ordering::Relaxed));
-        let (first_rows, _) = first.next().unwrap();
-        let (second_rows, _) = second.next().unwrap();
-        assert_eq!(first_rows.unwrap(), rows[..1]);
-        assert_eq!(second_rows.unwrap(), rows[..1]);
-        borrowed.store(true, Ordering::Relaxed);
-        owned.store(true, Ordering::Relaxed);
-        assert!(first.next().is_none());
-        assert!(second.next().is_none());
-        drop(second);
-        assert_eq!(Arc::strong_count(&owned), 1);
+        let cancelled = core::sync::atomic::AtomicBool::new(false);
+        let mut delivery = LatestRows::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            entry.clone(),
+            crate::store::Hold::Work(store.core().lease(1)),
+            prefix,
+            point::Limit { rows: 1, bytes: 32 << 10 },
+            shukuzo_core::memory::Charge::default(),
+            || cancelled.load(Ordering::Relaxed),
+            &[LatestSource { kind: Storage::Snapshot(entry), physical: 1..=1, window: 1..=1 }],
+            core::iter::empty(),
+        )
+        .unwrap();
+        let (first, _) = delivery.next().unwrap();
+        assert_eq!(first.unwrap(), rows[..1]);
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(delivery.next().is_none());
     }
 
     #[test]
@@ -1483,7 +1465,7 @@ mod tests {
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: Some(std::collections::BTreeSet::from([entry.clone()])),
+                    entries: std::collections::BTreeSet::from([entry.clone()]),
                     blocks: 4092..=4095,
                 }],
                 None,

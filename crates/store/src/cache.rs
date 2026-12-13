@@ -326,7 +326,6 @@ impl Cache {
         if let Some(value) = resident {
             return Ok(value);
         }
-        crate::probe::reach(crate::probe::Site::CacheMissed(crate::probe::Seen(&shard.preparing)));
         let _preparing_guard = shard.preparing.lock();
         let prepared = shard.frames.lock().get(&key).cloned();
         if let Some(value) = prepared {
@@ -733,8 +732,8 @@ impl Values {
         self.with(block, child, key, &mut |outcome| outcome.is_some())
     }
 
-    /// The value length and Blake2-256 digest of `(block, child, key)` without copying value bytes
-    /// on a cache hit: `None` on a miss, `Some(None)` on a cached absence.
+    /// The Blake2-256 digest of `(block, child, key)` without copying value bytes on a hit.
+    /// A miss returns `None` and a cached absence returns `Some(None)`.
     #[expect(
         clippy::option_option,
         reason = "a miss and a cached absence differ, and the reader matches both"
@@ -744,9 +743,9 @@ impl Values {
         block: &[u8; BLOCK_BYTES],
         child: Option<&[u8]>,
         key: &[u8],
-    ) -> Option<Option<(usize, H256)>> {
+    ) -> Option<Option<H256>> {
         self.with(block, child, key, &mut |outcome| {
-            outcome.map(|value| (value.bytes.len(), BlakeTwo256::hash(value.bytes)))
+            outcome.map(|value| BlakeTwo256::hash(value.bytes))
         })
     }
 
@@ -902,10 +901,6 @@ pub(crate) mod tests {
     }
 
     impl Values {
-        pub(crate) fn shard_for(&self, child: Option<&[u8]>, key: &[u8]) -> usize {
-            Self::shard_index(self.key_hash(&KeyIdentity { child, key }))
-        }
-
         /// Empties every shard, so the next reads reach their sources.
         pub(crate) fn clear(&self) {
             for shard in &self.shards {
@@ -1020,11 +1015,14 @@ pub(crate) mod tests {
         let first = crate::File::import(&mut b"first".as_slice()).unwrap();
         let second = crate::File::import(&mut b"second".as_slice()).unwrap();
         let value = vec![7; 1024];
-        for role in [Role::Payload, Role::PageIndex, Role::ArrayIndex, Role::Dictionary] {
-            cache.insert(&first, role, 0, 1024, 0, &value);
+        let roles = [Role::Payload, Role::PageIndex, Role::ArrayIndex, Role::Dictionary];
+        for (byte, role) in (7_u8..).zip(roles) {
+            cache.insert(&first, role, 0, 1024, 0, &[byte; 1024]);
+        }
+        for (byte, role) in (7_u8..).zip(roles) {
             assert_eq!(
-                cache.get(&first, role, 0, 1024, 0).map(|frame| frame.payload().0),
-                Some(Arc::<[u8]>::from(value.clone()))
+                cache.get(&first, role, 0, 1024, 0).unwrap().payload().0.as_ref(),
+                &[byte; 1024]
             );
             assert!(cache.get(&second, role, 0, 1024, 0).is_none());
             assert!(cache.get(&first, role, 1, 1024, 0).is_none());
@@ -1330,7 +1328,7 @@ pub(crate) mod tests {
             assert_eq!(values.exists(&b1, None, b"absent"), Some(false));
             assert_eq!(
                 values.value_hash(&b1, None, b"keep"),
-                Some(Some((2, <BlakeTwo256 as sp_runtime::traits::Hash>::hash(b"v1"))))
+                Some(Some(<BlakeTwo256 as sp_runtime::traits::Hash>::hash(b"v1")))
             );
             assert_eq!(values.value_hash(&b1, None, b"absent"), Some(None));
         });

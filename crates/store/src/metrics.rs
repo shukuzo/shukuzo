@@ -555,8 +555,7 @@ mod tests {
         crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
         crate::probe::tests::clear(crate::probe::Site::LengthChecked);
 
-        let loads = core::cell::Cell::new(0);
-        let status = crate::metrics::Status::capture_with(&store, || loads.set(loads.get() + 1));
+        let status = crate::metrics::Status::capture(&store);
 
         assert_eq!(status.info.best_hash, chain.headers[0].hash());
         assert_eq!(status.info.finalized_hash, chain.headers[0].hash());
@@ -564,7 +563,6 @@ mod tests {
         assert_eq!(status.first_state, Some(chain.headers[0].number));
         assert_eq!(status.lowest_block, Some(chain.headers[0].number));
         assert_eq!(status.window.head, Some(status.info.finalized_number));
-        assert_eq!(loads.get(), 1);
         assert_eq!(
             (
                 crate::probe::tests::counted(crate::probe::Site::FinalityPointRead),

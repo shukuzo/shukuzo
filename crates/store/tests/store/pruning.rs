@@ -83,54 +83,14 @@ fn pruning_is_a_store_fact() {
                 && error.kind() == ErrorKind::Request,
             "{error}"
         );
+        let message = if blocks.is_some() {
+            "store keeps the states of the last 100 blocks; omit --state-pruning or give it a number of blocks"
+        } else {
+            "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical"
+        };
+        assert_eq!(error.to_string(), message);
         assert_eq!(files(directory.path()), before);
         assert_eq!(open(directory.path(), None).unwrap().pruning(), &pruning);
+        assert_eq!(open(directory.path(), Some(pruning.clone())).unwrap().pruning(), &pruning);
     }
-}
-
-/// A pruning refusal names the stored and requested pruning as their flags spell them.
-#[test]
-fn pruning_refusal_names_flags() {
-    let open = |path: &std::path::Path, pruning: Option<Pruning>| {
-        Store::open(
-            path,
-            chain(&[shukuzo_test_support::spec::small_genesis()]),
-            pruning,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-    };
-    let directory = shukuzo_test_utils::directory::scratch();
-    drop(
-        open(
-            directory.path(),
-            Some(Pruning { states: NonZeroU32::new(100), blocks: NonZeroU32::new(100) }),
-        )
-        .unwrap(),
-    );
-    let Err(error) = open(directory.path(), Some(Pruning { states: None, blocks: None })) else {
-        panic!("a differing pruning opened the store")
-    };
-    assert_eq!(error.kind(), ErrorKind::Request);
-    assert_eq!(
-        error.to_string(),
-        "store keeps the states of the last 100 blocks; omit --state-pruning or give it a number of blocks"
-    );
-    let archive = shukuzo_test_utils::directory::scratch();
-    drop(open(archive.path(), Some(Pruning { states: None, blocks: None })).unwrap());
-    let Err(error) = open(
-        archive.path(),
-        Some(Pruning { states: NonZeroU32::new(100), blocks: NonZeroU32::new(100) }),
-    ) else {
-        panic!("a window opened a store keeping every state")
-    };
-    assert_eq!(
-        error.to_string(),
-        "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical"
-    );
 }

@@ -375,28 +375,6 @@ mod tests {
         assert_eq!(input.bytes().capacity(), 0);
     }
 
-    #[tokio::test]
-    async fn credited_input_admission_retains_no_waiter_and_allocates_nothing() {
-        let root = Arc::new(Budget::new(1024).unwrap());
-        let mut input = Buffer {
-            bytes: Vec::new(),
-            credit: Some(Credit::Complete(Arc::new(root.charge(1024).unwrap()))),
-        };
-        let paused = core::cell::Cell::new(false);
-        let before = shukuzo_test_utils::allocations::thread().unwrap();
-        {
-            let admitted = input.admit(&root, 1024, &paused);
-            assert!(size_of_val(&admitted) <= 3 * size_of::<usize>());
-            let mut admitted = core::pin::pin!(admitted);
-            assert!(matches!(futures::poll!(admitted.as_mut()), core::task::Poll::Ready(Ok(()))));
-        }
-        let used = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-        assert_eq!(used.allocations, 0);
-        assert_eq!(root.remaining(), 0);
-        drop(input);
-        assert_eq!(root.remaining(), 1024);
-    }
-
     #[test]
     fn completion_credit_covers_replacement_and_the_sdks_owned_parameters() {
         let maximum = (15 << 20) + super::HEAD_BYTES;

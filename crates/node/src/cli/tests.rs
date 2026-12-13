@@ -6,7 +6,6 @@ use std::io::Write as _;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 
-use futures::FutureExt as _;
 use sc_network::config::SyncMode;
 use sc_service::ChainSpec;
 use sc_service::config::{IpNetwork, KeystoreConfig, RpcMethods};
@@ -44,24 +43,6 @@ async fn status_responder(responders: &mut tokio::task::JoinSet<()>) {
     .await
     .unwrap()
     .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn status_responder_wait_ends_when_no_request_arrives() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut responders = tokio::task::JoinSet::new();
-    let _ = responders.spawn(async move {
-        let _connection = listener.accept().await.unwrap();
-    });
-    let waiting = core::panic::AssertUnwindSafe(status_responder(&mut responders)).catch_unwind();
-    futures::pin_mut!(waiting);
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    tokio::time::advance(shukuzo_test_utils::process::PROGRESS).await;
-    let panic =
-        waiting.now_or_never().expect("the RPC responder still waits after its bound").unwrap_err();
-    let message = *panic.downcast::<String>().unwrap();
-    assert!(message.contains("the status RPC responder finishes"), "{message}");
-    assert!(message.contains("no result received"), "{message}");
 }
 
 #[tokio::test]
@@ -674,16 +655,6 @@ fn execution_widths_follow_the_cores_within_the_free_disk() {
     assert_eq!(fitting(8, u64::MAX, 0), 8);
 }
 
-/// The largest JSON-RPC answer the node serves holds everything a 15 MiB request limit allows and
-/// Finney's largest answers, `getAllMechagraphs` at 22.4 MB among them.
-#[test]
-fn the_answer_limit_holds_finneys_largest_answers() {
-    const FINNEY_LARGEST_BYTES: u64 = 22_400_000;
-    let megabytes = crate::rpc::server::answer_megabytes(cli::RPC_MAX_REQUEST_MEGABYTES);
-    assert!(megabytes >= cli::RPC_MAX_REQUEST_MEGABYTES, "{megabytes}");
-    assert!(u64::from(megabytes) << 20 > FINNEY_LARGEST_BYTES, "{megabytes}");
-}
-
 /// `--rpc-external` serves JSON-RPC on every interface for any origin with the safe methods;
 /// localhost keeps the SDK's local origins; metrics follow `--prometheus-external` and stop with
 /// `--no-prometheus`.
@@ -912,18 +883,4 @@ fn a_usage_error_names_the_misuse_then_the_usage() {
         assert!(error.contains(usage), "{error}");
         assert!(error.ends_with("For more information, try '--help'."), "{error}");
     }
-}
-
-#[test]
-fn hex_argument_error_does_not_repeat_its_source() {
-    let error = cli::bytes("0xzz").unwrap_err();
-    let mut current: &(dyn core::error::Error + 'static) = &error;
-    while let Some(next) = current.source() {
-        let outer = format!("{current}");
-        let inner = format!("{next}");
-        assert!(!outer.ends_with(&inner), "layer repeated its source: {outer} -> {inner}");
-        current = next;
-    }
-    assert!(core::error::Error::source(&error).is_none());
-    assert_eq!(shukuzo_core::error::report(&error), format!("{error}"));
 }

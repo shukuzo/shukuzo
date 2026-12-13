@@ -624,7 +624,8 @@ async fn a_read_drops_the_markers_of_empty_bodies() {
     let data = records(vec![passed(0), passed(1)]);
     let (_directory, session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 2).await;
-    let statement = tests::statement(&session);
+    let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+    let statement = tests::statement(&session, [Entry::Extrinsics, events]);
     let request = crate::outcome::Requested::read(&crate::arguments::Columns::default()).unwrap();
     let outcomes = crate::outcome::Plan::new(&statement, 4093..=4095, &request).unwrap();
     let relation = crate::history::Relation::Outcomes { aligned: None, plan: Arc::new(outcomes) };

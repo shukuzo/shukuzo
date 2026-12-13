@@ -117,75 +117,6 @@ fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
     (claim, identity)
 }
 
-fn read_paths(store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>]) {
-    let (claim, identity) = kept(store, bytes, binding);
-    let owners = Arc::strong_count(&identity);
-    let footer = checked_footer(store, &claim);
-    assert_eq!(footer.height, 1);
-    for (entry, expected) in (1_u8..).zip(sources) {
-        let open = || selected(store, &identity, &claim, &key(entry)).unwrap().unwrap();
-        let mut reader = open();
-        // Opening reads only the directory, as the checked footer is kept, then the region's
-        // PageIndex, any ArrayIndex and the file's Keys dictionary the region binds.
-        let sections = reader.sections();
-        let opened = [
-            sections[1].end - sections[1].start,
-            sections[3].end - sections[3].start,
-            reader.descriptor().dictionary.0,
-        ]
-        .into_iter()
-        .filter(|bytes| *bytes != 0);
-        assert_eq!(
-            reader.reads().span_requests,
-            u64::from(footer.height) + opened.clone().count() as u64
-        );
-        assert_eq!(reader.reads().requested_bytes, footer.directory + opened.sum::<u64>());
-        assert_eq!(
-            Arc::strong_count(&identity),
-            owners,
-            "region reads borrow the physical identity"
-        );
-        for key in [b"fragment".as_slice(), b"z", b"missing"] {
-            for point in 0..=8 {
-                let wanted = expected
-                    .iter()
-                    .rev()
-                    .find(|row| row.key() == key && row.block <= point)
-                    .map(|row| (row.block, row.payload().to_vec()));
-                assert_eq!(reader.point_at(key, point, |_| Ok(())).unwrap(), wanted);
-            }
-        }
-        for blocks in [0..=u32::MAX, 2..=5, 3..=3] {
-            for prefix in
-                [None, Some(vec![0]), Some(b"fragment".to_vec()), Some(b"missing".to_vec())]
-            {
-                let mut wanted = expected
-                    .iter()
-                    .filter(|row| {
-                        blocks.contains(&row.block)
-                            && prefix.as_ref().is_none_or(|prefix| row.key().starts_with(prefix))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let keys = KeyRows::new(open(), blocks.clone(), prefix.clone());
-                assert_eq!(read_rows(keys).unwrap(), wanted);
-                wanted.sort_by(|left, right| {
-                    left.block.cmp(&right.block).then_with(|| left.key().cmp(right.key()))
-                });
-                for direction in [Direction::Forward, Direction::Reverse] {
-                    if direction == Direction::Reverse {
-                        wanted.reverse();
-                    }
-                    let rows = BlockRows::new(open(), blocks.clone(), prefix.clone(), direction);
-                    assert_eq!(read_rows(rows).unwrap(), wanted);
-                }
-            }
-        }
-        assert_eq!(Arc::strong_count(&identity), owners);
-    }
-    assert!(selected(store, &identity, &claim, &key(4)).unwrap().is_none());
-}
-
 /// A packed file over (1, 7) of 256 empty regions under `binding`, whose directory has more than
 /// one level, and its footer.
 fn wide_directory(store: &Store, binding: &[u8]) -> (Vec<u8>, Footer) {
@@ -313,18 +244,83 @@ fn a_file_dictionary_is_prepared_once_per_process() {
 }
 
 #[test]
-fn packed_regions_preserve_every_read_path() {
+fn moved_packed_regions_preserve_encoded_content() {
+    let read_paths = |store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>]| {
+        let (claim, identity) = kept(store, bytes, binding);
+        let owners = Arc::strong_count(&identity);
+        let footer = checked_footer(store, &claim);
+        assert_eq!(footer.height, 1);
+        for (entry, expected) in (1_u8..).zip(sources) {
+            let open = || selected(store, &identity, &claim, &key(entry)).unwrap().unwrap();
+            let mut reader = open();
+            // Opening reads only the directory, as the checked footer is kept, then the region's
+            // PageIndex, any ArrayIndex and the file's Keys dictionary the region binds.
+            let sections = reader.sections();
+            let opened = [
+                sections[1].end - sections[1].start,
+                sections[3].end - sections[3].start,
+                reader.descriptor().dictionary.0,
+            ]
+            .into_iter()
+            .filter(|bytes| *bytes != 0);
+            assert_eq!(
+                reader.reads().span_requests,
+                u64::from(footer.height) + opened.clone().count() as u64
+            );
+            assert_eq!(reader.reads().requested_bytes, footer.directory + opened.sum::<u64>());
+            assert_eq!(
+                Arc::strong_count(&identity),
+                owners,
+                "region reads borrow the physical identity"
+            );
+            for key in [b"fragment".as_slice(), b"z", b"missing"] {
+                for point in 0..=8 {
+                    let wanted = expected
+                        .iter()
+                        .rev()
+                        .find(|row| row.key() == key && row.block <= point)
+                        .map(|row| (row.block, row.payload().to_vec()));
+                    assert_eq!(reader.point_at(key, point, |_| Ok(())).unwrap(), wanted);
+                }
+            }
+            for blocks in [0..=u32::MAX, 2..=5, 3..=3] {
+                for prefix in
+                    [None, Some(vec![0]), Some(b"fragment".to_vec()), Some(b"missing".to_vec())]
+                {
+                    let mut wanted = expected
+                        .iter()
+                        .filter(|row| {
+                            blocks.contains(&row.block)
+                                && prefix
+                                    .as_ref()
+                                    .is_none_or(|prefix| row.key().starts_with(prefix))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let keys = KeyRows::new(open(), blocks.clone(), prefix.clone());
+                    assert_eq!(read_rows(keys).unwrap(), wanted);
+                    wanted.sort_by(|left, right| {
+                        left.block.cmp(&right.block).then_with(|| left.key().cmp(right.key()))
+                    });
+                    for direction in [Direction::Forward, Direction::Reverse] {
+                        if direction == Direction::Reverse {
+                            wanted.reverse();
+                        }
+                        let rows =
+                            BlockRows::new(open(), blocks.clone(), prefix.clone(), direction);
+                        assert_eq!(read_rows(rows).unwrap(), wanted);
+                    }
+                }
+            }
+            assert_eq!(Arc::strong_count(&identity), owners);
+        }
+        assert!(selected(store, &identity, &claim, &key(4)).unwrap().is_none());
+    };
+
     let directory = scratch();
     let store = crate::store::tests::open(directory.path(), &[small_genesis()]);
     let (bytes, sources) = write(&store);
     read_paths(&store, &bytes, BINDING, &sources);
-}
-
-#[test]
-fn moved_packed_regions_preserve_encoded_content() {
-    let directory = scratch();
-    let store = crate::store::tests::open(directory.path(), &[small_genesis()]);
-    let (bytes, sources) = write(&store);
     let mut file = tempfile::tempfile_in(directory.path()).unwrap();
     file.write_all(&bytes).unwrap();
     let original = claim(&bytes);

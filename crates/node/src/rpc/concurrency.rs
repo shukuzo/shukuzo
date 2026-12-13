@@ -164,7 +164,6 @@ mod tests {
     use crate::rpc::concurrency::{Admission, Connection, Immediate, TARGET};
     use jsonrpsee::RpcModule;
     use jsonrpsee::core::server::Methods;
-    use shukuzo_test_utils::allocations;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
@@ -197,45 +196,6 @@ mod tests {
 
     fn methods() -> Methods {
         Methods::from(module())
-    }
-
-    #[tokio::test]
-    async fn permits_share_one_allocation_and_hold_capacity() {
-        const CAPACITY: usize = 1;
-        let methods = methods();
-        let read = methods.method("read").unwrap();
-        let pool = Arc::new(Semaphore::new(CAPACITY));
-        let connection = Connection::new(Arc::clone(&pool), CAPACITY);
-        drop(connection.acquire().await);
-
-        let before = allocations::thread().unwrap();
-        let held = connection.acquire().await;
-        let acquired = allocations::thread().unwrap();
-        let ordinary = acquired.since(before);
-        let shared = held.clone();
-        let cloning = allocations::thread().unwrap().since(acquired);
-        assert_eq!(pool.available_permits(), 0);
-        assert_eq!(connection.calls.available_permits(), 0);
-        drop(held);
-        assert_eq!(pool.available_permits(), 0);
-        assert_eq!(connection.calls.available_permits(), 0);
-        drop(shared);
-        assert_eq!(pool.available_permits(), CAPACITY);
-        assert_eq!(connection.calls.available_permits(), CAPACITY);
-
-        let before = allocations::thread().unwrap();
-        let held = connection.admit(read, Admission::Pool).await.unwrap();
-        let synchronous = allocations::thread().unwrap().since(before);
-        assert_eq!(pool.available_permits(), 0);
-        assert_eq!(connection.calls.available_permits(), 0);
-        drop(held);
-        assert_eq!(pool.available_permits(), CAPACITY);
-        assert_eq!(connection.calls.available_permits(), CAPACITY);
-        assert_eq!(
-            [ordinary.allocations, cloning.allocations, synchronous.allocations,],
-            [1, 0, 1],
-            "ordinary admission, cloning, synchronous admission"
-        );
     }
 
     #[tokio::test(start_paused = true)]

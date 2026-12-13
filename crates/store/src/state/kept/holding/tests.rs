@@ -13,15 +13,13 @@ fn key(index: u8) -> Vec<u8> {
     [[0x73; 32].as_slice(), &[index]].concat()
 }
 
-fn answers(history: &History, child: &ChildInfo) -> (usize, usize) {
+fn answers(history: &History, child: &ChildInfo, first: u32) -> (usize, usize) {
     let store = &history.store;
-    let head = history.states.last().unwrap().0.number;
-    let intervals = store.core().published.load().published.states(head);
     let mut admitted = 0;
     let mut refused = 0;
     for (header, sdk) in &history.states {
         let state = store.state_at(header.hash(), TrieCacheContext::Untrusted);
-        if !intervals.iter().any(|range| range.contains(&header.number)) {
+        if header.number < first {
             assert!(
                 matches!(state, Err(sp_blockchain::Error::UnknownBlock(_))),
                 "block {}",
@@ -64,7 +62,8 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
     let child_initial = vec![(key(0), Some(vec![128; 40])), (key(1), Some(vec![129; 40]))];
     let mut history =
         History::kept(32, vec![(None, initial), (Some(child.clone()), child_initial)], Some(8));
-    let mut checked = answers(&history, &child);
+    let mut first = 31;
+    let mut checked = answers(&history, &child, first);
     for number in 32..=67 {
         let value = if number % 3 != 0 { Some(vec![number as u8; 40]) } else { None };
         let child_value = if number % 5 != 1 { Some(vec![(number as u8) ^ 128; 40]) } else { None };
@@ -78,24 +77,25 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
                 ],
             )],
         );
-        let counts = answers(&history, &child);
+        let counts = answers(&history, &child, first);
         checked.0 += counts.0;
         checked.1 += counts.1;
         if number == 63 {
             history.store.close_all().unwrap();
-            let counts = answers(&history, &child);
+            first = number + 1 - 8;
+            let counts = answers(&history, &child, first);
             checked.0 += counts.0;
             checked.1 += counts.1;
         }
     }
     history.store.close_all().unwrap();
-    let closed = answers(&history, &child);
+    let closed = answers(&history, &child, first);
     let _ = history.store.prune().unwrap();
-    let pruned = answers(&history, &child);
+    let pruned = answers(&history, &child, first);
     assert_eq!(closed, pruned, "retrying removal changes no membership");
     assert!(pruned.0 > 0 && pruned.1 > 0);
     history = history.reopened();
-    assert_eq!(answers(&history, &child), pruned, "reopen preserves membership and answers");
+    assert_eq!(answers(&history, &child, first), pruned, "reopen preserves membership and answers");
     writeln!(std::io::stderr(), "source answers: during import admitted={} refused={}; after close/prune/reopen admitted={} refused={}", checked.0, checked.1, pruned.0, pruned.1).unwrap();
 }
 

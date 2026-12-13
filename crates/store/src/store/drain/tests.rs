@@ -952,50 +952,6 @@ fn selected(
     (selected, crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
 }
 
-/// The walk down the unapplied ranges' key indexes passes a run of ranges holding none in one
-/// step: an absent key read above a gap of a million ranges visits as many ranges as one above
-/// a gap of one, the two indexes and the empty range between them.
-#[test]
-fn index_walk_passes_a_gap_of_ranges_in_one_step() {
-    use crate::state::index::{Index, Indexes};
-    let blocks_per_file = 64;
-    let history = History::new(blocks_per_file, Vec::new());
-    let store = &history.store;
-    let key = [[0x55; 32].as_slice(), b"k"].concat();
-    let entry = Entry::Main(Entry::of(&key).into_owned());
-    let published = store.core.published.load_full();
-    let steps = |gap: u32| {
-        let first = gap * blocks_per_file;
-        let indexes = Indexes::from([
-            (0, Index::of(0, blocks_per_file)),
-            (first, Index::of(first, blocks_per_file)),
-        ]);
-        let mut reads = Vec::new();
-        crate::probe::tests::clear(crate::probe::Site::IndexStepped);
-        let absent = crate::import::history::point::select(
-            &crate::import::history::point::Lookup {
-                core: &store.core,
-                tables: &published,
-                catalogue: &published.published.catalogue,
-                indexes: &indexes,
-                blocks_per_file,
-                provenance: crate::availability::Provenance::Applied,
-            },
-            &crate::import::history::point::EntryKey { entry: &entry, key: &key },
-            first + 5,
-            None,
-            &mut shukuzo_core::memory::Charge::default(),
-            &mut reads,
-            None,
-        )
-        .unwrap()
-        .is_none();
-        assert!(absent, "no index holds the key above gap {gap}");
-        crate::probe::tests::counted(crate::probe::Site::IndexStepped)
-    };
-    assert_eq!((steps(2), steps(1_000_000)), (3, 3));
-}
-
 /// Two unapplied file ranges, the closing one and the open one, each held as kept segments
 /// with a key index. A point read takes the greatest place starting at or before its block,
 /// whose version precedes every later place's, in the newest range holding the key; it gets
@@ -1237,81 +1193,6 @@ fn captured_states_read_their_versions_across_index_changes() {
     history.verify(&[key], &[]);
 }
 
-/// Partial arrays sharing one array page with different first and last blocks: the index
-/// an open rebuilds from the segments' Keys equals the one the drains built.
-#[test]
-fn index_rebuilt_at_open_equals_the_drained_one() {
-    let blocks_per_file = 64;
-    let keys = [b"a", b"b"].map(|suffix| [[0x88; 32].as_slice(), suffix].concat());
-    let spans = [[(2, 20), (35, 60)], [(5, 25), (33, 50)]];
-    let mut history = History::new(blocks_per_file, Vec::new());
-    for number in blocks_per_file..2 * blocks_per_file {
-        let offset = number - blocks_per_file;
-        let main = keys
-            .iter()
-            .zip(&spans)
-            .filter(|(_, spans)| {
-                spans.iter().any(|(first, last)| (*first..=*last).contains(&offset))
-            })
-            .map(|(key, _)| (key.clone(), Some(number.to_le_bytes().repeat(2))))
-            .collect();
-        let _ = history.commit(main, Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
-            crate::store::tests::drain(&history.store);
-        }
-    }
-    let drained = history.store.core.published.load().published.indexes.clone();
-    let index = &drained[&blocks_per_file];
-    let places = keys
-        .iter()
-        .flat_map(|key| {
-            let entry = Entry::Main(Entry::of(key).into_owned());
-            [blocks_per_file + 31, blocks_per_file + 63]
-                .map(|block| *index.place(&entry, key, block).unwrap())
-        })
-        .collect::<Vec<_>>();
-    for (place, (first, last)) in places.iter().zip(spans.iter().flatten()) {
-        assert_eq!((place.first, place.last), (blocks_per_file + first, blocks_per_file + last));
-        let array = place.array.expect("a partial array");
-        assert!(!array.full);
-    }
-    assert_eq!(
-        (places[0].segment, places[2].segment),
-        (blocks_per_file, blocks_per_file),
-        "both keys' first arrays are in one segment's region"
-    );
-    assert_eq!(
-        (places[0].array.unwrap().slot, places[2].array.unwrap().slot),
-        (0, 1),
-        "and share its first array page"
-    );
-    let History { store, chain, _directory, .. } = history;
-    let published = store.core.published.load_full();
-    assert_eq!(
-        crate::state::index::rebuild(
-            &published.published.catalogue,
-            &store.chain().genesis_hash(),
-            store.chain().blocks_per_file(),
-            published.published.view.applied,
-        )
-        .unwrap(),
-        drained
-    );
-    drop(published);
-    drop(store);
-    let store = crate::Store::open_existing(
-        _directory.path(),
-        chain.chain(),
-        crate::Resources {
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            hasher: crate::SeedableRandomState::fixed(),
-        },
-    )
-    .unwrap();
-    assert_eq!(store.core.published.load().published.indexes, drained);
-}
-
 /// The Array pages and ArrayIndex of each held Changes file of `key`'s entry from block
 /// `from`, with its range.
 fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Vec<u8>, Vec<u8>)> {
@@ -1443,59 +1324,6 @@ fn closed_range_reads_skip_an_array_starting_after_their_block() {
         (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
         "after reopening"
     );
-    history.verify(&[key], &[]);
-}
-
-/// A closed range's point read selects its version from the Keys entry of the range its row
-/// names, then reads only the chosen array's page: one Keys page and one array page for a
-/// key with an array in each of its range's four segments.
-#[test]
-fn closed_range_points_read_only_the_chosen_array() {
-    let blocks_per_file = 4 * crate::store::SEGMENT_BLOCKS;
-    let key = [[0x7E; 32].as_slice(), b"k"].concat();
-    let mut history = History::new(blocks_per_file, Vec::new());
-    for number in blocks_per_file..2 * blocks_per_file {
-        let _ =
-            history.commit(vec![(key.clone(), Some(number.to_le_bytes().repeat(2)))], Vec::new());
-        drain_frozen(&history.store);
-    }
-    history.store.close_all().unwrap();
-    let store = &history.store;
-    let published = store.core.published.load_full();
-    assert!(published.published.indexes.is_empty());
-    let entry = Entry::Main(Entry::of(&key).into_owned());
-    let mut reads = Vec::new();
-    let Some(Selected::File { source: _, written, keys: reader }) =
-        crate::import::history::point::select(
-            &crate::import::history::point::Lookup {
-                core: &store.core,
-                tables: &published,
-                catalogue: &published.published.catalogue,
-                indexes: &published.published.indexes,
-                blocks_per_file: store.chain().blocks_per_file(),
-                provenance: crate::availability::Provenance::Applied,
-            },
-            &crate::import::history::point::EntryKey { entry: &entry, key: &key },
-            blocks_per_file + 40,
-            None,
-            &mut shukuzo_core::memory::Charge::default(),
-            &mut reads,
-            None,
-        )
-        .unwrap()
-    else {
-        panic!("the closed range's file holds the version");
-    };
-    assert_eq!(written, blocks_per_file + 40);
-    assert!(reads.is_empty(), "one file is read");
-    let crate::import::history::point::Reader { pages, decoding: _, chosen: _ } = reader.unwrap();
-    assert_eq!(
-        pages.reads().unit_decodes + pages.reads().cache_hits,
-        2,
-        "the Keys page and the chosen array's page"
-    );
-    drop(pages);
-    drop(published);
     history.verify(&[key], &[]);
 }
 

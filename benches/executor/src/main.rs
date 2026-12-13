@@ -10,8 +10,6 @@ mod cacheinit;
 mod compiled;
 mod concurrent;
 mod corecalls;
-#[path = "../../counts.rs"]
-mod counts;
 mod digests;
 mod diskload;
 mod eviction;
@@ -65,7 +63,7 @@ fn main() -> std::process::ExitCode {
         std::io::stdout().lock(),
         std::io::stderr().lock(),
     );
-    let catalogue = counts::Catalogue::new(
+    let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
             ("execute", execute),
             ("runtime", runtime::run),
@@ -94,7 +92,7 @@ fn main() -> std::process::ExitCode {
         // A cache hit queues updates on Wasmtime's independent statistics worker.
         &[("diskload", diskload::run)],
     );
-    counts::main(&arguments, program, output, errors, &catalogue)
+    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
 }
 
 /// A subscriber at the level the node's default filter sets, information, which records nothing:

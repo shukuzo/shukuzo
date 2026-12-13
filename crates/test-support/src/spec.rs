@@ -1,20 +1,21 @@
 //! Chain inputs: the SDK's raw chain spec JSON with Shukuzo's extension.
 
-use crate::{history, runtime};
+#![expect(
+    clippy::pub_use,
+    reason = "store/src/execution/tests.rs names spec::Header and is frozen for R11/R12"
+)]
+
+use std::sync::LazyLock;
+
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::{Value, json};
+pub use shukuzo_core::block::{Block, Header};
 use shukuzo_test_utils::vectors::protected;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::sync::LazyLock;
 
-/// A block header of the workspace's chains.
-pub type Header = sp_runtime::generic::Header<u32, BlakeTwo256>;
-
-/// A block of the workspace's chains.
-pub type Block = sp_runtime::generic::Block<Header, sp_runtime::OpaqueExtrinsic>;
+use crate::{history, runtime};
 
 /// The hard fork at `block` that starts GRANDPA set `set_id`, whose one authority signs nothing.
 pub fn fork(set_id: u64, block: (H256, u32)) -> AuthoritySetHardFork<Block> {
@@ -51,7 +52,10 @@ pub fn document(
 fn small_top() -> Vec<(Vec<u8>, Vec<u8>)> {
     static TOP: LazyLock<Vec<(Vec<u8>, Vec<u8>)>> = LazyLock::new(|| {
         vec![
-            (CODE.to_vec(), runtime::metadata_code(1, 1, runtime::empty_metadata())),
+            (
+                sp_storage::well_known_keys::CODE.to_vec(),
+                runtime::metadata_code(1, 1, runtime::empty_metadata()),
+            ),
             (b"a".to_vec(), b"one".to_vec()),
             (b"b".to_vec(), b"two".to_vec()),
         ]

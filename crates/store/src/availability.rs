@@ -160,24 +160,6 @@ impl core::fmt::Debug for Inventory {
     }
 }
 
-/// Which entries a selection reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Report {
-    /// The requested entries.
-    Requested,
-    /// Every filed entry, beside the requested ones.
-    All,
-}
-
-/// The entries a selection names and which entries it reports.
-#[derive(Clone, Copy)]
-pub(crate) struct Request<'entries> {
-    /// The entries the caller names.
-    pub requested: &'entries BTreeSet<Entry>,
-    /// Which entries the selection reports.
-    pub report: Report,
-}
-
 /// Availability change points and their shared admitted entry sets.
 pub struct Rows {
     points: Vec<Row>,
@@ -955,8 +937,7 @@ pub(crate) fn bodies(
         crate::import::charge(budget, 0)?,
     )?;
     let closed = filed_bodies(catalogue, &blocks);
-    let request = Request { requested: &requested, report: Report::Requested };
-    native_bodies(&mut rows, table, head, closed, &blocks, request)?;
+    native_bodies(&mut rows, table, head, closed, &blocks, &requested)?;
     Ok(rows)
 }
 
@@ -976,10 +957,10 @@ fn add_closed_bodies(
     tables: crate::finality::HeaderTables<'_>,
     head: u32,
     blocks: &RangeInclusive<u32>,
-    request: Request<'_>,
+    requested: &BTreeSet<Entry>,
 ) -> Result<(), StoreError> {
     let closed = filed_bodies(&tables.published.catalogue, blocks);
-    native_bodies(rows, tables.blocks, head, closed, blocks, request)
+    native_bodies(rows, tables.blocks, head, closed, blocks, requested)
 }
 
 /// Whether `prior` holds exactly the entries of `row` and the `additions`.
@@ -1009,16 +990,13 @@ fn native_bodies(
     head: u32,
     closed: impl Iterator<Item = RangeInclusive<u32>>,
     blocks: &RangeInclusive<u32>,
-    request: Request<'_>,
+    requested: &BTreeSet<Entry>,
 ) -> Result<(), StoreError> {
-    let Request { requested, report } = request;
-    if report == Report::Requested
-        && !requested.iter().any(|entry| matches!(entry, Entry::Extrinsics | Entry::Index(_)))
-    {
+    if !requested.iter().any(|entry| matches!(entry, Entry::Extrinsics | Entry::Index(_))) {
         return Ok(());
     }
     for range in closed {
-        add_bodies(rows, *range.start(), *range.end(), Bodies::Closed, blocks, head, request)?;
+        add_bodies(rows, *range.start(), *range.end(), Bodies::Closed, blocks, head, requested)?;
     }
     let mut run: Option<(u32, u32)> = None;
     for row in crate::block::rows_in(table, blocks.clone(), head)? {
@@ -1027,7 +1005,7 @@ fn native_bodies(
         if let Some((from, to)) = run
             && (row.value().body.is_none() || to.checked_add(1) != Some(number))
         {
-            add_bodies(rows, from, to, Bodies::Rows, blocks, head, request)?;
+            add_bodies(rows, from, to, Bodies::Rows, blocks, head, requested)?;
             run = None;
         }
         if row.value().body.is_some() {
@@ -1040,7 +1018,7 @@ fn native_bodies(
         }
     }
     if let Some((from, to)) = run {
-        add_bodies(rows, from, to, Bodies::Rows, blocks, head, request)?;
+        add_bodies(rows, from, to, Bodies::Rows, blocks, head, requested)?;
     }
     Ok(())
 }
@@ -1055,7 +1033,7 @@ fn add_bodies(
     source: Bodies,
     blocks: &RangeInclusive<u32>,
     head: u32,
-    request: Request<'_>,
+    requested: &BTreeSet<Entry>,
 ) -> Result<(), StoreError> {
     let from = from.max(*blocks.start());
     let to = to.min(*blocks.end()).min(head);
@@ -1072,7 +1050,7 @@ fn add_bodies(
             continue;
         }
         let body = Entry::Extrinsics;
-        if body_additions(&body, request, source).all(|entry| row.available.contains(entry)) {
+        if body_additions(&body, requested, source).all(|entry| row.available.contains(entry)) {
             continue;
         }
         let prior = index
@@ -1081,7 +1059,9 @@ fn add_bodies(
             .map(|before| &before.available);
         if let Some(prior) = prior.filter(|prior| {
             crate::import::same(prior.charge.budget(), rows.charge.budget())
-                && holds_exactly(prior, &row.available, &|| body_additions(&body, request, source))
+                && holds_exactly(prior, &row.available, &|| {
+                    body_additions(&body, requested, source)
+                })
         }) {
             let shared = Arc::clone(prior);
             rows.points.get_mut(index).expect("the index is below the row count").available =
@@ -1090,7 +1070,7 @@ fn add_bodies(
         }
         let mut charge = crate::import::charge(rows.charge.budget(), 0)?;
         let mut available = entries(row.available.as_slice().iter(), &mut charge)?;
-        for entry in body_additions(&body, request, source) {
+        for entry in body_additions(&body, requested, source) {
             insert(&mut available, entry, &mut charge)?;
         }
         let shared = shared_entries(Inventory::owned(available, charge.budget())?, prior);
@@ -1099,15 +1079,14 @@ fn add_bodies(
     Ok(())
 }
 
-/// The entries a row gains: the body entry where the request is for all entries or names it, then
-/// for a read of the block table's rows the requested Index entries.
+/// The entries a row gains: the body entry where the request names it, then for a read of the
+/// block table's rows the requested Index entries.
 fn body_additions<'call>(
     body: &'call Entry,
-    request: Request<'call>,
+    requested: &'call BTreeSet<Entry>,
     source: Bodies,
 ) -> impl Iterator<Item = &'call Entry> {
-    let Request { requested, report } = request;
-    let body = if report == Report::All || requested.contains(body) { Some(body) } else { None };
+    let body = if requested.contains(body) { Some(body) } else { None };
     let indexes = if source == Bodies::Rows {
         Some(requested.iter().filter(|entry| matches!(entry, Entry::Index(_))))
     } else {

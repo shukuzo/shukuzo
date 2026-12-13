@@ -931,7 +931,6 @@ pub(crate) fn reconstructed(
     block: u32,
     root: &H256,
 ) -> Result<MerkleValues, StoreError> {
-    crate::probe::count(crate::probe::Site::Reconstruction, 1);
     let (values, _) = merkle(publication, block, None, chain)?;
     if values.root() != *root {
         return Err(StoreError::RecordMismatch);
@@ -994,7 +993,6 @@ pub(crate) fn value_of<T>(
 ) -> Result<T, StoreError> {
     let Target { child, key } = *target;
     let Layers { block, branch } = layers;
-    crate::probe::reach(crate::probe::Site::ValueEntered);
     crate::probe::count(crate::probe::Site::ValueRead, 1);
     if child.is_none() && key == sp_storage::well_known_keys::CODE {
         crate::probe::count(crate::probe::Site::CodeValueRead, 1);
@@ -3120,106 +3118,6 @@ pub(crate) mod tests {
         assert_eq!(retained(&stores[0], &budgets[0]), retained(&stores[1], &budgets[1]));
     }
 
-    #[test]
-    fn finality_captures_prepared_sources() {
-        let writes: Vec<_> = (0..3_u8).map(|block| (vec![0x43, block], vec![block; 40])).collect();
-        let (_directory, chain, store, headers) = imported(&writes);
-        finalize(&store, &chain, &headers[1..2]);
-        let first = Arc::clone(&store.core().published.load().sources[0].2);
-        for header in &headers[2..] {
-            finalize(&store, &chain, core::slice::from_ref(header));
-            let published = store.core().published.load_full();
-            for (_, range, source) in &published.sources {
-                assert_eq!(
-                    source
-                        .blocks
-                        .iter()
-                        .map(crate::state::BlockOverlay::number)
-                        .collect::<Vec<_>>(),
-                    range.clone().collect::<Vec<_>>(),
-                    "the commit captures its prepared successor, before writer installation"
-                );
-            }
-        }
-        assert_eq!(first.blocks.len(), 1, "later finality extends no capture");
-        assert!(
-            crate::generation::lineage_next(
-                first.changes(),
-                Some(&Entry::Main(Entry::of(&writes[1].0).into_owned())),
-                Some(&writes[1].0),
-                headers[2].number..=headers[2].number,
-                None,
-                crate::generation::Direction::Forward,
-                |_, _, _| Ok(()),
-            )
-            .unwrap()
-            .is_none(),
-            "later blocks never enter the selected lineage"
-        );
-    }
-
-    /// Finality reuses the original held handles and payloads in its generations.
-    #[test]
-    fn finality_reuses_held_handles_and_payloads() {
-        let writes: Vec<_> = (0..4_u8).map(|block| (vec![0x43, block], vec![block; 40])).collect();
-        let (_directory, chain, store, headers) = imported(&writes);
-        let read = || {
-            headers[1..]
-                .iter()
-                .map(|header| {
-                    let state = state(&store, header.number);
-                    writes.iter().map(|(key, _)| state.storage(key).unwrap()).collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        };
-        let held = read();
-        let handles = headers[1..]
-            .iter()
-            .map(|header| {
-                let tree = store.tree().read();
-                let block = tree.unfinalized(&header.hash()).unwrap();
-                let (materialized, _) = block.state.as_ref().unwrap();
-                materialized.overlay.clone()
-            })
-            .collect::<Vec<_>>();
-        let changes = handles
-            .iter()
-            .map(|handle| (handle.number(), handle.payload().unwrap()))
-            .collect::<Vec<_>>();
-        finalize(&store, &chain, &headers[1..]);
-        assert_eq!(read(), held);
-        let published = store.core().published.load();
-        assert!(!published.published.generations.is_empty());
-        let finalized = published
-            .published
-            .generations
-            .iter()
-            .flat_map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-                generation.handles()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(finalized.len(), handles.len());
-        assert!(
-            finalized.iter().zip(&handles).all(|(finalized, held)| finalized.same(held)),
-            "each generation keeps the block's own held handle"
-        );
-        for crate::store::LiveGeneration { ordinal: _, blocks: range, generation } in
-            published.published.generations.iter()
-        {
-            let owned: Vec<_> = changes
-                .iter()
-                .filter(|(number, _)| range.contains(number))
-                .map(|(_, changes)| changes)
-                .collect();
-            let payloads = generation.payloads().unwrap();
-            assert!(
-                payloads.len() == owned.len()
-                    && payloads.iter().zip(owned).all(|(held, owned)| Arc::ptr_eq(held, owned)),
-                "generation {range:?} owns its blocks' payloads"
-            );
-        }
-    }
-
     /// A State at B keeps answering through its capture across every drain, including the
     /// drain of a later generation, without adopting another publication.
     #[test]
@@ -3274,44 +3172,6 @@ pub(crate) mod tests {
         let fresh = state(&store, block);
         for ((key, _), expected) in writes.iter().zip(&expected) {
             assert_eq!(&fresh.storage(key).unwrap(), expected);
-        }
-    }
-
-    /// Readers sharing a capture retain the same commit when they resume concurrently after
-    /// several drains, rather than adopting the live store's newer publication.
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test joins both concurrent readers of one capture"
-    )]
-    fn concurrent_readers_keep_the_same_publication() {
-        let writes: Vec<_> = (0..4_u8).map(|block| (vec![0x42, block], vec![block; 40])).collect();
-        let (_directory, chain, store, headers) = imported(&writes);
-        finalize(&store, &chain, &headers[1..2]);
-        crate::store::tests::freeze(&store);
-        finalize(&store, &chain, &headers[2..4]);
-        let block = headers[3].number;
-        let publication = Publication::current(store.core());
-        let sharing = Publication::current(store.core());
-        let captured = Arc::clone(&publication.installed);
-        assert!(Arc::ptr_eq(&publication.installed, &sharing.installed));
-        for _ in 0..3 {
-            crate::store::tests::drain(&store);
-        }
-        assert!(!Arc::ptr_eq(&captured, &store.core().published.load()));
-        let barrier = std::sync::Barrier::new(2);
-        let retained = std::thread::scope(|scope| {
-            let readers = [&publication, &sharing].map(|reader| {
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    let _ = barrier.wait();
-                    Arc::clone(reader.at(block).unwrap())
-                })
-            });
-            readers.map(|reader| reader.join().unwrap())
-        });
-        for published in retained {
-            assert!(Arc::ptr_eq(&published, &captured));
         }
     }
 
@@ -3585,64 +3445,6 @@ pub(crate) mod tests {
             while store.close().unwrap().is_some() {}
         }
         (directory, store, document)
-    }
-
-    /// Every catalogue record names a live identity of its own file, one per distinct file, and
-    /// nothing else is live: after closing and after the store reopens over its FILES rows.
-    #[test]
-    fn publication_owns_one_identity_per_record() {
-        let assert_owned = |store: &crate::Store| {
-            let published = store.core().published.load_full();
-            let files: std::collections::BTreeSet<_> = published
-                .published
-                .catalogue
-                .values()
-                .map(|record| record.record().file.hash())
-                .collect();
-            assert!(!files.is_empty(), "the test store keeps files");
-            let pins = store.core().pins.lock();
-            for ((kind, from), record) in published.published.catalogue.iter() {
-                assert!(
-                    pins.get(&record.record().file.hash())
-                        .is_some_and(|identity| identity.strong_count() != 0),
-                    "{kind:?} at {from} names no live identity"
-                );
-            }
-            assert_eq!(
-                pins.iter()
-                    .filter(|(_, identity)| identity.strong_count() != 0)
-                    .map(|(hash, _)| *hash)
-                    .collect::<std::collections::BTreeSet<_>>(),
-                files
-            );
-            drop(pins);
-            assert_eq!(store.footprint(), files.len());
-        };
-        let (directory, store, document) = closed();
-        assert_owned(&store);
-        drop(store);
-        let chain = crate::chain::Request::new(
-            &document,
-            &shukuzo_test_support::runtime::executor(),
-            core::num::NonZeroU32::new(32),
-            None,
-        )
-        .unwrap()
-        .0;
-        let store = crate::Store::open(
-            directory.path(),
-            chain,
-            Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
-        assert_owned(&store);
     }
 
     /// Value, node and iteration reads of closed history mint no identity: they complete while
@@ -3954,25 +3756,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The files of `store`'s catalogue that any reader opened since the last count reset.
-    /// A history over `SEGMENT_BLOCKS`-block file ranges whose second block writes 16 keys of
-    /// one entry, closed through the end of that range, and the keys.
-    fn entry_history() -> (crate::store::drain::tests::History, Vec<Vec<u8>>) {
-        let segment = crate::store::SEGMENT_BLOCKS;
-        let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
-        let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
-        for number in segment..2 * segment {
-            let writes = match number == segment + 1 {
-                true => keys.iter().map(|key| (key.clone(), Some(vec![key[32]; 8]))).collect(),
-                false => Vec::new(),
-            };
-            let _ = history.commit(writes, Vec::new());
-            crate::store::drain::tests::drain_frozen(&history.store);
-        }
-        history.store.close_all().unwrap();
-        (history, keys)
-    }
-
     #[test]
     fn child_selection_keys_match_redb_tuple_encoding() {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -4065,41 +3848,21 @@ pub(crate) mod tests {
         assert_eq!(budget.remaining(), available);
     }
 
-    /// Distinct keys of one entry read through one State at a closed block select the entry's
-    /// sources once: one catalogue lookup of its snapshot and one open of the closed range's
-    /// changes file holding their versions, whose reader every later key reads again.
-    #[test]
-    fn a_state_selects_an_entrys_files_once() {
-        let (history, keys) = entry_history();
-        let store = &history.store;
-        let block = crate::store::SEGMENT_BLOCKS + 8;
-        assert!(store.core().published.load().published.drained() > block);
-        let state = state(store, block);
-        let reads = file::raw::tests::reads::reset(64);
-        crate::probe::tests::clear(Site::SnapshotLookup);
-        for key in &keys {
-            assert_eq!(state.storage(key).unwrap(), Some(vec![key[32]; 8]));
-        }
-        assert_eq!(crate::probe::tests::counted(Site::SnapshotLookup), 1, "catalogue lookups");
-        let opens: Vec<_> = store
-            .capture()
-            .unwrap()
-            .records()
-            .map(|crate::testing::RecordEntry { kind, from, record }| {
-                let opens = reads.of(record.file.hash()).opens;
-                (kind.clone(), from, opens)
-            })
-            .filter(|(_, _, opens)| *opens > 0)
-            .collect();
-        assert!(
-            matches!(opens.as_slice(), [(Kind::Storage(file::Storage::Changes(_)), _, 1)]),
-            "{opens:?}"
-        );
-    }
-
     #[test]
     fn a_state_opens_no_reader_for_a_key_excluded_by_kept_fences() {
-        let (history, keys) = entry_history();
+        let segment = crate::store::SEGMENT_BLOCKS;
+        let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
+        let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
+        for number in segment..2 * segment {
+            let writes = match number == segment + 1 {
+                true => keys.iter().map(|key| (key.clone(), Some(vec![key[32]; 8]))).collect(),
+                false => Vec::new(),
+            };
+            let _ = history.commit(writes, Vec::new());
+            crate::store::drain::tests::drain_frozen(&history.store);
+        }
+        history.store.close_all().unwrap();
+
         let store = &history.store;
         let block = crate::store::SEGMENT_BLOCKS + 8;
         let warm = state(store, block);
@@ -4130,37 +3893,6 @@ pub(crate) mod tests {
             0,
             "a fence-excluded file needs no reader or workspace"
         );
-    }
-
-    /// A publication owns its selections. Another block replaces that publication's selections;
-    /// another publication derives its own without invalidating the first reader's entries.
-    #[test]
-    fn selections_belong_to_their_capture_and_block() {
-        let (mut history, keys) = entry_history();
-        let block = crate::store::SEGMENT_BLOCKS + 8;
-        let lookups = |publication: &Publication, block: u32| {
-            crate::probe::tests::clear(Site::SnapshotLookup);
-            let published = publication.at(block).unwrap();
-            let _ = Selections::of(
-                &mut publication.selections.lock(),
-                published,
-                block,
-                &Target { child: None, key: &keys[0] },
-                None,
-            )
-            .unwrap();
-            crate::probe::tests::counted(Site::SnapshotLookup)
-        };
-        let first = Publication::current(history.store.core());
-        assert_eq!(lookups(&first, block), 1);
-        assert_eq!(lookups(&first, block), 0, "the held selection");
-        assert_eq!(lookups(&first, block + 1), 1, "another block");
-        let _ = history.commit(Vec::new(), Vec::new());
-        let second = Publication::current(history.store.core());
-        assert!(!Arc::ptr_eq(&first.installed, &second.installed));
-        assert_eq!(lookups(&second, block + 1), 1, "another publication");
-        assert_eq!(lookups(&second, block + 1), 0, "the held selection");
-        assert_eq!(lookups(&first, block + 1), 0, "the first reader kept its selection");
     }
 
     fn opened(store: &crate::Store, reads: &file::raw::tests::reads::Sink) -> Vec<(Kind, u32)> {

@@ -105,7 +105,7 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
 pub(crate) fn run() {
     let last = shukuzo_test_support::slice::slice().blocks.last().unwrap().header.number;
     let end = last - (last + 1) % BLOCKS_PER_FILE;
-    let built = slice::imported(BLOCKS_PER_FILE, Some(end), &crate::RANDOMNESS);
+    let built = slice::imported(BLOCKS_PER_FILE, Some(end));
     let store = built.store;
     let head = store.finalized(None).unwrap().unwrap();
     let last = head.header().number;

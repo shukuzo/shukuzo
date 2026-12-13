@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sp_storage::StateVersion;
 
+use crate::tests::held_oracle::comparison;
 use crate::tests::held_oracle::model::{BlockOp, ChildEntries, KeyValueList};
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -1107,79 +1108,94 @@ fn generate_boundary_ranges(seed: u64) -> History {
     History { seed, blocks_per_file: 32, initial_main, initial_children, steps }
 }
 
-/// Shrinks a failing [`History`] by removing steps and block operations while
-/// preserving structural validity and the failure.
-pub(crate) fn minimize(
-    history: &History,
-    run: impl Fn(&History) -> Result<(), String>,
-) -> (History, String) {
-    let mut best = history.clone();
-    let mut best_error = match run(&best) {
-        Ok(()) => return (best, String::from("no failure reproduced during minimization")),
-        Err(error) => error,
-    };
-    let mut attempts = 0_usize;
-
-    // 1. Binary search for the shortest failing prefix.
-    let mut low = 1_usize;
-    let mut high = best.steps.len();
-    while low < high && attempts < MAX_MINIMIZE_ATTEMPTS {
-        let mid = low + (high - low) / 2;
-        let mut candidate = best.clone();
-        candidate.steps.truncate(mid);
-        attempts += 1;
-        match run(&candidate) {
-            Err(error) => {
-                best = candidate;
-                best_error = error;
-                high = mid;
-            }
-            Ok(()) => {
-                low = mid + 1;
-            }
-        }
-    }
-
-    // 2. Remove individual steps (plus any dependent steps) from the back.
-    let mut index = best.steps.len();
-    while index > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
-        index -= 1;
-        let candidate = remove_step_with_dependents(&best, index);
-        if candidate.steps.len() == best.steps.len() || !is_valid_history(&candidate) {
-            continue;
-        }
-        attempts += 1;
-        if let Err(error) = run(&candidate) {
-            best = candidate;
-            best_error = error;
-            index = index.min(best.steps.len());
-        }
-    }
-
-    // 3. Remove individual operations inside remaining Import steps.
-    let mut step_idx = 0_usize;
-    while step_idx < best.steps.len() && attempts < MAX_MINIMIZE_ATTEMPTS {
-        let op_count = match &best.steps[step_idx] {
-            Step::Import { ops, .. } => ops.len(),
-            _ => 0,
+/// Runs `history` against the Store and asserts that every step matches the
+/// reference model (and the SDK backend when `with_sdk` is true). On any
+/// discrepancy, minimizes the history and panics with the seed and minimal trace.
+pub(crate) fn assert_history_matches(history: &History, with_sdk: bool) {
+    if let Err(first_error) = comparison::run_history(history, with_sdk) {
+        let mut best = history.clone();
+        let mut best_error = match comparison::run_history(&best, with_sdk) {
+            Ok(()) => panic!(
+                "held-state oracle mismatch: {first_error}\nnot reproduced\n{}",
+                format_history(history)
+            ),
+            Err(error) => error,
         };
-        let mut op_idx = op_count;
-        while op_idx > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
-            op_idx -= 1;
+        let mut attempts = 0_usize;
+
+        // 1. Binary search for the shortest failing prefix.
+        let mut low = 1_usize;
+        let mut high = best.steps.len();
+        // Bound: each prefix test halves the search interval.
+        while low < high && attempts < MAX_MINIMIZE_ATTEMPTS {
+            let mid = low + (high - low) / 2;
             let mut candidate = best.clone();
-            if let Step::Import { ops, .. } = &mut candidate.steps[step_idx] {
-                let _ = ops.remove(op_idx);
+            candidate.steps.truncate(mid);
+            attempts += 1;
+            match comparison::run_history(&candidate, with_sdk) {
+                Err(error) => {
+                    best = candidate;
+                    best_error = error;
+                    high = mid;
+                }
+                Ok(()) => {
+                    low = mid + 1;
+                }
+            }
+        }
+
+        // 2. Remove individual steps (plus any dependent steps) from the back.
+        let mut index = best.steps.len();
+        // Bound: each pass moves one step back or shortens the history.
+        while index > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
+            index -= 1;
+            let candidate = remove_step_with_dependents(&best, index);
+            if candidate.steps.len() == best.steps.len() || !is_valid_history(&candidate) {
+                continue;
             }
             attempts += 1;
-            if let Err(error) = run(&candidate) {
+            if let Err(error) = comparison::run_history(&candidate, with_sdk) {
                 best = candidate;
                 best_error = error;
+                index = index.min(best.steps.len());
             }
         }
-        step_idx += 1;
-    }
 
-    (best, best_error)
+        // 3. Remove individual operations inside remaining Import steps.
+        let mut step_idx = 0_usize;
+        // Bound: one remaining step is checked per pass.
+        while step_idx < best.steps.len() && attempts < MAX_MINIMIZE_ATTEMPTS {
+            let op_count = match &best.steps[step_idx] {
+                Step::Import { ops, .. } => ops.len(),
+                _ => 0,
+            };
+            let mut op_idx = op_count;
+            // Bound: each pass removes one operation from consideration.
+            while op_idx > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
+                op_idx -= 1;
+                let mut candidate = best.clone();
+                if let Step::Import { ops, .. } = &mut candidate.steps[step_idx] {
+                    let _ = ops.remove(op_idx);
+                }
+                attempts += 1;
+                if let Err(error) = comparison::run_history(&candidate, with_sdk) {
+                    best = candidate;
+                    best_error = error;
+                }
+            }
+            step_idx += 1;
+        }
+
+        panic!(
+            "held-state oracle mismatch\n\
+             original error: {first_error}\n\
+             minimized error ({} -> {} steps): {best_error}\n\
+             {}",
+            history.steps.len(),
+            best.steps.len(),
+            format_history(&best),
+        );
+    }
 }
 
 fn remove_step_with_dependents(history: &History, drop_index: usize) -> History {
@@ -1302,7 +1318,7 @@ fn is_valid_history(history: &History) -> bool {
 }
 
 /// Formats a [`History`] and its seed for test failure diagnostics.
-pub(crate) fn format_history(history: &History) -> String {
+fn format_history(history: &History) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,

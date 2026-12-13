@@ -9,8 +9,6 @@ mod body;
 mod bootstrap;
 mod close_execution;
 mod closing;
-#[path = "../../counts.rs"]
-mod counts;
 mod diffs;
 mod drain;
 mod finalization;
@@ -21,8 +19,6 @@ mod history;
 mod host;
 mod index;
 mod ingestion;
-#[path = "../../../crates/store/tests/store/persisted.rs"]
-mod persisted;
 mod places;
 mod proofs;
 mod read;
@@ -50,7 +46,7 @@ fn main() -> std::process::ExitCode {
         std::io::stdout().lock(),
         std::io::stderr().lock(),
     );
-    let catalogue = counts::Catalogue::new(
+    let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[
             ("read", read::run),
             ("walk", walk::run),
@@ -80,5 +76,5 @@ fn main() -> std::process::ExitCode {
         ],
         &[],
     );
-    counts::main(&arguments, program, output, errors, &catalogue)
+    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
 }

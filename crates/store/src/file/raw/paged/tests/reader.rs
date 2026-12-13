@@ -87,11 +87,6 @@ impl<'file> Pages<'file> {
         Ok(Some((at, payload)))
     }
 
-    /// The region's base in its file, by which the read counters tell walks apart.
-    pub(crate) fn region(&self) -> u64 {
-        self.base
-    }
-
     /// The identity of the reader's file, which the read counters tell readers apart by.
     pub(crate) fn hash(&self) -> Option<sp_core::H256> {
         self.written.or_else(|| self.cached.as_ref().map(|cached| cached.file.hash()))

@@ -296,7 +296,7 @@ fn sourced<'closed>(
     let store = view.store();
     let head = store.finalized(None)?.ok_or(StoreError::MissingHead)?;
     let entries = missing.iter().map(|one| one.index.clone()).collect();
-    let requested = crate::import::Requested { entries: Some(entries), blocks: blocks.clone() };
+    let requested = crate::import::Requested { entries, blocks: blocks.clone() };
     let captured = view.history(&head, &[requested], None, BlockTimes::configured(store.chain()));
     let Some(history) = unrefused(captured)? else { return Ok(Vec::new()) };
     let mut held = Vec::with_capacity(missing.len());

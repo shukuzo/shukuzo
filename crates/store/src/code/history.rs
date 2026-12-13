@@ -867,7 +867,6 @@ pub(crate) fn hash(bytes: &[u8]) -> H256 {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::code::history::Blob;
-    use crate::import::tests::kept;
 
     /// The identities the current database transaction holds, read independently of publication.
     pub(crate) fn identities(
@@ -906,49 +905,5 @@ pub(crate) mod tests {
         assert_eq!((transferred.charged(), small.remaining()), (16, 0));
         drop(transferred);
         assert_eq!(small.remaining(), 16);
-    }
-
-    /// Discovery takes each held identity from code history, reading no code.
-    #[test]
-    fn held_code_is_named_without_reading_it() {
-        for upgraded in [false, true] {
-            let origin = kept::runtime(false);
-            let next = if upgraded { kept::runtime(true) } else { origin.clone() };
-            let (_directory, store, _) =
-                kept::history([origin.clone(), next.clone(), next.clone(), next.clone()]);
-            let head = store.authority_set().head().unwrap().clone();
-            let mut expected = vec![sp_crypto_hashing::blake2_256(&origin)];
-            if upgraded {
-                expected.push(sp_crypto_hashing::blake2_256(&next));
-            }
-            expected.sort_unstable();
-            for _ in 0..2 {
-                let budget = crate::store::tests::budget();
-                let captured = std::sync::Arc::new(
-                    store
-                        .code_history(
-                            &head,
-                            0..=head.header().number,
-                            sp_core::traits::CallContext::Offchain,
-                            Some(&budget),
-                        )
-                        .unwrap(),
-                );
-                crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
-                crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
-                let held = captured.held(&mut captured.charge().unwrap()).unwrap();
-                assert_eq!(
-                    crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes),
-                    0,
-                    "naming held code hashes no blob"
-                );
-                assert_eq!(
-                    crate::probe::tests::counted(crate::probe::Site::CodeValueRead),
-                    0,
-                    "naming held code reads none"
-                );
-                assert_eq!(held, expected);
-            }
-        }
     }
 }

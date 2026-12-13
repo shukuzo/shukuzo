@@ -61,7 +61,6 @@ sp-runtime-interface.workspace = true
 sp-state-machine.workspace = true
 sp-storage.workspace = true
 sp-trie.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync"] }
 tonic.workspace = true
 wat.workspace = true

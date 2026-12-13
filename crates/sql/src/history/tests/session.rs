@@ -241,7 +241,7 @@ async fn prepared_relations_need_one_catalog_lookup() {
     ).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     assert!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0) > 0);
-    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
+    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::Int64Type>().value(0), 2);
 }
 
 #[tokio::test]
@@ -437,11 +437,11 @@ async fn equal_table_function_arguments_share_one_prepared_provider() {
     use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
     use datafusion::logical_expr::LogicalPlan;
 
-    let (_directory, store, _, _) = store(1, None);
+    let (_directory, store) = super::genesis_store(1);
     let session = session(&store, 64 << 20).await;
     let (plan, _) = session
         .prepare(
-            "SELECT key FROM storage_diff(4093, 4095) UNION ALL SELECT key FROM storage_diff(4092 + 1, 4095)",
+            "SELECT key_0 FROM table_changes('Ledger.Map', 1, 2) UNION ALL SELECT key_0 FROM table_changes('Ledger.Map', 0 + 1, 2)",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -556,11 +556,10 @@ async fn the_catalogue_says_what_a_row_of_each_relation_is() {
          WHERE table_schema = 'public' ORDER BY table_name",
     )
     .await;
-    let mut expected: Vec<_> = discovery::RELATIONS
+    let expected: Vec<_> = discovery::RELATIONS
         .iter()
         .map(|&(name, text)| vec![String::from(name), String::from(text)])
         .collect();
-    expected.push(vec![String::from("state"), String::new()]);
     assert_eq!(relations, expected);
     let [before, after] = discovery::ENTRY;
     let others = printed(
@@ -575,7 +574,7 @@ async fn the_catalogue_says_what_a_row_of_each_relation_is() {
     .await;
     assert_eq!(
         others,
-        [[String::from("Measure"), format!("{before}Measure.Writes{after}"), String::from("1")]]
+        [[String::from("Measure"), format!("{before}Measure.Writes{after}"), String::from("0")]]
     );
     let whole = rows(&mut session, "SELECT * FROM information_schema.tables LIMIT 1").await;
     let names: Vec<_> = whole.schema().fields().iter().map(|field| field.name().clone()).collect();

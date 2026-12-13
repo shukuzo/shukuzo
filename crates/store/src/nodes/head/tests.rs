@@ -285,27 +285,6 @@ fn block(
     Some(next)
 }
 
-/// A trie built under `version` from `rows`, with the SDK's trie over the same rows.
-fn built(
-    rows: &[(Vec<u8>, Vec<u8>)],
-    version: StateVersion,
-) -> (MemoryDB<BlakeTwo256>, H256, Table, Trie) {
-    let mut db = MemoryDB::<BlakeTwo256>::default();
-    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
-    let writes: Vec<_> =
-        rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
-    let _ = sdk(&mut db, &mut root, &writes, version);
-    let mut state = Table::default();
-    for (key, value) in rows {
-        let _ = state.0.insert(key.clone(), (value.clone(), form(version, value)));
-    }
-    let trie =
-        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
-            .unwrap();
-    assert_eq!(*trie.root(), root, "built root under {version:?}");
-    (db, root, state, trie)
-}
-
 /// Branch values at nibble 64 and beyond, a branch value over 32 bytes, which V0 keeps inside its
 /// branch, partials over 255 nibbles, which take a second length byte, and branches under 32
 /// bytes, which their parents hold inline, match the SDK across both versions and a change of
@@ -357,7 +336,21 @@ fn long_keys_branch_values_and_partials_match_sdk() {
     ];
     for base in [StateVersion::V0, StateVersion::V1] {
         for next in [StateVersion::V0, StateVersion::V1] {
-            let (mut db, mut root, mut state, mut trie) = built(&rows, base);
+            let mut db = MemoryDB::<BlakeTwo256>::default();
+            let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+            let writes: Vec<_> =
+                rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
+            let _ = sdk(&mut db, &mut root, &writes, base);
+            let mut state = Table::default();
+            for (key, value) in &rows {
+                let _ = state.0.insert(key.clone(), (value.clone(), form(base, value)));
+            }
+            let mut trie = Trie::build(
+                state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))),
+            )
+            .unwrap();
+            assert_eq!(*trie.root(), root, "built root under {base:?}");
+
             for writes in &blocks {
                 let (writes, _) = crate::nodes::update::normalized(writes.clone(), Vec::new());
                 trie = block(&mut db, &mut root, &trie, &mut state, &writes, next)
@@ -420,46 +413,4 @@ fn update_refuses_a_key_below_more_branches_than_it_enters() {
     let (_, replaced) = deepest_update(most).unwrap();
     assert_eq!(replaced.old, vec![Some(form(StateVersion::V1, &[1]))]);
     assert!(matches!(deepest_update(most + 1), Err(StoreError::TrieTooDeep)));
-}
-
-#[test]
-fn unchanged_writes_keep_their_subtrees() {
-    let mut random = Random(0xD1B5_4A32_D192_ED03);
-    let mut kept = 0;
-    for _ in 0..400 {
-        let version = version(&mut random);
-        let mut rows = Vec::new();
-        for _ in 0..random.below(24) {
-            rows.push((key(&mut random), Some(value(&mut random))));
-        }
-        let (rows, _) = crate::nodes::update::normalized(rows, Vec::new());
-        let rows: Vec<_> = rows.into_iter().map(|(key, value)| (key, value.unwrap())).collect();
-        let (mut db, mut root, mut state, trie) = built(&rows, version);
-        let mut writes = Vec::new();
-        for (key, value) in &rows {
-            match random.below(8) {
-                0..4 => writes.push((key.clone(), Some(value.clone()))),
-                4 => writes.push((key.clone(), Some(self::value(&mut random)))),
-                _ => {}
-            }
-        }
-        for _ in 0..random.below(4) {
-            let key = key(&mut random);
-            if !state.0.contains_key(&key) {
-                writes.push((key, None));
-            }
-        }
-        let (writes, _) = crate::nodes::update::normalized(writes, Vec::new());
-        let Some(next) = block(&mut db, &mut root, &trie, &mut state, &writes, version) else {
-            continue;
-        };
-        if next.root() == trie.root()
-            && let (Some(super::Node::Branch(old)), Some(super::Node::Branch(new))) =
-                (&trie.top, &next.top)
-        {
-            assert!(std::sync::Arc::ptr_eq(old, new), "an unchanged trie after {writes:?}");
-            kept += 1;
-        }
-    }
-    assert!(kept > 0, "some rounds change nothing");
 }

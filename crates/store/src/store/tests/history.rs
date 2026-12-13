@@ -82,7 +82,10 @@ fn changes_ranges_follow_the_file_ranges() {
 fn a_genesis_store_serves_its_closed_ranges() {
     let directory = scratch();
     let store = genesis(directory.path(), ARCHIVE);
-    extend(&store, store.chain().genesis().clone(), 63);
+    extend(&store, store.chain().genesis().clone(), 30);
+    assert!(store.history_file(0).is_none());
+    assert_eq!(store.history_files(), None);
+    extend(&store, store.authority_set().head().unwrap().header().clone(), 63);
     for range in 0..=1 {
         let file = store.history_file(range).unwrap();
         assert_eq!(file.range(), store.chain().changes_range(range).unwrap());
@@ -121,14 +124,4 @@ fn a_pruned_range_is_not_served() {
         assert!(store.history_file(range).is_none(), "range {range}");
     }
     assert_eq!(store.history_files(), Some(3..=3));
-}
-
-/// A store that closed no range serves none.
-#[test]
-fn a_store_without_a_closed_range_serves_none() {
-    let directory = scratch();
-    let store = genesis(directory.path(), ARCHIVE);
-    extend(&store, store.chain().genesis().clone(), 30);
-    assert!(store.history_file(0).is_none());
-    assert_eq!(store.history_files(), None);
 }

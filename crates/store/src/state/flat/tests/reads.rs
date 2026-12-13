@@ -1,17 +1,14 @@
-//! The flat rows' `block`, `ranges` and deleted rows over drained, closed and reopened history,
-//! and what one point read costs for each class of key (unchanged, written in the block's range,
-//! written since and absent) at the head, in a closed range and in the oldest range.
+//! Flat rows, ranges and deletions through drain, closing and reopen.
 
-use crate::import::history::point::tests::exact;
-use crate::import::history::point::{Absent, Provenance, Reads};
-use crate::state::flat::tests::{Fact, fact, facts};
-use crate::state::flat::{CHILDREN, MAIN};
-use crate::store::drain::tests::{History, drain_frozen};
 use core::iter;
 use core::ops::RangeInclusive;
+
 use redb::{ReadableDatabase as _, TableHandle as _};
-use shukuzo_core::merkle::Entry;
 use sp_storage::ChildInfo;
+
+use crate::state::flat;
+use crate::state::flat::tests::{self, Fact};
+use crate::store::drain::tests::History;
 
 /// Blocks per file range: two segments each.
 pub(crate) const N: u32 = 2 * crate::store::SEGMENT_BLOCKS;
@@ -47,9 +44,9 @@ fn rows(
     let read = store.core().state.begin_read().unwrap();
     let prefixed = child.prefixed_storage_key();
     (
-        keys.iter().map(|key| fact(&read, MAIN, key).map(flat)).collect(),
+        keys.iter().map(|key| tests::fact(&read, flat::MAIN, key).map(flat)).collect(),
         keys.iter()
-            .map(|key| fact(&read, CHILDREN, (prefixed.as_slice(), *key)).map(flat))
+            .map(|key| tests::fact(&read, flat::CHILDREN, (prefixed.as_slice(), *key)).map(flat))
             .collect(),
     )
 }
@@ -73,7 +70,7 @@ pub(crate) fn commit(
         let children =
             if children.is_empty() { Vec::new() } else { vec![(child.clone(), children)] };
         assert_eq!(history.commit(main, children).number, block);
-        drain_frozen(&history.store);
+        crate::store::drain::tests::drain_frozen(&history.store);
         if (block + 1).is_multiple_of(N) {
             history.store.close_all().unwrap();
         }
@@ -174,264 +171,18 @@ fn drained_writes(block: u32) -> Writes {
     Writes { main, children }
 }
 
-/// What one point read cost: flat rows got, files read and pages each decoded or took from the
-/// cache.
-#[derive(Debug, PartialEq, Eq)]
-struct Cost {
-    rows: usize,
-    files: usize,
-    pages: u64,
-}
-
-/// What a point read costs: its row gets, files and page visits with its pages cached, and the
-/// row gets and page decodes it takes with the store's caches empty.
-struct Measured {
-    cost: Cost,
-    cold: u64,
-}
-
-/// Reads `key` of `entry` at `block` as an SDK point read does, with the block's provenance,
-/// returning the version's block and value and what the read cost; the second read of each pair
-/// is measured, so the first warms the store's caches.
-fn point(
-    store: &crate::Store,
-    entry: &Entry,
-    key: &[u8],
-    block: u32,
-) -> (Option<(u32, Vec<u8>)>, Measured) {
-    // reason: a read's device reads are counted with none of its pages in the store's caches
-    // and the files' fences in memory: the row's leaf and each page the read decodes.
-    store.core().cache.clear();
-    store.core().values.clear();
-    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
-    let (_, warm) = read_point(store, entry, key, block);
-    let cold = u64::try_from(crate::probe::tests::counted(crate::probe::Site::FlatRowGot)).unwrap()
-        + warm
-            .iter()
-            .map(
-                |crate::import::cursor::FileReads {
-                     file: _,
-                     bytes: _,
-                     payloads: decodes,
-                     metadata: _,
-                     cached: _,
-                 }| decodes,
-            )
-            .sum::<u64>();
-    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
-    let (row, reads) = read_point(store, entry, key, block);
-    let row = row.unwrap().map(|row| stored(&row));
-    let cost = Cost {
-        rows: crate::probe::tests::counted(crate::probe::Site::FlatRowGot),
-        files: reads.len(),
-        pages: reads
-            .iter()
-            .map(
-                |crate::import::cursor::FileReads {
-                     file: _,
-                     bytes: _,
-                     payloads: decodes,
-                     metadata: _,
-                     cached,
-                 }| decodes + cached,
-            )
-            .sum(),
-    };
-    (row, Measured { cost, cold })
-}
-
-/// One point read of `key` of `entry` at `block`, with the block's provenance.
-fn read_point(
-    store: &crate::Store,
-    entry: &Entry,
-    key: &[u8],
-    block: u32,
-) -> (Result<Option<crate::file::Row>, crate::StoreError>, Reads) {
-    exact(
-        store.core(),
-        &store.chain().genesis_hash(),
-        entry,
-        key,
-        block,
-        &crate::store::Hold::Work(store.core().lease(block)),
-        Absent::Captured(None),
-        Provenance::Reported,
-        &mut shukuzo_core::memory::Charge::default(),
-    )
-}
-
-/// The block and the value a row of a file holds.
-fn stored(row: &crate::file::Row) -> (u32, Vec<u8>) {
-    let value = crate::file::storage(row.payload()).unwrap();
-    (row.block, Vec::from(value.unwrap().bytes))
-}
-
-/// Four classes of key, each read at the head (a block of the flat state or after it), in the
-/// open range below it, in a closed range and in the oldest range. A key unchanged since before
-/// the block, and an absent key, read their flat row alone at every block. A key written in the
-/// block's range at or before it reads its version from the generation, the range's key index or,
-/// once the range closed, its row and the range's Keys. A key written since the block reads its
-/// row and the Keys of the range holding its version, after those of the block's range where the
-/// key was written there only later. Closed and oldest ranges cost the same in every class; an
-/// unchanged or absent key reads there no file, its range's kept fences answering with no
-/// reader; and no read takes more than three device reads: its pages and its row.
-#[test]
-fn point_reads_cost_the_same_by_class_at_every_block() {
-    let child = ChildInfo::new_default(b"child");
-    let [kept, every, since] = [0, 1, 2].map(|suffix| key(0x31, suffix));
-    let absent = key(0x31, 9);
-    let mut history = History::new(
-        N,
-        vec![(None, vec![(kept.clone(), Some(vec![7; 40])), (since.clone(), Some(vec![9; 40]))])],
-    );
-    commit(&mut history, N..=4 * N - 1, class_writes, &child);
-    history.store.close_all().unwrap();
-    // The head range stays open: its first segment drains, its next blocks stay in their
-    // generation.
-    commit(&mut history, 4 * N..=4 * N + 40, class_writes, &child);
-    let store = &history.store;
-    let published = store.core().published.load_full();
-    assert_eq!(published.published.drained(), 4 * N + crate::store::SEGMENT_BLOCKS - 1);
-    assert!(crate::state::index::covering(&published.published.indexes, 4 * N).is_some());
-    drop(published);
-    let entry = Entry::Main(Entry::of(&kept).into_owned());
-    let cases = class_cases(&[&kept, &every, &since, &absent]);
-    let mut costs = Vec::new();
-    for Case { class, key, places } in cases {
-        for Place { name: place, block, expected } in places {
-            let (found, taken) = point(store, &entry, key, block);
-            assert_eq!(found, expected, "{class} at {place}");
-            costs.push((class, place, taken));
-        }
-    }
-    // reason: a block in a closed range consults that range's Keys before the row, whose files
-    // the publication's range record names and whose kept fences answer a miss with no page and
-    // no reader; an index in memory does so elsewhere.
-    let row = Cost { rows: 1, files: 0, pages: 0 };
-    for class in ["absent", "unchanged"] {
-        for place in ["head", "open", "closed", "oldest"] {
-            assert_eq!(measured(&costs, class, place).cost, row, "{class} at {place}");
-            assert_eq!(measured(&costs, class, place).cold, 1, "{class} at {place}");
-        }
-    }
-    for class in ["unchanged", "written", "since", "absent"] {
-        let closed = measured(&costs, class, "closed");
-        let oldest = measured(&costs, class, "oldest");
-        assert_eq!(closed.cost, oldest.cost, "{class}");
-    }
-    assert_eq!(
-        measured(&costs, "since", "closed").cost.files,
-        2,
-        "the block's range, then the version's"
-    );
-    // reason: no version here is an array, so no read takes a fourth device read for an
-    // earlier range's array page.
-    for (class, place, taken) in &costs {
-        assert!(
-            taken.cold <= 3,
-            "{class} at {place} reads its row and at most two pages from the device: {}",
-            taken.cold
-        );
-    }
-}
-
-/// The block read at a place and the version found there.
-struct Place {
-    name: &'static str,
-    block: u32,
-    expected: Option<(u32, Vec<u8>)>,
-}
-
-/// A class of key: its name, its key and its places.
-struct Case<'key> {
-    class: &'static str,
-    key: &'key [u8],
-    places: [Place; 4],
-}
-
-fn place(name: &'static str, block: u32, expected: Option<(u32, Vec<u8>)>) -> Place {
-    Place { name, block, expected }
-}
-
-/// The point-read test's classes of key, given as kept, every, since and absent.
-fn class_cases<'key>(keys: &[&'key [u8]; 4]) -> [Case<'key>; 4] {
-    let &[kept, every, since, absent] = keys;
-    let imported = N - 1;
-    [
-        Case {
-            class: "unchanged",
-            key: kept,
-            places: [
-                place("head", 4 * N + 39, Some((imported, vec![7; 40]))),
-                place("open", 4 * N + 10, Some((imported, vec![7; 40]))),
-                place("closed", 3 * N + 30, Some((imported, vec![7; 40]))),
-                place("oldest", N + 30, Some((imported, vec![7; 40]))),
-            ],
-        },
-        Case {
-            class: "written",
-            key: every,
-            places: [
-                place("head", 4 * N + 39, Some((4 * N + 39, value(4 * N + 39)))),
-                place("open", 4 * N + 10, Some((4 * N + 10, value(4 * N + 10)))),
-                place("closed", 3 * N + 30, Some((3 * N + 30, value(3 * N + 30)))),
-                place("oldest", N + 30, Some((N + 30, value(N + 30)))),
-            ],
-        },
-        Case {
-            class: "since",
-            key: since,
-            places: [
-                place("head", 4 * N + 39, Some((4 * N + 20, value(4 * N + 20)))),
-                place("open", 4 * N + 10, Some((3 * N + 40, value(3 * N + 40)))),
-                place("closed", 3 * N + 30, Some((N + 20, value(N + 20)))),
-                place("oldest", N + 10, Some((imported, vec![9; 40]))),
-            ],
-        },
-        Case {
-            class: "absent",
-            key: absent,
-            places: [
-                place("head", 4 * N + 39, None),
-                place("open", 4 * N + 10, None),
-                place("closed", 3 * N + 30, None),
-                place("oldest", N + 30, None),
-            ],
-        },
-    ]
-}
-
-/// A block's writes in the point-read test: its entry written in every block, and another in
-/// three.
-fn class_writes(block: u32) -> Writes {
-    let mut main = vec![(key(0x31, 1), Some(value(block)))];
-    if [N + 20, 3 * N + 40, 4 * N + 20].contains(&block) {
-        main.push((key(0x31, 2), Some(value(block))));
-    }
-    Writes { main, children: Vec::new() }
-}
-
-/// The cost measured for `class` at `place`.
-fn measured<'costs>(
-    costs: &'costs [(&str, &str, Measured)],
-    class: &str,
-    place: &str,
-) -> &'costs Measured {
-    &costs.iter().find(|(held, at, _)| *held == class && *at == place).unwrap().2
-}
-
 /// Every flat row, main then child, by key.
 fn all(store: &crate::Store) -> Vec<(Vec<u8>, Vec<u8>, Flat)> {
     let read = store.core().state.begin_read().unwrap();
-    let (main, main_stray) = facts(&read, MAIN);
-    let (children, child_stray) = facts(&read, CHILDREN);
+    let (main, main_stray) = tests::facts(&read, flat::MAIN);
+    let (children, child_stray) = tests::facts(&read, flat::CHILDREN);
     assert_eq!((main_stray, child_stray), (0, 0));
     let mut rows = Vec::new();
     for (key, fact) in main {
         rows.push((Vec::new(), key, flat(fact)));
     }
     for (key, fact) in children {
-        let (child, key) = <crate::state::flat::ChildKey as redb::Value>::from_bytes(&key);
+        let (child, key) = <flat::ChildKey as redb::Value>::from_bytes(&key);
         rows.push((Vec::from(child), Vec::from(key), flat(fact)));
     }
     rows
@@ -469,7 +220,7 @@ fn flat_rows_keep_their_derived_fields_across_reopen() {
         .get(crate::store::FLAT_ROWS)
         .unwrap()
         .map(|version| version.value());
-    assert_eq!(version, Some(crate::state::flat::VERSION));
+    assert_eq!(version, Some(flat::VERSION));
     drop(read);
     history.verify(&main, &children);
 }

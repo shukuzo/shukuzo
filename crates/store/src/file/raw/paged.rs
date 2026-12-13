@@ -1580,20 +1580,14 @@ fn read_dictionary(
         .and_then(|cached| cached.cache.get(&cached.file, Role::Dictionary, at, length32, crc));
     let frame = match held {
         Some(frame) => frame,
-        None => {
-            crate::probe::reach(crate::probe::Site::DictionaryMissed);
-            match cached {
-                Some(cached) => cached.cache.or_insert(
-                    &cached.file,
-                    Role::Dictionary,
-                    at,
-                    length32,
-                    crc,
-                    || initialize_dictionary(file, reading, dictionary),
-                )?,
-                None => initialize_dictionary(file, reading, dictionary)?,
+        None => match cached {
+            Some(cached) => {
+                cached.cache.or_insert(&cached.file, Role::Dictionary, at, length32, crc, || {
+                    initialize_dictionary(file, reading, dictionary)
+                })?
             }
-        }
+            None => initialize_dictionary(file, reading, dictionary)?,
+        },
     };
     // reason: only a dictionary initializer writes this cache role.
     let Frame::Dictionary(prepared) = frame else {
@@ -2438,7 +2432,6 @@ impl<'file> Pages<'file> {
     /// versions, the value pages it owns, its key under its fence and, on the region's last
     /// fenced page, its key the region's.
     fn check_long(&self, page: usize, bytes: &[u8]) -> Result<Header, StoreError> {
-        crate::probe::reach(crate::probe::Site::LongHeaderChecked(crate::probe::Seen(self)));
         if u64::from(self.index.ordinal(page)) + 1 != self.ordinal_after(page) {
             return Err(StoreError::MalformedPage);
         }

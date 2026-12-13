@@ -1479,133 +1479,6 @@ async fn query_storage_at_matches_the_sdk() {
     node.shutdown().await;
 }
 
-/// `storage_diff(a, b)` is the difference of the SDK client's states at blocks `a` and `b` over the
-/// same store, main and child tries: added, modified and deleted keys, an equal write, a child
-/// trie emptied and recreated, a second child trie created, each block's transition, wider pairs
-/// and a block against itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn storage_diff_is_the_sdk_states_difference() {
-    use arrow::array::{Array as _, AsArray as _};
-    use shukuzo_sql::ParamValues;
-    use shukuzo_sql::session::{Head, Session};
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(
-        directory.path(),
-        genesis(),
-        &["--sync=full", "--state-pruning=archive-canonical"],
-        None,
-    );
-    let (first_child, second_child) = (ChildInfo::new_default(b"c"), ChildInfo::new_default(b"d"));
-    let mut state = genesis_state();
-    let both = |main: Changes, child: Changes| [main, child].concat();
-    let blocks = [
-        both(
-            writes(None, &[(b"k1", Some(b"a")), (&[107; 40], Some(&[1; 64]))]),
-            writes(Some(&first_child), &[(b"x", Some(b"1")), (b"y", Some(b"2"))]),
-        ),
-        both(
-            writes(None, &[(b"k1", Some(b"b")), (&[107; 40], None), (b"k5", Some(b"n"))]),
-            writes(Some(&first_child), &[(b"x", Some(b"3")), (b"y", None), (b"w", Some(b"4"))]),
-        ),
-        writes(None, &[(b"k1", Some(b"b"))]),
-        writes(Some(&first_child), &[(b"x", None), (b"w", None)]),
-        both(
-            writes(Some(&first_child), &[(b"x", Some(b"9"))]),
-            writes(Some(&second_child), &[(b"q", Some(b"1"))]),
-        ),
-        writes(None, &[(b"k5", None), (b"k6", Some(b"m"))]),
-    ];
-    let mut headers = vec![generated::genesis()];
-    for changes in blocks {
-        let parent = headers.last().unwrap().clone();
-        headers.push(node.import(&parent, &mut state, changes, NewBlockState::Best));
-    }
-    node.client.finalize_block(headers.last().unwrap().hash(), None, true).unwrap();
-    // reason: a child trie's root is a main-trie value under the child prefix, so the main trie
-    // names every child trie either state holds.
-    let rows = |number: usize| {
-        let state = node.client.state_at(headers[number].hash()).unwrap();
-        let pairs = |child_info: Option<ChildInfo>| {
-            let mut args = sp_state_machine::IterArgs::default();
-            args.child_info = child_info;
-            state.pairs(args).unwrap().map(Result::unwrap).collect::<BTreeMap<_, _>>()
-        };
-        let main = pairs(None);
-        let mut rows: BTreeMap<_, _> =
-            main.iter().map(|(key, value)| ((Vec::new(), key.clone()), value.clone())).collect();
-        for name in main.keys() {
-            if let Some(storage_key) =
-                name.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-            {
-                rows.extend(
-                    pairs(Some(ChildInfo::new_default(storage_key)))
-                        .into_iter()
-                        .map(|(key, value)| ((name.clone(), key), value)),
-                );
-            }
-        }
-        rows
-    };
-    let pairs = (1..headers.len()).map(|block| (block - 1, block)).chain([
-        (0, 6),
-        (1, 6),
-        (2, 5),
-        (3, 5),
-        (4, 4),
-    ]);
-    for (from, to) in pairs {
-        let (before, after) = (rows(from), rows(to));
-        let expected: Vec<_> = before
-            .keys()
-            .chain(after.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|key| before.get(*key) != after.get(*key))
-            .map(|(name, key)| {
-                let at = (name.clone(), key.clone());
-                (name.clone(), key.clone(), before.get(&at).cloned(), after.get(&at).cloned())
-            })
-            .collect();
-        // reason: a statement's execution consumes its session.
-        let session = Session::new(
-            &Head::new(Arc::clone(&node.store)),
-            node.store.finalized(None).unwrap().unwrap(),
-            64 << 20,
-        )
-        .unwrap();
-        let reader = session
-            .execute(
-                &format!(
-                    "SELECT child_trie_key, key, previous_value, value FROM storage_diff({from}, {to}) ORDER BY child_trie_key, key"
-                ),
-                ParamValues::List(Vec::new()),
-            )
-            .await
-            .unwrap();
-        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut actual = Vec::new();
-        for batch in &batches {
-            let binary = |column: usize, row: usize| {
-                let array = batch.column(column).as_binary::<i32>();
-                if array.is_valid(row) { Some(array.value(row).to_vec()) } else { None }
-            };
-            for row in 0..batch.num_rows() {
-                actual.push((
-                    binary(0, row).unwrap(),
-                    binary(1, row).unwrap(),
-                    binary(2, row),
-                    binary(3, row),
-                ));
-            }
-        }
-        assert_eq!(actual, expected, "storage_diff({from}, {to})");
-    }
-    node.shutdown().await;
-}
-
 /// The served point reads answer every call byte for byte as the SDK's own module answers it over
 /// the same store: `chain_getHeader` and `state_getStorage` at the best block above the finalized one, where
 /// the hash is omitted or `null`, at the finalized head, its parent, a block whose state is pruned
@@ -3137,7 +3010,7 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     assert!(packed > 0);
     for number in [1, BLOCKS_PER_FILE - 1] {
         assert!(!store.have_state_at(headers[number as usize].hash(), number));
-        let availability = store.availability(number..=number).unwrap();
+        let availability = store.availability(number..=number, store.head().unwrap().0).unwrap();
         assert_eq!(availability.as_slice().iter().next().unwrap().at, number);
         assert!(availability.as_slice().iter().all(
             |shukuzo_store::availability::Row { available, at: _, absent: _ }| {

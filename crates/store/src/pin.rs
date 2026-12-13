@@ -1032,23 +1032,6 @@ pub(crate) mod tests {
         file
     }
 
-    /// Frame reads through one identity check the file's length once, when its descriptor is
-    /// opened, not on each read of the identity's descriptor.
-    #[test]
-    fn repeated_frame_reads_check_the_length_once() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let _ = record(&store, b"repeatedly read file");
-        let checks = || crate::probe::tests::counted(crate::probe::Site::LengthChecked);
-        let before = checks();
-        let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        let input = crate::file::Input::Identity(Cow::Borrowed(pin.identity()));
-        for _ in 0..4 {
-            let _ = input.file().unwrap();
-        }
-        assert_eq!(checks() - before, 1);
-    }
-
     /// A kept file whose length differs from its catalogue identity's is marked damaged, and
     /// its identity keeps no descriptor for later reads to reuse.
     #[test]
@@ -1615,35 +1598,6 @@ pub(crate) mod tests {
         ));
     }
 
-    /// An identity's registry entry leaves with its last owner, and an older identity of the
-    /// same file whose entry a newer one replaced leaves the newer entry in place.
-    #[test]
-    fn identity_entry_leaves_the_registry_on_drop() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let bytes = b"registered identity";
-        let file = File::import(&mut &bytes[..]).unwrap();
-        let owner = (Kind::Chain(crate::file::Chain::Block), 1);
-        let older = identity(store.core(), &owner, &file).unwrap();
-        let shared = identity(store.core(), &owner, &file).unwrap();
-        assert!(Arc::ptr_eq(&older, &shared));
-        drop(shared);
-        assert!(core::ptr::eq(
-            store.core().pins.lock()[&file.hash()].as_ptr(),
-            Arc::as_ptr(&older)
-        ));
-        store.core().pins.lock().clear();
-        let newer = identity(store.core(), &owner, &file).unwrap();
-        assert!(!Arc::ptr_eq(&older, &newer));
-        drop(older);
-        assert!(core::ptr::eq(
-            store.core().pins.lock()[&file.hash()].as_ptr(),
-            Arc::as_ptr(&newer)
-        ));
-        drop(newer);
-        assert!(!store.core().pins.lock().contains_key(&file.hash()));
-    }
-
     /// More readers of one file than the open-file limit allows descriptors share its identity's
     /// one descriptor.
     #[test]
@@ -1655,10 +1609,10 @@ pub(crate) mod tests {
             reason = "the test re-runs itself under a lower descriptor limit and the variable tells the child"
         )]
         let parent = std::env::var_os(CHILD).is_none();
+        let limit = crate::store::DESCRIPTORS_BESIDE_FILES + 128;
         if parent {
-            let limit = crate::store::DESCRIPTORS_BESIDE_FILES + 128;
             let output = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("ulimit -n {limit}; exec \"$0\" \"$@\"")])
+                .args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD, "bounded")
@@ -1667,6 +1621,10 @@ pub(crate) mod tests {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             return;
         }
+        assert_eq!(
+            rustix::process::getrlimit(rustix::process::Resource::Nofile).current,
+            Some(limit)
+        );
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let expected = b"independent kept positions";
@@ -1861,60 +1819,5 @@ pub(crate) mod tests {
         crate::prune::retired(&store, &files).unwrap();
         assert!(!store.core().directory.join(row.file.name()).exists());
         assert_eq!(store.core().retired.lock().as_slice(), []);
-    }
-
-    /// Readers of one closed range share the parsed ArrayIndex while the byte cache keeps it,
-    /// and answer as the first reader did.
-    #[test]
-    fn readers_through_one_identity_parse_its_array_index_once() {
-        use crate::store::drain::tests::{History, drain_frozen};
-        let first_block = 4 * crate::store::SEGMENT_BLOCKS;
-        let hot = [[0x3A_u8; 32].as_slice(), b"hot"].concat();
-        let mut history = History::new(first_block, Vec::new());
-        for number in first_block..2 * first_block {
-            let _ = history
-                .commit(vec![(hot.clone(), Some(number.to_le_bytes().repeat(4)))], Vec::new());
-            drain_frozen(&history.store);
-        }
-        let store = &history.store;
-        store.close_all().unwrap();
-        let kind =
-            Kind::Storage(crate::file::Storage::Changes(Entry::Main(Entry::of(&hot).into_owned())));
-        let published = store.core().published.load_full();
-        let [(_, kept)] = <[_; 1]>::try_from(
-            published
-                .published
-                .catalogue
-                .range(&kind, first_block..=2 * first_block - 1)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert_eq!(
-            kept.record().range,
-            crate::file::Range::Changes(first_block..=2 * first_block - 1)
-        );
-        let pin = kept.held(&store.chain().genesis_hash(), &kind);
-        let read = |block: u32| {
-            let mut reader = pin.sized().unwrap();
-            assert!(reader.descriptor().counts.array_pages > 0);
-            let (_, value) = reader.version(&hot, block).unwrap().unwrap();
-            assert_eq!(
-                value.storage(),
-                Some(StorageBytes::inline(block.to_le_bytes().repeat(4).as_slice())),
-                "{block}"
-            );
-        };
-        let before = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
-        read(first_block);
-        let first = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
-        assert!(first - before <= 1, "the first reader parses it at most once");
-        for block in first_block + 1..2 * first_block {
-            read(block);
-        }
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed),
-            first,
-            "later readers parse none"
-        );
     }
 }

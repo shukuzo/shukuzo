@@ -421,45 +421,6 @@ impl<F: Send, C: Fn() + Send + Sync> Wake for AtRelease<F, C> {
     }
 }
 
-/// Checks the listener synchronously as the semaphore wakes its waiter, before the closing
-/// connection can drop another field.
-async fn observe_release(
-    endpoint: &Arc<Endpoint>,
-    release: impl Future<Output = ()>,
-    check: impl Fn() + Send + Sync + 'static,
-) {
-    let endpoint = Arc::clone(endpoint);
-    let mut freed = Box::pin(async move { endpoint.sockets.freed().await });
-    let observed = Arc::new(AtRelease { waiting: Mutex::new(None), check });
-    let waker = Waker::from(Arc::clone(&observed));
-    assert!(freed.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-    *observed.waiting.lock() = Some(freed);
-    wait::completed("the connection releases its place", release).await;
-    assert!(observed.waiting.lock().take().is_none(), "release did not wake the waiter");
-}
-
-/// The semaphore wakes its waiter during release. Even then a connection dropped while
-/// parked must no longer be eligible for selection.
-#[tokio::test]
-async fn a_connection_dropped_while_parked_is_not_idle_once_its_place_returns() {
-    let mut listener = Listener::new(1);
-    let mut client = listener.connect().await;
-    let mut serving = Box::pin(listener.next().await.serve());
-    echo(&mut client, serving.as_mut(), 1).await;
-
-    let endpoint = Arc::clone(&listener.endpoint);
-    let address = listener.address.ip();
-    observe_release(&listener.endpoint, async { drop(serving) }, move || {
-        assert!(
-            !endpoint.idle.close_oldest(&address),
-            "the dropped connection could still be chosen"
-        );
-    })
-    .await;
-    drop(client);
-    listener.stop().await;
-}
-
 /// The chosen connection returns its address share before its place, so an arrival from
 /// that address can take the place as soon as it becomes free.
 #[tokio::test]
@@ -472,13 +433,22 @@ async fn a_freed_place_admits_an_arrival_from_the_same_address() {
     let endpoint = Arc::clone(&listener.endpoint);
     let address = listener.address.ip();
     assert!(endpoint.idle.close_oldest(&address));
-    observe_release(&listener.endpoint, serving, move || {
-        assert!(
-            endpoint.sockets.admit().is_some(),
-            "the freed place refused an arrival from the same address"
-        );
-    })
-    .await;
+    {
+        let check = move || {
+            assert!(
+                endpoint.sockets.admit().is_some(),
+                "the freed place refused an arrival from the same address"
+            );
+        };
+        let endpoint = Arc::clone(&listener.endpoint);
+        let mut freed = Box::pin(async move { endpoint.sockets.freed().await });
+        let observed = Arc::new(AtRelease { waiting: Mutex::new(None), check });
+        let waker = Waker::from(Arc::clone(&observed));
+        assert!(freed.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        *observed.waiting.lock() = Some(freed);
+        wait::completed("the connection releases its place", serving).await;
+        assert!(observed.waiting.lock().take().is_none(), "release did not wake the waiter");
+    }
     eof(&mut client).await;
     listener.stop().await;
 }

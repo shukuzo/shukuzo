@@ -25,7 +25,7 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
     let budget = Arc::new(Budget::new(256 << 20).unwrap());
     let head = store.finalized(None).unwrap().unwrap();
     let inputs = [shukuzo_store::import::Requested {
-        entries: Some(BTreeSet::from([entry.clone()])),
+        entries: BTreeSet::from([entry.clone()]),
         blocks: blocks.clone(),
     }];
     let history = store.history(&head, &inputs, Some(&budget)).unwrap();

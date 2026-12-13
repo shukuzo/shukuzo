@@ -45,7 +45,7 @@ fn answer<E: CodeExecutor + RuntimeVersionOf + ReadRuntimeVersion + Clone + 'sta
     executor: &E,
     recorded: &Recorded,
     substitutes: &[Substitute],
-) -> [Answer; 3] {
+) -> ([Answer; 3], Option<Vec<u8>>) {
     let backend: TrieBackend<MemoryDB<BlakeTwo256>, BlakeTwo256> =
         sp_state_machine::create_proof_check_backend(
             recorded.parent.state_root,
@@ -129,7 +129,8 @@ fn answer<E: CodeExecutor + RuntimeVersionOf + ReadRuntimeVersion + Clone + 'sta
             },
         }
     };
-    [call(CALLS[0], &[]), call(CALLS[1], &[]), call(CALLS[2], &block)]
+    let answers = [call(CALLS[0], &[]), call(CALLS[1], &[]), call(CALLS[2], &block)];
+    (answers, fetcher.as_ref().map(|_| runtime.hash))
 }
 
 /// Every recorded runtime's answers through Shukuzo's executor equal the SDK executor's, each
@@ -138,25 +139,29 @@ fn answer<E: CodeExecutor + RuntimeVersionOf + ReadRuntimeVersion + Clone + 'sta
 fn runtimes_answer_as_the_sdk() {
     let substitutes = substitutes();
     let recordings = recordings();
-    assert!(
-        recordings
-            .iter()
-            .any(|recorded| substitutes.iter().any(|substitute| substitute.spec == recorded.spec)),
-        "a recorded runtime executes under the substitute"
-    );
+    let mut substituted = false;
     let (sdk, ours) = (crate::sdk(), crate::ours());
     for recorded in &recordings {
-        let answers = answer(&sdk, recorded, &substitutes);
+        let (answers, selected) = answer(&sdk, recorded, &substitutes);
         assert_eq!(
             answers[2].root, recorded.block.header.state_root,
             "spec {}: post-state root",
             recorded.spec
         );
+        if let Some(hash) = &selected {
+            assert!(substitutes.iter().any(|substitute| {
+                substitute.spec == recorded.spec
+                    && substitute.first <= recorded.parent.number
+                    && <BlakeTwo256 as Hash>::hash(&substitute.code).as_bytes() == hash.as_slice()
+            }));
+            substituted = true;
+        }
         assert_eq!(
             answer(&ours, recorded, &substitutes),
-            answers,
+            (answers, selected),
             "spec {}: answers",
             recorded.spec
         );
     }
+    assert!(substituted, "a recorded block executes under an eligible substitute");
 }

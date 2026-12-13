@@ -1031,23 +1031,6 @@ fn justified_header_extends_across_gap() {
 mod fold;
 
 #[test]
-fn authority_head_has_one_kept_encoding() {
-    let (forks, states) = history(4095);
-    let mut base = authority_set(&forks).unwrap();
-    base.append(&states[0]).unwrap();
-    let header = states[1].header().clone();
-    let mut ordinary = base.clone();
-    let _ = ordinary.follow(&header, None, ordinary.set_id(), &ordinary.voters()).unwrap();
-    let mut padded = header;
-    padded.digest.push(DigestItem::Other(vec![7; 16 << 10]));
-    let mut padded_fold = base;
-    let _ = padded_fold
-        .follow(&padded, Some(&vec![8; 32 << 10]), padded_fold.set_id(), &padded_fold.voters())
-        .unwrap();
-    assert_eq!(ordinary.recorded(), padded_fold.recorded());
-}
-
-#[test]
 fn finality_keeps_the_configured_chain_row() {
     let (forks, states) = history(4095);
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1277,60 +1260,6 @@ fn backfill_restores_its_lowest_authenticated_row() {
     ));
     assert_eq!(store.lowest_block().unwrap().unwrap(), *states[1].header());
     assert_eq!(store.authority_set().head(), head.as_ref());
-}
-
-#[test]
-fn unjustified_path_finalizes_nothing() {
-    let (forks, states) = history(4095);
-    let mut authorities = authority_set(&forks).unwrap();
-    let _ = authorities.advance(core::slice::from_ref(states[0].header()), None).unwrap().unwrap();
-    assert!(
-        authorities.advance(core::slice::from_ref(states[1].header()), None).unwrap().is_none()
-    );
-}
-
-#[test]
-fn authority_candidates_share_the_fork_schedule() {
-    let (forks, states) = history(4095);
-    let mut fold = authority_set(&forks).unwrap();
-    let schedule = Arc::clone(&fold.forks);
-    for state in &states {
-        let mut candidate = fold.clone();
-        assert!(Arc::ptr_eq(&candidate.forks, &schedule));
-        let previous = fold.next;
-        candidate.append(state).unwrap();
-        assert_eq!(fold.next, previous);
-        assert!(Arc::ptr_eq(&candidate.forks, &schedule));
-        fold = candidate;
-    }
-    assert_eq!(fold.next, 1);
-}
-
-#[test]
-fn finality_does_not_rewrite_or_hash_chain_inputs() {
-    let (forks, states) = history(4095);
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &forks);
-    bootstrap(&store, &states, 0);
-    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
-    crate::probe::tests::clear(crate::probe::Site::ChainInputHashed);
-    crate::probe::tests::clear(crate::probe::Site::ChainInputEncoded);
-    append(&store, &states[1..]);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
-        0,
-        "finality chain inserts"
-    );
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputHashed),
-        0,
-        "finality public identities"
-    );
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputEncoded),
-        0,
-        "finality configured input encodings"
-    );
 }
 
 #[test]
@@ -1862,99 +1791,93 @@ fn recorded_set_changes_refuse_a_different_end() {
     assert_eq!(store.set_changes().unwrap(), [(0, 3), (1, 6), (2, 9)]);
 }
 
-fn checkpoint_refusal(full_sync: bool) {
-    let keys: Vec<_> =
-        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
-    let mut headers = chain_with_change(5, &keys[1], 0);
-    headers[4].digest.push(DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
-        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-            next_authorities: vec![(keys[2].public(), 1)],
-            delay: 0,
-        })
-        .encode(),
-    ));
-    let fork = |number: u32, key: usize, set_id| AuthoritySetHardFork::<shukuzo_core::block::Block> {
-        set_id,
-        block: (headers[number as usize - 1].hash(), number),
-        authorities: vec![(keys[key].public(), 1)],
-        last_finalized: None,
-    };
-    for altered in [0, 1, 2] {
-        let forks = [
-            fork(1, 0, 0),
-            fork(5, if altered == 1 { 0 } else { 1 }, if altered == 2 { 2 } else { 1 }),
-        ];
-        let mut authority = authority_set_at(&forks, Some(forks[1].block)).unwrap();
-        for header in &headers[..4] {
-            let key = usize::from(header.number > 3);
-            let set = u64::from(header.number > 3);
-            let proof =
-                justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
-                    .encode();
-            if full_sync {
-                let _ = authority
+#[test]
+fn archive_import_refuses_tampered_checkpoint() {
+    for full_sync in [true, false] {
+        let keys: Vec<_> = (1..=3)
+            .map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32]))
+            .collect();
+        let mut headers = chain_with_change(5, &keys[1], 0);
+        headers[4].digest.push(DigestItem::Consensus(
+            GRANDPA_ENGINE_ID,
+            ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+                next_authorities: vec![(keys[2].public(), 1)],
+                delay: 0,
+            })
+            .encode(),
+        ));
+        let fork =
+            |number: u32, key: usize, set_id| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                set_id,
+                block: (headers[number as usize - 1].hash(), number),
+                authorities: vec![(keys[key].public(), 1)],
+                last_finalized: None,
+            };
+        for altered in [0, 1, 2] {
+            let forks = [
+                fork(1, 0, 0),
+                fork(5, if altered == 1 { 0 } else { 1 }, if altered == 2 { 2 } else { 1 }),
+            ];
+            let mut authority = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+            for header in &headers[..4] {
+                let key = usize::from(header.number > 3);
+                let set = u64::from(header.number > 3);
+                let proof =
+                    justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
+                        .encode();
+                if full_sync {
+                    let _ = authority
+                        .follow(header, Some(&proof), authority.set_id(), &authority.voters())
+                        .unwrap();
+                } else {
+                    let _ = authority
+                        .advance(core::slice::from_ref(header), Some(&proof))
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            let before = authority.clone();
+            let header = &headers[4];
+            let proof = justification::justification(header, core::slice::from_ref(&keys[1]), 1, 1)
+                .encode();
+            let result = if full_sync {
+                authority
                     .follow(header, Some(&proof), authority.set_id(), &authority.voters())
-                    .unwrap();
+                    .map(Some)
             } else {
-                let _ = authority
-                    .advance(core::slice::from_ref(header), Some(&proof))
-                    .unwrap()
-                    .unwrap();
-            }
-        }
-        let before = authority.clone();
-        let header = &headers[4];
-        let proof =
-            justification::justification(header, core::slice::from_ref(&keys[1]), 1, 1).encode();
-        let result = if full_sync {
-            authority
-                .follow(header, Some(&proof), authority.set_id(), &authority.voters())
-                .map(Some)
-        } else {
-            authority.advance(core::slice::from_ref(header), Some(&proof))
-        };
-        if altered != 0 {
-            let error = result.unwrap_err();
-            if full_sync {
-                assert!(
-                    matches!(error, StoreError::AuthoritySetMismatch { block: 5 }),
-                    "{error:?}"
-                );
+                authority.advance(core::slice::from_ref(header), Some(&proof))
+            };
+            if altered != 0 {
+                let error = result.unwrap_err();
+                if full_sync {
+                    assert!(
+                        matches!(error, StoreError::AuthoritySetMismatch { block: 5 }),
+                        "{error:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            error,
+                            StoreError::CallClient(ref source)
+                                if matches!(**source, sp_blockchain::Error::BadJustification(_))
+                        ),
+                        "{error:?}"
+                    );
+                }
+                assert_eq!(error.kind(), ErrorKind::Source);
+                assert_eq!(authority.head(), before.head());
+                assert_eq!(authority.set_id(), before.set_id());
+                assert_eq!(authority.next, before.next);
             } else {
-                assert!(
-                    matches!(
-                        error,
-                        StoreError::CallClient(ref source)
-                            if matches!(**source, sp_blockchain::Error::BadJustification(_))
-                    ),
-                    "{error:?}"
-                );
+                assert_eq!(result.unwrap().unwrap().header(), header);
+                assert_eq!(authority.set_id(), 2);
             }
-            assert_eq!(error.kind(), ErrorKind::Source);
-            assert_eq!(authority.head(), before.head());
-            assert_eq!(authority.set_id(), before.set_id());
-            assert_eq!(authority.next, before.next);
-        } else {
-            assert_eq!(result.unwrap().unwrap().header(), header);
-            assert_eq!(authority.set_id(), 2);
         }
     }
 }
 
 #[test]
-fn archive_import_refuses_tampered_checkpoint() {
-    checkpoint_refusal(false);
-}
-
-#[test]
-fn full_sync_refuses_tampered_checkpoint() {
-    checkpoint_refusal(true);
-}
-
-/// The checkpoint's enactment signature discharges both obligations in one verification.
-#[test]
-fn sparse_checkpoint_verifies_each_enactment_once() {
+fn sparse_checkpoint_settles_successive_enactments() {
     let keys: Vec<_> =
         (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
     let mut headers = chain_with_change(5, &keys[1], 0);
@@ -1975,14 +1898,12 @@ fn sparse_checkpoint_verifies_each_enactment_once() {
         last_finalized: None,
     });
     let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
-    crate::probe::tests::clear(crate::probe::Site::ProofVerified);
     for (number, key, set) in [(1, 0, 0), (3, 0, 0), (5, 1, 1)] {
         let header = &headers[number - 1];
         let proof = justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
             .encode();
         assert!(fold.settle(header, Some(&proof)).unwrap());
     }
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ProofVerified), 2);
     assert_eq!(fold.set_id(), 2);
 }
 

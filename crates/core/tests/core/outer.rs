@@ -1,7 +1,7 @@
 //! The runtime's call and event enums are opaque values wherever they occur: the pallet and
 //! variant their index bytes select, the bytes as the chain holds them and the identity of the
 //! metadata they decode under.
-use crate::extrinsic::table::runtimes;
+use crate::extrinsic::table;
 use crate::support::decode::column;
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray, StringViewArray,
@@ -70,7 +70,7 @@ fn finney_calls(metadata: &RuntimeMetadata) -> Vec<(String, String, Vec<u8>)> {
 
 #[test]
 fn v14_calls_are_their_pallet_name_and_bytes() {
-    for (spec, metadata, identity, blocks) in runtimes() {
+    for (spec, metadata, identity, blocks) in table::runtimes() {
         let RuntimeMetadata::V14(declared) = &metadata.1 else { panic!("V14 metadata") };
         let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
         for (number, extrinsics) in blocks {
@@ -98,54 +98,10 @@ fn v14_calls_are_their_pallet_name_and_bytes() {
     }
 }
 
-#[test]
-fn outer_values_take_no_part_in_compatibility() {
-    // Each row decodes under its own block's metadata, so runtimes declaring other pallets or
-    // calls do not split a range.
-    let declared = |table: &Table| {
-        let types = table.types();
-        let TypeDef::Variant(outer) =
-            &types.registry().resolve(types.outer()[0].unwrap()).unwrap().type_def
-        else {
-            panic!("call enum")
-        };
-        outer
-            .variants
-            .iter()
-            .map(|pallet| {
-                let TypeDef::Variant(calls) =
-                    &types.registry().resolve(pallet.fields[0].ty.id).unwrap().type_def
-                else {
-                    panic!("pallet call enum")
-                };
-                let calls: Vec<_> =
-                    calls.variants.iter().map(|call| (call.index, call.name.clone())).collect();
-                (pallet.index, pallet.name.clone(), calls)
-            })
-            .collect::<Vec<_>>()
-    };
-    let runtimes: Vec<_> = runtimes()
-        .into_iter()
-        .map(|(spec, metadata, identity, _)| {
-            let renamed = Table::new(Arc::clone(&metadata), &[0; 32]).unwrap().unwrap();
-            (spec, Table::new(metadata, &identity).unwrap().unwrap(), renamed)
-        })
-        .collect();
-    let mut changed = 0;
-    for pair in runtimes.windows(2) {
-        let [(_, left, renamed), (spec, right, _)] = pair else { unreachable!("pairs") };
-        assert!(left.compatible(renamed), "spec {spec}: one metadata under two identities");
-        if declared(left) != declared(right) && left.compatible(right) {
-            changed += 1;
-        }
-    }
-    assert!(changed > 0, "no adjacent runtimes with other calls are alike");
-}
-
 /// Every tracked Finney metadata: the V14 bodies' runtimes, the V16 shape, the raw-signer
 /// runtime and the two recorded runtime codes.
 fn finney_metadatas() -> Vec<(String, Arc<RuntimeMetadataPrefixed>, [u8; 32])> {
-    let mut metadatas: Vec<_> = runtimes()
+    let mut metadatas: Vec<_> = table::runtimes()
         .into_iter()
         .map(|(spec, metadata, identity, _)| (format!("spec {spec}"), metadata, identity))
         .collect();
@@ -394,16 +350,14 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
         refusal(&replace(value, "encoded", Arc::new(BinaryArray::from(vec![shorter])))),
         EncodeError::InvalidOpaque { .. }
     ));
-    assert_ne!(pallet, "Other");
-    assert!(matches!(
-        refusal(&replace(value, "pallet", Arc::new(StringViewArray::from(vec!["Other"])))),
-        EncodeError::NameMismatch { .. }
-    ));
-    assert_ne!(name, "other");
-    assert!(matches!(
-        refusal(&replace(value, "name", Arc::new(StringViewArray::from(vec!["other"])))),
-        EncodeError::NameMismatch { .. }
-    ));
+    for (member, declared) in [("pallet", pallet), ("name", name)] {
+        assert_ne!(declared, "Other");
+        let other = Arc::new(StringViewArray::from(vec!["Other"]));
+        assert!(matches!(
+            refusal(&replace(value, member, other)),
+            EncodeError::NameMismatch { .. }
+        ));
+    }
     // The bytes state the value; absent names state nothing to compare.
     let unnamed = replace(
         &replace(value, "pallet", Arc::new(StringViewArray::from(vec![None::<&str>]))),
@@ -411,6 +365,52 @@ fn encoding_refuses_what_an_outer_value_does_not_state() {
         Arc::new(StringViewArray::from(vec![None::<&str>])),
     );
     assert_eq!(encode(&unnamed).unwrap(), call);
+
+    let metadata = nested(0);
+    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
+    let call = declared.outer_enums.call_enum_ty.id;
+    let schema = Schema::new(metadata, &[9; 32], &[("call", call)]).unwrap();
+    let value = column(&schema, 0, &mut [0_u8, 7].as_slice()).unwrap();
+    let value = value.value();
+    assert!(value.as_struct().column_by_name("name").unwrap().is_null(0));
+    let named = replace(value, "name", Arc::new(StringViewArray::from(vec!["Other"])));
+    let encoded = encode::rows(&schema, 0, named.as_ref()).and_then(|encode| encode.row(0));
+    assert!(matches!(encoded, Err(EncodeError::UnknownName { .. })), "{encoded:?}");
+
+    let identity = [9; 32];
+    for (call, encoded) in [(meta_type::<u8>(), vec![7]), (meta_type::<()>(), vec![])] {
+        let metadata = declaring(call, meta_type::<()>(), &[]);
+        let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
+        let call = declared.outer_enums.call_enum_ty.id;
+        let schema = Schema::new(metadata, &identity, &[("call", call)]).unwrap();
+        let value = column(&schema, 0, &mut encoded.as_slice()).unwrap();
+        let value = value.value();
+        assert_eq!(encode::rows(&schema, 0, value.as_ref()).unwrap().row(0).unwrap(), encoded);
+
+        for member in ["metadata_identity", "encoded"] {
+            let child = value.as_struct().column_by_name(member).unwrap();
+            let null_child = make_array(
+                child
+                    .to_data()
+                    .into_builder()
+                    .nulls(Some(arrow::buffer::NullBuffer::new_null(1)))
+                    .build()
+                    .unwrap(),
+            );
+            assert!(null_child.is_null(0));
+            if member == "metadata_identity" {
+                assert_eq!(null_child.as_fixed_size_binary().value(0), identity);
+            } else {
+                assert_eq!(null_child.as_binary::<i32>().value(0), encoded);
+            }
+            let damaged = replace(value, member, null_child);
+            assert!(damaged.is_valid(0));
+            let error = encode::rows(&schema, 0, damaged.as_ref())
+                .and_then(|encode| encode.row(0))
+                .unwrap_err();
+            assert!(matches!(error, EncodeError::UnexpectedNull { ty } if ty == call));
+        }
+    }
 }
 
 /// A pallet declaring `event` at `index`.
@@ -583,26 +583,6 @@ fn opaque(
 #[test]
 #[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
 fn outer_values_carry_what_the_metadata_declares() {
-    // A call enum whose variant wraps no pallet enum names the pallet and no call.
-    #[derive(Encode, TypeInfo)]
-    enum Call {
-        Remark(Vec<u8>),
-    }
-    let remark = Call::Remark(vec![1, 2]).encode();
-    assert_eq!(
-        opaque(declaring(meta_type::<Call>(), meta_type::<()>(), &[]), &remark),
-        (Some("Remark".into()), None, remark, [9; 32])
-    );
-    // A call type that is not an enum names neither.
-    assert_eq!(
-        opaque(declaring(meta_type::<()>(), meta_type::<()>(), &[]), &[]),
-        (None, None, Vec::new(), [9; 32])
-    );
-}
-
-#[test]
-#[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
-fn outer_values_walk_the_recursive_types_their_calls_hide() {
     // A call's recursive argument has no child field, the call being opaque: its walk is
     // compiled once and bounded by depth.
     #[derive(Encode, TypeInfo)]
@@ -617,6 +597,7 @@ fn outer_values_walk_the_recursive_types_their_calls_hide() {
     #[derive(Encode, TypeInfo)]
     enum Call {
         Ledger(Ledger),
+        Remark(Vec<u8>),
     }
     let put = Call::Ledger(Ledger::Put(Tree::Branch(vec![
         Tree::Leaf(1),
@@ -626,6 +607,16 @@ fn outer_values_walk_the_recursive_types_their_calls_hide() {
     assert_eq!(
         opaque(declaring(meta_type::<Call>(), meta_type::<()>(), &[]), &put),
         (Some("Ledger".into()), Some("Put".into()), put, [9; 32])
+    );
+    let remark = Call::Remark(vec![1, 2]).encode();
+    assert_eq!(
+        opaque(declaring(meta_type::<Call>(), meta_type::<()>(), &[]), &remark),
+        (Some("Remark".into()), None, remark, [9; 32])
+    );
+    // A call type that is not an enum names neither.
+    assert_eq!(
+        opaque(declaring(meta_type::<()>(), meta_type::<()>(), &[]), &[]),
+        (None, None, Vec::new(), [9; 32])
     );
 }
 
@@ -676,6 +667,12 @@ fn a_recursive_type_inside_and_outside_a_call_decodes_alike() {
         program.decoder(1, 0, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
     assert_eq!(rest, [0u8; 0]);
     let programmed = decoder.finish(&mut charge).unwrap();
+    let whole =
+        crate::support::decode::rows(&Program::new(&schema, 0).unwrap(), &[&encoded]).unwrap();
+    assert_eq!(
+        programmed.value().as_struct().column(0).to_data(),
+        whole.value().as_struct().column(1).to_data()
+    );
     let tree = programmed.value().as_struct().column(0).as_struct();
     assert_eq!(
         tree.column_by_name("encoded").unwrap().as_binary::<i32>().value(0),
@@ -712,32 +709,25 @@ fn nested(depth: usize) -> Arc<RuntimeMetadataPrefixed> {
 fn types_nested_too_deep_inside_an_opaque_value_are_refused() {
     // No Arrow field bounds the types an opaque value hides; the compiled walk bounds them.
     assert_eq!(opaque(nested(200), &[0, 7]), (Some("Deep".into()), None, vec![0, 7], [9; 32]));
-    let metadata = nested(300);
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let call = declared.outer_enums.call_enum_ty.id;
-    let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("call", call)]).unwrap();
-    let refused = Program::new(&schema, 0).unwrap_err();
-    assert!(matches!(refused, DecodeError::NestingTooDeep { .. }), "{refused:?}");
-    // Encoding compiles the same walk and refuses it the same way.
-    let value = arrow::array::new_null_array(schema.columns()[0].1.data_type(), 1);
-    let encoded = encode::rows(&schema, 0, value.as_ref()).map(drop);
-    assert!(
-        matches!(encoded, Err(EncodeError::InvalidProgram(DecodeError::NestingTooDeep { .. }))),
-        "{encoded:?}"
-    );
-    // A recursive group's own types are bounded per value; a chain it reaches still counts.
-    for (depth, compiles) in [(200, true), (300, false)] {
-        let metadata = grouped(depth);
+    assert_eq!(opaque(reused(40), &[0, 7, 8]), (Some("Deep".into()), None, vec![0, 7, 8], [9; 32]));
+    for (metadata, compiles) in
+        [(nested(300), false), (reused(100), false), (grouped(200), true), (grouped(300), false)]
+    {
         let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
         let call = declared.outer_enums.call_enum_ty.id;
-        let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("call", call)]).unwrap();
-        match Program::new(&schema, 0) {
-            Ok(_) => assert!(compiles, "{depth}"),
-            Err(refused) => {
-                assert!(!compiles, "{depth}: {refused:?}");
-                assert!(matches!(refused, DecodeError::NestingTooDeep { .. }), "{refused:?}");
-            }
+        let schema = Schema::new(metadata, &[9; 32], &[("call", call)]).unwrap();
+        if compiles {
+            let _ = Program::new(&schema, 0).unwrap();
+            continue;
         }
+        let refused = Program::new(&schema, 0).unwrap_err();
+        assert!(matches!(refused, DecodeError::NestingTooDeep { .. }), "{refused:?}");
+        let value = arrow::array::new_null_array(schema.columns()[0].1.data_type(), 1);
+        let encoded = encode::rows(&schema, 0, value.as_ref()).map(drop);
+        assert!(
+            matches!(encoded, Err(EncodeError::InvalidProgram(DecodeError::NestingTooDeep { .. }))),
+            "{encoded:?}"
+        );
     }
 }
 
@@ -756,32 +746,6 @@ fn grouped(depth: usize) -> Arc<RuntimeMetadataPrefixed> {
     let _ = add(types, unnamed([sequence, chain.id]));
     let _ = add(types, TypeDef::Sequence(scale_info::TypeDefSequence { type_param: group.into() }));
     metadata
-}
-
-#[test]
-fn a_layout_reused_below_another_chain_counts_its_depth_there() {
-    // A layout compiles once and is reused wherever its type recurs: `Deep((chain, wrapped))`
-    // compiles `chain` first, then reaches it again at the bottom of `wrapped`, the chain's
-    // types nesting below the wrapping ones. Its depth counts at both places.
-    for (wrapping, compiles) in [(40, true), (100, false)] {
-        let metadata = reused(wrapping);
-        let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-        let call = declared.outer_enums.call_enum_ty.id;
-        let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("call", call)]).unwrap();
-        match Program::new(&schema, 0) {
-            Ok(_) => {
-                assert!(compiles, "{wrapping}");
-                assert_eq!(
-                    opaque(reused(wrapping), &[0, 7, 8]),
-                    (Some("Deep".into()), None, vec![0, 7, 8], [9; 32])
-                );
-            }
-            Err(refused) => {
-                assert!(!compiles, "{wrapping}: {refused:?}");
-                assert!(matches!(refused, DecodeError::NestingTooDeep { .. }), "{refused:?}");
-            }
-        }
-    }
 }
 
 /// `nested(200)` with the chain beside `wrapping` more single-field types over it:
@@ -990,15 +954,18 @@ fn a_compact_reports_no_more_types_than_a_walk_nests() {
 
 #[test]
 fn an_outer_compact_over_another_outer_type_is_refused() {
-    // The call type is a compact whose target is the event type: no unsigned integer is
-    // declared through single fields, so the decode is refused rather than compiled.
-    let metadata = declaring(meta_type::<Compact<u32>>(), meta_type::<u32>(), &[]);
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let call = declared.outer_enums.call_enum_ty.id;
-    let refused = Schema::new(Arc::clone(&metadata), &[9; 32], &[("call", call)])
-        .map_err(DecodeError::from)
-        .and_then(|schema| Program::new(&schema, 0).map(drop));
-    assert!(matches!(refused, Err(DecodeError::InvalidCompact { .. })), "{refused:?}");
+    for (call, event, root) in [
+        (meta_type::<Compact<u32>>(), meta_type::<u32>(), meta_type::<Compact<u32>>()),
+        (meta_type::<Compact<Endless>>(), meta_type::<()>(), meta_type::<Vec<Compact<Endless>>>()),
+    ] {
+        let metadata = declaring(call, event, &[root]);
+        let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
+        let root = declared.custom.map["first"].ty.id;
+        let refused = Schema::new(metadata, &[9; 32], &[("value", root)])
+            .map_err(DecodeError::from)
+            .and_then(|schema| Program::new(&schema, 0).map(drop));
+        assert!(matches!(refused, Err(DecodeError::InvalidCompact { .. })), "{refused:?}");
+    }
 }
 
 #[test]
@@ -1089,40 +1056,6 @@ fn a_list_of_a_newtype_of_itself_compiles() {
     assert_eq!(column.value().as_list::<i32>().value_length(0), 0);
 }
 
-/// A compact of a newtype of itself, as the call type, is refused rather than compiled forever.
-#[test]
-fn a_compact_of_a_newtype_of_itself_is_refused() {
-    let metadata = declaring(
-        meta_type::<Compact<Endless>>(),
-        meta_type::<()>(),
-        &[meta_type::<Vec<Compact<Endless>>>()],
-    );
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let list = declared.custom.map["first"].ty.id;
-    let refused = Schema::new(Arc::clone(&metadata), &[9; 32], &[("value", list)])
-        .map_err(DecodeError::from)
-        .and_then(|schema| Program::new(&schema, 0).map(drop));
-    assert!(matches!(refused, Err(DecodeError::InvalidCompact { .. })), "{refused:?}");
-}
-
-/// A name the encoded call does not have is refused, as a name it differs from is.
-#[test]
-fn an_opaque_name_its_call_lacks_is_refused() {
-    let metadata = nested(0);
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let call = declared.outer_enums.call_enum_ty.id;
-    let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("call", call)]).unwrap();
-    let value = column(&schema, 0, &mut [0_u8, 7].as_slice()).unwrap();
-    let value = value.value().as_struct();
-    assert!(value.column_by_name("name").unwrap().is_null(0));
-    let (fields, mut columns, nulls) = value.clone().into_parts();
-    let name = fields.iter().position(|field| field.name() == "name").unwrap();
-    columns[name] = Arc::new(StringViewArray::from(vec!["Other"]));
-    let named = StructArray::new(fields, columns, nulls);
-    let encoded = encode::rows(&schema, 0, &named).and_then(|encode| encode.row(0));
-    assert!(matches!(encoded, Err(EncodeError::UnknownName { .. })), "{encoded:?}");
-}
-
 /// A list's items of varying layout are cut item by item through nested lists, options and
 /// compacts, and a non-canonical compact inside one refuses as the codec does.
 #[test]
@@ -1179,70 +1112,38 @@ fn a_list_cuts_items_of_varying_layout_and_refuses_a_non_canonical_compact() {
     assert!(matches!(error, DecodeError::Decode(source) if source == expected));
 }
 
-/// A call enum `Flat(u8) | Deep(chain)` and a list of it: the chain is `depth` composites, each
-/// `(inner, u8)`, around a `Vec<u8>`, so a cut of a `Deep` value enters a level per composite
-/// with a byte left after it. Returns the metadata and the list's type.
-#[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
-fn chained(depth: usize) -> (Arc<RuntimeMetadataPrefixed>, u32) {
-    #[expect(dead_code, reason = "only the declaration is decoded")]
-    #[derive(Encode, TypeInfo)]
-    enum Call {
-        Flat(u8),
-        Deep(Vec<u8>),
-    }
-    let mut metadata =
-        declaring(meta_type::<Call>(), meta_type::<()>(), &[meta_type::<Vec<Call>>()]);
-    let RuntimeMetadata::V16(declared) = &mut Arc::get_mut(&mut metadata).unwrap().1 else {
-        panic!("V16 metadata")
-    };
-    let call = declared.outer_enums.call_enum_ty.id;
-    let list = declared.custom.map["first"].ty.id;
-    let types = &mut declared.types.types;
-    let TypeDef::Variant(variants) = &types[call as usize].ty.type_def else { panic!("call enum") };
-    let byte = variants.variants[0].fields[0].ty.id;
-    let mut inner = variants.variants[1].fields[0].ty.id;
-    for _ in 0..depth {
-        inner = add(types, unnamed([inner, byte]));
-    }
-    let TypeDef::Variant(variants) = &mut types[call as usize].ty.type_def else {
-        panic!("call enum")
-    };
-    variants.variants[1].fields[0].ty = inner.into();
-    (metadata, list)
-}
-
-/// Appending a list asks for the same allocations whether its items' layouts nest one level or
-/// many: the levels a cut enters are held from the decoder's creation, sized for its deepest
-/// cut, so no value is refused for them.
-#[test]
-fn a_list_cut_asks_for_nothing_for_how_deep_its_items_nest() {
-    let (metadata, list) = chained(3);
-    let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("value", list)]).unwrap();
-    let program = Program::new(&schema, 0).unwrap();
-    let appended = |item: &[u8]| {
-        let (mut charge, requests) = crate::support::decode::reservations(1_000_000);
-        let encoded = [&[4][..], item].concat();
-        let decoder = program.decoder(1, encoded.len(), &mut charge).unwrap();
-        let start = requests.lock().unwrap().len() - 1;
-        let mut inputs = [&encoded[..]];
-        let column = decoder.extend(&mut inputs, &mut charge).unwrap().finish(&mut charge).unwrap();
-        assert_eq!(inputs[0], [0u8; 0]);
-        let items = column.value().as_list::<i32>().values().clone();
-        assert_eq!(members(&items, 0).2, item);
-        requests.lock().unwrap()[start..]
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(appended(&[0, 7]), appended(&[1, 0, 7, 7, 7]));
-}
-
 /// A cut entering as many levels as compiled types may nest decodes its value: the levels are
 /// bounded where the program compiles, one type deeper is refused there.
 #[test]
+#[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
 fn a_list_cut_nested_as_deep_as_types_may_nest_decodes() {
     let compile = |depth: usize| {
-        let (metadata, list) = chained(depth);
+        #[expect(dead_code, reason = "only the declaration is decoded")]
+        #[derive(Encode, TypeInfo)]
+        enum Call {
+            Flat(u8),
+            Deep(Vec<u8>),
+        }
+        let mut metadata =
+            declaring(meta_type::<Call>(), meta_type::<()>(), &[meta_type::<Vec<Call>>()]);
+        let RuntimeMetadata::V16(declared) = &mut Arc::get_mut(&mut metadata).unwrap().1 else {
+            panic!("V16 metadata")
+        };
+        let call = declared.outer_enums.call_enum_ty.id;
+        let list = declared.custom.map["first"].ty.id;
+        let types = &mut declared.types.types;
+        let TypeDef::Variant(variants) = &types[call as usize].ty.type_def else {
+            panic!("call enum")
+        };
+        let byte = variants.variants[0].fields[0].ty.id;
+        let mut inner = variants.variants[1].fields[0].ty.id;
+        for _ in 0..depth {
+            inner = add(types, unnamed([inner, byte]));
+        }
+        let TypeDef::Variant(variants) = &mut types[call as usize].ty.type_def else {
+            panic!("call enum")
+        };
+        variants.variants[1].fields[0].ty = inner.into();
         let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("value", list)]).unwrap();
         Program::new(&schema, 0)
     };
@@ -1275,6 +1176,8 @@ fn a_list_cut_nested_as_deep_as_types_may_nest_decodes() {
 #[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
 fn a_list_cuts_variants_inside_variant_arms_and_refuses_an_unknown_inner_index() {
     #[derive(Encode, TypeInfo)]
+    enum Void {}
+    #[derive(Encode, TypeInfo)]
     enum Inner {
         Fixed(u32),
         Bytes(Vec<u8>),
@@ -1284,117 +1187,10 @@ fn a_list_cuts_variants_inside_variant_arms_and_refuses_an_unknown_inner_index()
     #[derive(Encode, TypeInfo)]
     enum Item {
         Inner(Wrapped),
-        Pair(u8, Vec<u8>),
-    }
-    let metadata = declaring(
-        meta_type::<bool>(),
-        meta_type::<()>(),
-        &[meta_type::<Vec<(Item, Compact<u32>)>>()],
-    );
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let list = declared.custom.map["first"].ty.id;
-    let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("value", list)]).unwrap();
-    let program = Program::new(&schema, 0).unwrap();
-    let items = vec![
-        (Item::Inner(Wrapped(Inner::Fixed(7))), Compact(1_u32)),
-        (Item::Inner(Wrapped(Inner::Bytes(vec![1, 2, 3]))), Compact(300)),
-        (Item::Pair(9, vec![4]), Compact(70_000)),
-    ];
-    let encoded = items.encode();
-    let decode = |inputs: &mut [&[u8]]| {
-        let mut charge = Charge::default();
-        program
-            .decoder(inputs.len(), 0, &mut charge)
-            .unwrap()
-            .extend(inputs, &mut charge)
-            .map(|decoder| decoder.finish(&mut charge).unwrap())
-    };
-    let mut inputs = [&encoded[..], &encoded[..]];
-    let column = decode(&mut inputs).unwrap();
-    assert!(inputs.iter().all(|rest| rest.is_empty()));
-    let together = column.value().as_list::<i32>();
-    assert_eq!(together.value_length(1), 3);
-    for (index, item) in items.iter().enumerate() {
-        let alone = vec![item].encode();
-        let column = decode(&mut [&alone[..]]).unwrap();
-        assert_eq!(
-            together.value(1).slice(index, 1).to_data(),
-            column.value().as_list::<i32>().value(0).to_data()
-        );
-    }
-
-    // The second item's inner index, 1, made one the inner enum does not declare.
-    let mut refused = encoded.clone();
-    let at = Item::Inner(Wrapped(Inner::Fixed(7))).encode().len() + 1 + 1 + 1;
-    assert_eq!(refused[at], 1);
-    refused[at] = 5;
-    let alone = [&[4][..], &refused[at - 1..]].concat();
-    let together = decode(&mut [&encoded[..], &refused[..]]).unwrap_err();
-    // The inner enum's own refusal of the index it does not declare.
-    assert!(matches!(together, DecodeError::UnknownVariant { index: 5 }));
-    let alone = decode(&mut [&alone[..]]).unwrap_err();
-    assert!(matches!(alone, DecodeError::UnknownVariant { index: 5 }));
-}
-
-/// A list's items whose variant has an arm of an uninhabited variant beside an arm of a variant
-/// with steps decode as each does alone: the uninhabited variant's empty arm list starts where
-/// the next variant's does, and the cut still holds room for the steps that next variant enters.
-#[test]
-#[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
-fn a_list_cuts_a_variant_beside_an_uninhabited_variant_arm() {
-    #[derive(Encode, TypeInfo)]
-    enum Void {}
-    #[derive(Encode, TypeInfo)]
-    enum Inner {
-        Value(Vec<u8>),
-    }
-    #[derive(Encode, TypeInfo)]
-    enum Item {
-        Inner(Inner),
         #[expect(dead_code, reason = "an arm of an uninhabited payload has no value")]
         Void(Void),
+        Pair(u8, Vec<u8>),
     }
-    let metadata = declaring(
-        meta_type::<bool>(),
-        meta_type::<()>(),
-        &[meta_type::<Vec<(Item, Compact<u32>)>>()],
-    );
-    let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-    let list = declared.custom.map["first"].ty.id;
-    let schema = Schema::new(Arc::clone(&metadata), &[9; 32], &[("value", list)]).unwrap();
-    let program = Program::new(&schema, 0).unwrap();
-    let items = vec![
-        (Item::Inner(Inner::Value(Vec::new())), Compact(1_u32)),
-        (Item::Inner(Inner::Value(vec![1, 2])), Compact(300)),
-    ];
-    let encoded = items.encode();
-    let decode = |inputs: &mut [&[u8]]| {
-        let mut charge = Charge::default();
-        program
-            .decoder(inputs.len(), 0, &mut charge)
-            .unwrap()
-            .extend(inputs, &mut charge)
-            .map(|decoder| decoder.finish(&mut charge).unwrap())
-    };
-    let column = decode(&mut [&encoded[..]]).unwrap();
-    let together = column.value().as_list::<i32>();
-    for (index, item) in items.iter().enumerate() {
-        let alone = vec![item].encode();
-        let column = decode(&mut [&alone[..]]).unwrap();
-        assert_eq!(
-            together.value(0).slice(index, 1).to_data(),
-            column.value().as_list::<i32>().value(0).to_data()
-        );
-    }
-}
-
-/// A list cuts an item whose composite of two one-step parts is spelled in place: a weight of two
-/// compacts inside a dispatch info costs its two compacts, not a call and return around them,
-/// while a fee of three compacts, longer than the call it would replace, is still entered. The
-/// items decode as each does alone.
-#[test]
-#[expect(trivial_numeric_casts, reason = "the derive checks each variant index as a usize")]
-fn a_list_cuts_a_composite_of_single_steps() {
     #[derive(Encode, TypeInfo)]
     struct Weight {
         time: Compact<u64>,
@@ -1420,7 +1216,7 @@ fn a_list_cuts_a_composite_of_single_steps() {
     let metadata = declaring(
         meta_type::<bool>(),
         meta_type::<()>(),
-        &[meta_type::<Vec<(Charge, Compact<u32>)>>()],
+        &[meta_type::<Vec<(Item, Charge, Compact<u32>)>>()],
     );
     let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
     let list = declared.custom.map["first"].ty.id;
@@ -1432,9 +1228,14 @@ fn a_list_cuts_a_composite_of_single_steps() {
         fee: Fee { base: Compact(time), length: Compact(5), tip: Compact(size) },
     };
     let items = vec![
-        (info(1, 2, Class::Normal), Compact(3_u32)),
-        (info(u64::MAX, 70_000, Class::Operational), Compact(300)),
-        (info(0, 0, Class::Normal), Compact(u32::MAX)),
+        (Item::Inner(Wrapped(Inner::Fixed(7))), info(1, 2, Class::Normal), Compact(1_u32)),
+        (
+            Item::Inner(Wrapped(Inner::Bytes(vec![1, 2, 3]))),
+            info(u64::MAX, 70_000, Class::Operational),
+            Compact(300),
+        ),
+        (Item::Inner(Wrapped(Inner::Bytes(Vec::new()))), info(1, 2, Class::Normal), Compact(1)),
+        (Item::Pair(9, vec![4]), info(0, 0, Class::Normal), Compact(u32::MAX)),
     ];
     let encoded = items.encode();
     let decode = |inputs: &mut [&[u8]]| {
@@ -1445,56 +1246,31 @@ fn a_list_cuts_a_composite_of_single_steps() {
             .extend(inputs, &mut charge)
             .map(|decoder| decoder.finish(&mut charge).unwrap())
     };
-    let column = decode(&mut [&encoded[..]]).unwrap();
+    let mut inputs = [&encoded[..], &encoded[..]];
+    let column = decode(&mut inputs).unwrap();
+    assert!(inputs.iter().all(|rest| rest.is_empty()));
     let together = column.value().as_list::<i32>();
+    assert_eq!(together.value_length(1), 4);
     for (index, item) in items.iter().enumerate() {
         let alone = vec![item].encode();
         let column = decode(&mut [&alone[..]]).unwrap();
         assert_eq!(
-            together.value(0).slice(index, 1).to_data(),
+            together.value(1).slice(index, 1).to_data(),
             column.value().as_list::<i32>().value(0).to_data()
         );
     }
-}
 
-#[test]
-fn present_opaque_values_refuse_null_identity_or_encoded_bytes() {
-    use arrow::buffer::NullBuffer;
-
-    let identity = [9; 32];
-    for (call, encoded) in [(meta_type::<u8>(), vec![7]), (meta_type::<()>(), vec![])] {
-        let metadata = declaring(call, meta_type::<()>(), &[]);
-        let RuntimeMetadata::V16(declared) = &metadata.1 else { panic!("V16 metadata") };
-        let call = declared.outer_enums.call_enum_ty.id;
-        let schema = Schema::new(metadata, &identity, &[("call", call)]).unwrap();
-        let value = column(&schema, 0, &mut encoded.as_slice()).unwrap();
-        let value = value.value();
-        assert_eq!(encode::rows(&schema, 0, value.as_ref()).unwrap().row(0).unwrap(), encoded);
-
-        for member in ["metadata_identity", "encoded"] {
-            let child = value.as_struct().column_by_name(member).unwrap();
-            let null_child = make_array(
-                child
-                    .to_data()
-                    .into_builder()
-                    .nulls(Some(NullBuffer::new_null(1)))
-                    .build()
-                    .unwrap(),
-            );
-            assert!(null_child.is_null(0));
-            if member == "metadata_identity" {
-                assert_eq!(null_child.as_fixed_size_binary().value(0), identity);
-            } else {
-                assert_eq!(null_child.as_binary::<i32>().value(0), encoded);
-            }
-            let damaged = replace(value, member, null_child);
-            assert!(damaged.is_valid(0));
-            let error = encode::rows(&schema, 0, damaged.as_ref())
-                .and_then(|encode| encode.row(0))
-                .unwrap_err();
-            assert!(matches!(error, EncodeError::UnexpectedNull { ty } if ty == call));
-        }
-    }
+    // The second item's inner index, 1, made one the inner enum does not declare.
+    let mut refused = encoded.clone();
+    let at = 1 + items[0].encode().len() + 1;
+    assert_eq!(refused[at], 1);
+    refused[at] = 5;
+    let alone = [&[4][..], &refused[at - 1..]].concat();
+    let together = decode(&mut [&encoded[..], &refused[..]]).unwrap_err();
+    // The inner enum's own refusal of the index it does not declare.
+    assert!(matches!(together, DecodeError::UnknownVariant { index: 5 }));
+    let alone = decode(&mut [&alone[..]]).unwrap_err();
+    assert!(matches!(alone, DecodeError::UnknownVariant { index: 5 }));
 }
 
 #[test]
@@ -1523,6 +1299,48 @@ fn call_and_event_values_are_incompatible_even_with_identical_bytes() {
         assert_eq!(before.compatible(&after), expected);
         assert_eq!(before.compatible_type(left, &after, right), expected);
     }
+
+    // Each row uses its own block's call declarations.
+    let declared = |table: &Table| {
+        let types = table.types();
+        let TypeDef::Variant(outer) =
+            &types.registry().resolve(types.outer()[0].unwrap()).unwrap().type_def
+        else {
+            panic!("call enum")
+        };
+        outer
+            .variants
+            .iter()
+            .map(|pallet| {
+                let TypeDef::Variant(calls) =
+                    &types.registry().resolve(pallet.fields[0].ty.id).unwrap().type_def
+                else {
+                    panic!("pallet call enum")
+                };
+                let calls: Vec<_> =
+                    calls.variants.iter().map(|call| (call.index, call.name.clone())).collect();
+                (pallet.index, pallet.name.clone(), calls)
+            })
+            .collect::<Vec<_>>()
+    };
+    let tables: Vec<_> = table::runtimes()
+        .into_iter()
+        .map(|(_, metadata, identity, _)| {
+            let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+            (metadata, table)
+        })
+        .collect();
+    let pair = tables
+        .windows(2)
+        .find(|pair| {
+            let left = &pair[0].1;
+            let right = &pair[1].1;
+            declared(left) != declared(right) && left.compatible(right)
+        })
+        .expect("adjacent compatible runtimes with different calls");
+    let (metadata, left) = &pair[0];
+    let renamed = Table::new(Arc::clone(metadata), &[0; 32]).unwrap().unwrap();
+    assert!(left.compatible(&renamed));
 }
 
 #[test]

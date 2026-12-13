@@ -1,8 +1,6 @@
 //! Flight SQL as a driver speaks it to the node's Flight server over loopback. The server's
 //! tasks run on a runtime worker and the client on the calling thread. The recorded Finney
-//! slice serves the literal and prepared statement cases. A generated store retaining genesis
-//! serves the unbounded raw state queries for one and 10,000 rows.
-mod fixture;
+//! slice serves the literal and prepared statement cases.
 
 use crate::slice;
 
@@ -31,14 +29,8 @@ pub(crate) fn run() {
     let slice = shukuzo_test_support::slice::slice();
     let last = slice.blocks.last().unwrap().header.number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
-    {
-        let built = slice::build(BLOCKS_PER_FILE, &crate::RANDOMNESS);
-        serve(built.store, |runtime, channel| {
-            literals(runtime, channel, open, slice.first.0.number)
-        });
-    }
-    let (_directory, store) = fixture::complete(BLOCKS_PER_FILE);
-    serve(store, state);
+    let built = slice::build(BLOCKS_PER_FILE);
+    serve(built.store, |runtime, channel| literals(runtime, channel, open, slice.first.0.number));
 }
 
 fn serve(store: Arc<Store>, run: impl FnOnce(&Runtime, Channel)) {
@@ -120,17 +112,4 @@ fn literals(runtime: &Runtime, channel: Channel, open: u32, first: u32) {
         assert_eq!(rows(runtime, &mut client, info), 1);
     });
     runtime.block_on(prepared.close()).unwrap();
-}
-
-fn state(runtime: &Runtime, channel: Channel) {
-    let mut client = FlightSqlServiceClient::new(channel);
-    for (name, sql, expected) in [
-        ("Flight state LIMIT 1", "SELECT * FROM state LIMIT 1", 1),
-        ("Flight state LIMIT 10,000", "SELECT * FROM state LIMIT 10000", 10_000),
-    ] {
-        bench(name, 5, || {
-            let info = runtime.block_on(client.execute(sql.into(), None)).unwrap();
-            assert_eq!(rows(runtime, &mut client, info), expected);
-        });
-    }
 }

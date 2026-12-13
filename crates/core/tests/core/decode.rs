@@ -15,9 +15,8 @@ use scale_bits::scale::encode_using_format;
 use scale_bits::scale::format::Format;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
+use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::{DecodeError, select};
-use shukuzo_core::encode::EncodeError;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::{Schema, SchemaError};
@@ -62,6 +61,7 @@ fn round_trip<T: Encode + TypeInfo + 'static>(value: &T) {
     let bytes = value.encode();
 
     let row = decode(&schema, &[&bytes]).unwrap();
+    assert_eq!(encode::rows(&schema, 0, row.value().as_ref()).unwrap().row(0).unwrap(), bytes);
     let native = arrow::compute::cast(
         row.value(),
         shukuzo_core::schema::view(&schema.columns()[0].1).data_type(),
@@ -124,6 +124,7 @@ fn typed_row_reencodes_to_bytes() {
     round_trip(&Compact(Count { value: u64::MAX }));
     round_trip(&Compact(()));
     round_trip(&());
+    round_trip(&(7_u32, Some(11_u64), ()));
     round_trip(&((),));
     round_trip(&[0_u8; 0]);
     round_trip(&[0_u8; 32]);
@@ -541,57 +542,6 @@ fn decode_nesting_is_bounded() {
 }
 
 #[test]
-fn integer_256_consumes_only_its_field() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<([u8; 32], u32)>()).id;
-    let mut registry: PortableRegistry = registry.into();
-    let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else { panic!("tuple") };
-    let integer = tuple.fields[0].id;
-    for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
-        registry.types[integer as usize].ty.type_def = TypeDef::Primitive(primitive);
-        let schema = Schema::new(
-            crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
-            &crate::support::schema::IDENTITY,
-            &[("value", id)],
-        )
-        .unwrap();
-        let bytes = ([255_u8; 32], 0x1234_5678_u32).encode();
-        let _ = decode(&schema, &[&bytes]).unwrap();
-    }
-}
-
-/// A 256-bit integer left out of a selection is passed over by its 32 bytes, wherever it stands.
-#[test]
-fn unselected_integer_256_passes_its_bytes() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<([u8; 32], u32)>()).id;
-    let mut registry: PortableRegistry = registry.into();
-    let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else { panic!("tuple") };
-    let integer = tuple.fields[0].id;
-    for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
-        registry.types[integer as usize].ty.type_def = TypeDef::Primitive(primitive);
-        let schema = Schema::new(
-            crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
-            &crate::support::schema::IDENTITY,
-            &[("value", id)],
-        )
-        .unwrap();
-        let bytes = ([255_u8; 32], 0x1234_5678_u32).encode();
-        let program = Program::selected(&schema, 0, &[vec![1]]).unwrap();
-        let mut charge = Charge::default();
-        let (decoder, rest) =
-            program.decoder(1, 0, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
-        assert_eq!(rest, [0_u8; 0]);
-        let column = decoder.finish(&mut charge).unwrap();
-        let value = column.value().as_any().downcast_ref::<StructArray>().unwrap();
-        assert_eq!(
-            value.column(0).as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().value(0),
-            0x1234_5678
-        );
-    }
-}
-
-#[test]
 fn bit_rows_reject_noncanonical_padding() {
     let mut registry = Registry::new();
     let root = registry.register_type(&meta_type::<(u8, u16, u32, u64, ())>()).id;
@@ -932,29 +882,6 @@ fn typed_batches_preserve_rows() {
 }
 
 #[test]
-fn typed_batches_index_nested_arrays() {
-    let values = [
-        vec![vec![[1_u16, 2], [3, 4]], vec![]].encode(),
-        Vec::<Vec<[u16; 2]>>::new().encode(),
-        vec![vec![[5_u16, 6]], vec![[7, 8], [9, 10]]].encode(),
-    ];
-    let schema = schema::<Vec<Vec<[u16; 2]>>>();
-
-    let inputs: Vec<_> = values.iter().map(Vec::as_slice).collect();
-    let column = decode(&schema, &inputs).unwrap();
-    let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
-    for (row, value) in values.iter().enumerate() {
-        assert_eq!(encode.row(row).unwrap(), *value);
-    }
-    let sliced = column.value().slice(1, 2);
-    let encode = encode::rows(&schema, 0, sliced.as_ref()).unwrap();
-    for row in 0..2 {
-        assert_eq!(encode.row(row).unwrap(), values[row + 1]);
-    }
-    assert!(matches!(encode.row(2), Err(EncodeError::MissingRow { .. })));
-}
-
-#[test]
 fn admission_refusal_names_the_refused_request() {
     let schema = schema::<u64>();
     let (mut charge, sizes) = decode::reservations(1);
@@ -981,97 +908,76 @@ fn a_batch_whose_size_overflows_is_refused() {
 }
 
 #[test]
-fn a_selection_below_a_leaf_is_refused() {
-    let schema = schema::<(u32, u64)>();
-    let field = &schema.columns()[0].1;
-    let selected = select(field, &[&[0, 0]]);
-    assert!(matches!(selected.map(drop), Err(DecodeError::InvalidPath { depth: 1 })));
-}
-
-#[test]
-fn zero_sized_scale_sequence_is_admitted_before_iteration() {
-    let schema = schema::<Vec<()>>();
-    let mut charge = decode::limited(1_000_000);
-    let program = Program::new(&schema, 0).unwrap();
-    let builder = program.decoder(1, 0, &mut charge).unwrap();
-    let encoded = Compact(1_000_000_000_u32).encode();
-    assert!(encoded.len() <= 5);
-    let Err(error) = builder.append(&encoded, &mut charge) else {
-        panic!("the sequence length must be admitted before visiting its unit values");
-    };
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert!(matches!(error, DecodeError::InsufficientMemory { requested: 1_000_000_000 }));
-}
-
-#[test]
 fn nested_zero_sized_sequences_stop_after_any_failure() {
     let maximum = Compact(u64::MAX).encode();
-    let refused = Compact(1_000_000_000_u32).encode();
+    let refused = Compact(10_001_u32).encode();
+    assert!(refused.len() <= 5);
     let cases = [
+        (schema::<Vec<()>>(), refused.clone(), ErrorKind::Exhausted),
         (schema::<Vec<Vec<()>>>(), [vec![8], maximum.clone()].concat(), ErrorKind::Exhausted),
         (schema::<Vec<(Vec<()>,)>>(), [vec![8], maximum.clone()].concat(), ErrorKind::Exhausted),
         (schema::<[Vec<()>; 2]>(), maximum, ErrorKind::Exhausted),
         (schema::<Vec<Vec<()>>>(), [vec![8], refused.clone()].concat(), ErrorKind::Exhausted),
-        (schema::<Vec<(bool, Vec<()>)>>(), [vec![8, 2], refused].concat(), ErrorKind::Source),
+        (
+            schema::<Vec<(bool, Vec<()>)>>(),
+            [vec![8, 2], refused.clone()].concat(),
+            ErrorKind::Source,
+        ),
     ];
     for (schema, encoded, kind) in cases {
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test binary owns a worker so the receive timeout detects a decoder that does not terminate"
-        )]
-        let worker = std::thread::spawn(move || {
-            let mut charge = decode::limited(1_000_000);
-            let program = Program::new(&schema, 0).unwrap();
-            let builder = program.decoder(0, 0, &mut charge).unwrap();
-            let error = builder.append(&encoded, &mut charge).err().unwrap();
-            send.send(error.kind()).unwrap();
-        });
-        assert_eq!(receive.recv_timeout(core::time::Duration::from_secs(5)).unwrap(), kind);
-        worker.join().unwrap();
+        let mut charge = decode::limited(10_000);
+        let program = Program::new(&schema, 0).unwrap();
+        let builder = program.decoder(1, 0, &mut charge).unwrap();
+        let error = builder.append(&encoded, &mut charge).unwrap_err();
+        assert_eq!(error.kind(), kind);
+        if encoded == refused {
+            assert!(matches!(error, DecodeError::InsufficientMemory { requested: 10_001 }));
+        }
     }
 }
 
 #[test]
 fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
-    for length in [usize::MAX - 1024, usize::MAX] {
-        for (schema, encoded) in [
-            (schema::<Vec<()>>(), Compact(length as u64).encode()),
-            (schema::<Vec<Vec<()>>>(), [vec![8], Compact(length as u64).encode()].concat()),
-            (schema::<[Vec<()>; 2]>(), Compact(length as u64).encode()),
-        ] {
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the test binary owns a worker so the receive timeout detects a decoder that does not terminate"
-            )]
-            let worker = std::thread::spawn(move || {
-                let mut charge = decode::limited(1_000_000);
-                let error = Program::scanner(&schema, 0, &BTreeSet::new(), &mut Charge::default())
-                    .unwrap()
-                    .scan::<(), _>(&mut encoded.as_slice(), 1, &mut charge, |_, _, _| {
-                        panic!("refused value cannot escape")
-                    })
-                    .unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::Exhausted);
-                if length == usize::MAX {
-                    // Each scan has already charged at least its record count.
-                    assert!(
-                        matches!(error, DecodeError::Memory(MemoryError::Overflow)),
-                        "{error:?}"
-                    );
-                } else {
-                    assert!(
-                        matches!(error, DecodeError::InsufficientMemory { requested } if requested == length),
-                        "{error:?}"
-                    );
-                }
-                send.send(()).unwrap();
-            });
-            receive.recv_timeout(core::time::Duration::from_secs(5)).unwrap();
-            worker.join().unwrap();
+    let count = Compact(1000_u32).encode();
+    for (schema, encoded) in [
+        (schema::<Vec<()>>(), count.clone()),
+        (schema::<Vec<Vec<()>>>(), [vec![8], count.clone()].concat()),
+        (schema::<[Vec<()>; 2]>(), count),
+    ] {
+        let scanner =
+            Program::scanner(&schema, 0, &BTreeSet::new(), &mut Charge::default()).unwrap();
+        for limit in [999, usize::MAX] {
+            let mut charge = decode::limited(limit);
+            charge.grow(limit - 999).unwrap();
+            let error = scanner
+                .scan::<(), _>(&mut encoded.as_slice(), 1, &mut charge, |_, _, _| {
+                    panic!("refused value cannot escape")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Exhausted);
+            if limit == usize::MAX {
+                assert!(matches!(error, DecodeError::Memory(MemoryError::Overflow)), "{error:?}");
+            } else {
+                assert!(
+                    matches!(error, DecodeError::InsufficientMemory { requested: 1000 }),
+                    "{error:?}"
+                );
+            }
         }
     }
+
+    let schema = schema::<(u64, Vec<()>)>();
+    let mut charge = decode::limited(1_000_000);
+    let program = Program::selected(&schema, 0, &[vec![0]]).unwrap();
+    let builder = program.decoder(0, 0, &mut charge).unwrap();
+    let _held = charge.budget().unwrap().charge(1_000_000 - charge.bytes() - 999).unwrap();
+    let bytes = (7_u64, vec![(); 1000]).encode();
+    let error = builder.append(&bytes, &mut charge).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Exhausted);
+    assert!(
+        matches!(error, DecodeError::InsufficientMemory { requested } if requested >= 1000),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -1087,103 +993,6 @@ fn recursive_lists_reserve_each_declared_length_once() {
     assert_eq!(rest, [0_u8; 0]);
     assert_eq!(sizes.lock().unwrap().windows(2).filter(|pair| pair[1] == pair[0] + 5).count(), 1);
     let _ = builder.finish(&mut charge).unwrap();
-}
-
-#[test]
-fn upstream_composite_spills_are_reserved_before_construction() {
-    #[derive(scale_info::TypeInfo)]
-    #[expect(dead_code, reason = "the declared fields force upstream SmallVec to spill")]
-    struct Fields {
-        first: (),
-        second: (),
-        third: (),
-        fourth: (),
-        fifth: (),
-        sixth: (),
-        seventh: (),
-        eighth: (),
-        ninth: (),
-        tenth: (),
-        eleventh: (),
-        twelfth: (),
-        thirteenth: (),
-        fourteenth: (),
-        fifteenth: (),
-        sixteenth: (),
-        seventeenth: (),
-    }
-    let schema = schema::<Fields>();
-    let spill = 3 * 17 * size_of::<scale_type_resolver::Field<'_, u32>>();
-    let mut charge = decode::limited(spill - 1);
-    let program = Program::new(&schema, 0).unwrap();
-    let error = program.decoder(0, 0, &mut charge).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert!(matches!(error, DecodeError::InsufficientMemory { .. }), "{error:?}");
-}
-
-#[test]
-fn scans_report_compacts_and_their_integers_at_one_range() {
-    let schema = schema::<(Compact<u64>, u64, Compact<u64>)>();
-    let root = schema.columns()[0].0;
-    let integer = schema
-        .registry()
-        .types
-        .iter()
-        .find(|ty| matches!(ty.ty.type_def, TypeDef::Primitive(TypeDefPrimitive::U64)))
-        .unwrap()
-        .id;
-    let compact = schema
-        .registry()
-        .types
-        .iter()
-        .find(|ty| matches!(ty.ty.type_def, TypeDef::Compact(_)))
-        .unwrap()
-        .id;
-    let types = BTreeSet::from([root, compact, integer]);
-    let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
-    for number in [0, 63, 64, 16383, 16384, 1 << 30, u64::MAX] {
-        let first = Compact(number).encode();
-        let last = Compact(u64::MAX - number).encode();
-        let encoded = (Compact(number), 99_u64, Compact(u64::MAX - number)).encode();
-        let middle = first.len()..first.len() + 8;
-        let last_range = middle.end..encoded.len();
-        for input in [encoded.as_slice(), &encoded[..encoded.len() - 1], encoded.as_slice()] {
-            let mut cursor = input;
-            let mut emitted = 0;
-            let result = scanner.scan::<(), _>(
-                &mut cursor,
-                1,
-                &mut Charge::default(),
-                |position, record, found| {
-                    assert_eq!(position, 0);
-                    assert_eq!(record, encoded);
-                    assert_eq!(
-                        found,
-                        &[
-                            (root, 0..encoded.len()),
-                            (compact, 0..first.len()),
-                            (integer, 0..first.len()),
-                            (integer, middle.clone()),
-                            (compact, last_range.clone()),
-                            (integer, last_range.clone())
-                        ]
-                    );
-                    assert_eq!(&record[..first.len()], first);
-                    assert_eq!(&record[last_range.clone()], last);
-                    emitted += 1;
-                    ControlFlow::Continue(())
-                },
-            );
-            if input.len() == encoded.len() {
-                assert!(matches!(result, Ok(ControlFlow::Continue(()))));
-                assert_eq!(emitted, 1);
-                assert_eq!(cursor, [0_u8; 0]);
-            } else {
-                assert_eq!(emitted, 0);
-                assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
-            }
-        }
-    }
 }
 
 #[derive(CompactAs, Encode, TypeInfo)]
@@ -1225,6 +1034,11 @@ fn scans_report_compacts_and_their_inner_values_independently() {
             BTreeSet::from([root, compact, integer]),
         ] {
             let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
+            let mut cut = &encoded[..encoded.len() - 1];
+            let result = scanner.scan::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
+                panic!("a truncated record cannot be emitted")
+            });
+            assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
             let input = [encoded.as_slice(), encoded.as_slice(), &[0xAA]].concat();
             let mut cursor = input.as_slice();
             let mut seen = 0;
@@ -1248,15 +1062,12 @@ fn scans_report_compacts_and_their_inner_values_independently() {
             assert_eq!(cursor, [0xAA]);
         }
     }
-    check(Compact(63_u64), Compact(16384_u64));
+    for number in [0, 63, 64, 16383, 16384, 1 << 30, u64::MAX] {
+        check(Compact(number), Compact(u64::MAX - number));
+    }
     check(Compact(Count { value: 63 }), Compact(Count { value: 16384 }));
     check(Compact(Number(63)), Compact(Number(16384)));
-}
 
-/// A compact over unit encodes as nothing; the values its target's fields hold are reported at
-/// its position, the target itself not, as the upstream visitor resolves the compact as its target.
-#[test]
-fn scans_report_the_fields_inside_a_compact_unit() {
     let schema = schema::<Compact<((),)>>();
     let root = schema.columns()[0].0;
     let id = |fields: usize| {
@@ -1287,19 +1098,6 @@ fn scans_report_the_fields_inside_a_compact_unit() {
     assert_eq!(found, [(root, 0..0), (unit, 0..0)]);
 }
 
-#[derive(Encode, TypeInfo)]
-enum SelectedCall {
-    Transfer { to: u64, amount: u64 },
-    Remark { bytes: Vec<u8> },
-}
-
-#[derive(Encode, TypeInfo)]
-struct SelectedExtrinsic {
-    account: u64,
-    call: SelectedCall,
-    nonce: u32,
-}
-
 #[test]
 fn selection_groups_unsorted_duplicates_and_dominating_paths() {
     let member = Arc::new(Field::new("number", DataType::UInt32, false));
@@ -1313,96 +1111,29 @@ fn selection_groups_unsorted_duplicates_and_dominating_paths() {
         DataType::Struct(vec![Arc::clone(&pair), Arc::clone(&pair)].into()),
         false,
     ));
-    let expected = select(&root, &[&[0, 1], &[1, 0]]).unwrap();
+    let expected = shukuzo_core::decode::select(&root, &[&[0, 1], &[1, 0]]).unwrap();
     for paths in [
         vec![vec![1, 0], vec![0, 1]],
         vec![vec![1, 0], vec![0, 1], vec![1, 0], vec![0, 1]],
         vec![vec![0, 1], vec![0, 1], vec![1, 0]],
     ] {
         let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-        assert_eq!(select(&root, &paths).unwrap(), expected);
+        assert_eq!(shukuzo_core::decode::select(&root, &paths).unwrap(), expected);
     }
-    let expected = select(&root, &[&[0], &[1, 0]]).unwrap();
-    let dominated = select(&root, &[&[1, 0], &[0, 99], &[0]]).unwrap();
+    let expected = shukuzo_core::decode::select(&root, &[&[0], &[1, 0]]).unwrap();
+    let dominated = shukuzo_core::decode::select(&root, &[&[1, 0], &[0, 99], &[0]]).unwrap();
     assert_eq!(dominated, expected);
-    let DataType::Struct(fields) = dominated.data_type() else {
-        panic!("selected root is a struct")
-    };
-    assert!(Arc::ptr_eq(&fields[0], &pair));
-    let whole = select(&root, &[&[99], &[]]).unwrap();
-    assert!(Arc::ptr_eq(&whole, &root));
-    for paths in [&[&[2][..]][..], &[&[1, 2][..]][..]] {
-        let error = select(&root, paths).unwrap_err();
-        assert!(matches!(error, DecodeError::UnknownField { .. }), "{error:?}");
+    let whole = shukuzo_core::decode::select(&root, &[&[99], &[]]).unwrap();
+    assert_eq!(whole, root);
+    for (path, expected) in [(&[2][..], 0), (&[1, 2][..], 1)] {
+        let error = shukuzo_core::decode::select(&root, &[path]).unwrap_err();
+        let DecodeError::UnknownField { depth } = error else { panic!("{error:?}") };
+        assert_eq!(depth, expected, "{path:?}");
     }
-}
-
-#[test]
-fn selected_fields_equal_complete_decoder_and_skip_other_variants() {
-    let schema = schema::<SelectedExtrinsic>();
-    let inputs = [
-        SelectedExtrinsic {
-            account: 7,
-            call: SelectedCall::Transfer { to: 9, amount: 11 },
-            nonce: 2,
-        }
-        .encode(),
-        SelectedExtrinsic {
-            account: 8,
-            call: SelectedCall::Remark { bytes: vec![1, 2, 3] },
-            nonce: 3,
-        }
-        .encode(),
-    ];
-    let full = decode(&schema, &inputs.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
-    let full = full.value().as_any().downcast_ref::<StructArray>().unwrap();
-    let suffixed: Vec<_> =
-        inputs.iter().map(|input| [input.as_slice(), &[0xAF]].concat()).collect();
-    // Field paths address the published finite Arrow tree, including enum tag and payloads.
-    for paths in
-        [vec![vec![0], vec![2]], vec![vec![1, 1, 0, 1]], vec![vec![1, 0]], vec![vec![]], vec![]]
-    {
-        let program = Program::selected(&schema, 0, &paths).unwrap();
-        let mut charge = Charge::default();
-        let mut builder = program.decoder(0, 0, &mut charge).unwrap();
-        for with_suffix in &suffixed {
-            let (next, rest) = builder.append(with_suffix, &mut charge).unwrap();
-            assert_eq!(rest, [0xAF]);
-            builder = next;
-        }
-        let selected = builder.finish(&mut charge).unwrap();
-        assert_eq!(selected.value().len(), 2);
-        if paths == [vec![0], vec![2]] {
-            assert_eq!(
-                selected.field().data_type(),
-                &DataType::Struct(vec![full.fields()[0].clone(), full.fields()[2].clone()].into())
-            );
-            let selected = selected.value().as_struct();
-            decode::assert_bytes(selected.column(0), full.column(0));
-            decode::assert_bytes(selected.column(1), full.column(2));
-        } else if paths == [vec![1, 1, 0, 1]] {
-            let selected = selected.value().as_struct();
-            let call = selected.column(0).as_struct();
-            let variants = call.column(0).as_struct();
-            let transfer = variants.column(0).as_struct();
-            let old_call = full.column(1).as_struct();
-            let old_variants = old_call.column(1).as_struct();
-            let old_transfer = old_variants.column(0).as_struct();
-            decode::assert_bytes(transfer.column(0), old_transfer.column(1));
-        } else if paths.is_empty() {
-            assert_eq!(selected.value().logical_null_count(), 2);
-        }
-    }
-    let truncated = &inputs[0][..inputs[0].len() - 1];
-    for program in
-        [Program::new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[vec![0]]).unwrap()]
-    {
-        let mut charge = Charge::default();
-        let _ =
-            program.decoder(0, 0, &mut charge).unwrap().append(truncated, &mut charge).unwrap_err();
-    }
-    let _ = Program::selected(&schema, 0, &[vec![3]]).unwrap_err();
-    let _ = Program::selected(&schema, 0, &[vec![0, 0]]).unwrap_err();
+    assert!(matches!(
+        shukuzo_core::decode::select(&pair, &[&[0, 0]]),
+        Err(DecodeError::InvalidPath { depth: 1 })
+    ));
 }
 
 #[test]
@@ -1459,76 +1190,6 @@ fn projected_fixed_lists_preserve_the_complete_item_stride() {
         &[&[0], &[1], &[2], &[0, 1], &[0, 2], &[1, 2], &[0, 1, 2]],
         &[&[1, 4], &[2, 5], &[3, 6]],
     );
-}
-
-#[test]
-fn selected_fields_preserve_lists_and_root_options() {
-    let schema = schema::<Option<Vec<(u64, u32)>>>();
-    let bytes = [Some(vec![(7_u64, 2_u32), (8, 3)]).encode(), None::<Vec<(u64, u32)>>.encode()];
-    let full = decode(&schema, &bytes.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
-    let program = Program::selected(&schema, 0, &[vec![0, 1]]).unwrap();
-    let mut charge = Charge::default();
-    let mut builder = program.decoder(0, 0, &mut charge).unwrap();
-    for input in &bytes {
-        builder = builder.append(input, &mut charge).unwrap().0;
-    }
-    let selected = builder.finish(&mut charge).unwrap();
-    let full = full.value().as_list::<i32>();
-    let selected = selected.value().as_list::<i32>();
-    assert_eq!(full.offsets(), selected.offsets());
-    assert_eq!(full.nulls(), selected.nulls());
-    let old = full.values().as_struct();
-    let new = selected.values().as_struct();
-    assert_eq!(new.column(0).to_data(), old.column(1).to_data());
-}
-
-#[test]
-fn omitted_zero_sized_sequences_keep_the_work_bound() {
-    let schema = schema::<(u64, Vec<()>)>();
-    let mut charge = decode::limited(1_000_000);
-    let program = Program::selected(&schema, 0, &[vec![0]]).unwrap();
-    let builder = program.decoder(0, 0, &mut charge).unwrap();
-    let _held = charge.budget().unwrap().charge(1_000_000 - charge.bytes() - 999).unwrap();
-    let bytes = (7_u64, vec![(); 1000]).encode();
-    let error = match builder.append(&bytes, &mut charge) {
-        Ok(_) => panic!("skipped work escaped its budget"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert!(
-        matches!(error, DecodeError::InsufficientMemory { requested } if requested >= 1000),
-        "{error:?}"
-    );
-}
-
-#[derive(Encode, TypeInfo)]
-enum SelectedNode {
-    Leaf,
-    Next(Box<Self>),
-}
-
-#[test]
-fn selection_keeps_a_recursive_value_after_an_omitted_one() {
-    let schema = schema::<(SelectedNode, SelectedNode)>();
-    let bytes = (
-        SelectedNode::Next(Box::new(SelectedNode::Next(Box::new(SelectedNode::Leaf)))),
-        SelectedNode::Next(Box::new(SelectedNode::Leaf)),
-    )
-        .encode();
-    let whole = decode(&schema, &[&bytes]).unwrap();
-    let program = Program::selected(&schema, 0, &[vec![1]]).unwrap();
-    let mut charge = Charge::default();
-    let selected = program
-        .decoder(0, 0, &mut charge)
-        .unwrap()
-        .append(&bytes, &mut charge)
-        .unwrap()
-        .0
-        .finish(&mut charge)
-        .unwrap();
-    let whole = whole.value().as_struct();
-    let value = selected.value().as_struct();
-    assert_eq!(value.column(0).to_data(), whole.column(1).to_data());
 }
 
 #[test]

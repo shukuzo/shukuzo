@@ -84,7 +84,7 @@ async fn retained_digest_scan_counts_headers_hashes_and_duplicate() {
             .history(
                 &finalized,
                 &[shukuzo_store::import::Requested {
-                    entries: Some(BTreeSet::from([Entry::Extrinsics])),
+                    entries: BTreeSet::from([Entry::Extrinsics]),
                     blocks: range.clone(),
                 }],
                 None,

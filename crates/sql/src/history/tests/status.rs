@@ -158,10 +158,14 @@ async fn result_status_pinned() {
 
     let (_directory, complete) = tests::genesis_store(1);
     let complete_head = complete.authority_set().head().unwrap().clone();
-    let raw_reader =
-        Box::pin(execute(&complete, &complete_head, "SELECT count(*) FROM state")).await;
-    let raw_batches = drain(raw_reader).await;
-    let input = &status(&raw_batches[0])["inputs"][0];
+    let changes_reader = Box::pin(execute(
+        &complete,
+        &complete_head,
+        "SELECT count(*) FROM table_changes('Ledger.Map', 0, 2)",
+    ))
+    .await;
+    let changes_batches = drain(changes_reader).await;
+    let input = &status(&changes_batches[0])["inputs"][0];
     assert_eq!(input["from_block"], 0_u64);
     assert_eq!(input["to_block"], 3_u64);
     assert!(!input.as_object().unwrap().contains_key("availability"));
@@ -343,7 +347,7 @@ async fn prepared_status_follows_native_view_sources() {
             "WITH used AS (SELECT number FROM blocks) SELECT a.number FROM used a CROSS JOIN used b LIMIT 0",
             1,
         ),
-        ("WITH unused AS (SELECT * FROM state) SELECT number FROM blocks LIMIT 0", 1),
+        ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT number FROM blocks LIMIT 0", 1),
     ] {
         let (plan, statement) =
             session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -353,7 +357,11 @@ async fn prepared_status_follows_native_view_sources() {
         for input in inputs {
             assert_eq!(input["requested_entries"], serde_json::json!([]), "{sql}");
             assert_eq!(input["from_block"], 0, "{sql}");
-            assert_eq!(input["to_block"], u64::from(session.head().header().number) + 1, "{sql}");
+            assert_eq!(
+                input["to_block"],
+                u64::from(session.tables().head.header().number) + 1,
+                "{sql}"
+            );
         }
     }
 }
@@ -375,8 +383,14 @@ async fn empty_history_preserves_status_inputs() {
         )
         .await
         .unwrap();
-    let selected =
-        crate::history::sources(&statement.captured(), &entry, 4093..=4095, 4093).unwrap();
+    let selected = crate::history::capture_sources(
+        &statement.captured(),
+        &entry,
+        4093..=4095,
+        4093,
+        crate::history::InputHistory::All,
+    )
+    .unwrap();
     assert!(selected.files.is_empty());
     assert!(selected.open.is_none());
     let expected = serde_json::json!({

@@ -16,8 +16,6 @@ mod choices;
 mod columns;
 mod compiling;
 mod contracts;
-#[path = "../../counts.rs"]
-mod counts;
 mod declarations;
 mod entry;
 mod envelope;
@@ -47,6 +45,8 @@ mod variants;
 #[path = "../../../crates/core/tests/core/view_cases.rs"]
 mod view_cases;
 mod views;
+
+use shukuzo_test_utils::bench::counts;
 
 fn main() -> std::process::ExitCode {
     #[expect(

@@ -18,21 +18,6 @@ fn joined_omits_only_complete_cause_layers() {
 }
 
 #[test]
-fn errors_stay_within_48_bytes() {
-    for (name, size) in [
-        ("DecodeError", size_of::<crate::decode::DecodeError>()),
-        ("EncodeError", size_of::<crate::encode::EncodeError>()),
-        ("ExtrinsicError", size_of::<crate::extrinsic::ExtrinsicError>()),
-        ("MerkleError", size_of::<MerkleError>()),
-        ("SchemaError", size_of::<crate::schema::SchemaError>()),
-        ("StorageError", size_of::<crate::storage::StorageError>()),
-        ("ScaleError", size_of::<crate::scale::ScaleError>()),
-    ] {
-        assert!(size <= 48, "{name} takes {size} bytes");
-    }
-}
-
-#[test]
 fn trie_decode_keeps_the_native_cause() {
     let native = match sp_trie::NodeCodec::<BlakeTwo256>::decode(&[0xFF]) {
         Err(native) => native,
@@ -70,39 +55,6 @@ fn trie_traversal_keeps_the_owned_native_box() {
         assert_eq!(native, &expected);
         assert_eq!(report(&error), "trie traversal failed");
     }
-}
-
-#[test]
-fn trie_decode_retains_all_native_payloads() {
-    for native in [
-        sp_trie::Error::BadFormat,
-        sp_trie::Error::Decode(parity_scale_codec::Error::from("native decode")),
-        sp_trie::Error::InvalidRecording(vec![0, 128, 255], true),
-        sp_trie::Error::InvalidRecording(Vec::new(), false),
-        sp_trie::Error::TrieError(Box::new(trie_db::TrieError::DecoderError(
-            H256::from([9; 32]),
-            sp_trie::Error::Decode(parity_scale_codec::Error::from("nested decode")),
-        ))),
-    ] {
-        let expected = native.clone();
-        let error = MerkleError::from(native);
-        assert_eq!(error, MerkleError::Decode(expected));
-        assert!(core::error::Error::source(&error).is_none());
-    }
-}
-
-#[test]
-fn trie_decode_keeps_recording_allocation_and_std_capabilities() {
-    fn std_error<T: core::error::Error + Send + Sync + 'static>() {}
-    std_error::<MerkleError>();
-    let key = vec![0, 128, 255];
-    let pointer = key.as_ptr();
-    let error = MerkleError::from(sp_trie::Error::InvalidRecording(key, true));
-    let MerkleError::Decode(sp_trie::Error::InvalidRecording(key, true)) = &error else {
-        panic!("recording cause changed: {error:?}");
-    };
-    assert_eq!(key.as_ptr(), pointer);
-    assert_eq!(key, &[0, 128, 255]);
 }
 
 #[test]

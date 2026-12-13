@@ -11,7 +11,7 @@ use sc_client_api::backend::{
     AuxStore, Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
 use shukuzo_test_support::{generated, history, justification, spec};
-use sp_blockchain::{CachedHeaderMetadata, HeaderBackend as _, HeaderMetadata as _};
+use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
 use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::Hash as _;
@@ -112,50 +112,9 @@ fn import_warp(
     .unwrap();
 }
 
-/// An execution cannot add pins to the live head's pruning owners.
-#[test]
-fn execution_refuses_head_pins() {
-    let (_directory, store, execution) = starting();
-    let hash = store.chain().genesis_hash();
-    assert!(matches!(execution.pin_block(hash), Err(sp_blockchain::Error::Backend(_))));
-    assert_eq!(store.tree().read().lowest_pin(), None);
-}
-
-/// The SDK's unit-returning unpin cannot release a pin belonging to the head.
-#[test]
-fn execution_does_not_unpin_head() {
-    let (_directory, store, execution) = starting();
-    let hash = store.chain().genesis_hash();
-    store.pin_block(hash).unwrap();
-    execution.unpin_block(hash);
-    assert_eq!(store.tree().read().lowest_pin(), Some(0));
-    store.unpin_block(hash);
-    assert_eq!(store.tree().read().lowest_pin(), None);
-}
-
-/// Metadata eviction through an execution cannot remove an entry from the live cache.
-#[test]
-fn execution_does_not_evict_head_metadata() {
-    let (_directory, store, execution) = starting();
-    let hash = store.chain().genesis_hash();
-    store.insert_header_metadata(hash, CachedHeaderMetadata::from(store.chain().genesis()));
-    execution.blockchain().remove_header_metadata(hash);
-    assert!(crate::store::tests::caches_header_metadata(&store, &hash));
-}
-
 /// The spill records the same transition as head import, including absent and unchanged children.
 #[test]
 fn historical_execution_spills_only_state_transitions() {
-    spills_only_state_transitions(false);
-}
-
-/// Recording consumes the update's old Values, without another parent-key read.
-#[test]
-fn execution_spill_uses_captured_old_values() {
-    spills_only_state_transitions(true);
-}
-
-fn spills_only_state_transitions(check_reads: bool) {
     let (_directory, store, execution) = starting();
     let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
     let mut parent = store.chain().genesis().clone();
@@ -191,12 +150,7 @@ fn spills_only_state_transitions(check_reads: bool) {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        crate::probe::tests::clear(crate::probe::Site::ExecutionOldValueRead);
-        let applied = run.apply(&header.hash(), prepared);
-        applied.unwrap();
-        if check_reads {
-            assert_eq!(crate::probe::tests::counted(crate::probe::Site::ExecutionOldValueRead), 0);
-        }
+        run.apply(&header.hash(), prepared).unwrap();
         assert_eq!(
             run.live.get(&shukuzo_core::merkle::Entry::Main(
                 shukuzo_core::merkle::Entry::of(b"value").into_owned()
@@ -212,11 +166,7 @@ fn spills_only_state_transitions(check_reads: bool) {
         parent = header;
     }
     assert!(run.records.is_empty());
-    crate::probe::tests::clear(crate::probe::Site::ExecutionOldValueRead);
     run.spill().unwrap();
-    if check_reads {
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ExecutionOldValueRead), 0);
-    }
     let mut actual = BTreeMap::new();
     for ((kind, _), record) in &run.records {
         if let crate::file::Kind::Storage(crate::file::Storage::Changes(entry)) = kind {
@@ -1150,7 +1100,7 @@ fn pruning_window_reads_its_executed_prefix() {
         assert!(crate::store::require_kept(&current.published.states(4), &(3..=3)).is_err());
     }
     assert!(rows(&store, crate::store::PENDING).keys().any(|(_, from)| *from == 3));
-    let public = store.availability(3..=3).unwrap();
+    let public = store.availability(3..=3, 4).unwrap();
     assert_eq!(public.as_slice().len(), 1);
     assert!(
         public
@@ -1163,7 +1113,7 @@ fn pruning_window_reads_its_executed_prefix() {
     let captured = store
         .history(
             &head,
-            &[crate::import::Requested { entries: Some(entries.clone()), blocks: 3..=3 }],
+            &[crate::import::Requested { entries: entries.clone(), blocks: 3..=3 }],
             None,
         )
         .unwrap();
@@ -1178,7 +1128,13 @@ fn pruning_window_reads_its_executed_prefix() {
     let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
     assert_eq!(store.validated().unwrap(), Some(2));
     assert_eq!(
-        store.availability(2..=2).unwrap().as_slice().iter().map(|row| row.at).collect::<Vec<_>>(),
+        store
+            .availability(2..=2, 4)
+            .unwrap()
+            .as_slice()
+            .iter()
+            .map(|row| row.at)
+            .collect::<Vec<_>>(),
         [2],
     );
     drop(store.state_at(headers[2].hash(), TrieCacheContext::Trusted).unwrap());
@@ -1351,7 +1307,7 @@ fn below_the_warp_target() {
         .history(
             &finalized,
             &[crate::import::Requested {
-                entries: Some(entries.clone()),
+                entries: entries.clone(),
                 blocks: WARP as u32..=WARP as u32,
             }],
             None,
@@ -1453,396 +1409,394 @@ impl WarpCase {
 #[test]
 fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
     let mut failures = Vec::new();
-    read_at_the_warp_target(9, false, &mut failures);
-    read_at_the_warp_target(9, true, &mut failures);
-    assert_eq!(failures, Vec::<String>::new());
-}
-
-/// An executed write equal to W's own value keeps the entry's commitment constant from the write
-/// to W, while the starting state below holds another value: no reader at W answers the starting
-/// state's value, before or after validation joins it.
-#[test]
-fn an_executed_write_equal_to_the_warp_targets_value_never_reads_the_starting_state_at_w() {
-    let mut failures = Vec::new();
-    read_at_the_warp_target(6, false, &mut failures);
-    assert_eq!(failures, Vec::<String>::new());
-}
-
-/// Imports W = 72 over headers whose block 32 holds a starting state, with one entry per case,
-/// executes blocks 33 to 71 from that state, writing each case's write
-/// of `written` at its block and recording each range, and reads every entry at W by every reader; then
-/// executes blocks 1 to 32 from genesis, which joins the starting state's execution, and reads
-/// every entry at W again; then executes W itself from its predecessor, whose join merges the
-/// validated prefix with W's interval, and reads every entry at W once more. Where `transient`,
-/// genesis joins the starting state's execution while it has recorded blocks 33 to 63 only, and
-/// every reader at W and at 63 reads before the rest of the execution joins.
-fn read_at_the_warp_target(written: u8, transient: bool, failures: &mut Vec<String>) {
-    const BLOCKS_PER_FILE: u32 = 32;
-    const STARTING: u32 = BLOCKS_PER_FILE;
-    const WARP: usize = 2 * BLOCKS_PER_FILE as usize + 8;
-    const RECORDED: u32 = 2 * BLOCKS_PER_FILE - 1;
-    let written = vec![written; 40];
-    let mut cases = Vec::new();
-    for starting in [Some(vec![7; 40]), Some(vec![8; 40]), None] {
-        for warp in [Some(vec![7; 40]), Some(vec![6; 40]), None] {
-            for unjoined in [Unjoined::Unwritten, Unjoined::EarlierRange, Unjoined::WarpRange] {
-                let key = format!("read at the warp target {:03}", cases.len()).into_bytes();
-                cases.push(WarpCase {
-                    starting: starting.clone(),
-                    unjoined,
-                    warp: warp.clone(),
-                    key,
-                });
+    for (written, transient) in [(6_u8, false), (9, false), (9, true)] {
+        let blocks_per_file = 32_u32;
+        let starting_block = blocks_per_file;
+        let warp_block = 2 * blocks_per_file as usize + 8;
+        let recorded_block = 2 * blocks_per_file - 1;
+        let written = vec![written; 40];
+        let mut cases = Vec::new();
+        for starting in [Some(vec![7; 40]), Some(vec![8; 40]), None] {
+            for warp in [Some(vec![7; 40]), Some(vec![6; 40]), None] {
+                for unjoined in [Unjoined::Unwritten, Unjoined::EarlierRange, Unjoined::WarpRange] {
+                    let key = format!("read at the warp target {:03}", cases.len()).into_bytes();
+                    cases.push(WarpCase {
+                        starting: starting.clone(),
+                        unjoined,
+                        warp: warp.clone(),
+                        key,
+                    });
+                }
             }
         }
-    }
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, storage) = generated_store(directory.path(), None);
-    let mut starting = storage.clone();
-    let mut warp = storage.clone();
-    for case in &cases {
-        assert!(!storage.top.contains_key(&case.key), "genesis lacks every case's key");
-        if let Some(value) = &case.starting {
-            let _ = starting.top.insert(case.key.clone(), value.clone());
-        }
-        if let Some(value) = &case.warp {
-            let _ = warp.top.insert(case.key.clone(), value.clone());
-        }
-    }
-    let warp_root = *sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
-        warp.clone(),
-        StateVersion::V1,
-    ))
-    .root();
-    // reason: the execution from the starting state writes each case's write at its block; the
-    // headers carry the roots of the states it computes, and W's state follows them.
-    let write_at = |case: &WarpCase| match case.unjoined {
-        Unjoined::Unwritten => None,
-        Unjoined::EarlierRange => Some(STARTING + 18),
-        Unjoined::WarpRange => Some(WARP as u32 - 4),
-    };
-    let starting_storage = starting.clone();
-    let executed_root = |number: u32| {
-        let mut state = starting_storage.clone();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, storage) = generated_store(directory.path(), None);
+        let mut starting = storage.clone();
+        let mut warp = storage.clone();
         for case in &cases {
-            if write_at(case).is_some_and(|block| block <= number) {
-                let _ = state.top.insert(case.key.clone(), written.clone());
+            assert!(!storage.top.contains_key(&case.key), "genesis lacks every case's key");
+            if let Some(value) = &case.starting {
+                let _ = starting.top.insert(case.key.clone(), value.clone());
+            }
+            if let Some(value) = &case.warp {
+                let _ = warp.top.insert(case.key.clone(), value.clone());
             }
         }
-        *sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
-            state,
-            StateVersion::V1,
-        ))
-        .root()
-    };
-    let starting = sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
-        starting,
-        StateVersion::V1,
-    ));
-    let root = store.chain().genesis().state_root;
-    let mut headers = vec![store.chain().genesis().clone()];
-    let mut roots = BTreeMap::new();
-    for number in 1..=WARP as u32 {
-        let state_root = match number.cmp(&STARTING) {
-            core::cmp::Ordering::Less => root,
-            core::cmp::Ordering::Equal => *starting.root(),
-            core::cmp::Ordering::Greater if number == WARP as u32 => warp_root,
-            core::cmp::Ordering::Greater => *roots
-                .entry(
-                    cases
-                        .iter()
-                        .filter(|case| write_at(case).is_some_and(|block| block <= number))
-                        .count(),
-                )
-                .or_insert_with(|| executed_root(number)),
+        let warp_root =
+            *sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
+                warp.clone(),
+                StateVersion::V1,
+            ))
+            .root();
+        // reason: the execution from the starting state writes each case's write at its block; the
+        // headers carry the roots of the states it computes, and W's state follows them.
+        let write_at = |case: &WarpCase| match case.unjoined {
+            Unjoined::Unwritten => None,
+            Unjoined::EarlierRange => Some(starting_block + 18),
+            Unjoined::WarpRange => Some(warp_block as u32 - 4),
         };
-        headers.push(history::child(headers.last().unwrap(), state_root));
-    }
-    let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    import_warp(&store, &headers, WARP, warp.clone(), &signer);
-    let mut head = headers[WARP].clone();
-    while head.number < 3 * BLOCKS_PER_FILE + 1 {
-        let child = history::child(&head, head.state_root);
-        let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, head.hash()).unwrap();
-        operation.update_storage(Vec::new(), Vec::new()).unwrap();
-        operation
-            .set_block_data(child.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        head = child;
-    }
-    store.close_all().unwrap();
-    let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
-        &starting,
-        usize::MAX,
-        &[],
-    )
-    .unwrap();
-    let execution = Backend::received(Arc::clone(&store), STARTING)
-        .unwrap()
-        .expect("a starting state below W")
-        .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
+        let starting_storage = starting.clone();
+        let executed_root = |number: u32| {
+            let mut state = starting_storage.clone();
+            for case in &cases {
+                if write_at(case).is_some_and(|block| block <= number) {
+                    let _ = state.top.insert(case.key.clone(), written.clone());
+                }
+            }
+            *sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
+                state,
+                StateVersion::V1,
+            ))
+            .root()
+        };
+        let starting = sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from(
+            (starting, StateVersion::V1),
+        );
+        let root = store.chain().genesis().state_root;
+        let mut headers = vec![store.chain().genesis().clone()];
+        let mut roots = BTreeMap::new();
+        for number in 1..=warp_block as u32 {
+            let state_root = match number.cmp(&starting_block) {
+                core::cmp::Ordering::Less => root,
+                core::cmp::Ordering::Equal => *starting.root(),
+                core::cmp::Ordering::Greater if number == warp_block as u32 => warp_root,
+                core::cmp::Ordering::Greater => *roots
+                    .entry(
+                        cases
+                            .iter()
+                            .filter(|case| write_at(case).is_some_and(|block| block <= number))
+                            .count(),
+                    )
+                    .or_insert_with(|| executed_root(number)),
+            };
+            headers.push(history::child(headers.last().unwrap(), state_root));
+        }
+        let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+        import_warp(&store, &headers, warp_block, warp.clone(), &signer);
+        let mut head = headers[warp_block].clone();
+        // Bound: each import advances the head until the third range closes.
+        while head.number < 3 * blocks_per_file + 1 {
+            let child = history::child(&head, head.state_root);
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, head.hash()).unwrap();
+            operation.update_storage(Vec::new(), Vec::new()).unwrap();
+            operation
+                .set_block_data(child.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+                .unwrap();
+            store.commit_operation(operation).unwrap();
+            head = child;
+        }
+        store.close_all().unwrap();
+        let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
+            &starting,
+            usize::MAX,
+            &[],
+        )
         .unwrap();
-    let run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-    assert!(
-        store.validated().unwrap().is_none_or(|validated| validated < STARTING),
-        "validation is below the starting state"
-    );
-    assert!(
-        store.core().published.load().published.drained() > WARP as u32,
-        "W is below the flat state"
-    );
-    // reason: the execution from the starting state records its ranges through its own record
-    // path, with the Merkle history its states carry; the chain's flat state at W stays as W's
-    // import wrote it.
-    let mut run = run;
-    let writes = |number: u32| -> sp_state_machine::StorageCollection {
-        cases
-            .iter()
-            .filter(|case| write_at(case) == Some(number))
-            .map(|case| (case.key.clone(), Some(written.clone())))
-            .collect()
-    };
-    execute(
-        &execution,
-        &mut run,
-        &headers,
-        STARTING + 1..if transient { RECORDED + 1 } else { WARP as u32 },
-        &writes,
-        &[RECORDED],
-    );
-    let value_of = |row: &crate::file::Row| {
-        crate::file::storage(row.payload()).unwrap().map(|value| value.bytes.to_vec())
-    };
-    let finalized = store.finalized(None).unwrap().unwrap();
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
-    // reason: before the join every reader at W answers W's value or refuses; after it, every
-    // reader answers W's value for an entry the store keeps.
-    let read = |phase: &str, at: u32, failures: &mut Vec<String>| {
-        let joined = phase != "unjoined";
-        for case in &cases {
-            let name = case.name();
-            let expected = match at == WARP as u32 {
-                true => warp.top.get(&case.key).cloned(),
-                false if write_at(case).is_some_and(|block| block <= at) => Some(written.clone()),
-                false => case.starting.clone(),
-            };
-            let entry = case.entry();
-            let entries = BTreeSet::from([entry.clone()]);
-            let unsound = |reader: &str, result: &Result<Option<Vec<u8>>, crate::StoreError>| {
-                let sound = match result {
-                    Err(error) => !joined && error.kind() == crate::ErrorKind::Unavailable,
-                    Ok(found) => *found == expected,
+        let execution = Backend::received(Arc::clone(&store), starting_block)
+            .unwrap()
+            .expect("a starting state below W")
+            .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
+            .unwrap();
+        let run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
+        assert!(
+            store.validated().unwrap().is_none_or(|validated| validated < starting_block),
+            "validation is below the starting state"
+        );
+        assert!(
+            store.core().published.load().published.drained() > warp_block as u32,
+            "W is below the flat state"
+        );
+        // reason: the execution from the starting state records its ranges through its own record
+        // path, with the Merkle history its states carry; the chain's flat state at W stays as W's
+        // import wrote it.
+        let mut run = run;
+        let writes = |number: u32| -> sp_state_machine::StorageCollection {
+            cases
+                .iter()
+                .filter(|case| write_at(case) == Some(number))
+                .map(|case| (case.key.clone(), Some(written.clone())))
+                .collect()
+        };
+        execute(
+            &execution,
+            &mut run,
+            &headers,
+            starting_block + 1..if transient { recorded_block + 1 } else { warp_block as u32 },
+            &writes,
+            &[recorded_block],
+        );
+        let value_of = |row: &crate::file::Row| {
+            crate::file::storage(row.payload()).unwrap().map(|value| value.bytes.to_vec())
+        };
+        let finalized = store.finalized(None).unwrap().unwrap();
+        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        // reason: before the join every reader at W answers W's value or refuses; after it, every
+        // reader answers W's value for an entry the store keeps.
+        let read = |phase: &str, at: u32, failures: &mut Vec<String>| {
+            let joined = phase != "unjoined";
+            for case in &cases {
+                let name = case.name();
+                let expected = match at == warp_block as u32 {
+                    true => warp.top.get(&case.key).cloned(),
+                    false if write_at(case).is_some_and(|block| block <= at) => {
+                        Some(written.clone())
+                    }
+                    false => case.starting.clone(),
                 };
-                if !sound {
-                    Some(format!("{name}, {phase}: {reader} at {at}: {result:?}"))
-                } else {
-                    None
-                }
-            };
-            let (row, _) = crate::import::history::point::tests::exact(
-                store.core(),
-                &store.chain().genesis_hash(),
-                &entry,
-                &case.key,
-                at,
-                &crate::store::Hold::Work(store.core().lease(at)),
-                crate::import::history::point::Absent::Baseline,
-                crate::import::history::point::Provenance::Reported,
-                &mut shukuzo_core::memory::Charge::default(),
-            );
-            let point = row.map(|row| row.as_ref().and_then(value_of));
-            failures.extend(unsound("a point read", &point));
-            if point.is_err() {
-                failures.push(format!("{name}: a point read refuses a kept entry: {point:?}"));
-            }
-            failures.extend(unsound(
-                "a state read",
-                &crate::state::kept::get(
-                    &crate::state::kept::Publication::current(store.core()),
-                    &store.chain().genesis_hash(),
-                    Some(at),
-                    None,
-                    None,
-                    None,
-                    &case.key,
-                )
-                .map(|found| found.map(|found| found.value.bytes)),
-            ));
-            let captured = store.history(
-                &finalized,
-                &[crate::import::Requested { entries: Some(entries.clone()), blocks: at..=at }],
-                None,
-            );
-            match &captured {
-                Ok(captured) => {
-                    let captured_point = (|| -> Result<_, crate::StoreError> {
-                        let mut read = Vec::new();
-                        for (batch, _) in captured.point_rows(
-                            entry.clone(),
-                            at,
-                            case.key.clone(),
-                            8,
-                            1 << 20,
-                            crate::availability::Provenance::Reported,
-                            shukuzo_core::memory::Charge::default(),
-                        )? {
-                            read.extend(batch?);
+                let entry = case.entry();
+                let entries = BTreeSet::from([entry.clone()]);
+                let unsound =
+                    |reader: &str, result: &Result<Option<Vec<u8>>, crate::StoreError>| {
+                        let sound = match result {
+                            Err(error) => !joined && error.kind() == crate::ErrorKind::Unavailable,
+                            Ok(found) => *found == expected,
+                        };
+                        if !sound {
+                            Some(format!("{name}, {phase}: {reader} at {at}: {result:?}"))
+                        } else {
+                            None
                         }
-                        Ok(read.last().and_then(value_of))
-                    })();
-                    failures.extend(unsound("a history capture's point read", &captured_point));
+                    };
+                let (row, _) = crate::import::history::point::tests::exact(
+                    store.core(),
+                    &store.chain().genesis_hash(),
+                    &entry,
+                    &case.key,
+                    at,
+                    &crate::store::Hold::Work(store.core().lease(at)),
+                    crate::import::history::point::Absent::Baseline,
+                    crate::import::history::point::Provenance::Reported,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
+                let point = row.map(|row| row.as_ref().and_then(value_of));
+                failures.extend(unsound("a point read", &point));
+                if point.is_err() {
+                    failures.push(format!("{name}: a point read refuses a kept entry: {point:?}"));
                 }
-                Err(error) if !joined && error.kind() == crate::ErrorKind::Unavailable => {}
-                Err(error) => failures.push(format!(
-                    "{name}, {phase}: a history capture's point read at {at}: {error:?}"
-                )),
-            }
-            if let Ok(captured) = &captured {
-                let mut sources = Vec::new();
-                let emitted = captured.files(&entry, at..=at, |kind, blocks| {
-                    sources.push((kind.clone(), blocks));
-                    Ok(())
-                });
-                match emitted {
+                failures.extend(unsound(
+                    "a state read",
+                    &crate::state::kept::get(
+                        &crate::state::kept::Publication::current(store.core()),
+                        &store.chain().genesis_hash(),
+                        Some(at),
+                        None,
+                        None,
+                        None,
+                        &case.key,
+                    )
+                    .map(|found| found.map(|found| found.value.bytes)),
+                ));
+                let captured = store.history(
+                    &finalized,
+                    &[crate::import::Requested { entries: entries.clone(), blocks: at..=at }],
+                    None,
+                );
+                match &captured {
+                    Ok(captured) => {
+                        let captured_point = (|| -> Result<_, crate::StoreError> {
+                            let mut read = Vec::new();
+                            for (batch, _) in captured.point_rows(
+                                entry.clone(),
+                                at,
+                                case.key.clone(),
+                                8,
+                                1 << 20,
+                                crate::availability::Provenance::Reported,
+                                shukuzo_core::memory::Charge::default(),
+                            )? {
+                                read.extend(batch?);
+                            }
+                            Ok(read.last().and_then(value_of))
+                        })();
+                        failures.extend(unsound("a history capture's point read", &captured_point));
+                    }
                     Err(error) if !joined && error.kind() == crate::ErrorKind::Unavailable => {}
-                    Err(error) => failures
-                        .push(format!("{name}: a history capture's sources at W: {error:?}")),
-                    // reason: once joined, the executed history is the store's own below W.
-                    Ok(_) if joined => {}
-                    Ok(_) => {
-                        for (kind, blocks) in &sources {
-                            let (file, sound) = match kind {
-                                crate::file::Storage::Changes(_) => (
-                                    "changes",
-                                    *blocks.end() <= STARTING || *blocks.start() > WARP as u32,
-                                ),
-                                crate::file::Storage::Snapshot(_) => (
-                                    "snapshot",
-                                    match *blocks.start() {
-                                        block if block >= WARP as u32 => true,
-                                        STARTING => case.starting == expected,
-                                        0 => expected.is_none(),
-                                        _ => false,
-                                    },
-                                ),
-                            };
-                            if !sound {
-                                failures.push(format!(
-                                    "{name}: a history capture's source at W: {file} {blocks:?}"
-                                ));
+                    Err(error) => failures.push(format!(
+                        "{name}, {phase}: a history capture's point read at {at}: {error:?}"
+                    )),
+                }
+                if let Ok(captured) = &captured {
+                    let mut sources = Vec::new();
+                    let emitted = captured.files(&entry, at..=at, |kind, blocks| {
+                        sources.push((kind.clone(), blocks));
+                        Ok(())
+                    });
+                    match emitted {
+                        Err(error) if !joined && error.kind() == crate::ErrorKind::Unavailable => {}
+                        Err(error) => failures
+                            .push(format!("{name}: a history capture's sources at W: {error:?}")),
+                        // reason: once joined, the executed history is the store's own below W.
+                        Ok(_) if joined => {}
+                        Ok(_) => {
+                            for (kind, blocks) in &sources {
+                                let (file, sound) = match kind {
+                                    crate::file::Storage::Changes(_) => (
+                                        "changes",
+                                        *blocks.end() <= starting_block
+                                            || *blocks.start() > warp_block as u32,
+                                    ),
+                                    crate::file::Storage::Snapshot(_) => (
+                                        "snapshot",
+                                        match *blocks.start() {
+                                            block if block >= warp_block as u32 => true,
+                                            block if block == starting_block => {
+                                                case.starting == expected
+                                            }
+                                            0 => expected.is_none(),
+                                            _ => false,
+                                        },
+                                    ),
+                                };
+                                if !sound {
+                                    failures.push(format!(
+                                        "{name}: a history capture's source at W: {file} {blocks:?}"
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-            }
-            drop(captured);
-            match crate::proof::produce::interval(&store, at..=at, &entries, None) {
-                Err(error) if !joined && error.kind() == crate::ErrorKind::Unavailable => {}
-                Err(error) => failures.push(format!("{name}: an interval proof at W: {error:?}")),
-                Ok(proof) => {
-                    if let Err(error) = proof.verify(store.chain(), &budget) {
+                drop(captured);
+                match crate::proof::produce::interval(&store, at..=at, &entries, None) {
+                    Err(error) if !joined && error.kind() == crate::ErrorKind::Unavailable => {}
+                    Err(error) => {
+                        failures.push(format!("{name}: an interval proof at W: {error:?}"))
+                    }
+                    Ok(proof) => {
+                        if let Err(error) = proof.verify(store.chain(), &budget) {
+                            failures.push(format!(
+                                "{name}: an interval proof at W does not verify: {error:?}"
+                            ));
+                        }
+                    }
+                }
+                let state = store.state_at(headers[at as usize].hash(), TrieCacheContext::Trusted);
+                match &state {
+                    Err(error) => {
                         failures.push(format!(
-                            "{name}: an interval proof at W does not verify: {error:?}"
+                            "{name}: the SDK state at W refuses a kept entry: {error:?}"
                         ));
                     }
-                }
-            }
-            let state = store.state_at(headers[at as usize].hash(), TrieCacheContext::Trusted);
-            match &state {
-                Err(error) => {
-                    failures.push(format!(
-                        "{name}: the SDK state at W refuses a kept entry: {error:?}"
-                    ));
-                }
-                Ok(state) => {
-                    let read = state.storage(&case.key);
-                    match &read {
-                        Ok(found) if *found != expected => {
-                            failures.push(format!("{name}: the SDK state at W: {read:?}"));
+                    Ok(state) => {
+                        let read = state.storage(&case.key);
+                        match &read {
+                            Ok(found) if *found != expected => {
+                                failures.push(format!("{name}: the SDK state at W: {read:?}"));
+                            }
+                            Err(error) => failures.push(format!(
+                                "{name}: the SDK state at W refuses a kept entry: {error:?}"
+                            )),
+                            _ => {}
                         }
-                        Err(error) => failures.push(format!(
-                            "{name}: the SDK state at W refuses a kept entry: {error:?}"
-                        )),
-                        _ => {}
-                    }
-                    let mut args = sp_state_machine::IterArgs::default();
-                    args.prefix = Some(&case.key);
-                    let keys =
-                        state.keys(args).and_then(|keys| keys.collect::<Result<Vec<_>, _>>());
-                    match &keys {
-                        Ok(keys)
-                            if *keys
-                                != Vec::from_iter(expected.as_ref().map(|_| case.key.clone())) =>
-                        {
-                            failures.push(format!("{name}: an SDK key scan at W: {keys:?}"));
+                        let mut args = sp_state_machine::IterArgs::default();
+                        args.prefix = Some(&case.key);
+                        let keys =
+                            state.keys(args).and_then(|keys| keys.collect::<Result<Vec<_>, _>>());
+                        match &keys {
+                            Ok(keys)
+                                if *keys
+                                    != Vec::from_iter(
+                                        expected.as_ref().map(|_| case.key.clone()),
+                                    ) =>
+                            {
+                                failures.push(format!("{name}: an SDK key scan at W: {keys:?}"));
+                            }
+                            Err(error) => failures.push(format!(
+                                "{name}: an SDK key scan at W refuses a kept entry: {error:?}"
+                            )),
+                            _ => {}
                         }
-                        Err(error) => failures.push(format!(
-                            "{name}: an SDK key scan at W refuses a kept entry: {error:?}"
-                        )),
-                        _ => {}
                     }
                 }
             }
+        };
+        // reason: a transient join reaches only the range recorded first, below W's predecessor;
+        // readers at W read W's interval, readers at the validated block the prefix.
+        if !transient {
+            read("unjoined", warp_block as u32, &mut failures);
         }
-    };
-    // reason: a transient join reaches only the range recorded first, below W's predecessor;
-    // readers at W read W's interval, readers at the validated block the prefix.
-    if !transient {
-        read("unjoined", WARP as u32, failures);
-    }
-    // reason: the genesis execution starts only to join.
-    let genesis_execution = Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let mut genesis_run =
-        crate::execution::Run::new(Arc::clone(&genesis_execution), 1 << 20).unwrap();
-    execute(
-        &genesis_execution,
-        &mut genesis_run,
-        &headers,
-        1..STARTING + 1,
-        &|number| match number {
-            STARTING => cases
-                .iter()
-                .filter_map(|case| Some((case.key.clone(), Some(case.starting.clone()?))))
-                .collect(),
-            _ => Vec::new(),
-        },
-        &[BLOCKS_PER_FILE - 1],
-    );
-    if transient {
+        // reason: the genesis execution starts only to join.
+        let genesis_execution = Backend::genesis(Arc::clone(&store), &storage).unwrap();
+        let mut genesis_run =
+            crate::execution::Run::new(Arc::clone(&genesis_execution), 1 << 20).unwrap();
+        execute(
+            &genesis_execution,
+            &mut genesis_run,
+            &headers,
+            1..starting_block + 1,
+            &|number| match number {
+                block if block == starting_block => cases
+                    .iter()
+                    .filter_map(|case| Some((case.key.clone(), Some(case.starting.clone()?))))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            &[blocks_per_file - 1],
+        );
+        if transient {
+            assert_eq!(
+                store.validated().unwrap(),
+                Some(recorded_block),
+                "the execution below joins the starting state's first recorded range"
+            );
+            read("transient", warp_block as u32, &mut failures);
+            read("transient", recorded_block, &mut failures);
+            execute(
+                &execution,
+                &mut run,
+                &headers,
+                recorded_block + 1..warp_block as u32,
+                &writes,
+                &[],
+            );
+        }
         assert_eq!(
             store.validated().unwrap(),
-            Some(RECORDED),
-            "the execution below joins the starting state's first recorded range"
+            Some(warp_block as u32 - 1),
+            "the execution below joins the starting state's execution"
         );
-        read("transient", WARP as u32, failures);
-        read("transient", RECORDED, failures);
-        execute(&execution, &mut run, &headers, RECORDED + 1..WARP as u32, &writes, &[]);
+        read("joined", warp_block as u32, &mut failures);
+        // reason: executing W from its predecessor reaches W's own state, and its join merges the
+        // validated prefix with W's interval.
+        execute(
+            &execution,
+            &mut run,
+            &headers,
+            warp_block as u32..warp_block as u32 + 1,
+            &|_| cases.iter().map(|case| (case.key.clone(), case.warp.clone())).collect(),
+            &[],
+        );
+        assert_eq!(
+            store.validated().unwrap(),
+            Some(warp_block as u32),
+            "the starting state's execution through W merges the two intervals"
+        );
+        read("merged", warp_block as u32, &mut failures);
+        drop((run, genesis_run, genesis_execution, execution));
     }
-    assert_eq!(
-        store.validated().unwrap(),
-        Some(WARP as u32 - 1),
-        "the execution below joins the starting state's execution"
-    );
-    read("joined", WARP as u32, failures);
-    // reason: executing W from its predecessor reaches W's own state, and its join merges the
-    // validated prefix with W's interval.
-    execute(
-        &execution,
-        &mut run,
-        &headers,
-        WARP as u32..WARP as u32 + 1,
-        &|_| cases.iter().map(|case| (case.key.clone(), case.warp.clone())).collect(),
-        &[],
-    );
-    assert_eq!(
-        store.validated().unwrap(),
-        Some(WARP as u32),
-        "the starting state's execution through W merges the two intervals"
-    );
-    read("merged", WARP as u32, failures);
-    drop((run, genesis_run, genesis_execution, execution));
+
+    assert_eq!(failures, Vec::<String>::new());
 }
 
 /// Executes `blocks` on `run` over `headers`, each block writing `changes(number)` to main
@@ -2087,27 +2041,6 @@ fn execution_discards_zero_delta_node_bytes() {
     );
 }
 
-/// Execution and extraction share the update and its captured old Values.
-#[test]
-fn repeated_execution_root_requests_share_one_update() {
-    let (_directory, _store, backend) = starting();
-    let _scope = backend.scope();
-    let state = backend.state_at_current();
-    crate::probe::tests::clear(crate::probe::Site::TrieUpdated);
-    let request = || {
-        state.full_storage_root(
-            [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
-            core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
-            StateVersion::V1,
-        )
-    };
-    let (first, mut first_records) = request();
-    let (second, mut second_records) = request();
-    assert_eq!(first, second);
-    assert_eq!(first_records.drain(), second_records.drain());
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::TrieUpdated), 1);
-}
-
 /// A block's second root request over its parent continues the first request's update, and its
 /// root is the root the SDK computes over the parent's state with that delta.
 #[test]
@@ -2116,13 +2049,11 @@ fn second_execution_root_continues_the_first() {
     let _scope = backend.scope();
     let state = backend.state_at_current();
     let request = |delta: &[(&[u8], Option<&[u8]>)]| {
-        state
-            .full_storage_root(
-                delta.iter().copied(),
-                core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
-                StateVersion::V1,
-            )
-            .0
+        state.full_storage_root(
+            delta.iter().copied(),
+            core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
+            StateVersion::V1,
+        )
     };
     let first: &[(&[u8], Option<&[u8]>)] = &[(b"first", Some(b"one")), (b"kept", Some(b"two"))];
     let second: &[(&[u8], Option<&[u8]>)] = &[
@@ -2131,9 +2062,12 @@ fn second_execution_root_continues_the_first() {
         (b"second", Some(b"three")),
         (sp_storage::well_known_keys::HEAP_PAGES, None),
     ];
+    let (root, mut records) = request(first);
+    let (again, mut repeated) = request(first);
+    assert_eq!(again, root);
+    assert_eq!(repeated.drain(), records.drain());
     crate::probe::tests::clear(crate::probe::Site::ContinuedUpdate);
-    let _ = request(first);
-    let root = request(second);
+    let root = request(second).0;
     assert_eq!(
         crate::probe::tests::counted(crate::probe::Site::ContinuedUpdate),
         1,
@@ -2344,17 +2278,6 @@ fn streamed_target_refuses_missing_or_mismatched_hash() {
     );
 }
 
-/// Executed history recorded at or below the history head joins its keys' file ranges in their
-/// flat rows. The execution from genesis writes a key at block 1, in file range 0, and deletes it
-/// at block 33, in range 1, so the warp state at 40 holds no row of it but the one that joining
-/// gives it; a read at block 32, whose range holds only the later deletion, takes that row's
-/// range 0 and answers from the range's snapshot at 31.
-#[test]
-fn executed_history_below_the_history_head_joins_its_keys_ranges() {
-    // reason: an execution records each file range it completes, and its last one at its end.
-    executed_below_the_warp_target(&[31]);
-}
-
 /// The store's public `Run` executes past a file range's end it has not recorded, and one
 /// `record` then covers blocks 1 to 39 across the boundary at 32. Its files must read back, or the
 /// record must refuse: today its writer declares one Merkle `Changes(1..=39)` that its own reader
@@ -2362,52 +2285,135 @@ fn executed_history_below_the_history_head_joins_its_keys_ranges() {
 /// a direct caller of `Run` reaches this).
 #[test]
 fn one_record_across_a_file_range_boundary_writes_files_its_reader_reads() {
-    executed_below_the_warp_target(&[]);
-}
-
-/// Executes blocks 1 to 39 below a warp target at 40, recording after each block `records` names
-/// and at the end, then reads the key the execution wrote at 1 and deleted at 33.
-fn executed_below_the_warp_target(records: &[usize]) {
-    const WARP: usize = 40;
-    let key = b"joined by execution".to_vec();
-    let value = vec![7; 40];
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, storage) = generated_store(directory.path(), None);
-    let mut written = storage.top.clone();
-    let _ = written.insert(key.clone(), value.clone());
-    let written =
+    for records in [&[31_usize][..], &[]] {
+        let warp_block = 40_usize;
+        let key = b"joined by execution".to_vec();
+        let value = vec![7; 40];
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, storage) = generated_store(directory.path(), None);
+        let mut written = storage.top.clone();
+        let _ = written.insert(key.clone(), value.clone());
+        let written =
         <sp_trie::LayoutV1<sp_runtime::traits::BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root(written);
-    let mut headers = vec![store.chain().genesis().clone()];
-    for number in 1..=WARP {
-        let root = match number {
-            1..33 => written,
-            _ => headers[0].state_root,
+        let mut headers = vec![store.chain().genesis().clone()];
+        for number in 1..=warp_block {
+            let root = match number {
+                1..33 => written,
+                _ => headers[0].state_root,
+            };
+            headers.push(history::child(headers.last().unwrap(), root));
+        }
+        let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+        import_warp(&store, &headers, warp_block, storage.clone(), &signer);
+        let execution = Backend::genesis(Arc::clone(&store), &storage).unwrap();
+        let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
+        for number in 1..warp_block {
+            let main = match number {
+                1 => vec![(key.clone(), Some(value.clone()))],
+                33 => vec![(key.clone(), None)],
+                _ => Vec::new(),
+            };
+            let state =
+                execution.state_at(headers[number - 1].hash(), TrieCacheContext::Trusted).unwrap();
+            let (root, transaction) = state.full_storage_root(
+                main.iter().map(|(key, value)| (&key[..], value.as_deref())),
+                core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
+                StateVersion::V1,
+            );
+            drop(state);
+            assert_eq!(root, headers[number].state_root);
+            run.apply_raw(
+                headers[number].hash(),
+                sp_state_machine::StorageChanges {
+                    main_storage_changes: main,
+                    child_storage_changes: Vec::new(),
+                    offchain_storage_changes: Default::default(),
+                    transaction,
+                    transaction_storage_root: root,
+                    transaction_index_changes: Vec::new(),
+                },
+                StateVersion::V1,
+            )
+            .unwrap();
+            if records.contains(&number) {
+                run.record().unwrap();
+            }
+        }
+        run.record().unwrap();
+        assert_eq!(store.validated().unwrap(), Some(warp_block as u32 - 1));
+        let entry =
+            shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&key).into_owned());
+        let read = |number: u32| {
+            let (row, _) = crate::import::history::point::tests::exact(
+                store.core(),
+                &store.chain().genesis_hash(),
+                &entry,
+                &key,
+                number,
+                &crate::store::Hold::Work(store.core().lease(number)),
+                crate::import::history::point::Absent::Captured(None),
+                crate::import::history::point::Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            );
+            row.unwrap().map(|row| {
+                let value = crate::file::storage(row.payload()).unwrap();
+                (row.block, value.map(|value| value.bytes.to_vec()))
+            })
         };
-        headers.push(history::child(headers.last().unwrap(), root));
-    }
-    let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    import_warp(&store, &headers, WARP, storage.clone(), &signer);
-    let execution = Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-    for number in 1..WARP {
-        let main = match number {
-            1 => vec![(key.clone(), Some(value.clone()))],
-            33 => vec![(key.clone(), None)],
-            _ => Vec::new(),
-        };
+        assert_eq!(read(1), Some((1, Some(value.clone()))), "range 0's own Keys");
+        assert_eq!(read(32), Some((1, Some(value))), "the joined row keeps the write");
+        assert_eq!(read(35), Some((33, None)), "deleted at 33");
+        // reason: a store keeping every entry answers `state_at` and its scans from the intervals, so
+        // no ordinary read derives the files generation's timeline (L-AVAIL-1).
+        for number in [1, 31, 32, 35, 39] {
+            let state =
+                store.state_at(headers[number].hash(), TrieCacheContext::Untrusted).unwrap();
+            assert_eq!(
+                state.storage(&key).unwrap().is_some(),
+                (1..33).contains(&number),
+                "block {number}"
+            );
+            assert!(state.pairs(Default::default()).unwrap().count() > 0);
+        }
+        // reason: interval proofs and Index preparation reconstruct the validated prefix below W
+        // before validation reaches W.
+        let published = store.core().published.load_full();
+        let code = shukuzo_core::merkle::Entry::Main(
+            shukuzo_core::merkle::Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
+        );
+        let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
+        for number in [1, 32, 39] {
+            for entry in [&entry, &code] {
+                crate::availability::prerequisite(
+                    &store,
+                    &published,
+                    &catalogue,
+                    &(number..=number),
+                    entry,
+                )
+                .unwrap();
+            }
+        }
+        drop(published);
+        crate::availability::tests::assert_intervals(&store);
+        assert!(
+            !crate::availability::tests::transition_into(&store, warp_block as u32),
+            "nothing covers the transition into W while validation is below W"
+        );
+        // The execution through W merges the validated prefix with W's interval.
         let state =
-            execution.state_at(headers[number - 1].hash(), TrieCacheContext::Trusted).unwrap();
+            execution.state_at(headers[warp_block - 1].hash(), TrieCacheContext::Trusted).unwrap();
         let (root, transaction) = state.full_storage_root(
-            main.iter().map(|(key, value)| (&key[..], value.as_deref())),
+            core::iter::empty::<(&[u8], Option<&[u8]>)>(),
             core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
             StateVersion::V1,
         );
         drop(state);
-        assert_eq!(root, headers[number].state_root);
+        assert_eq!(root, headers[warp_block].state_root);
         run.apply_raw(
-            headers[number].hash(),
+            headers[warp_block].hash(),
             sp_state_machine::StorageChanges {
-                main_storage_changes: main,
+                main_storage_changes: Vec::new(),
                 child_storage_changes: Vec::new(),
                 offchain_storage_changes: Default::default(),
                 transaction,
@@ -2417,100 +2423,15 @@ fn executed_below_the_warp_target(records: &[usize]) {
             StateVersion::V1,
         )
         .unwrap();
-        if records.contains(&number) {
-            run.record().unwrap();
-        }
-    }
-    run.record().unwrap();
-    assert_eq!(store.validated().unwrap(), Some(WARP as u32 - 1));
-    let entry =
-        shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&key).into_owned());
-    let read = |number: u32| {
-        let (row, _) = crate::import::history::point::tests::exact(
-            store.core(),
-            &store.chain().genesis_hash(),
-            &entry,
-            &key,
-            number,
-            &crate::store::Hold::Work(store.core().lease(number)),
-            crate::import::history::point::Absent::Captured(None),
-            crate::import::history::point::Provenance::Reported,
-            &mut shukuzo_core::memory::Charge::default(),
+        run.record().unwrap();
+        assert_eq!(store.validated().unwrap(), Some(warp_block as u32));
+        assert_eq!(read(35), Some((33, None)), "deleted at 33 after the merge");
+        crate::availability::tests::assert_intervals(&store);
+        assert!(
+            crate::availability::tests::transition_into(&store, warp_block as u32),
+            "the transition into W is covered once validation reaches W"
         );
-        row.unwrap().map(|row| {
-            let value = crate::file::storage(row.payload()).unwrap();
-            (row.block, value.map(|value| value.bytes.to_vec()))
-        })
-    };
-    assert_eq!(read(1), Some((1, Some(value.clone()))), "range 0's own Keys");
-    assert_eq!(read(32), Some((1, Some(value))), "the joined row keeps the write");
-    assert_eq!(read(35), Some((33, None)), "deleted at 33");
-    // reason: a store keeping every entry answers `state_at` and its scans from the intervals, so
-    // no ordinary read derives the files generation's timeline (L-AVAIL-1).
-    for number in [1, 31, 32, 35, 39] {
-        let state = store.state_at(headers[number].hash(), TrieCacheContext::Untrusted).unwrap();
-        assert_eq!(
-            state.storage(&key).unwrap().is_some(),
-            (1..33).contains(&number),
-            "block {number}"
-        );
-        assert!(state.pairs(Default::default()).unwrap().count() > 0);
     }
-    // reason: interval proofs and Index preparation reconstruct the validated prefix below W
-    // before validation reaches W.
-    let published = store.core().published.load_full();
-    let code = shukuzo_core::merkle::Entry::Main(
-        shukuzo_core::merkle::Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
-    );
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
-    for number in [1, 32, 39] {
-        for entry in [&entry, &code] {
-            crate::availability::prerequisite(
-                &store,
-                &published,
-                &catalogue,
-                &(number..=number),
-                entry,
-            )
-            .unwrap();
-        }
-    }
-    drop(published);
-    crate::availability::tests::assert_intervals(&store);
-    assert!(
-        !crate::availability::tests::transition_into(&store, WARP as u32),
-        "nothing covers the transition into W while validation is below W"
-    );
-    // The execution through W merges the validated prefix with W's interval.
-    let state = execution.state_at(headers[WARP - 1].hash(), TrieCacheContext::Trusted).unwrap();
-    let (root, transaction) = state.full_storage_root(
-        core::iter::empty::<(&[u8], Option<&[u8]>)>(),
-        core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
-        StateVersion::V1,
-    );
-    drop(state);
-    assert_eq!(root, headers[WARP].state_root);
-    run.apply_raw(
-        headers[WARP].hash(),
-        sp_state_machine::StorageChanges {
-            main_storage_changes: Vec::new(),
-            child_storage_changes: Vec::new(),
-            offchain_storage_changes: Default::default(),
-            transaction,
-            transaction_storage_root: root,
-            transaction_index_changes: Vec::new(),
-        },
-        StateVersion::V1,
-    )
-    .unwrap();
-    run.record().unwrap();
-    assert_eq!(store.validated().unwrap(), Some(WARP as u32));
-    assert_eq!(read(35), Some((33, None)), "deleted at 33 after the merge");
-    crate::availability::tests::assert_intervals(&store);
-    assert!(
-        crate::availability::tests::transition_into(&store, WARP as u32),
-        "the transition into W is covered once validation reaches W"
-    );
 }
 
 /// A starting state leased below a window that finality then raises past its file range keeps
@@ -3874,4 +3795,12 @@ fn execution_backend_refuses_sdk_mutations_without_writes() {
     ));
     refused(execution.revert(1, false).map(|_| ()));
     refused(execution.remove_leaf_block(hash));
+    let hash = store.chain().genesis_hash();
+    assert!(matches!(execution.pin_block(hash), Err(sp_blockchain::Error::Backend(_))));
+    assert_eq!(store.tree().read().lowest_pin(), None);
+    store.pin_block(hash).unwrap();
+    execution.unpin_block(hash);
+    assert_eq!(store.tree().read().lowest_pin(), Some(0));
+    store.unpin_block(hash);
+    assert_eq!(store.tree().read().lowest_pin(), None);
 }

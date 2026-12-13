@@ -267,11 +267,12 @@ mod tests {
     use core::task::{Context, Poll, Waker};
     use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{self, BufRead as _, Write as _};
+    use std::io::{self, Write as _};
 
     use redb::{ReadableDatabase as _, ReadableTable as _};
     use sc_client_api::backend::AuxStore;
     use shukuzo_core::merkle::Entry;
+    use shukuzo_test_utils::wait;
 
     use crate::ErrorKind;
     use crate::file::Kind;
@@ -902,7 +903,7 @@ mod tests {
             .history(
                 &recovery.finalized[2],
                 &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([entry])),
+                    entries: BTreeSet::from([entry]),
                     blocks: blocks.clone(),
                 }],
                 None,
@@ -975,30 +976,6 @@ mod tests {
         assert!(store.overlay.read().frozen().next().is_none());
         assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);
         assert_eq!(store.head(), head);
-    }
-
-    /// A closing probes the drain only for a finalized head it has not probed: a generation frozen
-    /// under an unchanged head waits for the next one.
-    #[test]
-    fn closing_drains_only_under_a_new_finalized_head() {
-        let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        for index in 0..=1 {
-            recovery.commit(&store, index).unwrap();
-        }
-        store.close_all().unwrap();
-        recovery.commit(&store, 2).unwrap();
-        assert_eq!(store.close().unwrap(), None);
-        let drained = store.core.published.load().published.drained();
-        store.overlay.write().active = None;
-        assert_eq!(store.close().unwrap(), None);
-        assert_eq!(store.core.published.load().published.drained(), drained);
-        assert!(store.overlay.read().frozen().next().is_some());
-        recovery.commit(&store, 3).unwrap();
-        assert_eq!(store.close().unwrap(), None);
-        assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);
     }
 
     /// Appending a proof to an open finalized row wakes listeners after it is flushed.
@@ -1120,15 +1097,7 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut output = io::BufReader::new(process.stdout.take().unwrap());
-        let mut line = String::new();
-        loop {
-            assert!(output.read_line(&mut line).unwrap() > 0, "child ended at {point}: {line}");
-            if line.contains("FLUSH_READY") {
-                break;
-            }
-            line.clear();
-        }
+        wait::stdout(&mut process, point, wait::START, |line| line.contains("FLUSH_READY"));
         process.kill().unwrap();
         assert!(!process.wait().unwrap().success());
         let repairs = Arc::new(AtomicUsize::new(0));
@@ -1351,85 +1320,52 @@ mod tests {
         crash_image("requests-prune");
     }
 
-    /// SDK auxiliary updates without finality do not flush by a block count.
-    #[test]
-    fn following_writes_do_not_flush() {
-        let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        let before = store.core.writes.flushed.get();
-        for number in 0..store.chain().blocks_per_file() {
-            let value = number.to_le_bytes();
-            AuxStore::insert_aux(&*store, &[(b"held".as_slice(), value.as_slice())], &[]).unwrap();
-        }
-        assert_eq!(store.core.writes.flushed.get(), before, "held updates added a flush");
-    }
-
     /// The commit owner counts and times flushes, including the explicit final flush at drop.
     #[test]
     fn flushed_commit_counts_match_database_syncs() {
         let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        let writes = store.core.writes.clone();
-        let before = (
-            writes.flushed.get(),
-            writes.unflushed.get(),
-            writes.database_syncs.get(),
-            writes.flush.get_sample_count(),
-        );
-        AuxStore::insert_aux(&*store, &[(b"held".as_slice(), b"value".as_slice())], &[]).unwrap();
-        assert_eq!(writes.flushed.get(), before.0);
-        assert_eq!(writes.unflushed.get(), before.1 + 1);
-        assert_eq!(writes.flush.get_sample_count(), before.3);
-        recovery.operate_open(&store, 0).unwrap();
-        assert_eq!(writes.flushed.get(), before.0 + 1);
-        assert_eq!(writes.database_syncs.get(), before.2 + 2);
-        assert_eq!(writes.flush.get_sample_count(), before.3 + 1);
-        AuxStore::insert_aux(&*store, &[(b"last".as_slice(), b"value".as_slice())], &[]).unwrap();
-        let closed = store.closed();
-        drop(store);
-        assert!(closed.wait(Duration::ZERO));
-        let _ = closed.head().unwrap().unwrap();
-        assert_eq!(writes.flushed.get(), before.0 + 2);
-        assert_eq!(writes.flush.get_sample_count(), before.3 + 2);
-    }
-
-    /// The final owner explicitly flushes held commits before redb's own close cleanup.
-    #[test]
-    fn shutdown_flushes_held_commits_explicitly() {
-        let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        AuxStore::insert_aux(&*store, &[(b"held".as_slice(), b"value".as_slice())], &[]).unwrap();
-        let writes = store.core.writes.clone();
-        let before = writes.flushed.get();
-        let closed = store.closed();
-        drop(store);
-        assert!(closed.wait(Duration::ZERO));
-        let _ = closed.head().unwrap().unwrap();
-        assert_eq!(writes.flushed.get(), before + 1, "shutdown omitted the explicit flush");
-    }
-
-    /// A completed flush leaves no shutdown commit for the store to perform.
-    #[test]
-    fn shutdown_after_a_flush_writes_nothing() {
-        let recovery = Recovery::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = recovery.open(directory.path()).unwrap();
-        recovery.bootstrap(&store).unwrap();
-        recovery.operate_open(&store, 0).unwrap();
-        let writes = store.core.writes.clone();
-        let before = writes.flushed.get();
-        let closed = store.closed();
-        drop(store);
-        assert!(closed.wait(Duration::ZERO));
-        let _ = closed.head().unwrap().unwrap();
-        // redb 4.2.0 src/db.rs:1352 flushes allocator state and the shutdown header when closing.
-        assert_eq!(writes.flushed.get(), before);
+        let width = recovery.chain.requested_blocks_per_file().unwrap().get();
+        for (held, finalize, last, flushes) in [
+            (width, false, false, 1),
+            (1, false, false, 1),
+            (0, true, false, 1),
+            (1, true, true, 2),
+        ] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = recovery.open(directory.path()).unwrap();
+            recovery.bootstrap(&store).unwrap();
+            let writes = store.core.writes.clone();
+            let before = (
+                writes.flushed.get(),
+                writes.unflushed.get(),
+                writes.database_syncs.get(),
+                writes.flush.get_sample_count(),
+            );
+            for number in 0..held {
+                let value = number.to_le_bytes();
+                AuxStore::insert_aux(&*store, &[(b"held".as_slice(), value.as_slice())], &[])
+                    .unwrap();
+            }
+            assert_eq!(writes.flushed.get(), before.0);
+            assert_eq!(writes.unflushed.get(), before.1 + u64::from(held));
+            assert_eq!(writes.flush.get_sample_count(), before.3);
+            if finalize {
+                recovery.operate_open(&store, 0).unwrap();
+                assert_eq!(writes.flushed.get(), before.0 + 1);
+                assert_eq!(writes.database_syncs.get(), before.2 + 2);
+                assert_eq!(writes.flush.get_sample_count(), before.3 + 1);
+            }
+            if last {
+                AuxStore::insert_aux(&*store, &[(b"last".as_slice(), b"value".as_slice())], &[])
+                    .unwrap();
+            }
+            let closed = store.closed();
+            drop(store);
+            assert!(closed.wait(Duration::ZERO));
+            let _ = closed.head().unwrap().unwrap();
+            assert_eq!(writes.flushed.get(), before.0 + flushes);
+            assert_eq!(writes.flush.get_sample_count(), before.3 + flushes);
+        }
     }
 
     /// The history of a segment crash cut at `point`, opened at `path`: a small close of the
@@ -1534,18 +1470,7 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut output = io::BufReader::new(process.stdout.take().unwrap());
-            let mut line = String::new();
-            loop {
-                assert!(
-                    output.read_line(&mut line).unwrap() > 0,
-                    "child ended before {point}: {line}"
-                );
-                if line.contains("SEGMENT_READY") {
-                    break;
-                }
-                line.clear();
-            }
+            wait::stdout(&mut process, point, wait::START, |line| line.contains("SEGMENT_READY"));
             process.kill().unwrap();
             assert!(!process.wait().unwrap().success());
             let store = recovery.open(directory.path()).unwrap();

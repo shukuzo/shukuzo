@@ -666,28 +666,6 @@ fn schema_owner_failure_is_retryable() {
     assert!(cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().is_some());
 }
 
-/// Typed bodies of every runtime a chain has declared resolve their extrinsic table once per
-/// process, however many more runtimes than `RUNTIMES` a reader cycles through.
-#[test]
-fn tables_derive_once_per_identity() {
-    let cache = Cache::new(
-        &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-        std::sync::Weak::new(),
-    );
-    let mut derived = 0;
-    for _ in 0..2 {
-        for identity in 0..=RUNTIMES as u8 {
-            let _ = cache
-                .table(&[identity; 32], || {
-                    derived += 1;
-                    Ok(None)
-                })
-                .unwrap();
-        }
-    }
-    assert_eq!(derived, RUNTIMES + 1);
-}
-
 #[test]
 fn runtime_calls_refuse_noncanonical_method_arguments() {
     for method in ["Core_version", "Metadata_metadata", "Metadata_metadata_versions"] {

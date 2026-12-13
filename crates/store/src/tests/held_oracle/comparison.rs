@@ -18,10 +18,8 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator as _};
 use sp_storage::{ChildInfo, StateVersion};
 
-use crate::store::backend::tests::{Signed, update_storage};
-use crate::tests::held_oracle::generator::{
-    ABSENT_CHILD, BlockId, CHILD_NAMES, History, KeyUniverse, Step, format_history, minimize,
-};
+use crate::store::backend::tests::{self, Signed};
+use crate::tests::held_oracle::generator::{self, BlockId, History, KeyUniverse, Step};
 use crate::tests::held_oracle::model::{BlockEntries, BlockOp, execute_on_backend};
 use crate::{BlockTrie, RowSource, Store};
 
@@ -49,25 +47,6 @@ struct BlockCheck<'a> {
     touched_main: &'a BTreeSet<Vec<u8>>,
     touched_children: &'a BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     thorough: bool,
-}
-
-/// Runs `history` against the Store and asserts that every step matches the
-/// reference model (and the SDK backend when `with_sdk` is true). On any
-/// discrepancy, minimizes the history and panics with the seed and minimal trace.
-pub(crate) fn assert_history_matches(history: &History, with_sdk: bool) {
-    if let Err(first_error) = run_history(history, with_sdk) {
-        let (minimal, minimal_error) =
-            minimize(history, |candidate| run_history(candidate, with_sdk));
-        panic!(
-            "held-state oracle mismatch\n\
-             original error: {first_error}\n\
-             minimized error ({} -> {} steps): {minimal_error}\n\
-             {}",
-            history.steps.len(),
-            minimal.steps.len(),
-            format_history(&minimal),
-        );
-    }
 }
 
 /// Replays `history` and returns `Err(message)` on the first divergence.
@@ -235,7 +214,7 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
                 store.begin_state_operation(&mut operation, header.parent_hash).map_err(
                     |error| format!("step {step_index}: begin_state_operation: {error}"),
                 )?;
-                update_storage(
+                tests::update_storage(
                     &mut operation,
                     store_changes.main_storage_changes,
                     store_changes.child_storage_changes,
@@ -595,10 +574,10 @@ fn compare_block(check: &BlockCheck<'_>) -> Result<(), String> {
     }
 
     let mut tries: Vec<Option<ChildInfo>> = vec![None];
-    for &name in &CHILD_NAMES {
+    for &name in &generator::CHILD_NAMES {
         tries.push(Some(ChildInfo::new_default(name)));
     }
-    tries.push(Some(ChildInfo::new_default(ABSENT_CHILD)));
+    tries.push(Some(ChildInfo::new_default(generator::ABSENT_CHILD)));
 
     for child_info in &tries {
         let child_bytes = child_info.as_ref().map(ChildInfo::storage_key);

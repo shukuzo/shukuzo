@@ -825,46 +825,25 @@ fn admission_preserves_a_populated_store_missing_its_chain_database() {
     );
 }
 
-fn newer_store(path: &Path, dirty: bool) {
-    drop(open(path).unwrap());
-    let main = path.join("store.redb");
-    {
-        let database = Database::open(&main).unwrap();
-        let write = database.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 99).unwrap();
-        write.commit().unwrap();
-    }
-    if dirty {
-        // The redb 3 header's byte after its magic carries the recovery-required flag.
-        let mut original = fs::read(&main).unwrap();
-        original[9] |= 2;
-        fs::write(&main, original).unwrap();
-    }
-}
-
-#[test]
-fn admission_identifies_a_newer_store_before_open_repairs_it() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let path = directory.path();
-    newer_store(path, true);
-    let before = store_image(path);
-    let opened = open(path);
-    assert!(matches!(
-        opened,
-        Err(StoreError::UnsupportedVersion {
-            found: Some(99),
-            opens: shukuzo_store::format::STORE
-        })
-    ));
-    assert!(store_image(path) == before, "ordinary open changed the refused store");
-}
-
 #[test]
 fn admission_identifies_a_newer_store_before_check_repairs_it() {
     for dirty in [false, true] {
         let directory = shukuzo_test_utils::directory::scratch();
         let path = directory.path();
-        newer_store(path, dirty);
+        drop(open(path).unwrap());
+        let main = path.join("store.redb");
+        {
+            let database = Database::open(&main).unwrap();
+            let write = database.begin_write().unwrap();
+            let _ = write.open_table(METADATA).unwrap().insert(0, 99).unwrap();
+            write.commit().unwrap();
+        }
+        if dirty {
+            // The redb 3 header's byte after its magic carries the recovery-required flag.
+            let mut original = fs::read(&main).unwrap();
+            original[9] |= 2;
+            fs::write(&main, original).unwrap();
+        }
         let before = store_image(path);
         let checked = Store::check(path, 64 << 20, shukuzo_store::sync::testing::observed);
         assert!(
@@ -878,6 +857,16 @@ fn admission_identifies_a_newer_store_before_check_repairs_it() {
             "{checked:?}, dirty = {dirty}"
         );
         assert!(store_image(path) == before, "integrity check changed the refused store");
+
+        let opened = open(path);
+        assert!(matches!(
+            opened,
+            Err(StoreError::UnsupportedVersion {
+                found: Some(99),
+                opens: shukuzo_store::format::STORE
+            })
+        ));
+        assert!(store_image(path) == before, "ordinary open changed the refused store");
     }
 }
 
@@ -930,7 +919,11 @@ fn check_store_is_exclusive_and_never_creates() {
 }
 
 #[test]
-fn check_store_refuses_an_empty_database() {
+fn check_store_refuses_damage_and_empty_files_in_both_databases() {
+    // reason: each database holds only the tables its format declares, so the value goes in a
+    // declared table of each: the chain database's auxiliary rows and the state's long values.
+    let aux: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("aux");
+    let values: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("values");
     let root = shukuzo_test_utils::directory::scratch();
     fs::write(root.path().join("store.redb"), []).unwrap();
     let empty =
@@ -938,14 +931,6 @@ fn check_store_refuses_an_empty_database() {
     assert_eq!(empty.kind(), ErrorKind::Damaged);
     assert!(matches!(empty, StoreError::StoreEmpty), "{empty:?}");
     assert_eq!(fs::read(root.path().join("store.redb")).unwrap(), Vec::<u8>::new());
-}
-
-#[test]
-fn check_store_refuses_damage_and_empty_files_in_both_databases() {
-    // reason: each database holds only the tables its format declares, so the value goes in a
-    // declared table of each: the chain database's auxiliary rows and the state's long values.
-    const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("aux");
-    const VALUES: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("values");
     let value = (0..64_u8).collect::<Vec<_>>();
     for damaged in ["store.redb", "state.redb"] {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -956,13 +941,13 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
             write.set_two_phase_commit(true);
             if name == "store.redb" {
                 let _ = write
-                    .open_table(AUX)
+                    .open_table(aux)
                     .unwrap()
                     .insert(b"key".as_slice(), value.as_slice())
                     .unwrap();
             } else {
                 let _ = write
-                    .open_table(VALUES)
+                    .open_table(values)
                     .unwrap()
                     .insert(b"key".as_slice(), value.as_slice())
                     .unwrap();
@@ -1014,10 +999,10 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
             let db = Database::open(directory.path().join(healthy)).unwrap();
             let read = db.begin_read().unwrap();
             if healthy == "store.redb" {
-                let table = read.open_table(AUX).unwrap();
+                let table = read.open_table(aux).unwrap();
                 assert_eq!(table.get(b"key".as_slice()).unwrap().unwrap().value(), value);
             } else {
-                let table = read.open_table(VALUES).unwrap();
+                let table = read.open_table(values).unwrap();
                 assert_eq!(table.get(b"key".as_slice()).unwrap().unwrap().value(), value);
             }
         }

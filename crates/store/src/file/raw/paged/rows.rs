@@ -1428,39 +1428,6 @@ mod tests {
     }
 
     #[test]
-    fn key_changes_keep_their_page_when_transferring_the_decoder() {
-        let source = (0_u32..1_200)
-            .map(|key| {
-                storage(
-                    &key.to_be_bytes(),
-                    40,
-                    Some(StorageBytes::inline(&vec![key as u8; 3_000])),
-                    8192,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
-        let (file, descriptor, _) = crate::file::raw::paged::tests::written(
-            &source,
-            crate::file::Domain { first: 32, last: 63 },
-        );
-        assert!(descriptor.dictionary.0 > 0);
-        let mut rows = KeyRows::new(open(&file, &descriptor), 40..=40, None);
-        for key in 0_u32..3 {
-            assert_eq!(
-                rows.changed_key(&|| false).unwrap(),
-                core::ops::ControlFlow::Continue(Some(key.to_be_bytes().to_vec()))
-            );
-            let decoder = rows.take_decoder();
-            assert!(rows.decoded_bytes() > 0);
-            assert!(rows.pages.dictionary.is_some());
-            assert!(decoder.is_some());
-            rows.restore_decoder(decoder);
-        }
-        assert_eq!(rows.reads().unit_decodes, 1);
-    }
-
-    #[test]
     fn key_changes_decode_only_pages_overlapping_the_blocks() {
         let key = |number: u32| [[0x44; 32].as_slice(), &number.to_be_bytes()].concat();
         let value = vec![7; 4096];

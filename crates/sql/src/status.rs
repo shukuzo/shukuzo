@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use core::fmt::Write as _;
 use core::ops::RangeInclusive;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::finality::Finalized;
 use sp_core::H256;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -102,10 +101,11 @@ pub(crate) fn attach(
     Arc::new(fields.clone().with_metadata(metadata))
 }
 
-pub(crate) fn value(tables: &Tables, head: &Finalized, inputs: &[Value]) -> Value {
+pub(crate) fn value(tables: &Tables, inputs: &[Value]) -> Value {
+    let head = &tables.head;
     json!({
         "head": {"number": head.header().number, "hash": format!("{:x}", head.hash()), "tables_code_hash": tables.code.as_ref().map(|code| format!("{:x}", H256::from(code.hash)))},
-        "genesis_hash": format!("{:x}", tables.store.chain().genesis().hash()),
+        "genesis_hash": format!("{:x}", tables.store.chain().genesis_hash()),
         "binding_hash": format!("{:x}", tables.store.chain().identity(head.header().number).1),
         "finality": {"route": "grandpa", "hard_forks_hash": format!("{:x}", tables.store.chain().hard_forks())},
         "inputs": inputs,

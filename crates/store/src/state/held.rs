@@ -476,7 +476,6 @@ impl Map {
             match node {
                 Node::Leaf(writes) => {
                     let at = writes.binary_search_by(|write| order(write, key)).ok()?;
-                    crate::probe::count(crate::probe::Site::HeldAnswer, 1);
                     return writes.get(at);
                 }
                 Node::Inner(slots) => {
@@ -547,7 +546,6 @@ impl Cursor {
     /// Moves to the next key. Past the last key it stays there.
     pub(crate) fn advance(&mut self) {
         if let Some((writes, at)) = self.leaf.take() {
-            crate::probe::count(crate::probe::Site::HeldStep, 1);
             self.enter(writes, at + 1);
         }
     }

@@ -36,7 +36,6 @@ sp-runtime = { workspace = true, features = ["serde"] }
 sp-state-machine = { workspace = true, features = ["std"] }
 sp-storage = { workspace = true, features = ["serde"] }
 sp-trie.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

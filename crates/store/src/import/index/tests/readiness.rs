@@ -23,12 +23,8 @@ use sp_storage::well_known_keys::CODE;
 use crate::file::raw::Presence;
 use crate::file::{Kind, Range, Row, Storage};
 use crate::import::Occurrence;
+use crate::import::index::tests::{self, RuntimeEvent, extraction};
 use crate::{IndexInput, StoreError};
-
-use super::{
-    RuntimeEvent, UnkeyedRuntimeEvent, admission, body, body_row, entry, evented, extraction,
-    identity_of, metadata, path, prefixed, row, schema, storage, storage_key,
-};
 
 fn event_rows(
     metadata: &crate::runtime::Metadata,
@@ -39,7 +35,8 @@ fn event_rows(
     let source = metadata.events().ok_or_else(|| {
         extraction::at_input(10, IndexInput::Event(None), StoreError::MissingEventDeclaration)
     })?;
-    let declarations = schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
+    let declarations =
+        tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
     let (storage, _) = declarations.get(source).unwrap();
     let types = storage
         .types()
@@ -49,7 +46,7 @@ fn event_rows(
         .filter(|ty| ty.ty.path == *path)
         .map(|ty| ty.id)
         .collect::<BTreeSet<_>>();
-    let mut admit = admission();
+    let mut admit = tests::admission();
     let events = extraction::Events::new(storage, &types, &mut admit)?;
     let mut rows = Vec::new();
     assert!(events.values(&types, source, 10, bytes, &mut admit, |row| {
@@ -60,94 +57,12 @@ fn event_rows(
     Ok(rows)
 }
 
-#[test]
-fn late_event_decode_error_refuses_the_event_source() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let alice = [3; 32];
-    let bytes = [vec![8, 1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
-    assert!(matches!(
-        event_rows(&metadata, &index, &bytes),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), cause })
-            if matches!(cause.as_ref(), StoreError::InvalidValue(_))
-    ));
-}
-
-#[test]
-fn trailing_event_bytes_refuse_the_event_source() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    assert!(matches!(
-        event_rows(&metadata, &index, &[0, 9]),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(None), cause })
-            if matches!(cause.as_ref(), StoreError::InvalidScale(
-                shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
-            ))
-    ));
-}
-
-#[test]
-fn malformed_storage_key_refuses_the_region() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap().unwrap();
-    let entry = entry("First");
-    let (schema, positions) = &declaration[&entry];
-    let good = storage_key(&entry, &[1; 32]);
-    let bad = storage_key(&entry, &[2; 31]);
-    let mut charge = admission();
-    assert_eq!(
-        extraction::storage_members(schema, positions, &entry, &good, 10, &mut charge)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(matches!(
-        extraction::storage_members(schema, positions, &entry, &bad, 10, &mut charge),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Key(key), cause })
-            if key.as_ref() == bad && matches!(cause.as_ref(), StoreError::InvalidStorageKey(_))
-    ));
-}
-
-#[test]
-fn a_concat_hash_must_match_the_reversible_bytes() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let declaration = schema(&metadata(false), &index).unwrap().unwrap();
-    let entry = entry("Second");
-    let (schema, positions) = &declaration[&entry];
-    let alice = [3_u8; 32];
-    let mut hash = sp_crypto_hashing::twox_64(&alice);
-    hash[0] ^= 1;
-    let key = storage_key(&entry, &[hash.as_slice(), &alice].concat());
-    assert!(matches!(
-        extraction::storage_members(schema, positions, &entry, &key, 10, &mut admission()),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Key(found), cause })
-            if found.as_ref() == key && matches!(
-                cause.as_ref(),
-                StoreError::InvalidStorageKey(shukuzo_core::storage::StorageError::HashMismatch {
-                    part: 0
-                })
-            )
-    ));
-}
-
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
 struct AccountTopics<E: TypeInfo + 'static> {
     phase: super::Phase,
     event: E,
     topics: Vec<AccountId32>,
-}
-
-#[test]
-fn an_indexed_value_only_in_topics_has_no_event_posting() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = topic_metadata();
-    let account = [3; 32];
-    let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![4], vec![5; 32]].concat();
-    assert_eq!(
-        event_rows(&metadata, &index, &bytes).unwrap(),
-        [row(&account, "Events", &[0, 0, 0], 10, true)]
-    );
 }
 
 #[derive(CompactAs, Encode, TypeInfo)]
@@ -181,7 +96,7 @@ enum NestedRuntimeEvent {
 }
 
 fn with_indexed_key<E: TypeInfo + 'static, K: TypeInfo + 'static>() -> crate::runtime::Metadata {
-    let mut metadata = prefixed::<E, K>(false, true, false);
+    let mut metadata = tests::prefixed::<E, K>(false, true, false);
     let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
     for entry in &mut v15.pallets[0].storage.as_mut().unwrap().entries[..2] {
         let frame_metadata::v15::StorageEntryType::Map { key, .. } = &mut entry.ty else {
@@ -193,47 +108,10 @@ fn with_indexed_key<E: TypeInfo + 'static, K: TypeInfo + 'static>() -> crate::ru
 }
 
 #[test]
-fn a_compact_member_uses_the_plain_key_encoding() {
-    let index = Entry::Index(path(Number::type_info()));
-    let metadata = with_indexed_key::<NumberRuntimeEvent, Number>();
-    for value in [7_u16, 65, 16_384, u16::MAX] {
-        let mut bytes = vec![4, 1, 0, 0];
-        bytes.extend(Compact(value).encode());
-        bytes.push(0);
-        assert_eq!(
-            event_rows(&metadata, &index, &bytes).unwrap(),
-            [row(&value.to_le_bytes(), "Events", &[0, 0, 0], 10, true)]
-        );
-    }
-}
-
-#[test]
-fn nested_members_of_the_same_type_are_all_indexed() {
-    let index = Entry::Index(path(Nested::type_info()));
-    let metadata = with_indexed_key::<NestedRuntimeEvent, Nested>();
-    let bytes = [4, 1, 0, 0, 4, 0, 0];
-    let rows = event_rows(&metadata, &index, &bytes).unwrap();
-    assert_eq!(
-        rows,
-        [row(&[0], "Events", &[0, 0, 0], 10, true), row(&[4, 0], "Events", &[0, 0, 0], 10, true)]
-    );
-}
-
-#[test]
-fn an_unsupported_event_arm_refuses_the_event_source() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<UnkeyedRuntimeEvent>(false, true, false);
-    assert!(matches!(
-        event_rows(&metadata, &index, &[4, 2, 10, 0]),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(0)), cause })
-            if matches!(cause.as_ref(), StoreError::UnsupportedEventShape)
-    ));
-}
-
-#[test]
 fn an_ambiguous_event_source_refuses_derivation() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let mut metadata = prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let mut metadata =
+        tests::prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
     let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
     let entries = &mut v15.pallets[0].storage.as_mut().unwrap().entries;
     let mut duplicate = entries.last().unwrap().clone();
@@ -248,72 +126,39 @@ fn an_ambiguous_event_source_refuses_derivation() {
 }
 
 #[test]
-fn an_unmappable_signed_address_refuses_signer_derivation() {
-    let (identity, metadata) = identity_of(&metadata(false)).unwrap();
-    let table = Table::new(metadata, &identity).unwrap().unwrap();
-    let signed = body(Preamble::Signed(MultiAddress::Index(5), [37; 64], ()));
-    assert!(matches!(
-        extraction::signer(Some(&table), &signed, 19, 3, &mut admission()),
-        Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), cause })
-            if matches!(cause.as_ref(), StoreError::InvalidExtrinsic(shukuzo_core::extrinsic::ExtrinsicError::UnsupportedSignedAddress))
-    ));
-}
-
-#[test]
-fn absent_extrinsic_declaration_refuses_signer_derivation() {
-    let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
-    assert!(matches!(
-        extraction::signer(None, &signed, 19, 3, &mut admission()),
-        Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), cause })
-            if matches!(cause.as_ref(), StoreError::UnsupportedMetadata)
-    ));
-}
-
-#[test]
-fn a_broken_signed_envelope_refuses_signer_derivation() {
-    let (identity, metadata) = identity_of(&metadata(false)).unwrap();
-    let table = Table::new(metadata, &identity).unwrap().unwrap();
-    let signed = [12, 0x84, 0, 31];
-    assert!(matches!(
-        extraction::signer(Some(&table), &signed, 19, 3, &mut admission()),
-        Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), cause })
-            if matches!(cause.as_ref(), StoreError::InvalidExtrinsic(shukuzo_core::extrinsic::ExtrinsicError::UnexpectedEnd))
-    ));
-}
-
-#[test]
 fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let account = [31_u8; 32];
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let (identity, metadata) = identity_of(&metadata(false)).unwrap();
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let (identity, metadata) = tests::identity_of(&tests::metadata(false)).unwrap();
     let table = Arc::new(Table::new(metadata, &identity).unwrap().unwrap());
-    let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
-    let signer = body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
+    let signed =
+        tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
+    let signer = tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
     assert_eq!(signer.key(), [&[0x80][..], &account, &[4, 8, 1, 1]].concat());
     assert_eq!(signer.block, 19);
 
-    let runtime = evented::<RuntimeEvent>(false, true, false);
+    let runtime = tests::evented::<RuntimeEvent>(false, true, false);
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![0]].concat();
     let event = event_rows(&runtime, &index, &bytes).unwrap().remove(0);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "Events");
     assert_eq!(event.key(), [&[0x80][..], &account, &[0], &prefix, &[12, 0, 0, 0]].concat());
     let storage_prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "First");
     let keys = BTreeMap::from([
-        (entry("First"), BTreeSet::from([account.to_vec()])),
-        (entry("Second"), BTreeSet::new()),
-        (entry("Repeated"), BTreeSet::new()),
+        (tests::entry("First"), BTreeSet::from([account.to_vec()])),
+        (tests::entry("Second"), BTreeSet::new()),
+        (tests::entry("Repeated"), BTreeSet::new()),
     ]);
-    let declaration = schema(&runtime, &index).unwrap().map(|mut sources| {
+    let declaration = tests::schema(&runtime, &index).unwrap().map(|mut sources| {
         sources.retain(|_, (_, positions)| !positions.is_empty());
         sources
     });
-    let storage = storage(
+    let storage = tests::storage(
         &Storage::Snapshot(index),
         &(19..=19),
         &[(19..=19, declaration)],
         keys,
         BTreeMap::new(),
-        &mut admission(),
+        &mut tests::admission(),
     )
     .unwrap()
     .remove(0);
@@ -369,69 +214,6 @@ fn index_catalogue_and_packed_bindings_encode_the_revision() {
     }
 }
 
-#[test]
-fn a_concat_part_outside_the_selection_still_has_its_hash_checked() {
-    let mut metadata = prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
-    let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
-    let entries = &mut v15.pallets[0].storage.as_mut().unwrap().entries;
-    let frame_metadata::v15::StorageEntryType::Map { hashers, .. } = &mut entries[2].ty else {
-        unreachable!()
-    };
-    hashers[1] = frame_metadata::v15::StorageHasher::Twox64Concat;
-    let metadata = crate::tests::prepared::decoded(metadata);
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let sources = schema(&metadata, &index).unwrap().unwrap();
-    let entry = entry("Repeated");
-    let (schema, _) = &sources[&entry];
-    let alice = [3_u8; 32];
-    let bob = [5_u8; 32];
-    let mut hash = sp_crypto_hashing::twox_64(&bob);
-    let key = storage_key(&entry, &[alice.as_slice(), &hash, &bob].concat());
-    let members =
-        extraction::storage_members(schema, &[0], &entry, &key, 10, &mut admission()).unwrap();
-    assert_eq!(members.iter().map(|(_, value)| *value).collect::<Vec<_>>(), [alice.as_slice()]);
-    hash[0] ^= 1;
-    let bad_key = storage_key(&entry, &[alice.as_slice(), &hash, &bob].concat());
-    assert!(matches!(
-        extraction::storage_members(schema, &[0], &entry, &bad_key, 10, &mut admission()),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Key(found), cause })
-            if found.as_ref() == bad_key && matches!(cause.as_ref(),
-                StoreError::InvalidStorageKey(shukuzo_core::storage::StorageError::HashMismatch { part: 1 })
-            )
-    ));
-}
-
-#[test]
-fn an_untouched_key_has_the_members_each_declaration_gives_it() {
-    let account = [19_u8; 32];
-    let entry = entry("First");
-    let key = storage_key(&entry, &account);
-    let before = metadata(false);
-    let after = metadata(true);
-    let index = Entry::Index(path(AccountId32::type_info()));
-    for (metadata, point, present) in [(&before, 0, true), (&after, 1, false)] {
-        let declarations = schema(metadata, &index).unwrap().unwrap();
-        let members = declarations
-            .get(&entry)
-            .map(|(declared, positions)| {
-                extraction::storage_members(
-                    declared,
-                    positions,
-                    &entry,
-                    &key,
-                    point,
-                    &mut admission(),
-                )
-                .unwrap()
-            })
-            .unwrap_or_default();
-        assert_eq!(
-            members.iter().map(|(_, member)| *member).collect::<Vec<_>>(),
-            if present { vec![account.as_slice()] } else { Vec::new() }
-        );
-    }
-}
-
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
 enum TextEvent {
@@ -442,51 +224,6 @@ enum TextEvent {
 #[expect(dead_code, reason = "declared only for its type information")]
 enum TextRuntimeEvent {
     Keys(TextEvent),
-}
-
-#[test]
-fn a_nonindexed_payload_field_must_also_decode() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<TextRuntimeEvent>(false, true, false);
-    let account = [3_u8; 32];
-    let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![4, 0xFF, 0]].concat();
-    assert!(matches!(
-        event_rows(&metadata, &index, &bytes),
-        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(0)), cause })
-            if matches!(cause.as_ref(), StoreError::InvalidValue(_))
-    ));
-}
-
-fn topic_metadata() -> crate::runtime::Metadata {
-    let mut metadata = prefixed::<RuntimeEvent, AccountTopics<RuntimeEvent>>(false, true, false);
-    let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
-    let topics = v15.extrinsic.address_ty;
-    let registry = &mut v15.types;
-    let event_record = registry
-        .types
-        .iter_mut()
-        .find_map(|ty| {
-            if ty.id != topics.id {
-                return None;
-            }
-            let scale_info::TypeDef::Composite(record) = &ty.ty.type_def else { return None };
-            Some(record.fields[2].ty)
-        })
-        .unwrap();
-    let records = v15.pallets[0].storage.as_ref().unwrap().entries[4].ty.clone();
-    let frame_metadata::v15::StorageEntryType::Plain(records) = records else { unreachable!() };
-    let Some(scale_info::TypeDef::Sequence(records)) =
-        registry.resolve(records.id).map(|ty| &ty.type_def)
-    else {
-        unreachable!()
-    };
-    let id = records.type_param.id;
-    let scale_info::TypeDef::Composite(record) = &mut registry.types[id as usize].ty.type_def
-    else {
-        unreachable!()
-    };
-    record.fields[2].ty = event_record;
-    crate::tests::prepared::decoded(metadata)
 }
 
 fn prepared_rows(
@@ -520,7 +257,7 @@ fn prepared_rows(
     let history = Arc::new(store.history(
         &head,
         &[crate::import::Requested {
-            entries: Some(BTreeSet::from([entry.clone()])),
+            entries: BTreeSet::from([entry.clone()]),
             blocks: blocks.clone(),
         }],
         Some(&budget),
@@ -545,32 +282,33 @@ fn prepared_rows(
             [None, Some(member.encode())]
         );
     }
-    let prefix = member.encode();
+    let prefix = if member.is_empty() { Vec::new() } else { member.encode() };
     pinned.rows(&prefix, 4, &mut charge, &|| true)?.collect()
 }
 
 #[test]
-fn prepared_lookup_finds_a_valid_event() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let key = storage_key(&entry("Events"), &[]);
-    let alice = [3_u8; 32];
-    let valid = [vec![4, 1, 0, 0], alice.to_vec(), vec![0]].concat();
-    let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &valid, &alice).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&alice, "Events", &[0, 0, 0], 3, true).key());
-    assert_eq!(rows[0].block, 3);
-}
-
-#[test]
 fn prepared_lookup_refuses_a_late_event_error_even_for_a_no_hit_value() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let key = storage_key(&entry("Events"), &[]);
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let metadata = tests::evented::<RuntimeEvent>(false, true, false);
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     let alice = [3_u8; 32];
     let bytes = [vec![8, 1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
     let hit = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &alice);
     let miss = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[5; 32]);
+    assert!(matches!(
+        prepared_rows(&metadata, &index, Occurrence::Events, &key, &[0, 9], &alice),
+        Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Event(None), cause })
+            if matches!(cause.as_ref(), StoreError::InvalidScale(
+                shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
+            ))
+    ));
+    let text = tests::evented::<TextRuntimeEvent>(false, true, false);
+    let invalid = [vec![4, 1, 0, 0], alice.to_vec(), vec![4, 0xFF, 0]].concat();
+    assert!(matches!(
+        prepared_rows(&text, &index, Occurrence::Events, &key, &invalid, &alice),
+        Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Event(Some(0)), cause })
+            if matches!(cause.as_ref(), StoreError::InvalidValue(_))
+    ));
     for refused in [hit, miss] {
         assert!(
             matches!(refused, Err(StoreError::InvalidIndexInput { block: 3, .. })),
@@ -580,33 +318,108 @@ fn prepared_lookup_refuses_a_late_event_error_even_for_a_no_hit_value() {
 }
 
 #[test]
-fn prepared_lookup_refuses_a_malformed_key() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = metadata(false);
-    let key = storage_key(&entry("First"), &[3; 31]);
-    let result =
-        prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &[3; 32]);
-    assert!(matches!(result, Err(StoreError::InvalidIndexInput { block: 3, .. })), "{result:?}");
-}
-
-#[test]
 fn prepared_lookup_refuses_a_bad_concat_hash() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = metadata(false);
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let metadata = tests::metadata(false);
     let alice = [3_u8; 32];
     let mut hash = sp_crypto_hashing::twox_64(&alice);
     hash[0] ^= 1;
-    let key = storage_key(&entry("Second"), &[hash.as_slice(), &alice].concat());
-    let result = prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &alice);
-    assert!(matches!(result, Err(StoreError::InvalidIndexInput { block: 3, .. })), "{result:?}");
+    for key in [
+        tests::storage_key(&tests::entry("First"), &[3; 31]),
+        tests::storage_key(&tests::entry("Second"), &[hash.as_slice(), &alice].concat()),
+    ] {
+        let result =
+            prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &alice);
+        assert!(
+            matches!(result, Err(StoreError::InvalidIndexInput { block: 3, .. })),
+            "{result:?}"
+        );
+    }
+    let mut metadata =
+        tests::prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
+    let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
+    let entries = &mut v15.pallets[0].storage.as_mut().unwrap().entries;
+    let frame_metadata::v15::StorageEntryType::Map { key: alias, .. } = entries[3].ty else {
+        unreachable!()
+    };
+    let frame_metadata::v15::StorageEntryType::Map { hashers, key, .. } = &mut entries[2].ty else {
+        unreachable!()
+    };
+    hashers[1] = frame_metadata::v15::StorageHasher::Twox64Concat;
+    let scale_info::TypeDef::Tuple(pair) = &mut v15.types.types[key.id as usize].ty.type_def else {
+        unreachable!()
+    };
+    pair.fields[1] = alias;
+    let metadata = crate::tests::prepared::decoded(metadata);
+    let bob = [5_u8; 32];
+    let mut hash = sp_crypto_hashing::twox_64(&bob);
+    let lookup =
+        |key: &[u8]| prepared_rows(&metadata, &index, Occurrence::Keys, key, &0_u32.encode(), &[]);
+    let suffix = [alice.as_slice(), &hash, &bob].concat();
+    let key = tests::storage_key(&tests::entry("Repeated"), &suffix);
+    assert_eq!(lookup(&key).unwrap(), [tests::row(&alice, "Repeated", &suffix, 3, true)]);
+    hash[0] ^= 1;
+    let bad_key =
+        tests::storage_key(&tests::entry("Repeated"), &[alice.as_slice(), &hash, &bob].concat());
+    assert!(matches!(
+        lookup(&bad_key),
+        Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Key(found), cause })
+            if found.as_ref() == bad_key && matches!(cause.as_ref(),
+                StoreError::InvalidStorageKey(shukuzo_core::storage::StorageError::HashMismatch { part: 1 })
+            )
+    ));
 }
 
 #[test]
 fn prepared_lookup_excludes_topics() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = topic_metadata();
-    let key = storage_key(&entry("Events"), &[]);
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let metadata = {
+        let mut metadata =
+            tests::prefixed::<RuntimeEvent, AccountTopics<RuntimeEvent>>(false, true, false);
+        let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
+        let topics = v15.extrinsic.address_ty;
+        let registry = &mut v15.types;
+        let event_record = registry
+            .types
+            .iter_mut()
+            .find_map(|ty| {
+                if ty.id != topics.id {
+                    return None;
+                }
+                let scale_info::TypeDef::Composite(record) = &ty.ty.type_def else { return None };
+                Some(record.fields[2].ty)
+            })
+            .unwrap();
+        let records = v15.pallets[0].storage.as_ref().unwrap().entries[4].ty.clone();
+        let frame_metadata::v15::StorageEntryType::Plain(records) = records else { unreachable!() };
+        let Some(scale_info::TypeDef::Sequence(records)) =
+            registry.resolve(records.id).map(|ty| &ty.type_def)
+        else {
+            unreachable!()
+        };
+        let id = records.type_param.id;
+        let scale_info::TypeDef::Composite(record) = &mut registry.types[id as usize].ty.type_def
+        else {
+            unreachable!()
+        };
+        record.fields[2].ty = event_record;
+        crate::tests::prepared::decoded(metadata)
+    };
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     let alice = [3_u8; 32];
+    let valid = [vec![4, 1, 0, 0], alice.to_vec(), vec![0]].concat();
+    let rows = prepared_rows(
+        &tests::evented::<RuntimeEvent>(false, true, false),
+        &index,
+        Occurrence::Events,
+        &key,
+        &valid,
+        &alice,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key(), tests::row(&alice, "Events", &[0, 0, 0], 3, true).key());
+    assert_eq!(rows[0].block, 3);
     let bob = [5_u8; 32];
     let bytes = [vec![4, 1, 0, 0], alice.to_vec(), vec![4], bob.to_vec()].concat();
     assert_eq!(
@@ -620,23 +433,72 @@ fn prepared_lookup_excludes_topics() {
 #[test]
 fn prepared_lookup_matches_plain_and_compact_members() {
     let metadata = with_indexed_key::<NumberRuntimeEvent, Number>();
-    let index = Entry::Index(path(Number::type_info()));
-    let key = storage_key(&entry("Events"), &[]);
+    let index = Entry::Index(tests::path(Number::type_info()));
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     let bytes = [4, 1, 0, 0, 28, 0];
     let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[7, 0]).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&[7, 0], "Events", &[0, 0, 0], 3, true).key());
+    assert_eq!(rows[0].key(), tests::row(&[7, 0], "Events", &[0, 0, 0], 3, true).key());
+
+    let metadata = tests::evented::<()>(false, false, true);
+    let path = tests::path(tests::Blob::type_info());
+    let index = Entry::Index(path.clone());
+    let declaration = tests::schema(&metadata, &index).unwrap().unwrap();
+    let repeated = tests::entry("Repeated");
+    let (storage, positions) = &declaration[&repeated];
+    let domain = crate::import::index::domain::TypeDomain::new(
+        storage.types(),
+        &path,
+        &mut tests::admission(),
+    )
+    .unwrap();
+    let first = tests::Blob(vec![3; 62]);
+    let second = tests::Blob(vec![5; 63]);
+    for padding in [64 << 10, 128 << 10, 256 << 10] {
+        for other in [&second, &first] {
+            let suffix = (first.clone(), other.clone(), vec![0x5A_u8; padding]).encode();
+            let key = tests::storage_key(&repeated, &suffix);
+            let budget = Arc::new(Budget::new(3 * suffix.len() + (64 << 10)).unwrap());
+            let mut charge = budget.charge(0).unwrap();
+            let (members, copies) = crate::tests::allocations_of(key.len(), || {
+                crate::import::index::extract::storage_members(
+                    storage,
+                    positions,
+                    &repeated,
+                    &key,
+                    3,
+                    &domain,
+                    &mut charge,
+                )
+                .unwrap()
+            });
+            assert_eq!(copies, 0);
+            assert_eq!(
+                members.iter().map(|member| member.bytes).collect::<Vec<_>>(),
+                [first.encode(), other.encode()]
+            );
+            let rows =
+                prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &[])
+                    .unwrap();
+            let mut expected = vec![tests::row(&first.encode(), "Repeated", &suffix, 3, true)];
+            if first.encode() != other.encode() {
+                expected.push(tests::row(&other.encode(), "Repeated", &suffix, 3, true));
+            }
+            tests::sort(&mut expected);
+            assert_eq!(rows, expected);
+        }
+    }
 }
 
 #[test]
 fn prepared_lookup_matches_nested_members() {
     let metadata = with_indexed_key::<NestedRuntimeEvent, Nested>();
-    let index = Entry::Index(path(Nested::type_info()));
-    let key = storage_key(&entry("Events"), &[]);
+    let index = Entry::Index(tests::path(Nested::type_info()));
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     let bytes = [4, 1, 0, 0, 4, 0, 0];
     let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[0]).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&[0], "Events", &[0, 0, 0], 3, true).key());
+    assert_eq!(rows[0].key(), tests::row(&[0], "Events", &[0, 0, 0], 3, true).key());
 }
 
 fn open_chunk_source(
@@ -644,7 +506,7 @@ fn open_chunk_source(
     bad: Option<u8>,
     create: bool,
 ) -> (Arc<crate::Store>, Entry) {
-    let metadata = evented::<RuntimeEvent>(false, true, false);
+    let metadata = tests::evented::<RuntimeEvent>(false, true, false);
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
@@ -653,13 +515,13 @@ fn open_chunk_source(
     let mut chain =
         crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
     chain.headers[0].number = 1;
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
     if !create {
         return (chain.reopen_pruned(directory, crate::pruning::Pruning::default()), index);
     }
     let store = chain.open(directory, None);
     let mut parent = chain.headers[0].clone();
-    let key = storage_key(&entry("Events"), &[]);
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     for number in 2_u8..=35 {
         let account = [number; 32];
         let record = [vec![1, 0, 0], account.to_vec(), vec![0]].concat();
@@ -781,7 +643,7 @@ fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import:
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([entry.clone()])),
+                    entries: BTreeSet::from([entry.clone()]),
                     blocks: 31..=35,
                 }],
                 None,
@@ -822,7 +684,7 @@ fn lookup(
 }
 
 fn all_rows(index: &crate::import::Index) -> usize {
-    index.rows(&[], 5, &mut admission(), &|| true).unwrap().map(Result::unwrap).count()
+    index.rows(&[], 5, &mut tests::admission(), &|| true).unwrap().map(Result::unwrap).count()
 }
 
 #[test]
@@ -838,7 +700,7 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     let signers = lookup(&store, &history, &index, Occurrence::Signers, &budget, &|| true).unwrap();
-    assert!(signers.rows(&[], 0, &mut admission(), &|| true).unwrap().next().is_none());
+    assert!(signers.rows(&[], 0, &mut tests::admission(), &|| true).unwrap().next().is_none());
 }
 
 /// A closed range whose index file the catalogue lacks, though its derivation succeeds, is
@@ -937,7 +799,7 @@ fn an_upgrade_from_version_7_derives_its_index_files_again() {
     let (document, index) = genesis_chain();
     let store = genesis_open(directory.path(), &document);
     let chain = crate::store::tests::Signed::new();
-    let key = storage_key(&entry("Events"), &[]);
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     let mut parent = store.chain().genesis().clone();
     for number in 1_u8..=63 {
         let record = [vec![1, 0, 0], [number; 32].to_vec(), vec![0]].concat();
@@ -1086,7 +948,7 @@ enum PairRuntimeEvent {
 /// Metadata declaring an `AccountId32` index over `First`, `Second` and `Repeated` and a `Number`
 /// index over `Numbered` and `Renumbered`.
 fn paired() -> frame_metadata::RuntimeMetadataPrefixed {
-    let mut metadata = prefixed::<PairRuntimeEvent, Number>(false, true, false);
+    let mut metadata = tests::prefixed::<PairRuntimeEvent, Number>(false, true, false);
     let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
     let number = v15.extrinsic.address_ty;
     let entries = &mut v15.pallets[0].storage.as_mut().unwrap().entries;
@@ -1120,7 +982,7 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     let mut parent = chain.headers[0].clone();
     let mut held = Vec::new();
     for number in 2_u8..=95 {
-        let key = storage_key(&entry("First"), &[number % 4; 32]);
+        let key = tests::storage_key(&tests::entry("First"), &[number % 4; 32]);
         let change = (key.as_slice(), u32::from(number).encode());
         let (header, changed) = chain.child(&store, &parent, change, &[]);
         crate::store::tests::import(&store, &header, changed, Vec::new(), NewBlockState::Best)
@@ -1137,7 +999,7 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     }
     let floor = store.core().facts().first_kept;
     assert!(floor > store.first_history_point().unwrap(), "{floor}");
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
     let snapshot =
         (Kind::Storage(Storage::Snapshot(Occurrence::Keys.entry(&index).unwrap())), floor);
     let held = index_files(&store, &index);
@@ -1164,7 +1026,7 @@ fn paired_store(directory: &Path, last: u8) -> Arc<crate::Store> {
     chain.headers[0].number = 1;
     let store = chain.open(directory, None);
     let mut parent = chain.headers[0].clone();
-    let key = storage_key(&entry("Events"), &[]);
+    let key = tests::storage_key(&tests::entry("Events"), &[]);
     for number in 2_u8..=last {
         let records = [
             [vec![1, 0, 0], [number; 32].to_vec(), vec![0]].concat(),
@@ -1191,7 +1053,9 @@ fn an_interrupted_fill_resumes_at_its_mark_and_rewrites_nothing_below() {
     let store = paired_store(directory.path(), 66);
     let held = catalogued(&store);
     let mut files = BTreeSet::new();
-    for index in [AccountId32::type_info(), Number::type_info()].map(|ty| Entry::Index(path(ty))) {
+    for index in
+        [AccountId32::type_info(), Number::type_info()].map(|ty| Entry::Index(tests::path(ty)))
+    {
         for occurrence in Occurrence::ALL {
             let physical = occurrence.entry(&index).unwrap();
             let kind = Kind::Storage(Storage::Changes(physical));
@@ -1237,10 +1101,9 @@ fn events_at(
     store: &Arc<crate::Store>,
     blocks: RangeInclusive<u32>,
 ) -> Result<crate::import::Index, StoreError> {
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
     let head = store.finalized(None).unwrap().unwrap();
-    let requested =
-        crate::import::Requested { entries: Some(BTreeSet::from([index.clone()])), blocks };
+    let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
     let blocks = requested.blocks.clone();
     let history = store.history(&head, &[requested], None)?;
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
@@ -1262,7 +1125,7 @@ fn events_at(
 fn a_lookup_derives_a_missing_file_from_the_mark_and_finds_one_below_it_damaged() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = paired_store(directory.path(), 98);
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
     let physical = Occurrence::Events.entry(&index).unwrap();
     let events = Kind::Storage(Storage::Changes(physical));
     let catalogue = store.core().facts().catalogue;
@@ -1307,7 +1170,7 @@ fn a_reader_leaves_the_store_byte_identical() {
 fn a_reader_refuses_a_lookup_the_fill_has_not_reached() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = paired_store(directory.path(), 98);
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
     let events = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&index).unwrap()));
     let keys: Vec<_> =
         store.core().facts().catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
@@ -1426,7 +1289,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([index.clone()])),
+                    entries: BTreeSet::from([index.clone()]),
                     blocks: 31..=35,
                 }],
                 Some(&budget),
@@ -1480,13 +1343,16 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
 /// The chain document whose genesis holds the evented runtime and `First` at an account, its
 /// authority the signed fixtures' key, with the index of account ids.
 fn genesis_chain() -> (Vec<u8>, Entry) {
-    let metadata = evented::<RuntimeEvent>(false, true, false);
+    let metadata = tests::evented::<RuntimeEvent>(false, true, false);
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         shukuzo_core::scale::decode_all(&metadata.original().encode()).unwrap(),
     );
-    let top = vec![(CODE.to_vec(), code), (storage_key(&entry("First"), &[3; 32]), 7_u32.encode())];
+    let top = vec![
+        (CODE.to_vec(), code),
+        (tests::storage_key(&tests::entry("First"), &[3; 32]), 7_u32.encode()),
+    ];
     let root = sp_runtime::traits::BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
     let genesis = shukuzo_test_support::history::header(0, sp_core::H256::zero(), root);
     let fork = sc_consensus_grandpa::AuthoritySetHardFork {
@@ -1494,7 +1360,7 @@ fn genesis_chain() -> (Vec<u8>, Entry) {
         ..crate::store::tests::keyed_genesis()
     };
     let document = shukuzo_test_support::spec::document("generated", top, &[fork]);
-    (serde_json::to_vec(&document).unwrap(), Entry::Index(path(AccountId32::type_info())))
+    (serde_json::to_vec(&document).unwrap(), Entry::Index(tests::path(AccountId32::type_info())))
 }
 
 /// Opens the store at `directory` over the chain `document` declares, bootstrapping it at
@@ -1532,8 +1398,7 @@ fn genesis_open(directory: &Path, document: &[u8]) -> Arc<crate::Store> {
 fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = block..=block;
-    let requested =
-        crate::import::Requested { entries: Some(BTreeSet::from([index.clone()])), blocks };
+    let requested = crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks };
     let history = Arc::new(store.history(&head, &[requested], None).unwrap());
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let pinned = store

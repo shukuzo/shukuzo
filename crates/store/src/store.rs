@@ -848,7 +848,7 @@ impl Committed {
     /// Scope a history statement to the rows and native file identities its inputs can name.
     pub(crate) fn history(
         &self,
-        entries: Option<&[Entry]>,
+        entries: &[Entry],
         blocks: &RangeInclusive<u32>,
         blocks_per_file: u32,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
@@ -5614,8 +5614,8 @@ impl Store {
     }
 
     /// Captures availability and reconstruction files for the requested inputs.
-    /// Explicit entry inputs keep their union and dependencies; other entry reads refuse availability.
-    /// All-entry inputs keep every entry. Named Index inputs also keep their runtime inputs.
+    /// The inputs keep their entries' union and dependencies; other entry reads refuse
+    /// availability. Named Index inputs also keep their runtime inputs.
     pub fn history(
         self: &Arc<Self>,
         head: &Finalized,

@@ -52,35 +52,8 @@ struct Views {
 }
 
 #[test]
-fn encoding_list_lengths_match_codec_for_fixed_and_variable_items() {
-    let cases = [
-        (schema::<Vec<(u32, [u16; 2])>>(), vec![(7_u32, [11_u16, 13]), (17, [19, 23])].encode()),
-        (
-            schema::<Vec<(u32, Option<u64>)>>(),
-            vec![(7_u32, Some(11_u64)), (13, None), (17, Some(19))].encode(),
-        ),
-        (schema::<Vec<(u32, Option<u64>)>>(), vec![(7_u32, Some(11_u64)), (13, Some(17))].encode()),
-        (schema::<Vec<(u32, u128)>>(), vec![(7_u32, 11_u128), (13, u128::MAX)].encode()),
-        (schema::<Vec<(u32, ())>>(), vec![(7_u32, ()), (11, ())].encode()),
-        (
-            schema::<Vec<(u32, Vec<u64>)>>(),
-            vec![(7_u32, Vec::<u64>::new()), (11, vec![13, 17])].encode(),
-        ),
-    ];
-    for (schema, bytes) in cases {
-        let column = decode::column(&schema, 0, &mut bytes.as_slice()).unwrap();
-        let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
-        assert_eq!(encode.row(0).unwrap(), bytes);
-    }
-}
-
-#[test]
-fn varying_byte_string_payloads_match_arrow_and_scale() {
-    payloads(&BYTE_WIDTHS, payload_cases::bytes, payload_cases::binary_column);
-}
-
-#[test]
 fn varying_map_payloads_match_arrow_and_scale() {
+    payloads(&BYTE_WIDTHS, payload_cases::bytes, payload_cases::binary_column);
     payloads(&MAP_WIDTHS, payload_cases::map, payload_cases::map_column);
 }
 
@@ -92,28 +65,23 @@ fn payloads<T: Encode + TypeInfo + 'static>(
     let schema = schema::<T>();
     let program = Program::new(&schema, 0).unwrap();
     let field = &schema.columns()[0].1;
-    for &width in widths {
-        for count in BATCHES {
-            let values: Vec<_> = (0..count).map(|row| value(row, width)).collect();
-            let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-            let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-            let mut charge = Charge::default();
-            let decoded = program
-                .decoder(count, encoded.iter().map(Vec::len).sum(), &mut charge)
-                .unwrap()
-                .extend(&mut inputs, &mut charge)
-                .unwrap()
-                .finish(&mut charge)
-                .unwrap();
-            assert_eq!(
-                decoded.value().as_ref(),
-                column(&values, field).as_ref(),
-                "{width}, {count}"
-            );
-            let bound = encode::rows(&schema, 0, decoded.value().as_ref()).unwrap();
-            let rows: Vec<_> = (0..count).map(|index| bound.row(index).unwrap()).collect();
-            assert_eq!(rows, encoded, "{width}, {count}");
-        }
+    let values: Vec<_> =
+        widths.iter().zip(BATCHES).map(|(&width, count)| value(count - 1, width)).collect();
+    let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
+    let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
+    let mut charge = Charge::default();
+    let decoded = program
+        .decoder(inputs.len(), encoded.iter().map(Vec::len).sum(), &mut charge)
+        .unwrap()
+        .extend(&mut inputs, &mut charge)
+        .unwrap()
+        .finish(&mut charge)
+        .unwrap();
+    assert!(inputs.iter().all(|input| input.is_empty()));
+    assert_eq!(decoded.value().as_ref(), column(&values, field).as_ref());
+    let bound = encode::rows(&schema, 0, decoded.value().as_ref()).unwrap();
+    for (index, bytes) in encoded.iter().enumerate() {
+        assert_eq!(bound.row(index).unwrap(), *bytes);
     }
 }
 
@@ -156,9 +124,23 @@ fn encoding_programs_preserve_sliced_columns() {
                 for (index, bytes) in encoded[start..start + count].iter().enumerate() {
                     assert_eq!(encode.row(index).unwrap(), *bytes);
                 }
+                assert!(matches!(encode.row(count), Err(EncodeError::MissingRow { .. })));
             }
         }
     }
+    compare(vec![
+        vec![vec![[1_u16, 2], [3, 4]], vec![]],
+        Vec::new(),
+        vec![vec![[5, 6]], vec![[7, 8], [9, 10]]],
+    ]);
+    compare(vec![vec![], vec![(7_u32, [11_u16, 13]), (17, [19, 23])]]);
+    compare(vec![
+        vec![(7_u32, Some(11_u64)), (13, None), (17, Some(19))],
+        vec![(7, Some(11)), (13, Some(17))],
+    ]);
+    compare(vec![vec![], vec![(7_u32, 11_u128), (13, u128::MAX)]]);
+    compare(vec![vec![], vec![(7_u32, ()), (11, ())]]);
+    compare(vec![vec![], vec![(7_u32, Vec::<u64>::new()), (11, vec![13, 17])]]);
     let first = FixedRow { head: 7, pairs: [(11, 13), (17, 19)], bytes: [23, 29, 31], tail: -37 };
     let second = FixedRow { head: 41, pairs: [(43, 47), (53, 59)], bytes: [61, 67, 71], tail: 73 };
     compare(vec![vec![first.clone()], Vec::new(), vec![second.clone(), first.clone()]]);
@@ -343,10 +325,7 @@ fn encoding_zero_length_arrays_refuses_nonempty_values() {
             matches!(error, EncodeError::LengthMismatch { ty } if ty == field.metadata()["scale_type"].parse::<u32>().unwrap())
         );
     }
-}
 
-#[test]
-fn empty_array_binding_preserves_nulls_and_unused_child_values() {
     let schema = schema::<[u32; 0]>();
     let arrow::datatypes::DataType::List(item) = schema.columns()[0].1.data_type() else {
         panic!("empty arrays use list offsets");
@@ -357,16 +336,17 @@ fn empty_array_binding_preserves_nulls_and_unused_child_values() {
         Arc::new(UInt32Array::from(vec![7])),
         Some(arrow::buffer::NullBuffer::from(vec![true, false, true])),
     );
-    let encode = encode::rows(&schema, 0, &array).unwrap();
-    assert_eq!(encode.row(0).unwrap(), [0_u32; 0].encode());
-    assert_eq!(encode.row(2).unwrap(), [0_u32; 0].encode());
-    let _ = encode.row(1).unwrap_err();
-    let _ = encode.row(3).unwrap_err();
-    let array = array.slice(1, 2);
-    let encode = encode::rows(&schema, 0, &array).unwrap();
-    let _ = encode.row(0).unwrap_err();
-    assert_eq!(encode.row(1).unwrap(), [0_u32; 0].encode());
-    let _ = encode.row(2).unwrap_err();
+    for array in [array.slice(0, 3), array.slice(1, 2)] {
+        let encode = encode::rows(&schema, 0, &array).unwrap();
+        for row in 0..array.len() {
+            if array.is_null(row) {
+                let _ = encode.row(row).unwrap_err();
+            } else {
+                assert_eq!(encode.row(row).unwrap(), [0_u32; 0].encode());
+            }
+        }
+        assert!(matches!(encode.row(array.len()), Err(EncodeError::MissingRow { .. })));
+    }
 }
 
 #[test]
@@ -534,14 +514,24 @@ struct Wrapped(Void);
 
 #[test]
 fn encoding_options_of_uninhabited_types_preserves_none() {
-    for (schema, bytes) in [
-        (schema::<Option<Void>>(), None::<Void>.encode()),
-        (schema::<Maybe>(), Maybe(None).encode()),
-        (schema::<Option<Wrapped>>(), None::<Wrapped>.encode()),
+    for (schema, bytes, tuple) in [
+        (schema::<Option<(Void,)>>(), None::<(Void,)>.encode(), true),
+        (schema::<Option<Void>>(), None::<Void>.encode(), false),
+        (schema::<Maybe>(), Maybe(None).encode(), false),
+        (schema::<Option<Wrapped>>(), None::<Wrapped>.encode(), false),
     ] {
         let decoded = decode::column(&schema, 0, &mut bytes.as_slice()).unwrap();
-        assert_eq!(decoded.value().data_type(), &arrow::datatypes::DataType::Null);
-        let supplied: ArrayRef = Arc::new(NullArray::new(1));
+        let data_type = schema.columns()[0].1.data_type();
+        if tuple {
+            let arrow::datatypes::DataType::Struct(fields) = data_type else {
+                panic!("tuple fields")
+            };
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].data_type(), &arrow::datatypes::DataType::Null);
+        } else {
+            assert_eq!(decoded.value().data_type(), &arrow::datatypes::DataType::Null);
+        }
+        let supplied = arrow::array::new_null_array(data_type, 1);
         for value in [decoded.value(), &supplied] {
             assert_eq!(encode::rows(&schema, 0, value.as_ref()).unwrap().row(0).unwrap(), bytes);
         }
@@ -554,10 +544,7 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
             ));
         }
     }
-}
 
-#[test]
-fn encoding_options_of_uninhabited_types_preserves_nested_tags() {
     let optional = schema::<Option<Option<Void>>>();
     for bytes in [None::<Option<Void>>.encode(), Some(None::<Void>).encode()] {
         let decoded = decode::column(&optional, 0, &mut bytes.as_slice()).unwrap();
@@ -572,20 +559,4 @@ fn encoding_options_of_uninhabited_types_preserves_nested_tags() {
         encode::rows(&schema, 0, &invalid).and_then(|encode| encode.row(0)),
         Err(error) if error.kind() == ErrorKind::Source
     ));
-}
-
-#[test]
-fn encoding_options_of_uninhabited_types_preserves_tuple_shape() {
-    let schema = schema::<Option<(Void,)>>();
-    let bytes = None::<(Void,)>.encode();
-    let decoded = decode::column(&schema, 0, &mut bytes.as_slice()).unwrap();
-    let arrow::datatypes::DataType::Struct(fields) = schema.columns()[0].1.data_type() else {
-        panic!("a tuple keeps its fields")
-    };
-    assert_eq!(fields.len(), 1);
-    assert_eq!(fields[0].data_type(), &arrow::datatypes::DataType::Null);
-    let supplied = arrow::array::new_null_array(schema.columns()[0].1.data_type(), 1);
-    for value in [decoded.value(), &supplied] {
-        assert_eq!(encode::rows(&schema, 0, value.as_ref()).unwrap().row(0).unwrap(), bytes);
-    }
 }

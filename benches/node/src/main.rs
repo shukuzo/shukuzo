@@ -11,8 +11,6 @@ mod cases;
 mod changes;
 mod childkeys;
 mod childproof;
-#[path = "../../counts.rs"]
-mod counts;
 mod cursors;
 mod defaults;
 mod entries;
@@ -28,8 +26,6 @@ mod namedchild;
 mod network;
 mod objects;
 mod pageedges;
-#[path = "../../../crates/store/tests/store/persisted.rs"]
-mod persisted;
 mod proofs;
 mod queries;
 mod rpc;
@@ -58,7 +54,7 @@ fn main() -> std::process::ExitCode {
         std::io::stdout().lock(),
         std::io::stderr().lock(),
     );
-    let catalogue = counts::Catalogue::new(
+    let catalogue = shukuzo_test_utils::bench::counts::Catalogue::new(
         &[("announcement", announcement::run)],
         // Serving fixtures retain a cache worker or an assembled service, often both.
         &[
@@ -90,5 +86,5 @@ fn main() -> std::process::ExitCode {
             ("pageedges", pageedges::run),
         ],
     );
-    counts::main(&arguments, program, output, errors, &catalogue)
+    shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)
 }

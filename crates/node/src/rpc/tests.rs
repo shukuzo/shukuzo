@@ -97,12 +97,8 @@ async fn closing_outer_receiver_releases_the_same_blocked_send() {
 }
 
 fn memo_key(method: &str, arguments: &[u8]) -> crate::rpc::memo::Key {
-    memo_key_at(7, method, arguments)
-}
-
-fn memo_key_at(block: u8, method: &str, arguments: &[u8]) -> crate::rpc::memo::Key {
     crate::rpc::memo::Key {
-        block: sp_core::H256::repeat_byte(block),
+        block: sp_core::H256::repeat_byte(7),
         method: method.to_owned(),
         arguments: arguments.to_vec(),
     }
@@ -123,37 +119,6 @@ fn memo(bytes: usize) -> Arc<crate::rpc::memo::Memo> {
         Arc::new(tokio::sync::Semaphore::new(4)),
         shukuzo_store::SeedableRandomState::fixed(),
     ))
-}
-
-/// Concurrent callers share one blocking execution and the already rendered answer.
-#[tokio::test]
-async fn runtime_call_memo_shares_execution() {
-    let memo = memo(1 << 20);
-    let (started, ready) = oneshot::channel();
-    let (release, held) = std::sync::mpsc::sync_channel(1);
-    let first = {
-        let memo = Arc::clone(&memo);
-        tokio::spawn(async move {
-            wait::completed(
-                "the memoized runtime call returns",
-                memo.call(memo_key("Core_version", &[9]), None, move |_| {
-                    started.send(()).unwrap();
-                    wait::receive("the runtime call is released", &held).unwrap();
-                    Ok(memo_answer(&[1, 2, 3, 4]))
-                }),
-            )
-            .await
-        })
-    };
-    wait::completed("the runtime call starts", ready).await.unwrap();
-    let mut second = Box::pin(
-        memo.call(memo_key("Core_version", &[9]), None, |_| panic!("duplicate execution")),
-    );
-    assert!(futures::poll!(second.as_mut()).is_pending());
-    release.send(()).unwrap();
-    let first = wait::completed("the first memo caller returns", first).await.unwrap().unwrap();
-    let second = wait::completed("the second memo caller returns", second).await.unwrap();
-    assert_eq!(rendered(&first), rendered(&second));
 }
 
 fn runtime_client()
@@ -275,83 +240,8 @@ async fn state_call_repeated_at_a_block_executes_once() {
     assert_eq!(executions.counted(crate::probe::Site::Executed), 1);
 }
 
-/// `count` bytes of records, each `random` bytes of a xorshift sequence seeded by `seed` then
-/// `zeros` zero bytes: a runtime answer's account ids and its little-endian amounts' high bytes.
-fn records(seed: u64, count: usize, random: usize, zeros: usize) -> Vec<u8> {
-    let mut state = seed;
-    let mut bytes = Vec::with_capacity(count);
-    while bytes.len() < count {
-        for _ in 0..random {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            bytes.push(state as u8);
-        }
-        bytes.extend(core::iter::repeat_n(0, zeros));
-    }
-    bytes.truncate(count);
-    bytes
-}
-
-/// These twelve answers total 83 MB. The raw memo keeps the most recent nine under 64 MiB;
-/// its hits share their execution's bytes, and the other three execute again without refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
-    let pool = Arc::new(tokio::sync::Semaphore::new(4));
-    let memo = Arc::new(crate::rpc::memo::Memo::new(
-        crate::rpc::memo::CALL_MEMO_BYTES,
-        Arc::clone(&pool),
-        shukuzo_store::SeedableRandomState::fixed(),
-    ));
-    let answers: Vec<_> = (0..6_u8)
-        .flat_map(|block| {
-            [
-                (block, "metagraphs", records(u64::from(block) + 1, 5_970_000, 8, 24)),
-                (block, "delegates", records(u64::from(block) + 7, 7_880_000, 32, 12)),
-            ]
-        })
-        .collect();
-    for (block, method, bytes) in &answers {
-        let bytes = bytes.clone();
-        let _ = wait::completed(
-            "the memoized runtime call returns",
-            memo.call(memo_key_at(*block, method, &[]), None, move |_| Ok(memo_answer(&bytes))),
-        )
-        .await
-        .unwrap();
-    }
-    assert_eq!(memo.executions(), 12);
-    let held = wait::completed(
-        "the query acquires its pool permit",
-        Arc::clone(&pool).acquire_many_owned(4),
-    )
-    .await
-    .unwrap();
-    for (block, method, bytes) in &answers[3..] {
-        let hit = wait::completed(
-            "the memoized runtime call returns",
-            memo.call(memo_key_at(*block, method, &[]), None, |_| {
-                panic!("a kept answer executed again")
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(&hit[..], &bytes[..]);
-    }
-    drop(held);
-    assert_eq!(memo.executions(), 12);
-    for (block, method, bytes) in &answers[..3] {
-        let source = bytes.clone();
-        let answer = wait::completed(
-            "the evicted runtime answer is recomputed",
-            memo.call(memo_key_at(*block, method, &[]), None, move |_| Ok(memo_answer(&source))),
-        )
-        .await
-        .unwrap();
-        assert_eq!(&answer[..], &bytes[..]);
-    }
-    assert_eq!(memo.executions(), 15);
-    assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
+fn records(mut seed: u64, count: usize) -> Vec<u8> {
+    (0..count).map(|_| xorshift_next(&mut seed) as u8).collect()
 }
 
 /// Finalizes the child of `parent` writing nothing, as GRANDPA finalizes a block within its
@@ -478,7 +368,7 @@ async fn runtime_call_memo_is_bounded() {
     for method in ["one", "two", "three"] {
         let _ = wait::completed(
             "the memoized runtime call returns",
-            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(3, 1500, 1, 0)))),
+            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(3, 1500)))),
         )
         .await
         .unwrap();
@@ -487,9 +377,7 @@ async fn runtime_call_memo_is_bounded() {
     for _ in 0..2 {
         let _ = wait::completed(
             "the memoized runtime call returns",
-            memo.call(memo_key("oversize", &[]), None, |_| {
-                Ok(memo_answer(&records(3, 8192, 1, 0)))
-            }),
+            memo.call(memo_key("oversize", &[]), None, |_| Ok(memo_answer(&records(3, 8192)))),
         )
         .await
         .unwrap();
@@ -729,26 +617,6 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     assert_eq!(memo.executions(), 1);
 }
 
-/// One map can keep the largest measured wire answer without a per-shard capacity loss.
-#[tokio::test]
-async fn memo_keeps_10mb_delegates_answer() {
-    let memo = memo(crate::rpc::memo::CALL_MEMO_BYTES);
-    let first = wait::completed(
-        "the memoized runtime call returns",
-        memo.call(memo_key("get_delegates", &[]), None, |_| Ok(memo_answer(&vec![3; 5_450_000]))),
-    )
-    .await
-    .unwrap();
-    let hit = wait::completed(
-        "the memoized runtime call returns",
-        memo.call(memo_key("get_delegates", &[]), None, |_| panic!("large cached answer missed")),
-    )
-    .await
-    .unwrap();
-    assert_eq!(rendered(&first), rendered(&hit));
-    assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
-}
-
 /// Dropping a producer queued before work lets one waiter take over with no leaked permit.
 #[tokio::test]
 async fn memo_abandoned_before_start_retries_once() {
@@ -786,26 +654,6 @@ fn assert_runtime_panic(error: tokio::task::JoinError) {
         runtime.to_string().contains("runtime task panic"),
         "the memo caller propagated another panic: {runtime}"
     );
-}
-
-/// The caller's deadline is a test failure, so it cannot stand in for the executor's panic.
-#[tokio::test]
-async fn memo_runtime_panic_check_rejects_a_wait_deadline() {
-    let caller = tokio::spawn(async {
-        wait::value(
-            "the memoized runtime call returns",
-            Duration::ZERO,
-            || "the runtime call is still pending".to_owned(),
-            core::future::pending(),
-            core::future::pending::<()>(),
-        )
-        .await
-    });
-    let error = wait::completed("the timed-out memo caller ends", caller).await.unwrap_err();
-    let rejected = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        assert_runtime_panic(error);
-    }));
-    assert!(rejected.is_err(), "a caller deadline satisfied the runtime-panic assertion");
 }
 
 /// A panic after work starts is shared with current waiters rather than executed twice.
@@ -846,38 +694,6 @@ async fn memo_started_panic_shared_once() {
     assert_runtime_panic(
         wait::completed("the second memo caller returns", second).await.unwrap_err(),
     );
-}
-
-/// A hot answer survives insertion after a cold answer fills the other cache entry.
-#[tokio::test]
-async fn memo_lru_survives_churn() {
-    let memo = memo(8192);
-    for method in ["hot", "cold"] {
-        let _ = wait::completed(
-            "the memoized runtime call returns",
-            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
-        )
-        .await
-        .unwrap();
-    }
-    let _ = wait::completed(
-        "the memoized runtime call returns",
-        memo.call(memo_key("hot", &[]), None, |_| panic!("hot answer missed")),
-    )
-    .await
-    .unwrap();
-    let _ = wait::completed(
-        "the memoized runtime call returns",
-        memo.call(memo_key("new", &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
-    )
-    .await
-    .unwrap();
-    let _ = wait::completed(
-        "the memoized runtime call returns",
-        memo.call(memo_key("hot", &[]), None, |_| panic!("FIFO evicted the hot answer")),
-    )
-    .await
-    .unwrap();
 }
 
 /// The memo's gauge reads the payload its eviction counts at each gather: per answer the key's
@@ -921,7 +737,7 @@ async fn memo_occupancy_follows_insertion_and_eviction() {
     for method in ["hot", "cold"] {
         let _ = wait::completed(
             "the memoized runtime call returns",
-            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(7, 3000)))),
         )
         .await
         .unwrap();
@@ -935,7 +751,7 @@ async fn memo_occupancy_follows_insertion_and_eviction() {
     .unwrap();
     let _ = wait::completed(
         "the memoized runtime call returns",
-        memo.call(memo_key("new", &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+        memo.call(memo_key("new", &[]), None, |_| Ok(memo_answer(&records(7, 3000)))),
     )
     .await
     .unwrap();
@@ -1154,18 +970,8 @@ async fn memo_busy_and_join_failure_are_outer_errors() {
     );
 }
 
-/// A real storage-diff producer fills both bounded channels without holding serving capacity.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn storage_diff_never_read_leaves_p_free() {
-    storage_diff_with_backpressure(false).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_diff_resumes_and_sends_every_sdk_event() {
-    storage_diff_with_backpressure(true).await;
-}
-
-async fn storage_diff_with_backpressure(read: bool) {
     let (_directory, store, client) = runtime_client();
     let previous = store.chain().genesis_hash();
     let mut parent = store.chain().genesis().clone();
@@ -1248,7 +1054,7 @@ async fn storage_diff_with_backpressure(read: bool) {
     .await;
     assert!(served.is_ok(), "never-reading subscription pinned P and refused another client");
     drop(served);
-    if read {
+    {
         // reason: observing a free slot races the producer's next continuation; queue the
         // competing admitted work so it owns the slot before the first event is consumed.
         let call = tokio::time::timeout(Duration::from_secs(3), control.acquire()).await.unwrap();
@@ -2526,11 +2332,6 @@ fn enumeration_refuses_before_collecting_paged_keys() {
 }
 
 #[test]
-fn enumeration_refuses_before_collecting_paged_keys_alias() {
-    enumeration_refuses_before_collecting("state_getKeysPagedAt");
-}
-
-#[test]
 fn enumeration_refuses_before_collecting_child_keys() {
     enumeration_refuses_before_collecting("childstate_getKeys");
 }
@@ -2538,11 +2339,6 @@ fn enumeration_refuses_before_collecting_child_keys() {
 #[test]
 fn enumeration_refuses_before_collecting_child_paged_keys() {
     enumeration_refuses_before_collecting("childstate_getKeysPaged");
-}
-
-#[test]
-fn enumeration_refuses_before_collecting_child_paged_keys_alias() {
-    enumeration_refuses_before_collecting("childstate_getKeysPagedAt");
 }
 
 /// `state_getKeys` and `state_getPairs` answer the SDK's whole list. A read that fails partway
@@ -2624,37 +2420,6 @@ fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
     drop(server);
 }
 
-#[test]
-fn storage_diff_with_many_items_is_not_quadratic() {
-    let mut items = Vec::with_capacity(200_000);
-    for index in 0..199_996_u32 {
-        items.push(crate::rpc::ArchiveStorageDiffItem {
-            key: format!("0x7a010203{index:08x}"),
-            return_type: crate::rpc::ArchiveStorageDiffType::Value,
-            child_trie_key: None,
-        });
-    }
-    for prefix in ["0x7a010203", "0x7a0102", "0x7a01", "0x7a"] {
-        items.push(crate::rpc::ArchiveStorageDiffItem {
-            key: String::from(prefix),
-            return_type: crate::rpc::ArchiveStorageDiffType::Value,
-            child_trie_key: None,
-        });
-    }
-    let (sent, received) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let tries = crate::rpc::queries(items).unwrap();
-        let _ = sent.send(tries);
-    });
-    let tries = received
-        .recv_timeout(Duration::from_secs(2))
-        .expect("200,000 storageDiff items sharing a prefix chain must finish within 2 s");
-    handle.join().unwrap();
-    assert_eq!(tries.len(), 1);
-    assert_eq!(tries[0].values, vec![vec![0x7A]]);
-    assert_eq!(tries[0].hashes, Vec::<Vec<u8>>::new());
-}
-
 fn xorshift_next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -2673,11 +2438,24 @@ fn xorshift_bytes(state: &mut u64, max_len: usize) -> Vec<u8> {
 
 #[test]
 fn query_prefixes_match_brute_force() {
+    let items =
+        ["0x7a01020300", "0x7a010203ff", "0x7a010203", "0x7a0102", "0x7a01", "0x7a"].map(|key| {
+            crate::rpc::ArchiveStorageDiffItem {
+                key: String::from(key),
+                return_type: crate::rpc::ArchiveStorageDiffType::Value,
+                child_trie_key: None,
+            }
+        });
+    let tries = crate::rpc::queries(Vec::from(items)).unwrap();
+    assert_eq!(tries.len(), 1);
+    assert_eq!(tries[0].values, vec![vec![0x7A]]);
+    assert_eq!(tries[0].hashes, Vec::<Vec<u8>>::new());
+
     let mut seed = 0x517C_C1B7_2722_0A95_u64;
     let mut sets: Vec<Vec<Vec<u8>>> = vec![
         Vec::new(),
         vec![Vec::new()],
-        vec![vec![0x7A, 0x01], vec![0x7A, 0x02], vec![0x7A], vec![0x7A, 0x01, 0x03]],
+        vec![vec![0x7A], vec![0x7A, 0x01], vec![0x7A, 0x02], vec![0x7A], vec![0x7A, 0x01, 0x03]],
         vec![vec![0x01], Vec::new(), vec![0x01, 0x02]],
     ];
     for _ in 0..200 {

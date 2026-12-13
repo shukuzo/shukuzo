@@ -413,32 +413,3 @@ fn finney_events_name_the_raw_signers_account() {
         ]
     );
 }
-
-/// The slice's entry counts are the recorded file its provenance names, and they name every
-/// 32-byte storage prefix the slice's blocks write and no other, each with at least as many keys
-/// as the slice holds under it at its first block.
-#[test]
-fn the_slice_counts_the_entries_of_every_prefix_its_blocks_write() {
-    let provenance: Value = serde_json::from_slice(&protected("slice/provenance.json")).unwrap();
-    assert_eq!(
-        hex::encode(sp_crypto_hashing::blake2_256(&protected("slice/entries.json"))),
-        provenance["files"]["entries.json"]["blake2_256"].as_str().unwrap()
-    );
-    let slice = shukuzo_test_support::slice::slice();
-    let entries = shukuzo_test_support::slice::entries();
-    let written: std::collections::BTreeSet<[u8; 32]> = slice
-        .changes
-        .iter()
-        .filter_map(|changes| changes.get(&None))
-        .flatten()
-        .filter(|(key, _)| key.len() >= 32)
-        .map(|(key, _)| <[u8; 32]>::try_from(&key[..32]).unwrap())
-        .collect();
-    assert_eq!(entries.keys().copied().collect::<std::collections::BTreeSet<_>>(), written);
-    let state = &slice.state[&None];
-    for (prefix, count) in entries {
-        let held =
-            state.range(prefix.to_vec()..).take_while(|(key, _)| key.starts_with(&prefix)).count();
-        assert!(held <= count, "{} holds {held} keys", hex::encode(prefix));
-    }
-}

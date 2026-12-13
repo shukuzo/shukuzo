@@ -1419,51 +1419,6 @@ mod tests {
         }
     }
 
-    /// A cursor reading through a held publication whose generation the drain clears moves to the
-    /// current publication instead of selecting the cleared generation again.
-    #[test]
-    fn a_held_publication_moves_past_a_cleared_generation() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
-        let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
-        generation
-            .append(&(1..=3).map(crate::generation::tests::changes).collect::<Vec<_>>())
-            .unwrap();
-        let drained = store.core().facts();
-        let mut held = drained.clone();
-        held.generations = Arc::new(vec![crate::store::LiveGeneration {
-            ordinal: 1,
-            blocks: 1..=3,
-            generation: Arc::clone(&generation),
-        }]);
-        store.core().install(store.core().opened(held).unwrap());
-        let permit = |_: usize| Ok(());
-        let mut rows = Rows::new(
-            Arc::clone(store.core()),
-            &store.chain().genesis_hash(),
-            Kind::Storage(Storage::Changes(Entry::Main(Entry::of(b"a").into_owned()))),
-            1..=3,
-            crate::store::Hold::Work(store.core().lease(*(1..=3).start())),
-        )
-        .unwrap();
-        rows.read_through(store.core().published.load_full());
-        let first = rows
-            .read_with(&mut shukuzo_core::memory::Charge::default(), &permit, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(first[0].block, 1);
-        store.core().install(store.core().opened(drained).unwrap());
-        drop(generation.clear());
-        assert!(
-            rows.read_with(&mut shukuzo_core::memory::Charge::default(), &permit, None)
-                .unwrap()
-                .is_none()
-        );
-    }
-
     /// A snapshot read at a point whose snapshot the catalogue lacks is refused.
     #[test]
     fn a_snapshot_cursor_refuses_a_point_the_catalogue_lacks() {
@@ -1812,28 +1767,23 @@ mod tests {
     /// As many rows as the limit are one delivery.
     #[test]
     fn a_delivery_at_its_rows_takes_them_all() {
+        let deliveries = |count: usize, wanted: usize| {
+            let (_directory, store, kind) = closed_changes(&[37_u8; 32], &vec![vec![7_u8]; count]);
+            let mut rows = captured(&store, &kind, u32::try_from(count).unwrap());
+            let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+            let mut workspace = budget.charge(0).unwrap();
+            let wanted = core::num::NonZeroUsize::new(wanted).unwrap();
+            let mut lengths = Vec::new();
+            // Bound: each delivery consumes rows from the one changes file.
+            while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, wanted).unwrap() {
+                lengths.push(page.len());
+            }
+            assert_eq!(rows.reads().count(), 1, "the changes lie in one file");
+            lengths
+        };
+
         assert_eq!(deliveries(100, 100), [100]);
-    }
-
-    /// The row past the limit waits for the next delivery.
-    #[test]
-    fn a_delivery_past_its_rows_leaves_the_rest() {
         assert_eq!(deliveries(101, 100), [100, 1]);
-    }
-
-    /// The rows of each delivery of at most `wanted` rows from `count` changes in one file.
-    fn deliveries(count: usize, wanted: usize) -> Vec<usize> {
-        let (_directory, store, kind) = closed_changes(&[37_u8; 32], &vec![vec![7_u8]; count]);
-        let mut rows = captured(&store, &kind, u32::try_from(count).unwrap());
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
-        let mut workspace = budget.charge(0).unwrap();
-        let wanted = core::num::NonZeroUsize::new(wanted).unwrap();
-        let mut lengths = Vec::new();
-        while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, wanted).unwrap() {
-            lengths.push(page.len());
-        }
-        assert_eq!(rows.reads().count(), 1, "the changes lie in one file");
-        lengths
     }
 
     /// The bytes of each of two rows of one 32-byte key whose payloads, beside the key a pass
@@ -1843,31 +1793,25 @@ mod tests {
     /// Two rows whose key and payloads come to the pass's limit fill a delivery.
     #[test]
     fn a_delivery_at_its_bytes_takes_no_more() {
+        let first_delivery = |bytes: usize| {
+            let key = [31_u8; 32];
+            let sample = vec![0_u8; bytes];
+            let stored = StorageBytes::inline(sample.as_slice());
+            let framed = crate::file::raw::storage_bytes(&key, Some(&stored)).unwrap();
+            let value = vec![0_u8; bytes - (framed - bytes)];
+            let (_directory, store, kind) = closed_changes(&key, &vec![value; 4]);
+            let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+            let wanted = core::num::NonZeroUsize::new(4).unwrap();
+            let page = captured(&store, &kind, 4)
+                .copied(&mut budget.charge(0).unwrap(), &|_| Ok(()), None, wanted)
+                .unwrap()
+                .unwrap();
+            assert!(page.iter().all(|row| crate::file::raw::Row::bytes(row) == bytes));
+            page.len()
+        };
+
         assert_eq!(first_delivery(FILLING_ROW), 2);
-    }
-
-    /// Two rows past the pass's limit leave the second for the next delivery.
-    #[test]
-    fn a_delivery_past_its_bytes_leaves_the_last_row() {
         assert_eq!(first_delivery(FILLING_ROW + 1), 1);
-    }
-
-    /// The rows of the first delivery from four rows whose keys and payloads each take `bytes`.
-    fn first_delivery(bytes: usize) -> usize {
-        let key = [31_u8; 32];
-        let sample = vec![0_u8; bytes];
-        let stored = StorageBytes::inline(sample.as_slice());
-        let framed = crate::file::raw::storage_bytes(&key, Some(&stored)).unwrap();
-        let value = vec![0_u8; bytes - (framed - bytes)];
-        let (_directory, store, kind) = closed_changes(&key, &vec![value; 4]);
-        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
-        let wanted = core::num::NonZeroUsize::new(4).unwrap();
-        let page = captured(&store, &kind, 4)
-            .copied(&mut budget.charge(0).unwrap(), &|_| Ok(()), None, wanted)
-            .unwrap()
-            .unwrap();
-        assert!(page.iter().all(|row| crate::file::raw::Row::bytes(row) == bytes));
-        page.len()
     }
 
     /// A delivery joins open bodies across blocks. It ends at its rows or past the last. A

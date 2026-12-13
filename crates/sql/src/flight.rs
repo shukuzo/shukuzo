@@ -400,7 +400,7 @@ impl Server {
             }
         };
         let batch = batch.map_err(|error| Status::internal(format!("{error}")))?;
-        let status = status::value(&declared.tables, &declared.tables.head, &[]);
+        let status = status::value(&declared.tables, &[]);
         let schema = status::attach(&batch.schema(), &status, None);
         let batch = batch
             .with_schema(Arc::clone(&schema))
@@ -1293,7 +1293,7 @@ fn at(metadata: &tonic::metadata::MetadataMap) -> Result<Option<BlockId<Block>>,
     }
     let Some(value) = metadata.get("shukuzo-at") else { return Ok(None) };
     let value = value.to_str().map_err(|error| Status::invalid_argument(format!("{error}")))?;
-    let Some(at) = crate::identifier::block_id(value) else {
+    let Some(at) = shukuzo_core::identifier::block_id(value) else {
         return Err(Status::invalid_argument(
             "shukuzo-at requires a UInt32 number or 0x-prefixed 32-byte hash",
         ));

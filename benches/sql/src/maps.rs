@@ -187,7 +187,7 @@ fn verify(
         .history(
             head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
             None,
@@ -276,7 +276,7 @@ fn direct(
         .history(
             head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: AT..=AT,
             }],
             Some(&memory::budget(&pool)),

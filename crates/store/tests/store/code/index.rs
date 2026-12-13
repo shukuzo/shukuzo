@@ -788,7 +788,7 @@ fn index_sources_survive_pruning() {
         }
         assert!(
             store
-                .availability(headers[1].number..=headers[3].number)
+                .availability(headers[1].number..=headers[3].number, store.head().unwrap().0)
                 .unwrap()
                 .as_slice()
                 .iter()
@@ -845,11 +845,15 @@ fn index_sources_survive_pruning() {
             store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 32).unwrap();
         let keys = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
         assert_eq!(holds(&store, &keys, 29), window.is_none());
-        assert!(store.availability(62..=63).unwrap().as_slice().iter().all(|interval| {
-            [index(), entry("First"), entry("Second"), entry("Empty")]
-                .iter()
-                .all(|source| interval.available.contains(source))
-        }));
+        assert!(
+            store.availability(62..=63, store.head().unwrap().0).unwrap().as_slice().iter().all(
+                |interval| {
+                    [index(), entry("First"), entry("Second"), entry("Empty")]
+                        .iter()
+                        .all(|source| interval.available.contains(source))
+                }
+            )
+        );
         for at in (blocks_per_file + 4) as usize..states.len() {
             crate::code::commit_body(
                 &store,
@@ -881,7 +885,10 @@ fn index_sources_survive_pruning() {
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
         assert!(
             store
-                .availability(3 * blocks_per_file - 2..=3 * blocks_per_file - 1)
+                .availability(
+                    3 * blocks_per_file - 2..=3 * blocks_per_file - 1,
+                    store.head().unwrap().0
+                )
                 .unwrap()
                 .as_slice()
                 .iter()
@@ -1352,7 +1359,7 @@ fn unclosed_index_preparation_preserves_native_terms() {
             .history(
                 &head,
                 &[shukuzo_store::import::Requested {
-                    entries: Some(BTreeSet::from([index()])),
+                    entries: BTreeSet::from([index()]),
                     blocks: blocks.clone(),
                 }],
                 None,
@@ -1428,7 +1435,7 @@ fn lookup_rows(
         .history(
             head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([index()])),
+                entries: BTreeSet::from([index()]),
                 blocks: blocks.clone(),
             }],
             None,
@@ -1474,7 +1481,7 @@ fn prepare_kind(
     let history = store.history(
         head,
         &[shukuzo_store::import::Requested {
-            entries: Some(BTreeSet::from([index()])),
+            entries: BTreeSet::from([index()]),
             blocks: blocks.clone(),
         }],
         None,
@@ -1642,7 +1649,7 @@ fn index_sources_in_interval_proof() {
         .history(
             &head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([index()])),
+                entries: BTreeSet::from([index()]),
                 blocks: 30..=30,
             }],
             None,
@@ -1707,7 +1714,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 .history(
                     &head,
                     &[shukuzo_store::import::Requested {
-                        entries: Some(BTreeSet::from([index()])),
+                        entries: BTreeSet::from([index()]),
                         blocks: blocks.clone(),
                     }],
                     None,
@@ -1917,7 +1924,7 @@ fn overlapping_event_index_preparations_survive_reopen() {
                 .history(
                     &head,
                     &[shukuzo_store::import::Requested {
-                        entries: Some(BTreeSet::from([index()])),
+                        entries: BTreeSet::from([index()]),
                         blocks: 12..=15,
                     }],
                     None,

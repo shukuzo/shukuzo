@@ -173,59 +173,10 @@ fn event_entry_selected_by_shape() {
 }
 
 #[test]
-fn ambiguous_event_shape_selects_no_event_entry() {
-    let mut metadata = recorded_metadata();
-    let (system, events, ..) = event_types(&metadata);
-    let storage = metadata.pallets[system].storage.as_mut().unwrap();
-    let mut duplicate = storage.entries[events].clone();
-    duplicate.name = "Other".into();
-    storage.entries.push(duplicate);
-    for metadata in [RuntimeMetadata::V14(metadata.clone()), metadata_v15(metadata)] {
-        assert_eq!(prepare(metadata).unwrap().events(), None);
-    }
-}
-
-#[test]
-fn event_selection_ignores_type_and_field_names() {
-    let mut metadata = recorded_metadata();
-    let (system, events, sequence, record, phase, event, topics) = event_types(&metadata);
-    for id in [sequence, record, phase, event, topics] {
-        metadata.types.types[id as usize].ty.path.segments = vec!["Different".into()];
-    }
-    let TypeDef::Composite(record) = &mut metadata.types.types[record as usize].ty.type_def else {
-        unreachable!()
-    };
-    for (index, field) in record.fields.iter_mut().enumerate() {
-        field.name = Some(format!("field_{index}"));
-        field.type_name = Some("Other".into());
-    }
-    let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def else {
-        unreachable!()
-    };
-    for variant in &mut phase.variants {
-        variant.name = "Renamed".into();
-    }
-    metadata.pallets[system].name = "DifferentPublicPalletName".into();
-    assert_eq!(
-        prepare(RuntimeMetadata::V14(metadata.clone())).unwrap().events(),
-        Some(&Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned()))
-    );
-    let storage = metadata.pallets[system].storage.as_mut().unwrap();
-    storage.prefix = "OtherPhysicalPrefix".into();
-    storage.entries[events].name = "OtherEntry".into();
-    assert_eq!(
-        prepare(RuntimeMetadata::V14(metadata)).unwrap().events(),
-        Some(&Entry::Main(
-            Entry::of(&encode_storage_key_prefix("OtherPhysicalPrefix", "OtherEntry")).into_owned()
-        ))
-    );
-}
-
-#[test]
 fn event_selection_requires_scale_shape_and_outer_enum() {
     let original = recorded_metadata();
     let (system, events, sequence, record, phase, event, topics) = event_types(&original);
-    for case in 0..14 {
+    for case in 0..15 {
         let mut metadata = original.clone();
         match case {
             0 => {
@@ -274,6 +225,12 @@ fn event_selection_requires_scale_shape_and_outer_enum() {
                 };
                 record.fields.swap(0, 2);
             }
+            14 => {
+                let storage = metadata.pallets[system].storage.as_mut().unwrap();
+                let mut duplicate = storage.entries[events].clone();
+                duplicate.name = "Other".into();
+                storage.entries.push(duplicate);
+            }
             9..=13 => {
                 let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def
                 else {
@@ -307,6 +264,38 @@ fn event_selection_requires_scale_shape_and_outer_enum() {
         }
         assert_eq!(prepare(RuntimeMetadata::V14(metadata)).unwrap().events(), None, "case {case}");
     }
+    let mut metadata = original.clone();
+
+    for id in [sequence, record, phase, event, topics] {
+        metadata.types.types[id as usize].ty.path.segments = vec!["Different".into()];
+    }
+    let TypeDef::Composite(record) = &mut metadata.types.types[record as usize].ty.type_def else {
+        unreachable!()
+    };
+    for (index, field) in record.fields.iter_mut().enumerate() {
+        field.name = Some(format!("field_{index}"));
+        field.type_name = Some("Other".into());
+    }
+    let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def else {
+        unreachable!()
+    };
+    for variant in &mut phase.variants {
+        variant.name = "Renamed".into();
+    }
+    metadata.pallets[system].name = "DifferentPublicPalletName".into();
+    assert_eq!(
+        prepare(RuntimeMetadata::V14(metadata.clone())).unwrap().events(),
+        Some(&Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned()))
+    );
+    let storage = metadata.pallets[system].storage.as_mut().unwrap();
+    storage.prefix = "OtherPhysicalPrefix".into();
+    storage.entries[events].name = "OtherEntry".into();
+    assert_eq!(
+        prepare(RuntimeMetadata::V14(metadata)).unwrap().events(),
+        Some(&Entry::Main(
+            Entry::of(&encode_storage_key_prefix("OtherPhysicalPrefix", "OtherEntry")).into_owned()
+        ))
+    );
     let mut invalid = original.clone();
     invalid.pallets[system].storage.as_mut().unwrap().entries[events].ty =
         v14::StorageEntryType::Plain(u32::MAX.into());

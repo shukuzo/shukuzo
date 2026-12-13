@@ -98,18 +98,19 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
                 ControlFlow::Continue(Some(keys[0].clone()))
             );
             store.core().cache.clear();
+            let mut retained =
+                cursor.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>();
+            let mut pages = 0;
+            for rows in cursor.files.iter().flatten() {
+                let bytes = rows.decoded_bytes();
+                pages += usize::from(bytes > 0);
+                retained += bytes;
+            }
             assert_eq!(
-                cursor.files.iter().flatten().filter(|rows| rows.decoded_bytes() > 0).count(),
+                pages,
                 usize::try_from(sources).unwrap(),
                 "each unfinished file keeps its current page after cache eviction"
             );
-            let retained = cursor
-                .files
-                .iter()
-                .flatten()
-                .map(crate::file::raw::paged::rows::KeyRows::decoded_bytes)
-                .sum::<usize>()
-                + cursor.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>();
             assert!(
                 retained <= admitted,
                 "{cache_mib} MiB, {sources} ranges: {retained} decoded bytes exceed their admitted {admitted} bytes"

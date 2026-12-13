@@ -56,7 +56,7 @@ const BLOCK: &str = "UInt32";
 const ANY: &str = "Any";
 
 /// The table functions of every session.
-const FUNCTIONS: [Function; 5] = [
+const FUNCTIONS: [Function; 4] = [
     Function {
         name: "table_changes",
         positional: &[],
@@ -74,13 +74,6 @@ const FUNCTIONS: [Function; 5] = [
         named: &[parameter("source", TEXT)],
         text: "One key of one storage entry at each block that a join on its version column names: the entry's columns and version, the block read.",
         example: "table_versions('SubtensorModule.SubnetTAO')",
-    },
-    Function {
-        name: "storage_diff",
-        positional: &[],
-        named: &[parameter("a", BLOCK), parameter("b", BLOCK)],
-        text: "The storage keys whose value at block b differs from its value at block a, as bytes.",
-        example: "storage_diff(8870599, 8870600)",
     },
     Function {
         name: "events",

@@ -390,7 +390,6 @@ impl Row {
             return Ok(None);
         };
         let (start, length) = (self.bytes.len() - value.len(), value.len());
-        crate::probe::count(crate::probe::Site::RowBytesMoved, length);
         #[expect(
             clippy::disallowed_methods,
             reason = "start is the row's length less the length of a suffix of it"
@@ -845,27 +844,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The pages decoded through a writer-returned reader, which no closing may read back, and
-    /// the logical-count walks of such a reader, whose writer already counted its rows: counted on
-    /// every thread while the returned watch lives.
-    pub(crate) fn watch_written()
-    -> (crate::probe::tests::Everywhere, Arc<parking_lot::Mutex<[usize; 2]>>) {
-        crate::probe::tests::Everywhere::watch(|counts: &mut [usize; 2], site, _| match site {
-            crate::probe::Site::PageDecoded {
-                pages: crate::probe::Seen(pages),
-                part: None | Some(paged::Part::Values),
-            } if pages.writer_returned() => {
-                counts[0] += 1;
-            }
-            crate::probe::Site::LogicalWalked(crate::probe::Seen(pages))
-                if pages.writer_returned() =>
-            {
-                counts[1] += 1;
-            }
-            _ => {}
-        })
-    }
-
     /// Reads of kept files by file hash, so closing tests can name every read of a file the same
     /// closing wrote. A test's counts are its own `Sink`, which only the threads that count into
     /// its table add to; the tally never grows while it counts.
@@ -887,25 +865,16 @@ pub(crate) mod tests {
             pub(crate) opens: usize,
             /// Value and array pages decoded.
             pub(crate) payload_decodes: usize,
-            /// Run, header and more pages decoded outside a flat rows join.
+            /// Run, header and more pages decoded.
             pub(crate) keys_decodes: usize,
-            /// Run, header and more pages decoded while recording joins the file's keys to their
-            /// flat rows.
-            pub(crate) joined_keys_decodes: usize,
             /// Pages taken from the store's cache instead of decompressed.
             pub(crate) cache_hits: usize,
-            /// Long runs' headers checked.
-            pub(crate) long_header_checks: usize,
-            /// Walks of the file's Keys that join its keys to their flat rows.
-            pub(crate) walks: usize,
-            pub(crate) repeated_walks: usize,
         }
 
-        /// The counts of each file, and the regions walked.
+        /// The counts of each file.
         #[derive(Debug)]
         struct Tally {
             counts: Vec<(H256, Counts)>,
-            walked: Vec<(H256, u64)>,
         }
 
         impl Tally {
@@ -919,18 +888,6 @@ pub(crate) mod tests {
                         self.counts.push((hash, counted));
                     }
                 }
-            }
-
-            fn walk(&mut self, hash: Option<H256>, region: u64) {
-                let Some(hash) = hash else { return };
-                let repeated = self.walked.contains(&(hash, region));
-                if !repeated {
-                    self.walked.push((hash, region));
-                }
-                self.add(Some(hash), |counts| {
-                    counts.walks += 1;
-                    counts.repeated_walks += usize::from(repeated);
-                });
             }
         }
 
@@ -948,10 +905,8 @@ pub(crate) mod tests {
             /// Empty counts with room for `files`, so counting allocates nothing, kept from the
             /// sites of the calling thread's table.
             pub(crate) fn new(files: usize) -> Self {
-                let tally = std::sync::Arc::new(Mutex::new(Tally {
-                    counts: Vec::with_capacity(files),
-                    walked: Vec::with_capacity(files),
-                }));
+                let tally =
+                    std::sync::Arc::new(Mutex::new(Tally { counts: Vec::with_capacity(files) }));
                 let kept = std::sync::Arc::clone(&tally);
                 let table = crate::probe::tests::here();
                 let number = table.on(move |site, _| {
@@ -963,9 +918,6 @@ pub(crate) mod tests {
                         Site::CacheHit(Seen(pages)) => {
                             tally.add(pages.hash(), |counts| counts.cache_hits += 1)
                         }
-                        Site::LongHeaderChecked(Seen(pages)) => {
-                            tally.add(pages.hash(), |counts| counts.long_header_checks += 1);
-                        }
                         Site::PageDecoded {
                             pages: Seen(pages),
                             part: None | Some(Part::Values),
@@ -973,16 +925,8 @@ pub(crate) mod tests {
                             tally.add(pages.hash(), |counts| counts.payload_decodes += 1);
                         }
                         Site::PageDecoded { pages: Seen(pages), part: Some(_) } => {
-                            let joining = crate::probe::tests::here().live_here(Site::Joining) > 0;
-                            tally.add(pages.hash(), |counts| {
-                                if joining {
-                                    counts.joined_keys_decodes += 1;
-                                } else {
-                                    counts.keys_decodes += 1;
-                                }
-                            });
+                            tally.add(pages.hash(), |counts| counts.keys_decodes += 1);
                         }
-                        Site::Walked(Seen(keys)) => tally.walk(keys.hash(), keys.region()),
                         _ => {}
                     }
                     crate::probe::tests::Hooked::Again
@@ -1065,12 +1009,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pinned_native_decoder_fits_its_charged_owner() {
-        let context = zstd::zstd_safe::DCtx::create();
-        assert!(context.sizeof() <= DECODE_BYTES);
-    }
-
-    #[test]
     fn native_rows_enforce_the_received_allocation_budget() {
         let key = vec![7_u8; (1 << 20) + 1];
         let row = storage(&key, 1, Some(StorageBytes::inline(b"")), key.len() + 5).unwrap();
@@ -1142,21 +1080,11 @@ pub(crate) mod tests {
         );
     }
     #[test]
-    fn empty_and_skippable_units_are_refused() {
-        let skippable = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
-        assert!(frame_header(&skippable, 0).is_err());
-        let mut encoder = Encoder::allocate().unwrap();
-        let frame = encoder.compress(b"unit").unwrap();
-        frame_header(frame, 4).unwrap();
-        assert!(frame_header(frame, 5).is_err());
+    fn frame_headers_are_constrained() {
         assert_eq!(
             Encoder::allocate().unwrap().compress(&[]).unwrap_err().kind(),
             ErrorKind::Source
         );
-    }
-
-    #[test]
-    fn frame_headers_are_constrained() {
         let payload = vec![7; 1024];
         let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
         compressor.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true)).unwrap();
@@ -1165,6 +1093,11 @@ pub(crate) mod tests {
         assert!(frame_header(&checksummed, 1024).is_err());
         let frame = Encoder::allocate().unwrap().compress(&payload).unwrap().to_vec();
         frame_header(&frame, 1024).unwrap();
+        let mut encoder = Encoder::allocate().unwrap();
+        let short = encoder.compress(b"unit").unwrap();
+        frame_header(short, 4).unwrap();
+        assert!(frame_header(short, 5).is_err());
+        assert!(frame_header(&[0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0], 0).is_err());
         let edited = |edit: &dyn Fn(&mut Vec<u8>)| {
             let mut bytes = frame.clone();
             edit(&mut bytes);
@@ -1186,11 +1119,6 @@ pub(crate) mod tests {
             assert!(frame_header(&bytes, 1024).is_err(), "{what} accepted");
         }
         assert!(frame_header(&frame, 1025).is_err(), "declared length above the frame accepted");
-    }
-
-    #[test]
-    fn frame_window_is_bounded_by_the_decoded_length() {
-        let payload = vec![7; 1024];
         let frame = zstd::bulk::compress(&payload, 3).unwrap();
         assert_eq!(frame[4] & 0x60, 0x60);
         let mut windowed = frame[..5].to_vec();

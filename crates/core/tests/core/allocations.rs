@@ -447,40 +447,6 @@ fn fixed_array_width_adds_only_the_scalar_column_bytes() {
     }
 }
 
-#[test]
-fn fixed_list_layouts_round_trip() {
-    #[derive(parity_scale_codec::CompactAs, Encode, scale_info::TypeInfo)]
-    struct Unit {
-        value: (),
-    }
-
-    fn check<T: Encode + scale_info::TypeInfo + 'static>(value: T) {
-        let schema = schema::<T>();
-        let program = Program::new(&schema, 0).unwrap();
-        let bytes = value.encode();
-        for count in [1, 16, 256] {
-            let mut inputs = vec![bytes.as_slice(); count];
-            let mut charge = Charge::default();
-            let column = program
-                .decoder(count, 0, &mut charge)
-                .unwrap()
-                .extend(&mut inputs, &mut charge)
-                .unwrap()
-                .finish(&mut charge)
-                .unwrap();
-            assert!(inputs.iter().all(|input| input.is_empty()));
-            let encode = shukuzo_core::encode::rows(&schema, 0, column.value().as_ref()).unwrap();
-            for row in 0..count {
-                assert_eq!(encode.row(row).unwrap(), bytes);
-            }
-        }
-    }
-
-    check(vec![(1_u16, 2_u32), (3, 4)]);
-    check(vec![((1_u16, 2_u32), (3_u64, ())), ((4, 5), (6, ()))]);
-    check(vec![(1_u16, Compact(Unit { value: () }))]);
-}
-
 /// A program's size grows with its selection and holds at least itself and its field.
 #[test]
 fn a_larger_selection_holds_more_bytes() {

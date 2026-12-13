@@ -1672,9 +1672,7 @@ fn record_file(
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
-        let _joining_guard = crate::probe::held(crate::probe::Site::Joining, 1);
         let keys = points.keys();
-        crate::probe::reach(crate::probe::Site::Walked(crate::probe::Seen(keys)));
         let mut runs = keys.runs(&Bound::Unbounded);
         while let Some(run) = runs.next()? {
             match &child {

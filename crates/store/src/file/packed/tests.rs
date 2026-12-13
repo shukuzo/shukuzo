@@ -227,17 +227,11 @@ fn physical_declarations_bind_kind_range_chain_and_n() {
     let mut index = Binding { chain, kind: Kind::Index, range: Range::Changes(32..=63) }.bytes(32);
     index[33] = crate::file::INDEX_VERSION + 1;
     assert!(matches!(Binding::read(&index, &chain, 32).unwrap_err(), StoreError::BindingMismatch));
-}
-
-/// A former Open catalogue kind, tagged 4, and a binding whose kind tag lies past Index decode
-/// as nothing.
-#[test]
-fn kind_tags_past_their_kinds_are_refused() {
     assert_eq!(
         crate::file::Kind::decode(&mut [4_u8].as_slice()).unwrap_err().to_string(),
         "invalid Kind variant"
     );
-    let chain = H256::repeat_byte(7);
+
     let mut binding =
         Binding { chain, kind: Kind::Block, range: Range::Changes(32..=63) }.bytes(32);
     let _ = Binding::read(&binding, &chain, 32).unwrap();
@@ -544,38 +538,6 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
         let read = KeyRows::new(reader, 1..=2, None);
         assert_eq!(read_rows(read).unwrap(), rows);
     }
-}
-
-/// `push` returns the writer alone, and a region source's failure ends the writer with that
-/// failure after the bytes before it.
-#[test]
-fn packed_push_returns_only_the_owned_writer() {
-    type Push<'a> = fn(Packed<'a>, RegionKey, Domain, &[Row]) -> Result<Packed<'a>>;
-    let pending = scratch();
-    let mut output = tempfile::tempfile().unwrap();
-    let writer =
-        Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 1 }, BUDGET)
-            .unwrap();
-    let push: Push<'_> = Packed::push;
-    let written =
-        storage(b"a", 1, Some(StorageBytes::inline(b"written before failure")), BUDGET).unwrap();
-    let writer =
-        push(writer, child(0), Domain { first: 1, last: 1 }, core::slice::from_ref(&written))
-            .unwrap();
-    let error = writer
-        .append(
-            child(1),
-            Domain { first: 1, last: 1 },
-            Arrays::Absent,
-            Source::Rows(&mut |sink| {
-                sink(written.clone())?;
-                Err(StoreError::MalformedPage)
-            }),
-        )
-        .err()
-        .unwrap();
-    assert!(matches!(error, StoreError::MalformedPage), "{error:?}");
-    assert!(output.metadata().unwrap().len() > 0);
 }
 
 #[test]

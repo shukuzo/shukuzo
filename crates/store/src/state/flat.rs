@@ -887,45 +887,46 @@ pub(crate) mod tests {
 
     #[test]
     fn rows_round_trip_their_value_block_and_ranges() {
-        let ranges = Ranges::ascending([1, 2, 3, 9, 4_000]);
-        let hash = [9; 32];
-        for (hashed, held) in [
-            (false, super::Held::Inline(&b""[..])),
-            (true, super::Held::Inline(&b"value"[..])),
-            (true, super::Held::Out(&hash)),
-            (false, super::Held::Out(&hash)),
-        ] {
-            let written = Row { hashed, held, history: History::new(8_874_495, &ranges) };
-            let bytes = Row::as_bytes(&written);
-            assert_eq!(Row::from_bytes(&bytes), written);
-            assert_eq!(super::admitted(&bytes).unwrap(), written);
+        let hash = [0xAB; super::HASH];
+        let cases = [
+            Ranges::ascending([1, 2, 3, 9, 4_000]),
+            Ranges::ascending([]),
+            Ranges::ascending([0]),
+            Ranges::ascending([1, 3, 5, 100, 20_000, 1_100_000_000]),
+        ];
+        for ranges in &cases {
+            for block in [42, 8_874_495] {
+                let grave = History::new(block, ranges);
+                let encoded_grave = History::as_bytes(&grave);
+                let (checked_grave, trailing) =
+                    History::decode::<true>(&encoded_grave).expect("valid grave");
+                assert_eq!(trailing, b"");
+                assert_eq!(checked_grave, grave);
+                assert_eq!(History::from_bytes(&encoded_grave), checked_grave);
+                for hashed in [false, true] {
+                    for held in [
+                        crate::state::flat::Held::Inline(&[][..]),
+                        crate::state::flat::Held::Inline(&b"value"[..]),
+                        super::Held::Inline(&[0x5A; super::BOUND][..]),
+                        super::Held::Out(&hash),
+                    ] {
+                        let row = Row { hashed, held, history: grave };
+                        let encoded = Row::as_bytes(&row);
+                        let checked = Row::decode::<true>(&encoded).expect("valid row");
+                        let unchecked = Row::decode::<false>(&encoded).expect("unchecked row");
+                        assert_eq!(unchecked, checked);
+                        assert_eq!(checked, row);
+                        assert_eq!(crate::state::flat::admitted(&encoded).unwrap(), row);
+                        assert_eq!(Row::from_bytes(&encoded), checked);
+                    }
+                }
+            }
         }
-        let grave = History::new(8_874_495, &ranges);
-        let bytes = History::as_bytes(&grave);
-        assert_eq!(History::from_bytes(&bytes), grave);
-        assert!(matches!(History::decode::<true>(&bytes), Ok((decoded, [])) if decoded == grave));
-        let runs = history(&ranges).runs().collect::<Vec<_>>();
+        let ranges = &cases[0];
+        let runs = history(ranges).runs().collect::<Vec<_>>();
         assert_eq!(runs, [1..=3, 9..=9, 4_000..=4_000]);
         assert_eq!(Ranges::ascending([]).0, [0]);
         assert!(Ranges::ascending([]).is_empty());
-    }
-
-    #[test]
-    fn adding_a_range_matches_the_set_of_ranges() {
-        let histories: [&[u32]; 6] =
-            [&[], &[5], &[1, 2, 3], &[1, 2, 3, 9, 4_000], &[4, 6], &[0, 1, 7, 8, 9, 11]];
-        for held in histories {
-            let ranges = Ranges::ascending(held.iter().copied());
-            for range in 0..=12 {
-                let mut set = held.iter().copied().collect::<std::collections::BTreeSet<_>>();
-                let _ = set.insert(range);
-                let expected = Ranges::ascending(set);
-                assert_eq!(Ranges::with(Some(&history(&ranges)), range), expected);
-            }
-            if held.is_empty() {
-                assert_eq!(Ranges::with(None, 3), Ranges::ascending([3]));
-            }
-        }
     }
 
     #[test]
@@ -1034,36 +1035,18 @@ pub(crate) mod tests {
             history(&Ranges::without(&history(&three), 5)).runs().collect::<Vec<_>>(),
             [4..=4, 6..=6]
         );
-    }
-
-    #[test]
-    fn unchecked_decode_matches_checked_across_row_kinds() {
-        let hash = [0xAB; super::HASH];
-        let cases = [
-            Ranges::ascending([]),
-            Ranges::ascending([0]),
-            Ranges::ascending([1, 3, 5, 100, 20_000, 1_100_000_000]),
-        ];
-        for ranges in &cases {
-            let grave = History::new(42, ranges);
-            let encoded_grave = History::as_bytes(&grave);
-            let (checked_grave, trailing) =
-                History::decode::<true>(&encoded_grave).expect("valid grave");
-            assert_eq!(trailing, b"");
-            assert_eq!(History::from_bytes(&encoded_grave), checked_grave);
-            for hashed in [false, true] {
-                for held in [
-                    super::Held::Inline(&[][..]),
-                    super::Held::Inline(&[0x5A; super::BOUND][..]),
-                    super::Held::Out(&hash),
-                ] {
-                    let row = Row { hashed, held, history: grave };
-                    let encoded = Row::as_bytes(&row);
-                    let checked = Row::decode::<true>(&encoded).expect("valid row");
-                    let unchecked = Row::decode::<false>(&encoded).expect("unchecked row");
-                    assert_eq!(unchecked, checked);
-                    assert_eq!(Row::from_bytes(&encoded), checked);
-                }
+        let histories: [&[u32]; 6] =
+            [&[], &[5], &[1, 2, 3], &[1, 2, 3, 9, 4_000], &[4, 6], &[0, 1, 7, 8, 9, 11]];
+        for held in histories {
+            let ranges = Ranges::ascending(held.iter().copied());
+            for range in 0..=12 {
+                let mut set = held.iter().copied().collect::<std::collections::BTreeSet<_>>();
+                let _ = set.insert(range);
+                let expected = Ranges::ascending(set);
+                assert_eq!(Ranges::with(Some(&history(&ranges)), range), expected);
+            }
+            if held.is_empty() {
+                assert_eq!(Ranges::with(None, 3), Ranges::ascending([3]));
             }
         }
     }

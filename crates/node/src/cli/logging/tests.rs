@@ -350,7 +350,7 @@ fn every_event_states_its_fields() {
 }
 
 /// The derivation of index files states its progress as it begins and then at most every 5
-/// seconds, with the time left at its rate so far.
+/// seconds.
 #[test]
 fn a_derivation_states_its_progress_every_five_seconds() {
     let began = crate::informant::Moment::now().instant;
@@ -364,8 +364,8 @@ fn a_derivation_states_its_progress_every_five_seconds() {
         written.lines().collect::<Vec<_>>(),
         [
             " INFO shukuzo::store: Deriving block=0 to=20479",
-            " INFO shukuzo::store: Deriving block=8192 to=20479 eta_ms=9000",
-            " INFO shukuzo::store: Deriving block=16384 to=20479 eta_ms=3000",
+            " INFO shukuzo::store: Deriving block=8192 to=20479",
+            " INFO shukuzo::store: Deriving block=16384 to=20479",
         ],
         "{written}"
     );

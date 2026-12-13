@@ -93,8 +93,6 @@ pub mod export;
 /// The Arrow Flight SQL service over a store.
 pub mod flight;
 mod history;
-/// Block and type identifiers as the command line spells them.
-pub mod identifier;
 mod index;
 mod lookup;
 mod order;
@@ -107,7 +105,6 @@ mod runtime;
 pub mod session;
 mod signers;
 mod ss58;
-mod state;
 /// The schema metadata key that carries a relation's status.
 pub mod status;
 mod storage;

@@ -27,7 +27,7 @@ const KEYS: usize = 200;
 fn history(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive<u32>) -> usize {
     let head = store.finalized(None).unwrap().unwrap();
     let inputs = [shukuzo_store::import::Requested {
-        entries: Some(BTreeSet::from([entry.clone()])),
+        entries: BTreeSet::from([entry.clone()]),
         blocks: blocks.clone(),
     }];
     let captured = store.history(&head, &inputs, None).unwrap();

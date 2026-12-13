@@ -64,7 +64,7 @@ fn unread(statements: &[&str]) {
 #[test]
 fn unread_statements_start_no_producers() {
     unread(&[
-        "SELECT * FROM state LIMIT 1",
+        "SELECT * FROM Ledger.Map LIMIT 1",
         "SELECT * FROM blocks LIMIT 1",
         "SELECT * FROM runtimes LIMIT 1",
     ]);
@@ -80,8 +80,8 @@ fn unread_blocks_and_runtimes_start_no_producers() {
 }
 
 #[test]
-fn unread_storage_diff_starts_no_producer() {
-    unread(&["SELECT * FROM storage_diff(0, 2) LIMIT 1"]);
+fn unread_table_changes_starts_no_producer() {
+    unread(&["SELECT * FROM table_changes('Ledger.Map', 0, 2) LIMIT 1"]);
 }
 
 #[test]
@@ -163,10 +163,10 @@ fn a_paused_stream_starts_no_next_batch() {
 }
 
 #[tokio::test]
-async fn state_limit_one_bounds_native_and_output_rows() {
+async fn changes_limit_one_bounds_native_and_output_rows() {
     let (_directory, store) = tests::genesis_store(64);
     let mut session = tests::session(&store, 64 << 20).await;
-    let full = tests::rows(&mut session, "SELECT * FROM state").await;
+    let full = tests::rows(&mut session, "SELECT * FROM table_changes('Ledger.Map', 0, 2)").await;
     let context = tests::context(&session);
     let _ = context
         .register_table(
@@ -178,7 +178,8 @@ async fn state_limit_one_bounds_native_and_output_rows() {
     let observations = Arc::new(table::tests::Observations::default());
     *session.state_mut().config_mut() =
         session.state().config().clone().with_extension(Arc::clone(&observations));
-    let (plan, mut stream) = tests::executed(&session, "SELECT * FROM state LIMIT 1").await;
+    let (plan, mut stream) =
+        tests::executed(&session, "SELECT * FROM table_changes('Ledger.Map', 0, 2) LIMIT 1").await;
     let batch = stream.next().await.unwrap().unwrap();
     drop(stream);
     finished(&observations).await;
@@ -189,7 +190,7 @@ async fn state_limit_one_bounds_native_and_output_rows() {
     );
     assert_eq!(observations.rows.load(Ordering::SeqCst), 1);
     let read = tests::metric(&plan, "rows_read").iter().sum::<usize>();
-    assert!(read <= 128, "64 opening rows and at most 64 changed rows: {read}");
+    assert!(read <= 128, "64 genesis rows and at most 64 changed rows: {read}");
 }
 
 #[tokio::test]

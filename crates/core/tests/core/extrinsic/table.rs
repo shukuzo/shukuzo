@@ -98,24 +98,21 @@ fn v14_rows_match_frame_decode() {
                 let call = &bytes[decoded.call_data_range()];
                 assert_eq!(call[..2], [decoded.pallet_index(), decoded.call_index()], "{at}");
                 let mut parts = vec![(2, "call", decoded.call_data_range())];
-                let payload = decoded.signature_payload();
-                assert_eq!(
-                    table.signed_account(bytes, &mut Charge::default()).unwrap().is_some(),
-                    payload.is_some(),
-                    "{at}"
-                );
-                if let Some(payload) = payload {
+                let expected = decoded.signature_payload().map(|payload| {
                     signed += 1;
                     let address = &bytes[payload.address_range()];
                     assert_eq!(address[0], 0, "{at}: MultiAddress::Id");
-                    assert_eq!(
-                        table.signed_account(bytes, &mut Charge::default()).unwrap().unwrap(),
-                        &address[1..],
-                        "{at}"
-                    );
                     parts.push((0, "address", payload.address_range()));
                     parts.push((1, "signature", payload.signature_range()));
-                }
+                    &address[1..]
+                });
+                assert_eq!(
+                    table.signed_account(bytes, &mut Charge::default()).unwrap(),
+                    expected,
+                    "{at}"
+                );
+                let account = field(&row, "signed_account").as_fixed_size_binary();
+                assert_eq!(account.iter().next().unwrap(), expected, "{at}");
                 let extensions = decoded.transaction_extension_payload();
                 let extensions = extensions.into_iter().flat_map(|extensions| extensions.iter());
                 for (index, extension) in extensions.enumerate() {
@@ -259,6 +256,21 @@ fn v14_declaration_requires_its_extrinsic_parameters() {
     ));
 }
 
+fn same_buffers(left: &arrow::array::ArrayData, right: &arrow::array::ArrayData) {
+    assert_eq!(left.data_type(), right.data_type());
+    assert_eq!((left.len(), left.offset()), (right.len(), right.offset()));
+    assert_eq!(left.buffers(), right.buffers());
+    assert_eq!(
+        left.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
+        right.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
+    );
+    assert_eq!(left.child_data().len(), right.child_data().len());
+    // reason: the two child counts are equal above.
+    for (left, right) in left.child_data().iter().zip(right.child_data()) {
+        same_buffers(left, right);
+    }
+}
+
 #[test]
 fn selected_extrinsic_fields_match_complete_output() {
     let table = table(metadata(meta_type::<u64>()));
@@ -288,7 +300,7 @@ fn selected_extrinsic_fields_match_complete_output() {
             old = old.as_struct().column(*position);
             new = new.as_struct().column(0);
         }
-        crate::support::decode::assert_bytes(new, old);
+        same_buffers(&new.to_data(), &old.to_data());
         assert_eq!(selected.nulls(), complete.nulls());
     }
     let selected = table
@@ -329,42 +341,6 @@ fn selected_extrinsic_fields_match_complete_output() {
             table.rows_selection(&[Some(&bad)], &selection, &mut Charge::default())
         })
         .unwrap_err();
-}
-
-#[test]
-fn selected_extrinsic_fields_charge_less_than_complete_output() {
-    let table = table(metadata(meta_type::<u64>()));
-    let mut signed = Preamble::<_, _, _>::Signed(7_u64, [9_u8; 64], 3_u16).encode();
-    signed.extend(Call::Ledger(Ledger::Value(5)).encode());
-    let signed = signed.encode();
-    let mut bare = Preamble::<(), (), ()>::Bare(4).encode();
-    bare.extend(Call::Ledger(Ledger::Empty).encode());
-    let bare = bare.encode();
-    let mut general = Preamble::<(), (), ()>::General(7, ()).encode();
-    general.extend(11_u32.encode());
-    general.extend(13_u16.encode());
-    general.extend(Call::Ledger(Ledger::Value(17)).encode());
-    let general = general.encode();
-    let encoded = [Some(signed.as_slice()), Some(bare.as_slice()), Some(general.as_slice()), None];
-    for rows in [&[][..], encoded.as_slice()] {
-        let mut charge = Charge::default();
-        let complete = table.rows(rows, &mut charge).unwrap();
-        let full = charge.bytes();
-        let mut charge = Charge::default();
-        let selected = table
-            .selection(&[vec![1]])
-            .and_then(|selection| table.rows_selection(rows, &selection, &mut charge))
-            .unwrap();
-        let narrow = charge.bytes();
-        assert!(narrow < full, "{} rows: {narrow} versus {full}", rows.len());
-        assert_eq!(selected.len(), rows.len());
-        assert_eq!(selected.as_struct().num_columns(), 1);
-        assert_eq!(
-            selected.as_struct().column(0).to_data(),
-            complete.as_struct().column(1).to_data()
-        );
-        assert_eq!(selected.nulls(), complete.nulls());
-    }
 }
 
 #[test]

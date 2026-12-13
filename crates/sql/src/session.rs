@@ -408,7 +408,6 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         .with_expr_planners(planners)
         .with_scalar_functions(bounded_scalars(encode, decode));
     let mut state = state
-        .with_higher_order_functions(SessionStateDefaults::default_higher_order_functions())
         .with_aggregate_functions(aggregates)
         .with_window_functions(SessionStateDefaults::default_window_functions())
         .with_table_function_list(SessionStateDefaults::default_table_functions())
@@ -608,10 +607,6 @@ impl Session {
         self
     }
 
-    pub(crate) fn head(&self) -> &Finalized {
-        &self.tables.head
-    }
-
     pub(crate) fn task_context(&self) -> Arc<TaskContext> {
         if self.information_schema {
             return self.state.task_ctx();
@@ -685,7 +680,7 @@ impl Session {
         let physical = physical_plan(&mut self.state, &plan, &planning).await?;
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
-        let status = status::value(&self.tables, self.head(), &inputs);
+        let status = status::value(&self.tables, &inputs);
         let schema = physical.schema();
         let schema = status::attach(&schema, &status, self.tables.store.chain().ss58_format());
         // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
@@ -973,7 +968,7 @@ impl Depth {
     }
 }
 
-/// Parses `sql` as `DataFusion`'s `SessionState::sql_to_statement` does, refusing input over
+/// Parses `sql` in the node's dialect, [`SqlDialect`], refusing input over
 /// [`MAX_STATEMENT_BYTES`] bytes before tokenizing and counting tokens first so a statement with
 /// more than [`MAX_STATEMENT_TOKENS`] is refused before any of its tree exists.
 pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
@@ -982,7 +977,6 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
             bytes: sql.len(),
         })));
     }
-    let options = &state.config_options().sql_parser;
     let dialect = &SqlDialect;
     let mut tokens =
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
@@ -998,7 +992,7 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
             positional(text)?;
         }
     }
-    let recursion = options.recursion_limit.get();
+    let recursion = state.config_options().sql_parser.recursion_limit.get();
     let parsed = DFParserBuilder::new(tokens)
         .with_dialect(dialect)
         .with_recursion_limit(recursion)

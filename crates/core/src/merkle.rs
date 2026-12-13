@@ -1205,7 +1205,7 @@ fn holding<'node>(
     encode(node, &nibbles).expect("encoding children the SDK codec produced")
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(feature = "testing")]
 pub mod testing;
 
 #[cfg(test)]

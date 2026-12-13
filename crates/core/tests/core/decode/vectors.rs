@@ -105,33 +105,6 @@ fn entries() {
 }
 
 #[test]
-fn kept_nested_rows_reconstruct() {
-    let metadata = RuntimeMetadataPrefixed::decode_all(
-        &mut protected("shapes/finney/metadata.scale").as_slice(),
-    )
-    .unwrap();
-    let owner = Arc::new(metadata);
-    let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
-    let event_id = metadata.storage_info("System", "Events").unwrap().value_id;
-    let events =
-        Schema::new(Arc::clone(&owner), &crate::support::schema::IDENTITY, &[("value", event_id)])
-            .unwrap();
-    for number in [8_870_129, 8_870_204, 8_874_603] {
-        let vector: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
-        let bytes = hex::decode(vector["events"].as_str().unwrap()).unwrap();
-        let mut cursor = bytes.as_slice();
-
-        let column = decode::column(&events, 0, &mut cursor).unwrap();
-        assert_eq!(cursor, [0_u8; 0]);
-        assert_eq!(
-            encode::rows(&events, 0, column.value().as_ref()).unwrap().row(0).unwrap(),
-            bytes
-        );
-    }
-}
-
-#[test]
 fn finney_event_scans_report_compact_u64_values() {
     let metadata = Arc::new(
         RuntimeMetadataPrefixed::decode_all(

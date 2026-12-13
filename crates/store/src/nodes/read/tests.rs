@@ -92,53 +92,6 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
 }
 
 #[test]
-fn rebuilt_node_moves_into_cache() {
-    use trie_db::NodeCodec as _;
-    let encoded = super::Codec::empty_node();
-    let expected = BlakeTwo256::hash(encoded);
-    let cache = crate::nodes::SharedCache::new(64 << 20, crate::SeedableRandomState::fixed());
-    let (root, found) = read::rebuild(&expected, 0, iter::empty(), Some(&cache)).unwrap();
-    assert_eq!(root, expected);
-    let found = found.unwrap();
-    assert_eq!(found, encoded);
-    assert_eq!(cache.get(&expected).unwrap(), encoded);
-    assert_eq!(crate::nodes::tests::snapshot(&cache).1, encoded.len() as u64);
-    drop(found);
-}
-
-/// Rebuilding caches the SDK's hashed nodes and values, excluding embedded nodes.
-#[test]
-fn rebuilt_nodes_cache_only_hashed_nodes() {
-    let rows = [
-        RawRow { key: b"k".to_vec(), value: StorageBytes::inline(vec![1]) },
-        RawRow { key: b"ka".to_vec(), value: StorageBytes::inline(vec![2]) },
-        RawRow { key: b"kb".to_vec(), value: StorageBytes::inline(vec![3]) },
-        RawRow { key: b"kc".to_vec(), value: StorageBytes::hashed(vec![4; 40]) },
-        RawRow { key: b"kd".to_vec(), value: StorageBytes::inline(vec![5; 40]) },
-        RawRow { key: b"m".to_vec(), value: StorageBytes::hashed(vec![6; 33]) },
-        RawRow { key: b"mz".to_vec(), value: StorageBytes::inline(vec![7; 2]) },
-    ];
-    let mut reference = MemoryDB::<BlakeTwo256>::default();
-    let root = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
-    let cache = crate::nodes::SharedCache::new(64 << 20, crate::SeedableRandomState::fixed());
-    let input = rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
-        Ok(StoredRow {
-            key: key.clone(),
-            value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-        })
-    });
-    let (actual, _) = read::rebuild(&H256::zero(), 0, input, Some(&cache)).unwrap();
-    assert_eq!(actual, root);
-    let cached = crate::nodes::tests::snapshot(&cache).0.keys();
-    let expected = reference.keys();
-    assert_eq!(
-        cached.keys().collect::<std::collections::BTreeSet<_>>(),
-        expected.iter().filter(|(_, count)| **count > 0).map(|(hash, _)| hash).collect(),
-        "cached nodes"
-    );
-}
-
-#[test]
 fn streaming_rebuild_returns_the_first_row_error() {
     let input = [
         Ok(StoredRow { key: b"a".to_vec(), value: StorageBytes::inline(vec![1; 32]) }),

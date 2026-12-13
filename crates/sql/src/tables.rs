@@ -3,8 +3,8 @@ use crate::call::Executor;
 use crate::preparation::Preparation;
 use crate::relation::Fixed;
 use crate::{
-    arguments, block, call, error::external, events, history, index, runtime, state, status,
-    storage, table,
+    arguments, block, call, error::external, events, history, index, runtime, status, storage,
+    table,
 };
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::view::ViewTable;
@@ -138,7 +138,6 @@ enum Call {
         keys: Vec<(usize, ScalarValue)>,
         columns: arguments::Columns,
     },
-    Diff(RangeInclusive<u32>),
     Lookup {
         occurrence: shukuzo_store::import::Occurrence,
         entry: Entry,
@@ -356,22 +355,20 @@ impl Tables {
                 } else {
                     BTreeSet::new()
                 };
-                (Some(entries), blocks.clone())
+                (entries, blocks.clone())
             }
-            Call::Fixed(Fixed::State) => (None, 0..=last),
-            Call::Diff(blocks) => (None, blocks.clone()),
             Call::Events(blocks) => {
                 if blocks.is_empty() {
                     return Ok(None);
                 }
-                (Some(BTreeSet::new()), blocks.clone())
+                (BTreeSet::new(), blocks.clone())
             }
             Call::Extrinsics { blocks, columns: _, signer: _ } => {
                 let visible = *blocks.start()..=(*blocks.end()).min(last);
                 if visible.is_empty() {
                     return Ok(None);
                 }
-                (Some(BTreeSet::from([Entry::Extrinsics])), visible)
+                (BTreeSet::from([Entry::Extrinsics]), visible)
             }
             Call::Point { name: _, own, lookup, block: _, chain: _ }
                 if own.storage.hashers().is_empty() || lookup.is_key() =>
@@ -382,17 +379,16 @@ impl Tables {
                 let point = view
                     .require_point(&self.head, &own.entry, *block)
                     .map_err(external("storage"))?;
-                (Some(BTreeSet::from([own.entry.clone()])), point.capture_start()..=*block)
+                (BTreeSet::from([own.entry.clone()]), point.capture_start()..=*block)
             }
             Call::Changes { runs, blocks, name: _, chain: _, keys: _, columns: _ } => {
-                let entries = runs.iter().map(|run| run.declared.entry.clone()).collect();
-                (Some(entries), blocks.clone())
+                (runs.iter().map(|run| run.declared.entry.clone()).collect(), blocks.clone())
             }
             Call::Lookup { entry, blocks, occurrence: _, value: _ } => {
                 if blocks.is_empty() {
                     return Ok(None);
                 }
-                (Some(BTreeSet::from([entry.clone()])), blocks.clone())
+                (BTreeSet::from([entry.clone()]), blocks.clone())
             }
         };
         Ok(Some(Requested { entries, blocks }))
@@ -558,9 +554,8 @@ fn request(
             let (chain, _) = declared.chain(&entry_name)?;
             Call::Versions { name: entry_name, declared, chain, keys: Vec::from(keys), columns }
         }
-        ("storage_diff", [from, to]) => Call::Diff(block_number(from)?..=block_number(to)?),
         ("events" | "index", [path, value, range @ ..]) if range.len() <= 2 => {
-            let Some(path) = crate::identifier::type_path(&text(path)?) else {
+            let Some(path) = shukuzo_core::identifier::type_path(&text(path)?) else {
                 return Err(DataFusionError::Plan(format!("{name} requires a complete type path")));
             };
             let start = range.first().map(block_number).transpose()?.unwrap_or(0);
@@ -628,7 +623,7 @@ fn runtime_request(
 
 /// Refuses `blocks` unless the ascending intervals of `held` cover each of them, naming the first
 /// block none holds.
-pub(crate) fn require_held(
+fn require_held(
     blocks: &RangeInclusive<u32>,
     held: &[RangeInclusive<u32>],
 ) -> Result<(), StoreError> {
@@ -945,7 +940,6 @@ impl Statement {
             Call::Versions { name, declared, chain, keys, columns } => {
                 Arc::new(crate::versions::table(self, &name, declared, &chain, &keys, &columns)?)
             }
-            Call::Diff(blocks) => Arc::new(state::diff(self, blocks)?.1),
             Call::Lookup { occurrence, entry, value, blocks } => Arc::new(match occurrence {
                 shukuzo_store::import::Occurrence::Events => {
                     events::indexed(self, entry, &value, blocks)?
@@ -998,7 +992,6 @@ impl Statement {
         let head = &self.tables.head;
         let blocks = 0..=head.header().number;
         let (table, entries): (Arc<dyn TableProvider>, _) = match fixed {
-            Fixed::State => return Ok(Arc::new(state::table(self, blocks)?.1)),
             Fixed::Runtimes => (
                 Arc::new(runtime::table(&self.tables.store, self.preparation()?.source())?),
                 code_entries(),
@@ -1431,7 +1424,6 @@ fn variant_range(call: &Call) -> Option<RangeInclusive<u32>> {
         | Call::Blocks { blocks: _, columns: _ }
         | Call::Fixed(_)
         | Call::Versions { name: _, declared: _, chain: _, keys: _, columns: _ }
-        | Call::Diff(_)
         | Call::Lookup { occurrence: _, entry: _, value: _, blocks: _ }
         | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ } => None,
     }

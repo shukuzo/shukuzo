@@ -2354,7 +2354,9 @@ async fn authenticated_bodies_precede_validated_state() {
     let directory = written_history(&history, &source, &budget);
     let store = history.open(directory.path());
     let code = Entry::Main(Entry::of(CODE).into_owned());
-    let rows = store.availability(history.target.number..=history.target.number).unwrap();
+    let rows = store
+        .availability(history.target.number..=history.target.number, store.head().unwrap().0)
+        .unwrap();
     assert_eq!(rows.as_slice().len(), 1);
     assert_eq!(rows.as_slice()[0].at, history.target.number);
     assert!(rows.as_slice().iter().all(
@@ -2371,7 +2373,7 @@ async fn authenticated_bodies_precede_validated_state() {
         .history(
             &head,
             &[shukuzo_store::import::Requested {
-                entries: Some(requested.clone()),
+                entries: requested.clone(),
                 blocks: states.clone(),
             }],
             None,

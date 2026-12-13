@@ -176,21 +176,22 @@ pub fn batch(
     if matches!(entry, Entry::Extrinsics) {
         return bodies(rows, empty);
     }
-    let complete = keys == Keys::Complete;
-    let key_bytes = binary_length(rows.iter().map(|row| row.key.len()))?;
+    let (name, start) = match keys {
+        Keys::Complete => ("key", 0),
+        Keys::Suffix => ("suffix", prefix.len()),
+    };
+    let encoded = rows
+        .iter()
+        .map(|row| (row, row.key.get(start..).expect("every key starts with its entry prefix")));
+    let key_bytes = binary_length(encoded.clone().map(|(_, key)| key.len()))?;
     let value_bytes = binary_length(rows.iter().map(value_len))?;
     let mut key_column = BinaryBuilder::with_capacity(rows.len(), key_bytes);
     let mut blocks = UInt32Builder::with_capacity(rows.len());
     let mut hashed = BooleanBuilder::with_capacity(rows.len());
     let mut values = BinaryBuilder::with_capacity(rows.len(), value_bytes);
-    for row in rows {
+    for (row, key) in encoded {
         blocks.append_value(row.block);
-        let key = row.key;
-        key_column.append_value(if complete {
-            key
-        } else {
-            key.strip_prefix(prefix).expect("every key starts with its entry prefix")
-        });
+        key_column.append_value(key);
         match row.value {
             Some(StorageBytes { hashed: hash, bytes: value }) => {
                 hashed.append_value(hash);
@@ -203,7 +204,7 @@ pub fn batch(
         }
     }
     Ok(RecordBatch::try_new(
-        schema::raw(if complete { "key" } else { "suffix" }, "value"),
+        schema::raw(name, "value"),
         vec![
             Arc::new(key_column.finish()),
             Arc::new(blocks.finish()),

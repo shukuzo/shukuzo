@@ -13,7 +13,7 @@ use std::sync::Arc;
 const BLOCKS_PER_FILE: u32 = 32;
 
 pub(crate) fn run() {
-    let built = slice::build(BLOCKS_PER_FILE, &crate::RANDOMNESS);
+    let built = slice::build(BLOCKS_PER_FILE);
     let store = built.store;
     let head = store.finalized(None).unwrap().unwrap();
     let last = head.header().number;

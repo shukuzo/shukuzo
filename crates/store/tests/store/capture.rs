@@ -42,7 +42,7 @@ fn history_capture_allocation_counts() {
                 })
                 .collect();
             let inputs = [shukuzo_store::import::Requested {
-                entries: Some(requested.clone()),
+                entries: requested.clone(),
                 blocks: blocks.clone(),
             }];
             let capture = || store.history(&head, &inputs, None).unwrap();

@@ -8,10 +8,9 @@ use shukuzo_core::merkle::{Entry, Key};
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::StoreError;
-use crate::availability::{self, Report, Request, Rows};
+use crate::availability::{self, Rows};
 use crate::file::{Kind, Storage};
 use crate::import::Occurrence;
-use crate::import::index::identity;
 use crate::store::{Committed, Core, FileCatalogue, Published};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -21,22 +20,18 @@ pub(crate) type Files = Vec<(Entry, u32)>;
 /// Finds the requested entries' first files and the earliest predecessor the read needs.
 pub(crate) fn files(
     catalogue: &FileCatalogue<'_>,
-    requested: Option<&[Entry]>,
+    requested: &[Entry],
     from: u32,
     through: u32,
     charge: &mut Charge,
 ) -> Result<(Files, u32), StoreError> {
     let mut firsts = Vec::new();
     let mut start = from;
-    if let Some(requested) = requested {
-        for entry in requested {
-            first_file(catalogue, entry, through, &mut firsts, charge)?;
-            if let Some(snap) = anchor(catalogue, entry, from) {
-                start = start.min(snap);
-            }
+    for entry in requested {
+        first_file(catalogue, entry, through, &mut firsts, charge)?;
+        if let Some(snap) = anchor(catalogue, entry, from) {
+            start = start.min(snap);
         }
-    } else {
-        start = all_files(catalogue, from, through, &mut firsts, charge)?;
     }
     Ok((firsts, start))
 }
@@ -49,31 +44,6 @@ fn anchor(catalogue: &FileCatalogue<'_>, entry: &Entry, from: u32) -> Option<u32
         Entry::Main(_) | Entry::Child(_) => catalogue.latest(entry, from).map(|snap| snap.key.1),
         Entry::Extrinsics | Entry::Index(_) => None,
     }
-}
-
-fn all_files(
-    catalogue: &FileCatalogue<'_>,
-    from: u32,
-    through: u32,
-    firsts: &mut Files,
-    charge: &mut Charge,
-) -> Result<u32, StoreError> {
-    let mut start = from;
-    for kind in catalogue.candidates().kinds() {
-        let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind else {
-            break;
-        };
-        let Some(((_, first), _)) = catalogue.first_visible(kind, ..=through) else { continue };
-        note(firsts, entry, *first, charge)?;
-        if matches!(kind, Kind::Storage(Storage::Snapshot(_)))
-            && let Some(snap) = anchor(catalogue, entry, from)
-        {
-            start = start.min(snap);
-        }
-    }
-    firsts.sort_unstable();
-    firsts.dedup_by(|later, earlier| later.0 == earlier.0);
-    Ok(start)
 }
 
 fn first_file(
@@ -91,57 +61,35 @@ fn first_file(
         }
     }
     if let Some(first) = first {
-        note(firsts, entry, first, charge)?;
+        if firsts.len() == firsts.capacity() {
+            charge.reserve(firsts, firsts.len().max(2))?;
+        }
+        charge.grow(availability::entry_bytes(entry)?)?;
+        firsts.push((entry.clone(), first));
     }
     Ok(())
 }
 
-fn note(firsts: &mut Files, entry: &Entry, at: u32, charge: &mut Charge) -> Result<(), StoreError> {
-    // reason: the common capture of one entry and its code can share a slot between
-    // each entry's snapshot and changes without growing the selection.
-    if firsts.len() <= 2
-        && let Some((_, first)) = firsts.iter_mut().find(|(seen, _)| seen == entry)
-    {
-        *first = (*first).min(at);
-        return Ok(());
-    }
-    if firsts.len() == firsts.capacity() {
-        charge.reserve(firsts, firsts.len().max(2))?;
-    }
-    charge.grow(availability::entry_bytes(entry)?)?;
-    firsts.push((entry.clone(), at));
-    Ok(())
-}
-
-/// Selects only the source windows needed by the entries the capture reports.
+/// Selects only the source windows needed by the entries the capture reports, from the state the
+/// sources hold through `head`.
 pub(crate) fn project(
     core: &Arc<Core>,
     published: &Arc<Committed>,
     blocks: &RangeInclusive<u32>,
-    request: Request<'_>,
-    firsts: &Files,
+    head: u32,
+    requested: &BTreeSet<Entry>,
     origin: Option<crate::close::HistoryStart>,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Rows, StoreError> {
     let mut working = crate::import::charge(budget, 0)?;
-    let mut names = availability::entries(request.requested, &mut working)?;
     let facts = &published.published;
     let (start, end) = (*blocks.start(), *blocks.end());
-    if request.report == Report::All {
-        for (entry, _) in firsts {
-            name_filed(&mut names, entry, &mut working)?;
-        }
-        open_names(published, blocks, &mut names, &mut working, None)?;
-    }
-    let head = facts.committed.map(|head| head.number());
-    let states = open_states(facts, end, origin);
-    let open_code = match (origin, head) {
-        (Some(origin), Some(head)) => Some(origin.flat()..=head.min(end)),
-        (None, _) | (_, None) => None,
-    };
+    let through = end.min(head);
+    let states = open_states(facts, through, origin);
+    let open_code = origin.map(|origin| origin.flat()..=through);
     let mut projected = BTreeMap::new();
     let mut points = BTreeSet::from([start]);
-    for entry in &names {
+    for entry in requested {
         let windows =
             windows(core, published, entry, blocks, &states, open_code.as_ref(), &mut working)?;
         for range in windows.held.iter().chain(&windows.empty) {
@@ -171,92 +119,23 @@ pub(crate) fn project(
         rows.push(at, available, absent, available_charge, absent_charge)?;
     }
     let tables = crate::finality::HeaderTables { blocks: published.blocks()?, published: facts };
-    super::add_closed_bodies(&mut rows, tables, head.unwrap_or(end), blocks, request)?;
+    super::add_closed_bodies(&mut rows, tables, through, blocks, requested)?;
     super::bound(&mut rows, facts, end)?;
     Ok(rows)
 }
 
-/// Adds a filed name to public availability in its logical spelling.
-fn name_filed(
-    names: &mut BTreeSet<Entry>,
-    entry: &Entry,
-    working: &mut Charge,
-) -> Result<(), StoreError> {
-    if !matches!(entry, Entry::Index(_)) {
-        return availability::insert(names, entry, working);
-    }
-    let (occurrence, path) = identity::decode(entry)?;
-    if occurrence != Occurrence::Keys {
-        return Ok(());
-    }
-    let _entry_guard = crate::import::charge(working.budget(), availability::entry_bytes(entry)?)?;
-    let logical = Entry::Index(scale_info::Path { segments: Vec::from(path) });
-    availability::insert(names, &logical, working)
-}
-
 fn open_states(
     published: &Published,
-    end: u32,
+    through: u32,
     origin: Option<crate::close::HistoryStart>,
 ) -> Ranges {
-    let (Some(head), Some(origin)) = (published.committed, origin) else { return Vec::new() };
-    let mut states = published.states(end.min(head.number()));
+    let Some(origin) = origin else { return Vec::new() };
+    let mut states = published.states(through);
     for range in &mut states {
         *range = (*range.start()).max(origin.flat())..=*range.end();
     }
     states.retain(|range| !range.is_empty());
     states
-}
-
-/// Adds candidate names from the captured flat commitment and open writes, skipping filed names.
-pub(crate) fn open_names(
-    published: &Committed,
-    blocks: &RangeInclusive<u32>,
-    names: &mut BTreeSet<Entry>,
-    charge: &mut Charge,
-    filed: Option<&BTreeSet<Entry>>,
-) -> Result<(), StoreError> {
-    if published.published.drained() > *blocks.end() {
-        return Ok(());
-    }
-    // reason: an initial bootstrap reports its named storage as filed only after the
-    // first snapshot publishes. A read naming an entry can already use the flat state.
-    let pending = crate::store::metadata_row(published.metadata()?, crate::store::SNAPSHOT)?;
-    if pending.is_some() && pending == published.published.complete {
-        return Ok(());
-    }
-    for element in published.published.drained_merkle.elements() {
-        add_open_name(names, &Entry::Main(Entry::of(element.key()).into_owned()), charge, filed)?;
-    }
-    for changes in published.sources.iter().flat_map(|(_, _, source)| source.changes()) {
-        if changes.number() > *blocks.end() {
-            break;
-        }
-        for row in changes.merkle_rows() {
-            add_open_name(names, &Entry::Main(Entry::of(row.key).into_owned()), charge, filed)?;
-        }
-        for (child, _) in changes.children() {
-            add_open_name(names, &Entry::Child(Box::from(child)), charge, filed)?;
-        }
-        for (key, _) in changes.main().iter() {
-            if let Some(child) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
-                add_open_name(names, &Entry::Child(Box::from(child)), charge, filed)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn add_open_name(
-    names: &mut BTreeSet<Entry>,
-    entry: &Entry,
-    charge: &mut Charge,
-    filed: Option<&BTreeSet<Entry>>,
-) -> Result<(), StoreError> {
-    if filed.is_some_and(|filed| filed.contains(entry)) {
-        return Ok(());
-    }
-    availability::insert(names, entry, charge)
 }
 
 type Ranges = Vec<RangeInclusive<u32>>;

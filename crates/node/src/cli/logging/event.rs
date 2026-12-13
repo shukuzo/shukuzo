@@ -132,31 +132,25 @@ impl Settling {
 }
 
 /// The closing worker's derivation of the index files an earlier version left to a lookup or the
-/// upgrade forgot, as stated so far: the block where it began, when, and when it last stated its progress.
+/// upgrade forgot, as stated so far: when it last stated its progress.
 #[derive(Debug, Default)]
 pub struct Deriving {
-    stated: Option<(u32, Instant, Instant)>,
+    stated: Option<Instant>,
 }
 
 impl Deriving {
     /// States at `now` the closed blocks `remaining` the derivation has yet to reach: first as it
     /// begins, then at most every 5 seconds, as the status line is written.
     pub fn announce(&mut self, remaining: &RangeInclusive<u32>, now: Instant) {
+        if self
+            .stated
+            .is_some_and(|stated| now.saturating_duration_since(stated) < crate::informant::STATUS)
+        {
+            return;
+        }
+        self.stated = Some(now);
         let (block, to) = (*remaining.start(), *remaining.end());
-        let (first, began) = match self.stated {
-            Some((_, _, stated))
-                if now.saturating_duration_since(stated) < crate::informant::STATUS =>
-            {
-                return;
-            }
-            Some((first, began, _)) => (first, began),
-            None => (block, now),
-        };
-        self.stated = Some((first, began, now));
-        let left = u64::from(to) + 1 - u64::from(block);
-        let elapsed = now.saturating_duration_since(began);
-        let eta_ms = crate::informant::eta(left, u64::from(block - first), elapsed);
-        tracing::info!(target: "shukuzo::store", block, to, eta_ms, "Deriving");
+        tracing::info!(target: "shukuzo::store", block, to, "Deriving");
     }
 }
 

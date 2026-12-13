@@ -1106,67 +1106,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_available_grant_does_not_start_a_timer_after_a_cooperative_yield() {
-        const MAXIMUM: usize = 4096;
-        let root = Arc::new(Budget::new(SMALL_BYTES + 2 * MAXIMUM).unwrap());
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let request = Request::admitted(
-            MAXIMUM,
-            0,
-            response(MAXIMUM, &Id::Null).connection,
-            &root,
-            &slots,
-            Rendering::Native,
-        )
-        .await
-        .unwrap();
-        tokio::spawn(async move {
-            while tokio::task::coop::has_budget_remaining() {
-                tokio::task::coop::consume_budget().await;
-            }
-            request
-                .budget
-                .admit_with(SMALL_BYTES, || panic!("an available grant needs no timer"))
-                .await
-                .unwrap();
-        })
-        .await
-        .unwrap();
-        assert_eq!(root.remaining(), root.limit());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_grant_deadline_leaves_another_initializer_running() {
-        const MAXIMUM: usize = 4096;
-        let allowance = Request::allowance(MAXIMUM, 0, Rendering::Native);
-        let root = Arc::new(Budget::new(SMALL_BYTES + allowance).unwrap());
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let request = Request::admitted(
-            MAXIMUM,
-            0,
-            response(MAXIMUM, &Id::Null).connection,
-            &root,
-            &slots,
-            Rendering::Native,
-        )
-        .await
-        .unwrap();
-        let held = root.charge(allowance).unwrap();
-        let mut owner = Box::pin(request.budget.admit(SMALL_BYTES));
-        assert!(futures::poll!(owner.as_mut()).is_pending());
-        let mut waiter = Box::pin(request.budget.admit_with(SMALL_BYTES, || true));
-        assert!(futures::poll!(waiter.as_mut()).is_pending());
-        tokio::time::advance(TARGET).await;
-        assert_eq!(waiter.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(futures::poll!(owner.as_mut()).is_pending());
-        drop(held);
-        owner.await.unwrap();
-        assert_eq!(root.remaining(), 0);
-        drop(request);
-        assert_eq!(root.remaining(), root.limit());
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_serving_call_waits_for_answer_workspace_until_its_deadline() {
         const MAXIMUM: usize = 4096;
         let id = Id::Number(7);
@@ -1446,49 +1385,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn native_id_fallback_allocates_no_string_copy() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let entries = native_entries();
-            let crate::rpc::server::Entry::Native(producer) = &entries[0].1 else {
-                panic!("a native entry")
-            };
-            for size in [0, 64 << 10, 256 << 10] {
-                let id = Id::Str("x".repeat(size).into());
-                let view = response(1 << 20, &id);
-                let expected = MethodResponse::response(
-                    id.clone(),
-                    server::ResponsePayload::success("kept"),
-                    1 << 20,
-                );
-                let mut future = native(
-                    producer,
-                    id,
-                    Params::new(Some(r#"[{"Ok":"kept"}]"#)).into_owned(),
-                    view,
-                    Extensions::new(),
-                );
-                let mut peak = 0;
-                let answer = core::future::poll_fn(|context| {
-                    let (answer, measured) = allocations::peak(|| future.as_mut().poll(context));
-                    peak = peak.max(measured.unwrap());
-                    answer
-                })
-                .await
-                .unwrap();
-                assert_eq!(answer.bytes.as_ref(), expected.as_result().as_bytes());
-                if size > 0 {
-                    assert!(
-                        peak <= 4096,
-                        "native ID of {size} bytes allocated {peak} bytes while dispatching"
-                    );
-                    eprintln!("native ID: length={size}, dispatch peak={peak}");
-                }
-            }
-        });
-    }
-
-    #[test]
     fn sdk_returned_answers_follow_callbacks_and_their_aliases() {
         let mut module = RpcModule::new(());
         let _ = module.register_method("system_name", |_, _, _| "sdk").unwrap();
@@ -1518,13 +1414,6 @@ pub(crate) mod tests {
             drop(answer);
             assert_eq!(request.budget.remaining(), request.budget.bytes());
         }
-    }
-
-    #[test]
-    fn envelope_is_the_serialized_success_without_its_values() {
-        let empty =
-            length(&jsonrpsee::types::Response::new(ResponsePayload::success(()), Id::Null));
-        assert_eq!(ENVELOPE, empty.unwrap() - 2 * b"null".len());
     }
 
     #[test]

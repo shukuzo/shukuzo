@@ -3,9 +3,11 @@
 //! snapshot is raw; the successor is typed using that code. Database recording is part of the
 //! store operation and outside the direct file-writing floor.
 
-use crate::finalization::{Held, Inputs};
-use crate::{finalization, generated, persisted};
-use shukuzo_test_utils::bench::bench;
+use shukuzo_store::testing::persisted;
+use shukuzo_test_utils::bench;
+
+use crate::finalization::{self, Held, Inputs};
+use crate::generated;
 
 const CALLS: u32 = 1;
 
@@ -19,7 +21,7 @@ pub(crate) fn run() {
             [("at the bootstrap block", false), ("at the first history point", true)]
         {
             let mut prepared = Vec::with_capacity(2);
-            bench(&format!("prepare a snapshot of {keys} keys {place}"), 1, || {
+            bench::bench(&format!("prepare a snapshot of {keys} keys {place}"), 1, || {
                 prepared.push(
                     (0..=CALLS).map(|_| awaiting(&inputs, first_history)).collect::<Vec<_>>(),
                 );
@@ -29,15 +31,15 @@ pub(crate) fn run() {
             let before = persisted::names(stores[1].directory.path());
             let point = if first_history { 31 } else { 30 };
             let mut awaiting = stores.iter();
-            bench(&format!("close a snapshot of {keys} keys {place}"), CALLS, || {
+            bench::bench(&format!("close a snapshot of {keys} keys {place}"), CALLS, || {
                 assert_eq!(awaiting.next().unwrap().store.close().unwrap(), Some(point..=point));
             });
             let files = persisted::produced(stores[1].directory.path(), &before);
             assert_ne!(files, []);
             let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
-            let directories: Vec<_> = (0..=CALLS).map(|_| persisted::directory()).collect();
+            let directories: Vec<_> = (0..=CALLS).map(|_| bench::store_directory()).collect();
             let mut awaiting = directories.iter();
-            bench(
+            bench::bench(
                 &format!(
                     "write the {keys} key snapshot's {} files and {bytes} bytes {place} directly",
                     files.len()

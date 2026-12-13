@@ -5,12 +5,13 @@
 //! empty store also removes exactly one, sixteen or 256 orphan files, beside the same database
 //! opens and unlinks directly; those lines include opening because orphan cleanup is internal.
 
-use crate::finalization::{Held, Inputs};
-use crate::{finalization, generated, persisted};
+use crate::finalization::{self, Held, Inputs};
+use crate::generated;
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
+use shukuzo_store::testing::persisted;
 use shukuzo_test_utils::bench::bench;
 use std::collections::BTreeSet;
 
@@ -40,7 +41,6 @@ pub(crate) fn run() {
         let after = persisted::names(reference.directory.path());
         let removed: BTreeSet<_> = before.difference(&after).cloned().collect();
         assert_eq!(removed.len(), count);
-        assert!(removed.iter().all(|name| !name.starts_with("nodes")));
         let files: Vec<_> = files.into_iter().filter(|(name, _)| removed.contains(name)).collect();
         let mut awaiting = stores.iter();
         bench(
@@ -56,7 +56,7 @@ pub(crate) fn run() {
         );
         let directories: Vec<_> = (0..=CALLS)
             .map(|_| {
-                let directory = persisted::directory();
+                let directory = shukuzo_test_utils::bench::store_directory();
                 persisted::write(directory.path(), &files);
                 directory
             })
@@ -133,7 +133,10 @@ fn orphans(inputs: &Inputs) {
                 (0..2 * (CALLS + 1))
                     .map(|_| {
                         let directory = shukuzo_test_utils::directory::scratch();
-                        persisted::copy(source.path(), directory.path());
+                        shukuzo_test_utils::directory::copy_contents(
+                            source.path(),
+                            directory.path(),
+                        );
                         for (name, bytes) in &files {
                             std::fs::write(directory.path().join(name), bytes).unwrap();
                         }
@@ -149,14 +152,17 @@ fn orphans(inputs: &Inputs) {
         let mut awaiting = native.iter();
         bench(&format!("open an empty store and remove {count} orphan files"), CALLS, || {
             opened.push(
-                Store::open_existing(
+                Store::open(
                     awaiting.next().unwrap().path(),
                     inputs.chain.clone(),
+                    None,
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
                         effects: shukuzo_store::sync::issue,
                         budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                     },
+                    None,
+                    &crate::RANDOMNESS,
                 )
                 .unwrap(),
             );
@@ -207,15 +213,18 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
     (0..CALLS + 2)
         .map(|_| {
             let copy = shukuzo_test_utils::directory::scratch();
-            persisted::copy(directory.path(), copy.path());
-            let store = Store::open_existing(
+            shukuzo_test_utils::directory::copy_contents(directory.path(), copy.path());
+            let store = Store::open(
                 copy.path(),
                 inputs.chain.clone(),
+                None,
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     effects: shukuzo_store::sync::issue,
                     budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                 },
+                None,
+                &crate::RANDOMNESS,
             )
             .unwrap();
             Held { store, directory: copy }

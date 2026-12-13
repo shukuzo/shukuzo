@@ -133,7 +133,7 @@ async fn opens_one_file() {
     }
 }
 
-/// SQL reads of closed history mint no identity: a historical point read and a storage diff over
+/// SQL reads of closed history mint no identity: a historical point read and a change read over
 /// the closed changes complete while the test holds the identity registry, which minting takes,
 /// and leave the registry and the footprint as they found them, so every share ends with the
 /// statement. How many identities each read shares is the store's, which its tests count.
@@ -162,7 +162,7 @@ async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
                     for sql in [
                         point_at(1, 4094),
                         point_at(2, 4094),
-                        "SELECT count(*) FROM storage_diff(4094, 4095)".to_owned(),
+                        "SELECT count(*) FROM table_changes('Measure.Map', 4094, 4095)".to_owned(),
                     ] {
                         let (plan, _) = session
                             .prepare(&sql, ParamValues::List(Vec::new()), false)

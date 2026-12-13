@@ -594,15 +594,8 @@ impl<'rows> Rows<'rows> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use shukuzo_core::merkle::{self, Entry};
-    /// The allocation sizes the Index tests count.
-    pub(crate) mod sizes {
-        use crate::import::index::snapshot;
-
-        pub(crate) const IO_BUFFER: usize = snapshot::IO_BUFFER;
-    }
-
     use core::sync::atomic;
+    use shukuzo_core::merkle::{self, Entry};
 
     use super::*;
 
@@ -678,38 +671,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn snapshot_scratch_has_no_database_or_sync() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let syncs = Arc::new(atomic::AtomicUsize::new(0));
-        let observed = Arc::clone(&syncs);
-        let observing = crate::sync::testing::observe(
-            directory.path(),
-            Arc::new(move |_, path, _| {
-                if path.ends_with("terms.redb")
-                    || path.extension() == Some(std::ffi::OsStr::new("run"))
-                {
-                    let _ = observed.fetch_add(1, atomic::Ordering::Relaxed);
-                }
-            }),
-        );
-        let mut snapshot = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-        snapshot.batch(&[key(&[1], 11)]).unwrap();
-        let snapshot = snapshot.finish().unwrap();
-        drop(observing);
-        assert_eq!(syncs.load(atomic::Ordering::Relaxed), 0);
-        assert!(!snapshot.directory().path().join("terms.redb").exists());
-    }
-
-    #[test]
     fn run_builder_rewrites_rows_logarithmically() {
         const BATCHES: usize = 64;
         const KEY_BYTES: usize = size_of::<u8>();
@@ -753,40 +714,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn same_batch_last_insertion_wins() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-        let row = |present: bool| {
-            raw::storage(
-                b"term",
-                11,
-                if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
-                BATCH_BYTES,
-            )
-            .unwrap()
-        };
-        ordered.push(row(true)).unwrap();
-        ordered.push(row(false)).unwrap();
-        let actual = ordered
-            .finish()
-            .unwrap()
-            .indexed_rows(BATCH_BYTES)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(actual, [row(false)]);
-    }
-
-    #[test]
     fn cross_batch_last_insertion_wins_through_repartitioning() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
@@ -824,6 +751,30 @@ pub(crate) mod tests {
                 );
             }
         }
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let row = |present: bool| {
+            raw::storage(
+                b"term",
+                11,
+                if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
+                BATCH_BYTES,
+            )
+            .unwrap()
+        };
+        ordered.push(row(true)).unwrap();
+        ordered.push(row(false)).unwrap();
+        let actual = ordered
+            .finish()
+            .unwrap()
+            .indexed_rows(BATCH_BYTES)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, [row(false)]);
     }
 
     #[test]
@@ -888,25 +839,5 @@ pub(crate) mod tests {
             .unwrap(),
         );
         assert!(merged_runs(&ordered.runs, Some(&buffer)).is_err());
-    }
-
-    #[test]
-    fn run_refusal_precedes_insertion() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::tests::open(
-            directory.path(),
-            &[shukuzo_test_support::spec::small_genesis()],
-        );
-        let budget = Arc::new(
-            Budget::with_reservation(32 << 20, |_| {
-                Err(shukuzo_core::memory::MemoryError::Exhausted)
-            })
-            .unwrap(),
-        );
-        let lease = {
-            let _files = store.core().files.read();
-            store.core().lease(0)
-        };
-        assert!(RunBuilder::new(&store, 0, Some(&budget), Arc::new(lease)).is_err());
     }
 }

@@ -6,9 +6,7 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
         pub held_probes: usize,
-        pub held_answers: usize,
         pub held_seeks: usize,
-        pub held_steps: usize,
         /// Direct segment positions used, also included in `changes_answers`.
         pub positioned: usize,
         pub changes_answers: usize,
@@ -34,9 +32,8 @@ pub(crate) mod tests {
     use shukuzo_test_support::spec;
     use sp_core::H256;
     use sp_runtime::traits::{BlakeTwo256, Hash as _};
-    use sp_state_machine::{Backend as _, InMemoryBackend};
-    use sp_storage::{StateVersion, well_known_keys::CODE};
-    use std::sync::Arc;
+    use sp_state_machine::Backend as _;
+    use sp_storage::StateVersion;
 
     /// Runs `read` and returns what its point path did on this thread.
     pub(crate) fn measure<T>(read: impl FnOnce() -> T) -> (T, Counts) {
@@ -45,9 +42,7 @@ pub(crate) mod tests {
         let watch =
             crate::probe::tests::Watch::new(|counts: &mut Counts, site, amount| match site {
                 Site::HeldProbe => counts.held_probes += amount,
-                Site::HeldAnswer => counts.held_answers += amount,
                 Site::HeldSeek => counts.held_seeks += amount,
-                Site::HeldStep => counts.held_steps += amount,
                 Site::FlatProbe => counts.flat_probes += amount,
                 Site::FlatAnswer => counts.flat_answers += amount,
                 Site::AbsentAnswer => counts.absent_answers += amount,
@@ -75,20 +70,29 @@ pub(crate) mod tests {
         (result, counts)
     }
 
-    fn key(index: u8) -> Vec<u8> {
-        [[0x43; 32].as_slice(), &[index]].concat()
-    }
-
-    fn generated() -> (
-        shukuzo_test_utils::directory::Scratch,
-        Arc<Store>,
-        Vec<Header>,
-        Vec<InMemoryBackend<BlakeTwo256>>,
-    ) {
+    #[test]
+    fn retained_closed_reads_reuse_sources() {
+        let key = |index: u8| [[0x43; 32].as_slice(), &[index]].concat();
+        let read = |state: &BlockTrie, key: &[u8]| {
+            let flat = state.flat();
+            crate::state::kept::value(
+                &flat.publication,
+                &flat.chain.genesis_hash(),
+                flat.position().unwrap().number,
+                None,
+                &crate::state::kept::Target { child: None, key },
+                &mut shukuzo_core::memory::Charge::default(),
+                &mut |found| Ok(found.map(|value| value.bytes.into_owned())),
+            )
+            .unwrap()
+        };
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         let initial = (0..32)
             .map(|index| (key(index), Some(vec![index; 8])))
-            .chain(core::iter::once((CODE.to_vec(), Some(crate::store::tests::runtime_code()))))
+            .chain(core::iter::once((
+                sp_storage::well_known_keys::CODE.to_vec(),
+                Some(crate::store::tests::runtime_code()),
+            )))
             .collect();
         sdk.insert([(None, initial)], StateVersion::V1);
         let mut states = vec![sdk.clone()];
@@ -161,43 +165,21 @@ pub(crate) mod tests {
         }
         store.close_all().unwrap();
         assert!(store.core().published.load().published.drained() > headers[2].number);
-        (directory, store, headers, states)
-    }
 
-    fn read(state: &BlockTrie, key: &[u8]) -> Option<Vec<u8>> {
-        let flat = state.flat();
-        super::super::value(
-            &flat.publication,
-            &flat.chain.genesis_hash(),
-            flat.position().unwrap().number,
-            None,
-            &super::super::Target { child: None, key },
-            &mut shukuzo_core::memory::Charge::default(),
-            &mut |found| Ok(found.map(|value| value.bytes.into_owned())),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn first_kept_source_breakdown_matches_sdk() {
-        let (_directory, store, headers, states) = generated();
-        let state = store.state_at(headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
-        let (_, counts) = measure(|| {
-            for index in 0..32 {
-                let key = key(index);
-                assert_eq!(read(&state, &key), states[0].storage(&key).unwrap());
-            }
-        });
-        assert_eq!(counts.snapshot_answers, 32);
-        assert_eq!(counts.held_probes, 0);
-        assert_eq!(counts.flat_probes, 0);
-        assert_eq!(counts.range_probes, 0);
-        assert_eq!(counts.file_candidates, 0);
-    }
-
-    #[test]
-    fn retained_closed_reads_reuse_sources() {
-        let (_directory, store, headers, states) = generated();
+        {
+            let state = store.state_at(headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
+            let (_, counts) = measure(|| {
+                for index in 0..32 {
+                    let key = key(index);
+                    assert_eq!(read(&state, &key), states[0].storage(&key).unwrap());
+                }
+            });
+            assert_eq!(counts.snapshot_answers, 32);
+            assert_eq!(counts.held_probes, 0);
+            assert_eq!(counts.flat_probes, 0);
+            assert_eq!(counts.range_probes, 0);
+            assert_eq!(counts.file_candidates, 0);
+        }
         let keys: Vec<_> = (0..=32).map(key).collect();
         for (header, sdk) in headers[..3].iter().zip(&states) {
             let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();

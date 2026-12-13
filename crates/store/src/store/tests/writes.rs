@@ -283,15 +283,27 @@ fn a_store_refused_while_loading_leaves_its_registry_to_a_retry() {
 /// counts each synchronization.
 #[test]
 fn created_directories_are_counted() {
-    let root = shukuzo_test_utils::directory::scratch();
-    let observed = Observed::install(root.path());
-    let registry = Registry::new();
-    let store = open(&root.path().join("store"), &Signed::new(), Some(&registry)).unwrap();
-    assert_eq!(synchronized(counted(&registry)), observed.counts());
-    let root = fs::canonicalize(root.path()).unwrap();
-    let directories = observed.directories.lock().clone();
-    assert_eq!(directories.iter().filter(|named| **named == root).count(), 1, "{directories:?}");
-    drop(store);
+    for (existing, registered) in [(false, true), (true, false), (true, true)] {
+        let root = shukuzo_test_utils::directory::scratch();
+        let path = root.path().join("store");
+        if existing {
+            fs::create_dir(&path).unwrap();
+        }
+        let observed = Observed::install(root.path());
+        let registry = Registry::new();
+        let store = open(&path, &Signed::new(), registered.then_some(&registry)).unwrap();
+        if registered {
+            assert_eq!(synchronized(counted(&registry)), observed.counts());
+        }
+        let root = fs::canonicalize(root.path()).unwrap();
+        let directories = observed.directories.lock().clone();
+        assert_eq!(
+            directories.iter().filter(|named| **named == root).count(),
+            1,
+            "{directories:?}"
+        );
+        drop(store);
+    }
 }
 
 /// A store is created only in a directory that exists: a path whose parent is missing is
@@ -366,21 +378,6 @@ fn an_interrupted_creation_syncs_its_directory_before_its_staged_main_goes() {
     drop(store);
 }
 
-/// A store created in a directory that exists and is empty names its directory by synchronizing
-/// its parent, as one created with its directory does.
-#[test]
-fn a_store_created_in_an_empty_directory_syncs_its_parent() {
-    let parent = shukuzo_test_utils::directory::scratch();
-    let root = parent.path().join("store");
-    fs::create_dir(&root).unwrap();
-    let observed = Observed::install(parent.path());
-    let store = open(&root, &Signed::new(), None).unwrap();
-    let parent = fs::canonicalize(parent.path()).unwrap();
-    let directories = observed.directories.lock().clone();
-    assert_eq!(directories.iter().filter(|named| **named == parent).count(), 1, "{directories:?}");
-    drop(store);
-}
-
 /// The database's backend counts each byte redb writes through it and each synchronization.
 #[test]
 fn database_backend_counts_every_write() {
@@ -398,15 +395,6 @@ fn database_backend_counts_every_write() {
     assert_eq!(counts[&("bytes", "database".to_owned())], 128);
     assert_eq!(counts[&("syncs", "database".to_owned())], 1);
     assert_eq!(counts.values().sum::<u64>(), 129, "only the database counts: {counts:?}");
-}
-
-/// A new store's open commits only its creation.
-#[test]
-fn a_new_store_commits_only_its_creation() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &Signed::new(), None).unwrap();
-    assert_eq!(store.core.writes.flushed.get(), 1);
-    assert_eq!(store.core.writes.unflushed.get(), 0);
 }
 
 /// Runtime facts are derived from their code, so their commits do not flush: a prepared

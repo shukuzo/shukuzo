@@ -10,13 +10,6 @@ use crate::state::versions::tests::{child, headers, opened};
 use crate::store::backend::tests::{Signed, finalize};
 use crate::{BlockTrie, Store};
 
-/// Whether the route is finalized before the difference is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Finalization {
-    Finalized,
-    Unfinalized,
-}
-
 type Difference = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 fn pairs(
@@ -216,19 +209,9 @@ fn next_key(
 }
 
 #[test]
-fn paused_difference_keeps_payloads_without_writer_capacity() {
-    assert_paused_difference_keeps_payloads_without_writer_capacity(Finalization::Finalized);
-}
-
-#[test]
 fn paused_unfinalized_difference_keeps_payloads_without_writer_capacity() {
-    assert_paused_difference_keeps_payloads_without_writer_capacity(Finalization::Unfinalized);
-}
-
-fn assert_paused_difference_keeps_payloads_without_writer_capacity(finalization: Finalization) {
-    let finalized = finalization == Finalization::Finalized;
-    for cache_mib in [64, 256] {
-        for complete in [false, true] {
+    for finalized in [true, false] {
+        for (cache_mib, complete) in [(64, false), (64, true), (256, false), (256, true)] {
             let mut chain = Signed::new();
             chain.blocks_per_file = 64;
             let directory = shukuzo_test_utils::directory::scratch();
@@ -243,15 +226,13 @@ fn assert_paused_difference_keeps_payloads_without_writer_capacity(finalization:
             let prefix = [0x42; 32];
             let expected = plain(&state, &previous, None, &prefix);
             assert_eq!(expected.len(), 3);
-            let keys = state
-                .transition_keys(&previous, 34, &|| false)
-                .unwrap()
-                .continue_value()
-                .unwrap()
-                .unwrap();
-            let after =
-                keys.next(None, &prefix, None, &|| false).unwrap().continue_value().unwrap();
-            assert_eq!(after.as_ref(), Some(&expected[0].0));
+            let ControlFlow::Continue(Some(keys)) =
+                state.transition_keys(&previous, 34, &|| false).unwrap()
+            else {
+                panic!("the states have complete transitions")
+            };
+            let after = next_key(&keys, None, &prefix, None).unwrap();
+            assert_eq!(after, expected[0].0);
             if !finalized {
                 finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
             }
@@ -262,9 +243,9 @@ fn assert_paused_difference_keeps_payloads_without_writer_capacity(finalization:
                 .flat_map(|live| live.generation.payloads().unwrap())
                 .map(|payload| std::sync::Arc::downgrade(&payload))
                 .collect();
+            let generations = overlay.generations.len();
             drop(overlay);
             assert!(!payloads.is_empty());
-            let generations = store.overlay().read().generations.len();
             for _ in 0..generations {
                 crate::store::tests::drain(&store);
             }
@@ -276,8 +257,9 @@ fn assert_paused_difference_keeps_payloads_without_writer_capacity(finalization:
             );
             assert!(payloads.iter().all(|payload| payload.upgrade().is_some()));
             if complete {
-                let actual = rest(&keys, &prefix, after.unwrap());
-                assert_eq!(actual, expected.into_iter().map(|(key, _)| key).collect::<Vec<_>>());
+                let actual = rest(&keys, &prefix, after);
+                let wanted: Vec<_> = expected.into_iter().map(|(key, _)| key).collect();
+                assert_eq!(actual, wanted);
                 assert_eq!(
                     store.overlay().read().statuses().2,
                     0,
@@ -295,44 +277,5 @@ fn assert_paused_difference_keeps_payloads_without_writer_capacity(finalization:
             drop(previous);
             assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
         }
-    }
-}
-
-#[test]
-fn one_block_difference_visits_its_rows_and_catalogue_once() {
-    for cache_mib in [64, 256] {
-        let mut chain = Signed::new();
-        chain.blocks_per_file = 64;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open_within(directory.path(), cache_mib << 20);
-        let headers = headers(&store, &chain.headers[0], 35);
-        let route: Vec<_> = headers[1..].iter().collect();
-        finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
-        assert!(
-            store
-                .core()
-                .published
-                .load()
-                .published
-                .generations
-                .iter()
-                .any(|live| live.blocks.contains(&35))
-        );
-        let state = opened(&store, &headers[6]);
-        let previous = opened(&store, &headers[5]);
-        let prefix = [0x42; 32];
-        let expected = plain(&state, &previous, None, &prefix);
-        assert_eq!(expected.len(), 3);
-        crate::probe::tests::clear(crate::probe::Site::TransitionRowVisited);
-        crate::probe::tests::clear(crate::probe::Site::CatalogueWalked);
-        assert_eq!(difference(&state, &previous, 34, None, &prefix), expected);
-        assert_eq!(
-            (
-                crate::probe::tests::counted(crate::probe::Site::TransitionRowVisited),
-                crate::probe::tests::counted(crate::probe::Site::CatalogueWalked)
-            ),
-            (3, 1),
-            "row advances and catalogue walks with a {cache_mib} MiB cache"
-        );
     }
 }

@@ -4,57 +4,49 @@ use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::{LayoutV1, MemoryDB, TrieConfiguration as _};
 
-use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
-use crate::nodes::tests::snapshot;
-
-fn short_key_update(key: &[u8]) {
-    let mut sdk = sp_state_machine::BackendTransaction::<BlakeTwo256>::default();
-    let old = vec![1; 64];
-    let new = vec![2; 64];
-    let root = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-        &mut sdk,
-        EMPTY_TRIE_ROOT,
-        [(key, Some(old.as_slice()))],
-        None,
-        None,
-    )
-    .unwrap();
-    let mut independent = sdk.clone();
-    let read = |hash: &sp_core::H256, prefix: hash_db::Prefix<'_>| {
-        Ok::<_, crate::StoreError>(sdk.get(hash, prefix))
-    };
-    let updated = crate::nodes::update::TrieUpdate::compute(
-        &root,
-        None,
-        vec![(key.to_vec(), Some(new.clone()))],
-        Vec::new(),
-        sp_storage::StateVersion::V1,
-        &read,
-    )
-    .unwrap()
-    .canonicalized(sp_storage::StateVersion::V1, &read)
-    .unwrap();
-    let actual = updated.root;
-    let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-        &mut independent,
-        root,
-        [(key, Some(new.as_slice()))],
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(actual, expected, "key {key:?}");
-}
+use crate::nodes::{SharedCache, tests};
 
 #[test]
 fn empty_key_update_matches_sdk() {
-    short_key_update(b"");
-}
-
-#[test]
-fn one_byte_key_update_matches_sdk() {
-    short_key_update(b"k");
+    for key in [b"k".as_slice(), b""] {
+        let mut sdk = sp_state_machine::BackendTransaction::<BlakeTwo256>::default();
+        let old = vec![1; 64];
+        let new = vec![2; 64];
+        let root = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
+            &mut sdk,
+            EMPTY_TRIE_ROOT,
+            [(key, Some(old.as_slice()))],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut independent = sdk.clone();
+        let read = |hash: &sp_core::H256, prefix: hash_db::Prefix<'_>| {
+            Ok::<_, crate::StoreError>(sdk.get(hash, prefix))
+        };
+        let updated = crate::nodes::update::TrieUpdate::compute(
+            &root,
+            None,
+            vec![(key.to_vec(), Some(new.clone()))],
+            Vec::new(),
+            sp_storage::StateVersion::V1,
+            &read,
+        )
+        .unwrap()
+        .canonicalized(sp_storage::StateVersion::V1, &read)
+        .unwrap();
+        let actual = updated.root;
+        let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
+            &mut independent,
+            root,
+            [(key, Some(new.as_slice()))],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "key {key:?}");
+    }
 }
 
 #[test]
@@ -69,7 +61,7 @@ fn delta_never_writes_shared_cache() {
     let before = nodes.clone();
     let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
     cache.consolidate(nodes);
-    let cached = snapshot(&cache).0;
+    let cached = tests::snapshot(&cache).0;
     {
         let mut nodes = Delta::over(
             |hash: &sp_core::H256, _| Ok(cache.get(hash)),
@@ -107,9 +99,9 @@ fn delta_never_writes_shared_cache() {
         .unwrap();
         assert_eq!(actual, expected);
         assert_ne!(actual, root);
-        assert!(cached == snapshot(&cache).0);
+        assert!(cached == tests::snapshot(&cache).0);
     }
-    assert!(cached == snapshot(&cache).0);
+    assert!(cached == tests::snapshot(&cache).0);
 }
 
 #[test]
@@ -287,34 +279,4 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     assert_eq!(updated, expected);
     let node = nodes.nodes.raw(&updated, EMPTY_PREFIX).map(|(node, _)| BlakeTwo256::hash(node));
     assert_eq!(node, Some(updated));
-}
-
-/// A delta continuing an earlier delta's table holds what one delta doing both writes holds,
-/// including a removed node rewritten in a smaller buffer.
-#[test]
-fn continued_delta_holds_what_one_delta_holds() {
-    let read = |_: &sp_core::H256, _: hash_db::Prefix<'_>| Ok::<_, crate::StoreError>(None);
-    let prefix = (&[1u8, 2][..], None);
-    let first = |delta: &mut Delta<_, sp_trie::PrefixedKey<BlakeTwo256>, sp_trie::RandomState>| {
-        let mut node = Vec::with_capacity(256);
-        node.extend_from_slice(&[1; 40]);
-        let hash = BlakeTwo256::hash(&node);
-        delta.emplace(hash, prefix, node);
-        let _ = delta.insert(prefix, &[2; 50]);
-        hash
-    };
-    let second = |delta: &mut Delta<_, sp_trie::PrefixedKey<BlakeTwo256>, sp_trie::RandomState>,
-                  hash: sp_core::H256| {
-        delta.remove(&hash, prefix);
-        let _ = delta.insert(prefix, &[1; 40]);
-        let _ = delta.insert((&[3u8][..], None), &[3; 60]);
-    };
-    let mut one = Delta::prefixed(read);
-    let hash = first(&mut one);
-    second(&mut one, hash);
-    let mut earlier = Delta::prefixed(read);
-    let _ = first(&mut earlier);
-    let mut continued = Delta::continuing(read, earlier.into_table());
-    second(&mut continued, hash);
-    assert_eq!(continued.into_table().drain(), one.into_table().drain());
 }

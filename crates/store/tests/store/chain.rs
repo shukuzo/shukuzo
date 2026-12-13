@@ -473,6 +473,7 @@ fn unknown_top_level_key_refuses_naming_it() {
     let mut parachain = document();
     parachain["para_id"] = json!(1000);
     let error = new(&serde_json::to_vec(&parachain).unwrap()).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Source, "{error:?}");
     assert!(shukuzo_core::error::report(&error).contains("unknown field `para_id`"), "{error:?}");
 }
 

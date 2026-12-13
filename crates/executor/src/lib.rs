@@ -481,7 +481,33 @@ impl Executor {
         runtimes: NonZeroU32,
         cache_path: Option<&Path>,
     ) -> Result<Self, WasmError> {
-        let mut config = config(cache_path)?;
+        // sc-executor-wasmtime's `common_config` (`runtime.rs:232-330`) before the choice of pooling
+        // and copy-on-write initialization.
+        let mut config = wasmtime::Config::new();
+        let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
+        let _ = config.cranelift_nan_canonicalization(false);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the SDK reads this variable in the same builder, and every caller of `Executor::new` expects that"
+        )]
+        let _ = config.profiler(match std::env::var_os("WASMTIME_PROFILING_STRATEGY") {
+            None => ProfilingStrategy::None,
+            Some(value) if value == "jitdump" => ProfilingStrategy::JitDump,
+            Some(value) => {
+                return Err(WasmError::Other(format!(
+                    "WASMTIME_PROFILING_STRATEGY is {value:?}; the executor knows only `jitdump`"
+                )));
+            }
+        });
+        let _ = config.max_wasm_stack(NATIVE_STACK);
+        let _ = config.wasm_features(WasmFeatures::all(), false);
+        let _ = config.wasm_features(WASM_FEATURES, true);
+        // RuntimeBlob admits chain input before the executor lowers known integer products.
+        let _ = config.wasm_wide_arithmetic(true);
+        let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
+        if let Some(path) = cache_path {
+            cache(path, &mut config)?;
+        }
         let copy_on_write = reuse_restores_memory(&config)?;
         if !copy_on_write {
             tracing::warn!(
@@ -624,7 +650,6 @@ impl Executor {
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
-        count(&Site::Called(method), 1);
         self.execute(
             ext,
             runtime_code,
@@ -1083,7 +1108,7 @@ fn instance_pre(
     missing_imports: MissingImports,
 ) -> Result<InstancePre<Bound<Guest>>, Refused> {
     let mut binary = sized(blob, heap_pages)?;
-    count(&Site::Created(&binary), 1);
+    count(Site::Created(&binary), 1);
     wide_multiply::lower(&mut binary);
     let module = Module::new(engine, binary).map_err(|error| format_module_error(&error))?;
     let mut linker = Linker::new(engine);
@@ -1345,7 +1370,7 @@ fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
 fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u32> {
-    count(&Site::HostCall, 1);
+    count(Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || {
@@ -1362,7 +1387,7 @@ fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
 fn free(mut caller: Caller<'_, Bound<Guest>>, pointer: u32) -> wasmtime::Result<()> {
-    count(&Site::HostCall, 1);
+    count(Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
         || {
@@ -1589,7 +1614,6 @@ fn storage_set(mut caller: Caller<'_, Bound<Guest>>, key: u64, value: u64) -> wa
 /// subscriber, and `tracing` hands it to `log` only while no subscriber has been set, which the node
 /// always sets.
 fn within<R>(span: impl Fn() -> tracing::Span, call: impl FnOnce() -> R) -> R {
-    spanned(&span);
     if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
         && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
     {
@@ -1615,7 +1639,6 @@ fn within_host_call<R>(
     span: impl Fn() -> tracing::Span,
     call: impl FnOnce() -> wasmtime::Result<R>,
 ) -> wasmtime::Result<R> {
-    spanned(&span);
     if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
         && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
     {
@@ -1641,7 +1664,7 @@ fn traced_host_call<R>(
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
 fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
-    count(&Site::HostCall, 1);
+    count(Site::HostCall, 1);
     catch_host_call(call)
 }
 
@@ -1826,37 +1849,6 @@ impl ReadRuntimeVersion for Executor {
     }
 }
 
-/// sc-executor-wasmtime's `common_config` (`runtime.rs:232-330`) for the node's semantics, before
-/// its copy-on-write and allocation choices, with the SDK's cache under `cache_path`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the SDK reads this variable in the same builder, and every caller of `Executor::new` expects that"
-)]
-fn config(cache_path: Option<&Path>) -> Result<wasmtime::Config, WasmError> {
-    let mut config = wasmtime::Config::new();
-    let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
-    let _ = config.cranelift_nan_canonicalization(false);
-    let _ = config.profiler(match std::env::var_os("WASMTIME_PROFILING_STRATEGY") {
-        None => ProfilingStrategy::None,
-        Some(value) if value == "jitdump" => ProfilingStrategy::JitDump,
-        Some(value) => {
-            return Err(WasmError::Other(format!(
-                "WASMTIME_PROFILING_STRATEGY is {value:?}; the executor knows only `jitdump`"
-            )));
-        }
-    });
-    let _ = config.max_wasm_stack(NATIVE_STACK);
-    let _ = config.wasm_features(WasmFeatures::all(), false);
-    let _ = config.wasm_features(WASM_FEATURES, true);
-    // RuntimeBlob admits chain input before the executor lowers known integer products.
-    let _ = config.wasm_wide_arithmetic(true);
-    let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
-    if let Some(path) = cache_path {
-        cache(path, &mut config)?;
-    }
-    Ok(config)
-}
-
 /// The on-disk cache of compiled modules under `path/wasmtime`.
 fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
     let root = path.join("wasmtime");
@@ -1906,7 +1898,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let _ = probe.memory_init_cow(true);
     let _ = probe.allocation_strategy(pooling(1));
     let engine = engine(&probe)?;
-    count(&Site::Created(&PROBE), 1);
+    count(Site::Created(&PROBE), 1);
     let module = Module::new(&engine, PROBE).map_err(|error| format_module_error(&error))?;
     {
         let mut store = Store::new(&engine, ());
@@ -1946,9 +1938,6 @@ fn instantiate(module: &Module, store: &mut Store<()>) -> Result<wasmtime::Memor
 /// A point of the executor that its tests observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Site<'at> {
-    /// A call of the method through `CodeExecutor::call`, including one that fails before it
-    /// enters Wasm.
-    Called(&'at str),
     /// A module created from the binary: with a cache configured, each creation is one lookup in
     /// it.
     Created(&'at [u8]),
@@ -1958,22 +1947,11 @@ enum Site<'at> {
 
 /// Adds `amount` to the count of `site` on this thread, for the tests that count the executor's
 /// work.
-fn count(site: &Site<'_>, amount: usize) {
+fn count(site: Site<'_>, amount: usize) {
     cfg_select! {
         test => tests::count(site, amount),
         _ => {
             let _ = (site, amount);
-        }
-    }
-}
-
-/// Records the span a host function opens as sp-io's generated host function does, for the tests
-/// that compare the spans with the SDK's.
-fn spanned(span: &impl Fn() -> tracing::Span) {
-    cfg_select! {
-        test => tests::spanned(span),
-        _ => {
-            let _ = span;
         }
     }
 }

@@ -260,7 +260,6 @@ async fn runtime_columns_are_lazy_and_captured() {
     );
     for statement in [
         "SELECT number FROM blocks",
-        "SELECT count(*) FROM state",
         "SELECT count(*) FROM chains",
         "SELECT count(*) FROM runtime_history",
     ] {

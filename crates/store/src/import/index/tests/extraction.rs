@@ -10,59 +10,9 @@ use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
-use crate::import::Row;
+use crate::import::{Row, index};
 use crate::schema::Storage;
 use crate::{ErrorKind, IndexInput, StoreError};
-
-use crate::import::index::{COMPACT_LEN, Members, PALLET_COUNT, event_suffix};
-
-pub(crate) fn storage_members<'key>(
-    schema: &Storage,
-    positions: &[usize],
-    entry: &Entry,
-    key: &'key [u8],
-    block: u32,
-    admit: &mut Charge,
-) -> Result<Members<'key>, StoreError> {
-    let Entry::Main(prefix) = entry else { return Err(StoreError::UnsupportedEntry) };
-    let Some(suffix) = key.strip_prefix(prefix.bytes()) else {
-        return Err(StoreError::UnexpectedKey);
-    };
-    let mut members = BTreeSet::new();
-    admit.grow(crate::availability::tree_bytes::<([u8; COMPACT_LEN], &[u8])>(
-        positions.len().checked_mul(2).ok_or(StoreError::SizeOverflow)?,
-    )?)?;
-    let mut too_long = false;
-    let decoded = shukuzo_core::storage::key_parts(
-        schema.keys(),
-        schema.hashers(),
-        suffix,
-        admit,
-        |part, member| {
-            if positions.contains(&part) {
-                if let Ok(length) = u32::try_from(member.len()) {
-                    let mut length_prefix = [0; COMPACT_LEN];
-                    Compact(length).encode_to(&mut &mut length_prefix[..]);
-                    let _ = members.insert((length_prefix, member));
-                } else {
-                    too_long = true;
-                }
-            }
-        },
-    );
-    if let Err(error) = decoded {
-        let error = StoreError::from(error).reservation();
-        if error.kind() == ErrorKind::Source {
-            admit.grow(key.len())?;
-            return Err(at_input(block, IndexInput::Key(key.into()), error));
-        }
-        return Err(error);
-    }
-    if too_long {
-        return Err(StoreError::KeyTooLong);
-    }
-    Ok(members)
-}
 
 pub(crate) fn signer<'encoded>(
     table: Option<&Table>,
@@ -90,7 +40,7 @@ struct Scanned<'record> {
 pub(crate) struct Events {
     program: Program,
     outer: u32,
-    keyed: [bool; PALLET_COUNT],
+    keyed: [bool; index::PALLET_COUNT],
 }
 
 impl Events {
@@ -171,7 +121,7 @@ impl Events {
         emit: &mut impl FnMut(Row) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let &Scanned { block, position, record, found } = scanned;
-        let Some((suffix, used)) = event_suffix(record, &self.keyed, position) else {
+        let Some((suffix, used)) = index::event_suffix(record, &self.keyed, position) else {
             return Err(at_input(
                 block,
                 IndexInput::Event(Some(position)),

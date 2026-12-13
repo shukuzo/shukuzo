@@ -45,23 +45,6 @@ pub fn column(schema: &Schema, root: usize, input: &mut &[u8]) -> Result<Decoded
     Ok(Decoded { field: Arc::clone(column.field()), value: Arc::clone(column.value()) })
 }
 
-pub fn assert_bytes(left: &ArrayRef, right: &ArrayRef) {
-    fn data(left: &arrow::array::ArrayData, right: &arrow::array::ArrayData) {
-        assert_eq!(left.data_type(), right.data_type());
-        assert_eq!((left.len(), left.offset()), (right.len(), right.offset()));
-        assert_eq!(left.buffers(), right.buffers());
-        assert_eq!(
-            left.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
-            right.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
-        );
-        assert_eq!(left.child_data().len(), right.child_data().len());
-        for (left, right) in left.child_data().iter().zip(right.child_data()) {
-            data(left, right);
-        }
-    }
-    data(&left.to_data(), &right.to_data());
-}
-
 /// A whole program for every root of `schema`, as a storage entry holds them.
 pub fn programs(schema: &Schema) -> Vec<Program> {
     (0..schema.columns().len()).map(|column| Program::new(schema, column).unwrap()).collect()

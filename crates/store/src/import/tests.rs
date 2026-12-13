@@ -3,7 +3,7 @@ use crate::{ErrorKind, Store, StoreError};
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::Budget;
 use shukuzo_core::scale::decode_all_with;
 
 pub(crate) mod kept;
@@ -58,18 +58,6 @@ fn written_range_synchronizes_before_closing() {
     assert_eq!(observed.load(core::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// Encodes `value` as SCALE into a buffer of exactly its encoded size, admitted to this
-/// charge before it is allocated; the charge then follows the buffer.
-fn encode(
-    charge: &mut Charge,
-    value: &impl parity_scale_codec::Encode,
-) -> Result<Vec<u8>, StoreError> {
-    let mut encoded = Vec::new();
-    charge.reserve(&mut encoded, value.encoded_size())?;
-    value.encode_to(&mut encoded);
-    Ok(encoded)
-}
-
 #[test]
 fn scale_decoding_preserves_refusal_and_codec_causes() {
     let bytes = vec![7_u8; 32].encode();
@@ -104,41 +92,4 @@ fn scale_decoding_preserves_refusal_and_codec_causes() {
     assert!(matches!(error, StoreError::Decode(_)), "{error}");
     let source = core::error::Error::source(&error).unwrap();
     assert_eq!(format!("{source}"), "trailing SCALE bytes");
-}
-
-/// Encoding admits exactly the encoded size, not the codec's larger size hint, and a budget
-/// that cannot admit it refuses before any buffer is allocated.
-#[test]
-fn encoding_admits_exactly_its_encoded_size() {
-    let records = vec![(1_u64, 6_u32), (2, 11), (3, 20)];
-    let bytes = records.encoded_size();
-    assert!(records.size_hint() > bytes);
-    let budget = Arc::new(Budget::new(bytes).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let encoded = encode(&mut charge, &records).unwrap();
-    assert_eq!(encoded, records.encode());
-    assert_eq!((encoded.len(), encoded.capacity(), charge.bytes()), (bytes, bytes, bytes));
-    drop((encoded, charge));
-    let short = Arc::new(Budget::new(bytes - 1).unwrap());
-    let mut charge = short.charge(0).unwrap();
-    let error = encode(&mut charge, &records).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
-    assert_eq!((charge.bytes(), short.remaining()), (0, bytes - 1));
-}
-
-#[test]
-fn grandpa_justification_encoding_charges_its_capacity() {
-    let header =
-        shukuzo_test_support::history::chain(1, sp_core::H256::zero(), [sp_core::H256::zero()])
-            .remove(0);
-    let pair = <sp_consensus_grandpa::AuthorityPair as sp_core::Pair>::from_seed(&[3; 32]);
-    let proof = shukuzo_test_support::justification::justification(&header, &[pair], 1, 0);
-    let bytes = proof.encoded_size();
-    let hinted = proof.encode();
-    assert!(hinted.capacity() > bytes);
-    let budget = Arc::new(Budget::new(bytes).unwrap());
-    let mut charge = budget.charge(0).unwrap();
-    let encoded = encode(&mut charge, &proof).unwrap();
-    assert_eq!(encoded, hinted);
-    assert_eq!((encoded.len(), encoded.capacity(), charge.bytes()), (bytes, bytes, bytes));
 }

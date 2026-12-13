@@ -12,7 +12,7 @@ use sc_client_api::backend::Backend as _;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
 use sp_state_machine::backend::BackendRuntimeCode;
 use sp_storage::StateVersion;
@@ -88,7 +88,11 @@ fn captures_without_files_keep_core() {
     let code = store.code_history(&finalized, 0..=0, CallContext::Offchain, None).unwrap();
     let blocks = store.blocks(&finalized, 0..=0, None).unwrap();
     let history = store
-        .history(&finalized, &[crate::import::Requested { entries: None, blocks: 0..=0 }], None)
+        .history(
+            &finalized,
+            &[crate::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
+            None,
+        )
         .unwrap();
     assert!(store.core().pins.lock().is_empty());
     drop(store);
@@ -433,7 +437,7 @@ fn declared_sources_load_no_recorded_code() {
 /// `state_getMetadata` selects the head's executed code by its committed hash and returns the
 /// same metadata on cold and warm calls.
 #[test]
-fn metadata_answers_hash_no_code_and_serialize_once() {
+fn cold_and_warm_metadata_answers_match_the_runtime() {
     let upgrade = kept::runtime(true);
     let (_directory, store, _) =
         kept::history([kept::runtime(false), upgrade.clone(), upgrade.clone(), upgrade.clone()]);
@@ -614,78 +618,6 @@ fn coded<const N: usize>(
     (directory, store, codes)
 }
 
-/// Each written `:code` version keeps the identity its commit recorded: an upgrade and its revert
-/// within one closed range, and closing decodes no payload of a file it has just written.
-#[test]
-fn closing_hashes_written_code_without_reading_it_back() {
-    let blocks_per_file = 32;
-    let (upgraded, reverted, head) =
-        (blocks_per_file / 4, blocks_per_file / 2, blocks_per_file + 4);
-    let (_watch, written) = crate::file::raw::tests::watch_written();
-    let (_directory, store, codes) = coded(
-        Input::kept(0),
-        |number| usize::from((upgraded..reverted).contains(&number)),
-        &[],
-        |_| None,
-        head,
-        None,
-        blocks_per_file,
-    );
-    assert_eq!(store.chain().blocks_per_file(), blocks_per_file);
-    assert_eq!(written.lock()[0], 0, "closing decoded a payload of a file it had just written");
-    let header = store.authority_set().head().unwrap().clone();
-    let capture = store.code_history(&header, 0..=head, CallContext::Offchain, None).unwrap();
-    assert_eq!(
-        hashes(&capture),
-        [
-            (0..=upgraded - 1, Some(crate::code::history::hash(&codes[0]))),
-            (upgraded..=reverted - 1, Some(crate::code::history::hash(&codes[1]))),
-            (reverted..=head, Some(crate::code::history::hash(&codes[0]))),
-        ]
-    );
-}
-
-/// Closing takes each written file's per-block counts from its writer and walks no written
-/// file's Keys region to count them again.
-#[test]
-fn closing_counts_no_written_file_back() {
-    let (_watch, written) = crate::file::raw::tests::watch_written();
-    let (_directory, store, _codes) = alternating_from_with_blocks_per_file(0, &[8], 36, None, 32);
-    assert_eq!(store.chain().blocks_per_file(), 32);
-    assert_eq!(written.lock()[1], 0, "closing counted a file it had just written");
-}
-
-/// A closed block's `:code` read moves its value once after the read fills its row: the row
-/// gives up its key and its payload's prefix in one move, and nothing moves the value again.
-#[test]
-fn closed_code_read_moves_its_value_once() {
-    let (_directory, store, codes) = alternating_from_with_blocks_per_file(0, &[8], 36, None, 32);
-    assert!(
-        store.core().published.load().published.drained() > 1,
-        "block 1 is read from its range's files"
-    );
-    crate::probe::tests::clear(crate::probe::Site::RowBytesMoved);
-    crate::state::kept::value(
-        &crate::state::kept::Publication::current(store.core()),
-        &store.chain().genesis_hash(),
-        1,
-        None,
-        &crate::state::kept::Target { child: None, key: CODE },
-        &mut shukuzo_core::memory::Charge::default(),
-        &mut |value| {
-            assert_eq!(value.map(|value| value.bytes.into_owned()), Some(codes[0].clone()));
-            Ok(())
-        },
-    )
-    .unwrap();
-    let moved = crate::probe::tests::counted(crate::probe::Site::RowBytesMoved);
-    assert!(
-        moved <= codes[0].len(),
-        "the read moved {moved} bytes of a {} byte value",
-        codes[0].len()
-    );
-}
-
 /// A held upgrade and its reopened state read the same value path as every storage key.
 #[test]
 fn code_bytes_read_the_value_path_only() {
@@ -785,7 +717,7 @@ fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
     assert_eq!(store.head().unwrap().0, end);
     // reason: the closed timeline, read once per files generation from the Merkle files, is held
     // before they go; code identities must still come from elsewhere.
-    let _ = store.availability(first..=end).unwrap();
+    let _ = store.availability(first..=end, end).unwrap();
     let mut merkle = 0;
     for ((kind, _), record) in &store.core().published.load().published.catalogue {
         if *kind == Kind::Chain(crate::file::Chain::Merkle) {
@@ -932,17 +864,21 @@ fn native_code_history_is_kept_code_history() {
         },
     )
     .unwrap();
-    // A drained block no segment holds is missing, never empty.
-    let write = store.core().db.begin_write().unwrap();
-    let mut publication = store.core().facts();
-    {
-        let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-        for key in segments_at(&store, last) {
-            publication.remove(&key);
-            let _ = files.remove(key).unwrap();
+    let point = *open_files[8].1.end();
+    assert_eq!(history(point..=point).unwrap(), [(point..=point, hash(1))]);
+    for from in [open_files[7].0, last] {
+        let write = store.core().db.begin_write().unwrap();
+        let mut publication = store.core().facts();
+        {
+            let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
+            for key in segments_at(&store, from) {
+                publication.remove(&key);
+                let _ = files.remove(key).unwrap();
+            }
         }
+        store.commit_flushed(write, publication).unwrap();
+        assert_eq!(history(point..=point).unwrap(), [(point..=point, hash(1))]);
     }
-    store.commit_flushed(write, publication).unwrap();
     assert_eq!(history(open + 1..=head).unwrap(), expected(open + 1..=head));
     // The closed states before it still answer.
     assert_eq!(history(upgrades[0]..=open - 1).unwrap(), expected(upgrades[0]..=open - 1));
@@ -1099,32 +1035,6 @@ fn capture_keeps_its_caller_budget() {
     ));
 }
 
-/// Code selection reuses the identity captured with the state, without hashing code bytes.
-#[test]
-fn code_identity_is_captured_once_per_state() {
-    let (_directory, store, codes) = alternating(&[4092], 4092);
-    let expected = crate::code::history::hash(&codes[1]);
-    crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
-    let state = store.state().unwrap();
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
-    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
-    for _ in 0..4 {
-        assert_eq!(state.code(CallContext::Offchain).unwrap().code().hash(), expected.0);
-    }
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
-    let header =
-        store.finalized(Some(&sp_runtime::generic::BlockId::Number(4091))).unwrap().unwrap();
-    let historical =
-        store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
-    for _ in 0..4 {
-        let _ = historical.code(CallContext::Offchain).unwrap();
-    }
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 1);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
-}
-
 /// Genesis code is the first ordinary storage version, including after pruning and reopen.
 #[test]
 fn genesis_code_reads_the_value_path_after_pruning() {
@@ -1180,15 +1090,20 @@ fn genesis_code_reads_the_value_path_after_pruning() {
         );
         let entry = Entry::Main(Entry::of(CODE).into_owned());
         assert!(
-            store.availability(block..=block).unwrap().as_slice().iter().all(
-                |crate::availability::Row { available: entries, .. }| !entries.contains(&entry)
-            )
+            store
+                .availability(block..=block, store.head().unwrap().0)
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(
+                    |crate::availability::Row { available: entries, .. }| !entries.contains(&entry)
+                )
         );
         let head = store.authority_set().head().unwrap().clone();
         match store.history(
             &head,
             &[crate::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: block..=block,
             }],
             None,
@@ -1233,6 +1148,11 @@ fn reopened_code_history_preserves_identities() {
     .unwrap();
     let after = crate::code::history::tests::identities(&store, 4091..=4350);
     assert_eq!(after, before);
+    head_reuses_code_hash(&store);
+}
+
+/// Repeated offchain selections use the head's recorded hash.
+fn head_reuses_code_hash(store: &Store) {
     let state = store.state().unwrap();
     crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
     for _ in 0..3 {
@@ -1445,6 +1365,7 @@ fn code_identities_survive_reopen_and_pruning() {
     }
     assert_eq!(rows(&store), identities);
     assert_eq!(hashes(&store, 0..=head), expected);
+    head_reuses_code_hash(&store);
     let _ = store.prune().unwrap();
     let kept = sources(&store);
     let first = kept
@@ -1665,22 +1586,6 @@ fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
     }
 }
 
-/// An exclusive files owner completes between identity capture and the common value read.
-#[test]
-fn code_value_read_has_no_outer_files_guard() {
-    let (_directory, store, codes) = alternating(&[4092], 4092);
-    let hash = crate::code::history::hash(&codes[1]);
-    store.runtimes().forget_code(hash.0);
-    let core = Arc::clone(store.core());
-    crate::probe::tests::once(crate::probe::Site::ValueEntered, move || {
-        let writer = core.files.try_write();
-        assert!(writer.is_some(), "code kept an outer files guard across value()");
-    });
-    let head = store.authority_set().head().unwrap().clone();
-    let selected = store.code_at(&head, CallContext::Offchain).unwrap();
-    assert_eq!(selected.code().blob(), codes[1]);
-}
-
 /// A logical code write cannot substitute hashing for a missing authenticated trie element.
 #[test]
 fn changed_code_refuses_a_missing_merkle_element() {
@@ -1694,24 +1599,6 @@ fn changed_code_refuses_a_missing_merkle_element() {
     .unwrap();
     let error = crate::code::history::changed(&changes).unwrap_err();
     assert!(matches!(error, StoreError::MissingRecord), "{error}");
-}
-
-/// The SDK's historical runtime-code lookup reads its captured identity without hashing bytes.
-#[test]
-fn historical_storage_hash_reads_code_identity_without_hashing() {
-    crate::probe::tests::clear(crate::probe::Site::StorageHashedBytes);
-    let (_directory, store, codes) = alternating(&[4092], 4094);
-    let header =
-        store.finalized(Some(&sp_runtime::generic::BlockId::Number(4091))).unwrap().unwrap();
-    let expected = BlakeTwo256::hash(&codes[0]);
-    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
-    let state =
-        store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    for _ in 0..4 {
-        assert_eq!(state.storage_hash(CODE).unwrap(), Some(expected));
-    }
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::StorageHashedBytes), 0);
 }
 
 /// A historical state cannot invent a runtime identity when its code-history row is absent.

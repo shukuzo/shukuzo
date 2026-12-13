@@ -1498,7 +1498,7 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
         .history(
             &head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: MISSING - 1..=MISSING,
             }],
             None,

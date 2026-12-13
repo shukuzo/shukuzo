@@ -175,7 +175,7 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
                     .history(
                         &finalized,
                         &[shukuzo_store::import::Requested {
-                            entries: Some(BTreeSet::from([index.clone()])),
+                            entries: BTreeSet::from([index.clone()]),
                             blocks: range.clone(),
                         }],
                         Some(&budget),

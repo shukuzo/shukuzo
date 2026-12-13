@@ -185,7 +185,6 @@ impl TrieUpdate {
         version: StateVersion,
         read: &F,
     ) -> Result<Self, StoreError> {
-        crate::probe::count(crate::probe::Site::TrieUpdated, 1);
         let mut successors = successors::Successors::new(parent, &read);
         let previous = match previous {
             Some(previous)
@@ -216,7 +215,6 @@ impl TrieUpdate {
         children: ChildStorageCollection,
         version: StateVersion,
     ) -> Result<Self, StoreError> {
-        crate::probe::count(crate::probe::Site::TrieUpdated, 1);
         let rows = source.rows(None);
         let previous = match previous {
             Some(previous)

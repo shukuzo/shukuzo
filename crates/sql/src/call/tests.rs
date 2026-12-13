@@ -137,7 +137,7 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
     let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
     let inputs = [shukuzo_store::import::Requested {
-        entries: Some(BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())])),
+        entries: BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]),
         blocks: 2..=2,
     }];
     let before = crate::tables::Statement::capture(&tables, &pool, &inputs);

@@ -18,16 +18,8 @@ pub(crate) enum Site<'at> {
     ArrayIndexParsed,
     /// A page a reader took from the store's cache instead of decompressing it.
     CacheHit(Seen<'at, crate::file::raw::paged::Pages<'at>>),
-    /// A cache miss, before it takes its shard's preparation slot.
-    CacheMissed(Seen<'at, parking_lot::Mutex<()>>),
     /// A closing's read of the catalogue.
     CatalogueRead,
-    /// A walk of the catalogue by a diff.
-    CatalogueWalked,
-    /// A chain input encoded.
-    ChainInputEncoded,
-    /// A chain input hashed for its identity.
-    ChainInputHashed,
     /// A chain input inserted.
     ChainInputWritten,
     /// A changes file's batch decoded by a close.
@@ -48,12 +40,8 @@ pub(crate) enum Site<'at> {
     CursorFinished(Seen<'at, crate::import::cursor::Rows>),
     /// A point read that selected its source, after it released the publication and before it reads the file.
     Detached(Option<Seen<'at, crate::import::history::point::Selected<'at, 'at>>>),
-    /// A reader that missed the store's dictionary cache.
-    DictionaryMissed,
     /// A keys dictionary prepared for decoding.
     DictionaryPrepared,
-    /// Transition keys that checked their transitions, before they are returned.
-    DiffChecked,
     /// An entry a diff opened.
     DiffEntryOpened,
     /// A file a diff opened.
@@ -106,22 +94,14 @@ pub(crate) enum Site<'at> {
     GenesisAuthoritiesCalled,
     /// A block's hash looked up by its number.
     HashByNumber,
-    /// A point read answered by a held block.
-    HeldAnswer,
     /// A point read that probed the held blocks.
     HeldProbe,
     /// A seek of a held cursor.
     HeldSeek,
-    /// A step of a held cursor.
-    HeldStep,
     /// Another owner of a file identity, for a holder that outlives its publication.
     IdentityShared,
     /// A `PageIndex` checked, once per region read from its file.
     IndexChecked,
-    /// A step down the key indexes of a merge.
-    IndexStepped,
-    /// A close joining a file's keys to their flat rows, alive while it joins.
-    Joining,
     /// A key-order run decoded.
     KeyRunDecoded,
     /// A version a key-order reader walked.
@@ -130,8 +110,6 @@ pub(crate) enum Site<'at> {
     LengthChecked,
     /// A logical-count walk of a reader.
     LogicalWalked(Seen<'at, crate::file::raw::paged::Pages<'at>>),
-    /// A long run's header a reader checked.
-    LongHeaderChecked(Seen<'at, crate::file::raw::paged::Pages<'at>>),
     /// A child trie whose root a removal took, walked to retire its nodes.
     LostChild,
     /// A source merge of a derivation, with the units it decoded and the pages it took from the cache.
@@ -140,10 +118,6 @@ pub(crate) enum Site<'at> {
     MergeRowExamined,
     /// A value a merge read.
     MergeValueRead,
-    /// Rows a merge batch returned, counted in rows.
-    MergedRows,
-    /// A merkle view computed.
-    MerkleViewed,
     /// The reads of a batch of range reads from files.
     NativeReads(Seen<'at, crate::import::history::point::Reads>),
     /// A pause point of the held blocks' index.
@@ -161,8 +135,6 @@ pub(crate) enum Site<'at> {
     PassPageInspected,
     /// A pin that holds its lease and has not yet taken writing.
     PinLeased,
-    /// A pin's `writing` acquisition.
-    PinWriting,
     /// A changes file a point read positioned directly, and so examined.
     PositionedCandidate,
     /// Key bytes of a processed index group, counted in bytes.
@@ -183,16 +155,10 @@ pub(crate) enum Site<'at> {
     RangeProbe,
     /// A row a range read examined.
     RangeRowVisited,
-    /// A read transaction begun by a runtime lookup.
-    ReadBegun,
     /// A reader a point read opened.
     ReaderOpen,
-    /// A reconstruction of a value from its history.
-    Reconstruction,
     /// A closing about to record, before it takes its first lock.
     Recording(Option<Seen<'at, crate::execution::Run>>),
-    /// Bytes a row moved within its own buffer after a read filled it, counted in bytes.
-    RowBytesMoved,
     /// A row of a derivation's merge, by the role of its input.
     RowReplayed(crate::close::merge::Role),
     /// A row a derivation took from a source, by the role of that source.
@@ -205,28 +171,18 @@ pub(crate) enum Site<'at> {
     SnapshotLookup,
     /// An old value read by a state backend.
     StateOldValueRead,
-    /// Bytes of storage values hashed, counted in bytes.
-    StorageHashedBytes,
     /// A table opened by a read.
     TableOpened,
     /// A point read that captured its publication's tables, before it reads them.
     TablesCaptured,
     /// Bytes of a term written by an index merge, counted in bytes.
     TermBytesWritten,
-    /// A storage row a generation cursor visits.
-    TransitionRowVisited,
-    /// A trie update computed over a delta.
-    TrieUpdated,
     /// An executed range joined into the validated prefix.
     ValidatedRangeJoined,
     /// A refresh that validates.
     ValidationStarted,
-    /// A value read as it begins.
-    ValueEntered,
     /// A value read.
     ValueRead,
-    /// A walk of a file's keys region that joins its keys to their flat rows.
-    Walked(Seen<'at, crate::file::raw::paged::Pages<'at>>),
     /// A diff's workspace moved between files.
     WorkspaceMoved,
 }

@@ -1,22 +1,25 @@
 //! Exact resource counts of one benchmark package's groups, each sampled in three fresh processes.
 
 use core::fmt;
-use shukuzo_test_utils::bench::{self, Scope};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use crate::bench::{self, Scope};
+
 type Group = (&'static str, fn());
 
-pub(crate) struct Catalogue<'groups> {
+/// Benchmark groups by measurement scope.
+pub struct Catalogue<'groups> {
     direct: &'groups [Group],
     shared: &'groups [Group],
 }
 
 impl<'groups> Catalogue<'groups> {
-    pub(crate) const fn new(direct: &'groups [Group], shared: &'groups [Group]) -> Self {
+    /// Lists direct groups before those that share the process.
+    pub const fn new(direct: &'groups [Group], shared: &'groups [Group]) -> Self {
         Self { direct, shared }
     }
 
@@ -30,7 +33,7 @@ impl<'groups> Catalogue<'groups> {
 }
 
 /// Prints the counts of the groups whose names contain the argument, or of every group.
-pub(crate) fn main(
+pub fn main(
     arguments: &[OsString],
     program: io::Result<PathBuf>,
     mut stdout: io::StdoutLock<'_>,
@@ -278,7 +281,7 @@ fn observe(
 
 #[cfg(test)]
 mod tests {
-    use super::{COUNTERS, Observation, Scope, allowed};
+    use super::*;
 
     #[test]
     fn a_direct_counter_that_varies_is_reported() {

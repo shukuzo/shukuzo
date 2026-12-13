@@ -659,15 +659,6 @@ fn entry_bytes(entry: &Entry) -> Result<usize> {
     })
 }
 
-pub(crate) fn sources(
-    captured: &History,
-    entry: &Entry,
-    blocks: RangeInclusive<u32>,
-    from: u32,
-) -> Result<Inputs> {
-    capture_sources(captured, entry, blocks, from, InputHistory::All)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputHistory {
     All,

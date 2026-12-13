@@ -311,12 +311,25 @@ fn a_stopped_replay_resumes_from_the_target_head() {
 fn a_replay_stopped_after_a_range_ends_compares_the_range_when_it_resumes() {
     let fixture = fixture();
     let blocks = fixture.stop(usize::MAX);
+    let (mut replay, storage) =
+        Replay::open(&fixture.document, &fixture.source(), &fixture.target()).unwrap();
+    // Only the completed range lacks its final file in this pre-close catalogue.
+    replay.catalogue = replay.target.capture().unwrap();
+    let before = names(&replay.catalogue, &blocks);
     let mut output = Vec::new();
-    let replay = run(&fixture.arguments(), clock, &mut output).unwrap();
-    fixture.replayed(&replay);
+    assert_eq!(replay.start(storage, &mut output).unwrap(), *blocks.end());
+    let after = names(&replay.target.capture().unwrap(), &blocks);
+    let added = after.difference(&before).next().unwrap();
     let output = String::from_utf8(output).unwrap();
     let resumed = format!("resumed after block {}: blocks {blocks:?} compared", blocks.end());
-    assert!(output.lines().any(|line| line == resumed), "{output}");
+    let (compared, _) = output.split_once(&resumed).unwrap();
+    assert!(compared.contains(&format!("the target's {added};")), "{output}");
+    assert_eq!(replay.differing, 1);
+    let closed = [replay.source.closed(), replay.target.closed()];
+    drop(replay);
+    assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+    let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
+    fixture.replayed(&replay);
 }
 
 #[test]

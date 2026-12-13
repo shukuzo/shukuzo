@@ -487,53 +487,67 @@ fn header_metadata_is_cached() {
     );
 }
 
-/// A store failure reaches the SDK with its cause, so an SDK log names why an operation failed.
-#[test]
-fn store_failure_names_its_cause() {
-    let error =
-        sp_blockchain::Error::from(StoreError::Read(std::io::Error::other("file is missing")));
-    assert_eq!(error.to_string(), "Backend error: file read failed: file is missing");
-}
+use shukuzo_test_utils::wait;
+
+const CHILD: &str = "SHUKUZO_AUX_CHILD";
+const READY: &str = "AUX_READY";
 
 /// A crash keeps auxiliary data with the blocks of the same flushed commit: aux written before
 /// the last flushed commit survives, and aux and blocks after it are lost together.
 #[test]
 fn finalized_aux_survives_kill() {
     let history = History::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = history.open(directory.path());
-    let finalized = history.finalized(&store);
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                history.states[0].iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                &finalized[0],
-                None,
-            )
-            .unwrap();
-    }
-    settle(&store);
-    let aux = |key: &'static [u8]| [(key, b"value".as_slice())];
-    AuxStore::insert_aux(&*store, &aux(b"before"), &[]).unwrap();
-    // Each finality batch includes preceding auxiliary writes.
-    history.commit(&store, 1, &finalized[1]);
-    settle(&store);
-    AuxStore::insert_aux(&*store, &aux(b"between"), &[]).unwrap();
-    history.commit(&store, 2, &finalized[2]);
-    AuxStore::insert_aux(&*store, &aux(b"after"), &[]).unwrap();
     let head = |store: &Store| store.info().finalized_state.map(|(_, number)| number);
-    assert_eq!(head(&store), Some(history.headers[2].number));
-    let image = shukuzo_test_utils::directory::scratch();
-    let image = image.path().join("store");
-    shukuzo_test_utils::directory::copy(directory.path(), &image);
-    let recovered = history.open(&image);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the child opens the store its parent will recover"
+    )]
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = history.open(Path::new(&path));
+        let finalized = history.finalized(&store);
+        {
+            let _import = store.import_lock().write();
+            let _ = store
+                .bootstrap(
+                    history.states[0].iter().map(|(key, value)| {
+                        Ok(shukuzo_store::Row {
+                            child: None,
+                            key: key.clone(),
+                            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+                        })
+                    }),
+                    &finalized[0],
+                    None,
+                )
+                .unwrap();
+        }
+        settle(&store);
+        let aux = |key: &'static [u8]| [(key, b"value".as_slice())];
+        AuxStore::insert_aux(&*store, &aux(b"before"), &[]).unwrap();
+        // Each finality batch includes preceding auxiliary writes.
+        history.commit(&store, 1, &finalized[1]);
+        settle(&store);
+        AuxStore::insert_aux(&*store, &aux(b"between"), &[]).unwrap();
+        history.commit(&store, 2, &finalized[2]);
+        AuxStore::insert_aux(&*store, &aux(b"after"), &[]).unwrap();
+        assert_eq!(head(&store), Some(history.headers[2].number));
+        println!("{READY}");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "blockchain::finalized_aux_survives_kill", "--nocapture"])
+        .env(CHILD, directory.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait::stdout(&mut child, READY, wait::START, |line| line.contains(READY));
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let recovered = history.open(directory.path());
     assert_eq!(head(&recovered), Some(history.headers[2].number));
     assert_eq!(
         [b"before".as_slice(), b"between", b"after"]

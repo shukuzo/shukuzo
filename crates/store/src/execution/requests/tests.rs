@@ -384,71 +384,63 @@ fn request_keys_keep_the_tuple_encoding() {
     assert_eq!(<RequestKey<'_> as redb::Value>::type_name(), name);
 }
 
-#[track_caller]
-fn refuse_future_request_ledger(recovery_required: bool) {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
-    let block = store.chain().genesis_hash();
-    let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    for _ in 0..2 {
-        assert!(requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
-    }
-    drop(requests);
-    let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    assert!(!requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
-    drop(requests);
-
-    let path = store.core().directory.join("executions/requests.redb");
-    let db = redb::Database::open(&path).unwrap();
-    let version = redb::TableDefinition::<(), u32>::new("version");
-    let write = db.begin_write().unwrap();
-    let _ = write.open_table(version).unwrap().insert((), 2).unwrap();
-    write.commit().unwrap();
-    drop(db);
-    if recovery_required {
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[9] = (bytes[9] | 2) & !4;
-        std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(
-            redb::ReadOnlyDatabase::open(&path),
-            Err(redb::DatabaseError::RepairAborted)
-        ));
-    }
-
-    let before = std::fs::read(&path).unwrap();
-    let expected = "request ledger version 2 is not version 1, the one this binary opens; \
-         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
-    let roots = if recovery_required {
-        crate::store::Roots::Verified
-    } else {
-        crate::store::Roots::Opening
-    };
-    let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
-    let StoreError::ExecutionEntry { path: refused, cause } = error else {
-        panic!("{error}");
-    };
-    assert_eq!(refused, path);
-    assert_eq!(cause.to_string(), expected);
-    let error = Requests::open(Arc::clone(&store), 1 << 20).unwrap_err();
-    assert_eq!(error.to_string(), expected);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let db = redb::Database::open(&path).unwrap();
-    let write = db.begin_write().unwrap();
-    let _ = write.open_table(version).unwrap().insert((), 1).unwrap();
-    write.commit().unwrap();
-    drop(db);
-    let requests = Requests::open(store, 1 << 20).unwrap();
-    assert_eq!(requests.count(b"peer", block.as_bytes(), &[]).unwrap(), 2);
-    assert!(!requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
-}
-
-#[test]
-fn future_request_ledger_preserves_reserved_sends_and_database_bytes() {
-    refuse_future_request_ledger(false);
-}
-
 #[test]
 fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database_bytes() {
-    refuse_future_request_ledger(true);
+    for recovery_required in [false, true] {
+        let (_directory, store, _backend) = crate::execution::tests::starting();
+        let block = store.chain().genesis_hash();
+        let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
+        for _ in 0..2 {
+            assert!(requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
+        }
+        drop(requests);
+        let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
+        assert!(!requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
+        drop(requests);
+
+        let path = store.core().directory.join("executions/requests.redb");
+        let db = redb::Database::open(&path).unwrap();
+        let version = redb::TableDefinition::<(), u32>::new("version");
+        let write = db.begin_write().unwrap();
+        let _ = write.open_table(version).unwrap().insert((), 2).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        if recovery_required {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[9] = (bytes[9] | 2) & !4;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                redb::ReadOnlyDatabase::open(&path),
+                Err(redb::DatabaseError::RepairAborted)
+            ));
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let expected = "request ledger version 2 is not version 1, the one this binary opens; \
+         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
+        let roots = if recovery_required {
+            crate::store::Roots::Verified
+        } else {
+            crate::store::Roots::Opening
+        };
+        let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
+        let StoreError::ExecutionEntry { path: refused, cause } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(refused, path);
+        assert_eq!(cause.to_string(), expected);
+        let error = Requests::open(Arc::clone(&store), 1 << 20).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let db = redb::Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let _ = write.open_table(version).unwrap().insert((), 1).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        let requests = Requests::open(store, 1 << 20).unwrap();
+        assert_eq!(requests.count(b"peer", block.as_bytes(), &[]).unwrap(), 2);
+        assert!(!requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
+    }
 }
 
 #[test]

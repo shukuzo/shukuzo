@@ -1427,9 +1427,12 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             Err(StoreError::MissingHistory { block: 29 })
         ));
         let kept_head = store.finalized(None).unwrap().unwrap();
-        let request = shukuzo_store::import::Requested { entries: None, blocks: 32..=32 };
-        let history = store.history(&kept_head, &[request], None).unwrap();
         let entry = Entry::Main(Entry::of(b"pruned row").into_owned());
+        let request = shukuzo_store::import::Requested {
+            entries: BTreeSet::from([entry.clone()]),
+            blocks: 32..=32,
+        };
+        let history = store.history(&kept_head, &[request], None).unwrap();
         let mut sources = Vec::new();
         history
             .scan_sources(&entry, 32..=32, |kind, range| {
@@ -1446,7 +1449,8 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             history.scan_sources(&entry, 31..=31, |_, _| panic!("below-floor source emitted")),
             Err(StoreError::MissingHistory { block: 31 })
         ));
-        let (names, _charge) = history.entries(&(32..=32)).unwrap();
+        let availability = store.availability(32..=32, store.head().unwrap().0).unwrap();
+        let names = &availability.as_slice()[0].available;
         assert!(names.contains(&entry), "substituted {substituted}");
         assert!(
             names.contains(&Entry::Main(Entry::of(CODE).into_owned())),
@@ -2205,7 +2209,7 @@ fn typed_keys_preserve_native_sdk_order() {
         let code = metadata_runtime(1, meta_type::<u32>(), hasher.clone());
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Hashed");
         let mut after = BTreeMap::from([(CODE.to_vec(), code.clone())]);
-        for key in [1_u32, 256] {
+        let physical = |key: u32| {
             let bytes = key.encode();
             let suffix = {
                 #[expect(
@@ -2226,7 +2230,10 @@ fn typed_keys_preserve_native_sdk_order() {
                     _ => unreachable!(),
                 }
             };
-            let _ = after.insert([prefix.as_slice(), &suffix].concat(), u64::from(key).encode());
+            [prefix.as_slice(), &suffix].concat()
+        };
+        for key in [1_u32, 256] {
+            let _ = after.insert(physical(key), u64::from(key).encode());
         }
         let mut invalid = after.keys().find(|key| key.starts_with(&prefix)).unwrap().clone();
         invalid.push(0);
@@ -2247,17 +2254,22 @@ fn typed_keys_preserve_native_sdk_order() {
             )
             .unwrap();
         let native = native_rows(&changes).unwrap();
-        assert!(native.windows(2).all(|pair| pair[0].key() < pair[1].key()));
+        let expected = after.keys().filter(|key| key.starts_with(&prefix)).collect::<Vec<_>>();
+        assert!(native.iter().map(|row| row.key()).eq(expected.iter().map(|key| key.as_slice())));
         let batches = typed_batches(&store, &changes).unwrap();
-        let key = batches[0].column_by_name("key_0").unwrap();
-        if matches!(hasher, v14::StorageHasher::Blake2_256) {
-            let keys = key.as_fixed_size_binary();
-            assert!(keys.value(0) < keys.value(1));
-        } else {
-            let mut keys = key.as_primitive::<arrow::datatypes::UInt32Type>().values().to_vec();
-            keys.sort_unstable();
-            assert_eq!(keys, [1, 256]);
+        let mut typed = Vec::new();
+        for batch in batches {
+            let column = batch.column_by_name("key_0").unwrap();
+            if matches!(hasher, v14::StorageHasher::Blake2_256) {
+                let keys = column.as_fixed_size_binary();
+                typed
+                    .extend((0..keys.len()).map(|at| [prefix.as_slice(), keys.value(at)].concat()));
+            } else {
+                let keys = column.as_primitive::<arrow::datatypes::UInt32Type>();
+                typed.extend(keys.values().iter().copied().map(physical));
+            }
         }
+        assert_eq!(typed.iter().collect::<Vec<_>>(), expected);
         let states = [first, after, malformed];
         let first_block = first_before_file_end(states.len());
         let states = through_file_range(&states, first_block);
@@ -2302,13 +2314,22 @@ fn typed_keys_preserve_native_sdk_order() {
             first + 1,
         )
         .unwrap();
-    let batches = typed_batches(&store, &changes).unwrap();
-    let keys = batches[0].column_by_name("key_0").unwrap().as_struct();
-    let first = keys.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
-    let second = keys.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
-    let actual =
-        (0..keys.len()).map(|at| (first.value(at), second.value(at))).collect::<BTreeSet<_>>();
-    assert_eq!(actual, BTreeSet::from([(1, 300), (256, 1)]));
+    let native = native_rows(&changes).unwrap();
+    let mut typed = Vec::new();
+    for batch in typed_batches(&store, &changes).unwrap() {
+        let keys = batch.column_by_name("key_0").unwrap().as_struct();
+        let first = keys.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+        let second = keys.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
+        typed.extend((0..keys.len()).map(|at| (first.value(at), second.value(at))));
+    }
+    assert_eq!(typed, [(256, 1), (1, 300)]);
+    assert!(
+        native.iter().map(|row| row.key()).eq(typed.iter().map(|key| [
+            prefix.as_slice(),
+            &key.encode()
+        ]
+        .concat()))
+    );
 }
 
 /// Native keys keep their SDK bytes; typed columns reconstruct every reversible and non-reversible hasher.
@@ -2404,21 +2425,18 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
             ),
             Storage::Snapshot(_) => (&later, 2, states[1].keys().collect()),
         };
-        let stored = stored
-            .into_iter()
-            .filter(|key| key.starts_with(prefix))
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let stored =
+            stored.into_iter().filter(|key| key.starts_with(prefix)).cloned().collect::<Vec<_>>();
         settle(store).unwrap();
         let changes = store.changes(&Kind::Storage(kind.clone()), from).unwrap();
         let native = native_rows(&changes).unwrap();
         assert_eq!(native.len(), stored.len(), "{kind:?} native rows");
-        assert_eq!(native.iter().map(|row| row.key().to_vec()).collect::<BTreeSet<_>>(), stored);
+        assert_eq!(native.iter().map(|row| row.key().to_vec()).collect::<Vec<_>>(), stored);
         let typed_form = prefix == typed.as_slice();
         let batches = typed_batches(store, &changes).unwrap();
         let schema = batches[0].schema();
         let names: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
-        let mut keys = BTreeSet::new();
+        let mut keys = Vec::new();
         let mut decoded = 0;
         for batch in batches {
             decoded += batch.num_rows();
@@ -2444,7 +2462,7 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
                     let suffixes = batch.column(0).as_binary::<i32>();
                     key.extend(suffixes.value(row));
                 }
-                let _ = keys.insert(key);
+                keys.push(key);
             }
         }
         if typed_form {

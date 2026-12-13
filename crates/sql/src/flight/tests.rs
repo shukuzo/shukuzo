@@ -1319,7 +1319,7 @@ fn deepest(tokens: usize) -> Vec<String> {
             ")",
             "",
         ),
-        ("SELECT key FROM storage_diff(1", "+0", ",2) d", ""),
+        ("SELECT key_0 FROM table_changes('Ledger.Map', 1", "+0", ",2) d", ""),
     ];
     let nestings = [("SELECT ", "- ", "0", "", "+0", " v"), ("SELECT ", "(", "0", ")", "+0", " v")];
     let mut statements: Vec<String> = chains
@@ -1388,7 +1388,7 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         .map(|sql| (sql + " FROM", MAX_STATEMENT_TOKENS + 1))
         .chain([
             ("FROM ".repeat(MAX_STATEMENT_TOKENS + 1), MAX_STATEMENT_TOKENS + 1),
-            (format!("SELECT * FROM storage_diff({addition},0)"), 2009),
+            (format!("SELECT * FROM table_changes('Ledger.Map', {addition},0)"), 2011),
             (format!("SELECT {addition} AS value"), 2004),
             (format!("SELECT number FROM blocks WHERE {predicate}"), 4008),
         ]);

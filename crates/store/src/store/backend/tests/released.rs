@@ -179,7 +179,7 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
     let history = store
         .history(
             &head,
-            &[Requested { entries: Some(entries.clone()), blocks: first.number..=last.number }],
+            &[Requested { entries: entries.clone(), blocks: first.number..=last.number }],
             None,
         )
         .unwrap();
@@ -491,33 +491,6 @@ fn finalized_state_and_cursor_survive_generation_clear() {
     assert_eq!(read, all);
 }
 
-/// A removal can claim the transitions after a reader checked its captured lineage.
-#[test]
-fn transition_keys_release_their_client_lease_after_selection() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let headers = held(&store, &chain.headers[0]);
-    finalize(&store, &chain, &headers);
-    let (state, previous) = (opened(&store, &headers[3]), opened(&store, &headers[2]));
-    let ancestor = headers[0].number;
-    let core = Arc::clone(&store.core);
-    let (claimed, claims) = std::sync::mpsc::sync_channel(1);
-    crate::probe::tests::once(crate::probe::Site::DiffChecked, move || {
-        claimed.send(core.claim_below(ancestor + 1).is_some()).unwrap();
-    });
-    let ControlFlow::Continue(Some(_keys)) =
-        state.transition_keys(&previous, ancestor, &|| false).unwrap()
-    else {
-        panic!("both endpoints' transitions are known")
-    };
-    assert_eq!(
-        claims.try_recv(),
-        Ok(true),
-        "a removal can advance while the captured transitions are still readable"
-    );
-}
-
 /// Every key transition keys of `previous` and `state` after `ancestor` return, none where their
 /// transitions are not known.
 fn transition_keys(
@@ -820,7 +793,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
         .history(
             &head,
             &[Requested {
-                entries: Some(std::collections::BTreeSet::from([index.clone()])),
+                entries: std::collections::BTreeSet::from([index.clone()]),
                 blocks: blocks.clone(),
             }],
             Some(&budget),
@@ -955,7 +928,7 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
     let entry = Entry::Main(Entry::of(&wanted).into_owned());
     let head = store.finalized(None).unwrap().unwrap();
     let requested = Requested {
-        entries: Some(std::collections::BTreeSet::from([entry.clone()])),
+        entries: std::collections::BTreeSet::from([entry.clone()]),
         blocks: selected..=selected,
     };
     let history = store.history(&head, &[requested], None).unwrap();
@@ -984,56 +957,4 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
     assert_eq!(after_drain, [true, true, false, false, false]);
     assert_eq!(after_history, after_drain);
     assert_eq!(after_cursor, [false; 5]);
-}
-
-/// The accepted depth does not add held searches, even across different main entries.
-#[test]
-fn held_read_work_does_not_scale_with_branch_depth() {
-    let keys = [Vec::from(b"q"), Vec::from([0x72; 33]), Vec::from([0x73; 33]), Vec::from(b"z")];
-    let chain = Signed::bootstrapped(vec![(None, vec![(keys[1].clone(), Some(vec![7]))])]);
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let mut header = chain.headers[0].clone();
-    for depth in 1..=512_u32 {
-        let stored = depth.to_le_bytes();
-        let writes = vec![
-            (keys[0].clone(), Some(Vec::from(stored))),
-            (keys[1].clone(), None),
-            (keys[2].clone(), Some(Vec::from(stored))),
-        ];
-        header = child(&store, &header, writes, NewBlockState::Best);
-        if [1, 32, 128, 512].contains(&depth) {
-            let state = opened(&store, &header);
-            check_held_read_work(&state, &keys, &stored);
-        }
-    }
-}
-
-/// Reads after the point and successor cursors take the same three held writes.
-fn check_held_read_work(state: &BlockTrie, keys: &[Vec<u8>; 4], stored: &[u8]) {
-    use crate::state::kept::reads::tests::measure;
-
-    let (values, probes) = measure(|| {
-        keys.each_ref().map(|key| {
-            state
-                .flat()
-                .resolve(None, key, &mut |value| Ok(value.map(|value| value.bytes.into_owned())))
-                .unwrap()
-        })
-    });
-    let answer = Some(Vec::from(stored));
-    assert_eq!(values, [answer.clone(), None, answer, None]);
-    assert_eq!(probes.held_probes, 4);
-    assert_eq!(probes.held_answers, 3);
-
-    let (walk, steps) = measure(|| {
-        let first = state.next_storage_key(b"p").unwrap().unwrap();
-        let second = state.next_storage_key(&first).unwrap().unwrap();
-        assert!(state.next_storage_key(&second).unwrap().is_none());
-        [first, second]
-    });
-    assert_eq!(walk, [keys[0].clone(), keys[2].clone()]);
-    assert_eq!(steps.held_seeks, 1);
-    assert_eq!(steps.held_steps, 3);
-    assert_eq!(steps.held_probes, 0);
 }

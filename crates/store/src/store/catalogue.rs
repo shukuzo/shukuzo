@@ -548,24 +548,18 @@ impl Catalogue {
     }
 
     /// Selects the public native domains for the storage inputs and Merkle reconstruction.
-    pub(crate) fn history(&self, entries: Option<&[Entry]>, blocks: &RangeInclusive<u32>) -> Self {
+    pub(crate) fn history(&self, entries: &[Entry], blocks: &RangeInclusive<u32>) -> Self {
         let mut selected = BTreeMap::new();
-        if let Some(requested) = entries {
-            for entry in requested {
-                for kind in [
-                    Kind::Storage(Storage::Changes(entry.clone())),
-                    Kind::Storage(Storage::Snapshot(entry.clone())),
-                ] {
-                    select_public(&mut selected, &kind, self.kinds.get(&kind), blocks);
-                }
-            }
-            let merkle = Kind::Chain(file::Chain::Merkle);
-            select_public(&mut selected, &merkle, self.kinds.get(&merkle), blocks);
-        } else {
-            for (kind, rows) in self.kinds.as_ref() {
-                select_public(&mut selected, kind, Some(rows), blocks);
+        for entry in entries {
+            for kind in [
+                Kind::Storage(Storage::Changes(entry.clone())),
+                Kind::Storage(Storage::Snapshot(entry.clone())),
+            ] {
+                select_public(&mut selected, &kind, self.kinds.get(&kind), blocks);
             }
         }
+        let merkle = Kind::Chain(file::Chain::Merkle);
+        select_public(&mut selected, &merkle, self.kinds.get(&merkle), blocks);
         Self { kinds: Arc::new(selected), per_file: self.per_file }
     }
 
@@ -870,16 +864,10 @@ mod tests {
                     .filter(|row| row.public && row.blocks.first <= high && row.blocks.last >= low)
                     .map(|row| (&row.key, row.hash))
                     .collect();
-                for selected in [
-                    catalogue.history(Some(core::slice::from_ref(&entry)), &window),
-                    catalogue.history(None, &window),
-                ] {
-                    let found: Vec<_> = selected
-                        .iter()
-                        .map(|(key, kept)| (key, kept.record().file.hash()))
-                        .collect();
-                    assert_eq!(found, expected_history);
-                }
+                let selected = catalogue.history(core::slice::from_ref(&entry), &window);
+                let found: Vec<_> =
+                    selected.iter().map(|(key, kept)| (key, kept.record().file.hash())).collect();
+                assert_eq!(found, expected_history);
 
                 let expected_blocks: Vec<_> = rows
                     .iter()
@@ -921,7 +909,8 @@ mod tests {
             &[shukuzo_test_support::spec::small_genesis()],
         );
         let _files = store.core.files.write();
-        let kind = Kind::Chain(file::Chain::Block);
+        let entry = Entry::Main(Key::Prefix([7; 32]));
+        let kind = Kind::Storage(Storage::Changes(entry.clone()));
         let mut catalogue = Catalogue::new_sync();
         let mut all_rows = Vec::new();
         for (tag, (from, last)) in
@@ -945,12 +934,12 @@ mod tests {
         assert_eq!(catalogue.last_block(&kind, 25), Some(31));
         assert_eq!(catalogue.last_block(&kind, 50), Some(50));
 
-        let partial = catalogue.history(None, &(16..=22));
+        let partial = catalogue.history(core::slice::from_ref(&entry), &(16..=22));
         let partial_keys: Vec<_> = partial.iter().map(|((_, from), _)| *from).collect();
         assert_eq!(partial_keys, [1, 20]);
         assert_eq!(partial.last_block(&kind, 22), Some(31));
         assert_eq!(partial.last_block(&kind, 50), Some(31));
-        let tail = catalogue.history(None, &(40..=45));
+        let tail = catalogue.history(core::slice::from_ref(&entry), &(40..=45));
         assert_eq!(tail.last_block(&kind, 39), None);
         assert_eq!(tail.last_block(&kind, 50), Some(50));
 

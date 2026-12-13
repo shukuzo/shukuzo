@@ -11,6 +11,8 @@ use crate::finality::Finalized;
 use crate::pruning::Pruning;
 use crate::{Row, Store, StoreError};
 
+pub mod persisted;
+
 pub use crate::store::testing::{
     KeptFile, Reader, RecordEntry, Snapshot, SnapshotRecords, archive_history_complete,
     close_gap_blocks, finality_validated, of_earlier_inputs, record_ancestry,

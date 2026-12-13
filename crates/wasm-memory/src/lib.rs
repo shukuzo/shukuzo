@@ -284,66 +284,37 @@ mod tests {
         assert_eq!(store.memory().get(16..20), Some(&[0xAA, 0xBB, 0xCC, 0xDD][..]));
     }
 
-    #[test]
-    fn zero_page_fixed_memory_binds_empty_slice() {
-        let engine = Engine::default();
-        let wasm = wat::parse_str(
-            r#"(module
-                (import "env" "check" (func $check (param i32) (result i32)))
-                (memory (export "memory") 0 0)
-                (func (export "run") (result i32)
-                    (call $check (i32.const 0))
-                )
-            )"#,
-        )
-        .expect("wat");
-        let module = Module::new(&engine, wasm).expect("module");
-        let mut linker = Linker::<Bound<()>>::new(&engine);
-        let _ = linker
-            .func_wrap("env", "check", |mut caller: Caller<'_, Bound<()>>, _: u32| {
-                let (bytes, ()) = memory_and_data_mut(&mut caller);
-                assert_eq!(bytes.expect("bound zero-page memory"), b"");
-                0_i32
-            })
-            .expect("wrap");
-        let pre = linker.instantiate_pre(&module).expect("pre");
-        let mut store = FixedStore::instantiate(&pre, "memory", ()).expect("store");
-        assert_eq!(store.memory(), b"");
-        let run = store.export("run").and_then(wasmtime::Extern::into_func).expect("run");
-        let run = store.func_typed::<(), i32>(run).expect("typed");
-        assert_eq!(store.call(&run, ()).expect("call"), 0);
-    }
+    type Probes = Vec<(u32, Option<usize>)>;
 
     #[test]
     fn start_function_host_call_sees_none_before_memory_binds() {
         let engine = Engine::default();
-        let wasm = wat::parse_str(
-            r#"(module
-                (import "env" "probe" (func $probe (param i32)))
-                (memory (export "memory") 1 1)
-                (func $init (call $probe (i32.const 1)))
-                (start $init)
-                (func (export "run") (call $probe (i32.const 2)))
-            )"#,
-        )
-        .expect("wat");
-        let module = Module::new(&engine, wasm).expect("module");
-        let mut linker = Linker::<Bound<Vec<(u32, bool)>>>::new(&engine);
-        let _ = linker
-            .func_wrap(
-                "env",
-                "probe",
-                |mut caller: Caller<'_, Bound<Vec<(u32, bool)>>>, tag: u32| {
+        for (pages, length) in [(0, 0), (1, 65_536)] {
+            let wasm = wat::parse_str(format!(
+                r#"(module
+                    (import "env" "probe" (func $probe (param i32)))
+                    (memory (export "memory") {pages} {pages})
+                    (func $init (call $probe (i32.const 1)))
+                    (start $init)
+                    (func (export "run") (call $probe (i32.const 2)))
+                )"#,
+            ))
+            .expect("wat");
+            let module = Module::new(&engine, wasm).expect("module");
+            let mut linker = Linker::<Bound<Probes>>::new(&engine);
+            let _ = linker
+                .func_wrap("env", "probe", |mut caller: Caller<'_, Bound<Probes>>, tag: u32| {
                     let (bytes, seen) = memory_and_data_mut(&mut caller);
-                    seen.push((tag, bytes.is_some()));
-                },
-            )
-            .expect("wrap");
-        let pre = linker.instantiate_pre(&module).expect("pre");
-        let mut store = FixedStore::instantiate(&pre, "memory", Vec::new()).expect("store");
-        let run = store.export("run").and_then(wasmtime::Extern::into_func).expect("run");
-        let run = store.func_typed::<(), ()>(run).expect("typed");
-        store.call(&run, ()).expect("call");
-        assert_eq!(*store.data(), [(1, false), (2, true)]);
+                    seen.push((tag, bytes.map(|memory| memory.len())));
+                })
+                .expect("wrap");
+            let pre = linker.instantiate_pre(&module).expect("pre");
+            let mut store = FixedStore::instantiate(&pre, "memory", Vec::new()).expect("store");
+            let run = store.export("run").and_then(wasmtime::Extern::into_func).expect("run");
+            let run = store.func_typed::<(), ()>(run).expect("typed");
+            store.call(&run, ()).expect("call");
+            assert_eq!(store.memory().len(), length);
+            assert_eq!(*store.data(), [(1, None), (2, Some(length))]);
+        }
     }
 }

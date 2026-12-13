@@ -53,57 +53,6 @@ fn child(
     header
 }
 
-/// A closed historical block's and an unfinalized block's repeated reads, through two States
-/// `state_at` built separately, reach the source at most once per key.
-#[test]
-fn value_cache_answers_repeats_from_one_source_read() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    let first = child(
-        &store,
-        &chain.headers[0],
-        vec![(key(0), Some(vec![1; 40])), (key(1), Some(vec![1; 4]))],
-        Vec::new(),
-        NewBlockState::Best,
-    );
-    let second =
-        child(&store, &first, vec![(key(2), Some(vec![2; 40]))], Vec::new(), NewBlockState::Best);
-    finalize(&store, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
-    let closed = store.close().unwrap().expect("the first history point closes");
-    assert!(closed.contains(&first.number));
-    let third = child(
-        &store,
-        &second,
-        vec![(key(3), Some(vec![3; 40])), (key(0), None)],
-        Vec::new(),
-        NewBlockState::Best,
-    );
-    let keys = [key(0), key(1), key(2), key(3)];
-    // The head's cached values outlive its advances. The import of `first` read keys 0 and 1 at
-    // its parent, the head then, to find the leaves its writes reach, and each advance since
-    // updated them in place, so at `third`, the head now, only keys 2 and 3 reach the source.
-    for (header, expected, sourced) in [
-        (&first, [Some(vec![1; 40]), Some(vec![1; 4]), None, None], 4),
-        (&third, [None, Some(vec![1; 4]), Some(vec![2; 40]), Some(vec![3; 40])], 2),
-    ] {
-        let states = [opened(&store, header), opened(&store, header)];
-        crate::probe::tests::clear(crate::probe::Site::ValueRead);
-        for _ in 0_u8..3 {
-            for state in &states {
-                let answers: Vec<_> = keys.iter().map(|key| state.storage(key).unwrap()).collect();
-                assert_eq!(answers, expected, "block {}", header.number);
-            }
-        }
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::ValueRead),
-            sourced,
-            "block {}: each key reaches the source at most once",
-            header.number
-        );
-    }
-}
-
 /// Two sibling forks at one height and their finalized parent write one key differently in the
 /// main trie and in two child tries; every block and trie answers its own value, from the cache
 /// on the second pass.

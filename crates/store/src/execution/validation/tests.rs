@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Waker};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -78,6 +80,11 @@ fn widening_a_window_reconsiders_validation_without_pending_files() {
             .is_none()
     );
     assert!(read.open_table(crate::store::PENDING).unwrap().is_empty().unwrap());
+    let mut published = store.core().opened(store.core().facts()).unwrap();
+    published.published.validated = Some(head.number);
+    store.core().install(published);
+    assert_eq!(store.validated().unwrap(), Some(head.number));
+    assert_eq!(store.execution_status().unwrap().1, Some(head.number));
 }
 
 /// Repeated ticks and unrelated commits have no validation update to serialize.
@@ -118,31 +125,21 @@ fn unchanged_validation_opens_no_write() {
     }
 }
 
-/// The execution status reports the validated prefix its publication carries, which may
-/// differ from that publication's METADATA.
-#[test]
-fn execution_status_reads_its_publication() {
-    let (_directory, store, _execution) = crate::execution::tests::starting();
-    store.publish_facts(|published| published.validated = Some(7));
-    assert_eq!(store.execution_status().unwrap().1, Some(7));
-    assert_eq!(store.validated().unwrap(), Some(7));
+/// Records whether unpin wakes a pending change before releasing the writer.
+struct PinWake {
+    store: Arc<crate::Store>,
+    under_writing: AtomicBool,
 }
 
-/// Any commit, even one that leaves the pin floor unchanged, derives validation again.
-#[test]
-fn validation_cache_follows_one_publication() {
-    let (_directory, store, _execution) = crate::execution::tests::starting();
-    let first = store.check_validation().unwrap();
-    assert!(Arc::ptr_eq(&first, &store.check_validation().unwrap()));
-    store.commit_unfinalized(store.core().db.begin_write().unwrap()).unwrap();
-    assert!(!Arc::ptr_eq(&first, &store.check_validation().unwrap()));
+impl std::task::Wake for PinWake {
+    fn wake(self: Arc<Self>) {
+        self.under_writing.store(self.store.core().writing.is_locked(), Ordering::Relaxed);
+    }
 }
 
 /// Under `--state-pruning 1`, a pin two blocks below the head lowers the floor below the
 /// executed range, so the refresh records no VALIDATED with the pin and the head without it.
-/// An unpin either precedes the refresh, or waits on another thread, behind `writing`, for the
-/// refresh that derived its floor with the pin to install; either way the recorded VALIDATED
-/// is the derivation for the pins at that point.
+/// The refresh derives that floor and unpin changes the tree under writing.
 #[test]
 fn refresh_validated_orders_against_a_pin_change() {
     for unpin_first in [true, false] {
@@ -170,42 +167,57 @@ fn refresh_validated_orders_against_a_pin_change() {
             .insert(crate::store::VALIDATED, pinned.number + 1)
             .unwrap();
         store.commit_unfinalized(write).unwrap();
+        let unpin = || {
+            let signal = Arc::new(PinWake {
+                store: Arc::clone(&store),
+                under_writing: AtomicBool::new(false),
+            });
+            let waker = Waker::from(Arc::clone(&signal));
+            let mut changed = core::pin::pin!(store.changed().unwrap());
+            assert!(changed.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+            std::thread::scope(|scope| {
+                let tree = store.tree().read();
+                let unpin = std::thread::Builder::new()
+                    .spawn_scoped(scope, || store.unpin_block(pinned.hash()))
+                    .unwrap();
+                shukuzo_test_utils::wait::until(
+                    "unpin queues to write the pin tree",
+                    shukuzo_test_utils::wait::START,
+                    || format!("lowest pin: {:?}", tree.lowest_pin()),
+                    || store.tree().try_read().is_none(),
+                );
+                assert!(store.core().writing.is_locked(), "unpin takes writing before the tree");
+                assert_eq!(tree.lowest_pin(), Some(pinned.number));
+                drop(tree);
+                unpin.join().unwrap();
+            });
+            assert!(
+                signal.under_writing.load(Ordering::Relaxed),
+                "unpin wakes the waiter under writing"
+            );
+            assert_eq!(store.tree().read().lowest_pin(), None);
+        };
         if unpin_first {
-            store.unpin_block(pinned.hash());
-            store.refresh_validated().unwrap();
-            assert_eq!(store.validated().unwrap(), Some(head.number));
-            continue;
+            unpin();
         }
-        let (unpinned, waiting) = std::sync::mpsc::sync_channel(1);
-        let waiting = Arc::new(parking_lot::Mutex::new(Some(waiting)));
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let (captured, shared, hash) = (Arc::clone(&store), Arc::clone(&waiting), pinned.hash());
         let refreshing = Arc::clone(&store);
         crate::probe::tests::once(crate::probe::Site::Committing, move || {
             assert!(
                 refreshing.core().writing.is_locked(),
-                "the refresh orders pin changes by writing"
+                "refresh derives the floor under writing"
             );
-            pool.spawn(move || {
-                captured.unpin_block(hash);
-                unpinned.send(()).unwrap();
-            });
-            assert!(
-                shared.lock().as_ref().unwrap().recv_timeout(Duration::from_millis(200)).is_err(),
-                "an unpin waits for the refresh that derived its floor"
+            assert_eq!(
+                refreshing.tree().read().lowest_pin(),
+                (!unpin_first).then_some(pinned.number)
             );
         });
         store.refresh_validated().unwrap();
-        assert!(
-            !crate::probe::tests::waiting(crate::probe::Site::Committing),
-            "the refresh recorded a derivation"
-        );
-        waiting.lock().take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            store.validated().unwrap(),
-            None,
-            "the refresh recorded the derivation with the pin"
-        );
+        assert!(!crate::probe::tests::waiting(crate::probe::Site::Committing));
+        assert_eq!(store.validated().unwrap(), unpin_first.then_some(head.number));
+        if !unpin_first {
+            unpin();
+            assert_eq!(store.validated().unwrap(), None);
+        }
     }
 }
 

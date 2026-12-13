@@ -47,7 +47,7 @@ async fn generated_surface_has_no_stubs() {
         .collect();
     let default_schema = session.state().config_options().catalog.default_schema.clone();
     let mut tables: BTreeSet<_> =
-        ["blocks", "chains", "events", "extrinsics", "runtimes", "runtime_history", "state"]
+        ["blocks", "chains", "events", "extrinsics", "runtimes", "runtime_history"]
             .into_iter()
             .map(|name| TableReference::partial(default_schema.clone(), name))
             .collect();
@@ -1408,9 +1408,7 @@ async fn table_columns_do_not_read_history() {
             .await
             .unwrap();
         let owners = Arc::strong_count(&store);
-        for sql in
-            [r#"SELECT * FROM "Visible"."Value""#, "SELECT * FROM state", "SELECT body FROM blocks"]
-        {
+        for sql in [r#"SELECT * FROM "Visible"."Value""#, "SELECT body FROM blocks"] {
             let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
             let result = server
                 .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -1639,9 +1637,9 @@ async fn empty_declared_entry_is_absent() {
     let mut session = tests::session(&store, 64 << 20).await;
     let captured = store
         .history(
-            session.head(),
+            &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: 4093..=4095,
             }],
             None,
@@ -1793,7 +1791,7 @@ async fn table_arguments_are_bound_before_source_resolution() {
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[2]);
-    let sql = "SELECT count(*) FROM STORAGE_DIFF(b => $2, a => $1)";
+    let sql = "SELECT count(*) FROM TABLE_CHANGES(block_end => $2, block_start => $1, source => 'Measure.Map')";
     let plan = session
         .prepare(
             sql,
@@ -1804,15 +1802,19 @@ async fn table_arguments_are_bound_before_source_resolution() {
         .map(|(plan, _)| plan)
         .unwrap();
     let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-    assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 1);
+    // reason: blocks 4094 and 4095 each write key 1.
+    assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 2);
     for (sql, message) in [
         (
-            "SELECT * FROM unknown JOIN STORAGE_DIFF(4094, b => $1) ON true",
+            "SELECT * FROM unknown JOIN TABLE_CHANGES('Measure.Map', 4094, block_end => $1) ON true",
             "No value found for placeholder",
         ),
-        ("SELECT * FROM STORAGE_DIFF(4094, a => 4095)", "repeated argument"),
-        ("SELECT * FROM STORAGE_DIFF(b => 4094)", "missing argument"),
-        ("SELECT * FROM STORAGE_DIFF(c => 4094)", "unknown argument"),
+        (
+            "SELECT * FROM TABLE_CHANGES('Measure.Map', source => 'Measure.Map')",
+            "repeated argument",
+        ),
+        ("SELECT * FROM TABLE_CHANGES(block_start => 4094)", "missing argument"),
+        ("SELECT * FROM TABLE_CHANGES(c => 4094)", "unknown argument"),
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -1828,7 +1830,7 @@ async fn table_arguments_are_bound_before_source_resolution() {
 async fn refusals_say_what_was_written_and_what_to_write() {
     let (_directory, store) = super::point_read::stored(2);
     let session = tests::session(&store, 64 << 20).await;
-    let head = session.head().header().number;
+    let head = session.tables().head.header().number;
     for (sql, expected) in [
         (
             String::from("SELECT value FROM Measure.Map AS OF 5"),
@@ -2058,23 +2060,18 @@ async fn history_code_sources_start_at_first_history_point() {
     assert_eq!(rows.num_rows(), 0);
 }
 
+/// The first history point 4093 writes `Visible.Value` over the bootstrap block 4092, whose state
+/// the flat tables hold until the first range closes.
 #[tokio::test]
-async fn open_storage_diff_reads_the_first_history_point() {
-    let [parent, first, last] = [
-        Vec::new(),
-        vec![pallet("Visible", meta_type::<u32>())],
-        vec![pallet("Visible", meta_type::<u64>())],
-    ]
-    .map(code);
-    let states = vec![
-        BTreeMap::from([(CODE.to_vec(), first.clone())]),
-        BTreeMap::from([(CODE.to_vec(), first.clone())]),
-        BTreeMap::from([(CODE.to_vec(), last.clone())]),
-    ];
-    // reason: the first history point 4093 writes `:code` over the bootstrap block 4092, whose
-    // state the flat tables hold until the first range closes.
-    let (_directory, store, _, _document) = tests::bootstrapped::<3>(
-        parent,
+async fn open_table_changes_read_the_first_history_point() {
+    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let bootstrap = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+    let states = [7_u32, 8, 9]
+        .map(|value| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())]))
+        .into();
+    let (_directory, store, _, _document) = tests::from_bootstrap::<3>(
+        bootstrap,
         states,
         Default::default(),
         &tests::Setup { format: None, snapshots: &[], close: false },
@@ -2082,12 +2079,18 @@ async fn open_storage_diff_reads_the_first_history_point() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT previous_value, value FROM storage_diff(4093, 4095) WHERE key = X'3a636f6465'",
+        "SELECT block, value FROM table_changes('Visible.Value', 4093, 4095) ORDER BY block",
     )
     .await;
-    assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.column(0).as_binary::<i32>().value(0), first.as_slice());
-    assert_eq!(rows.column(1).as_binary::<i32>().value(0), last.as_slice());
+    assert_eq!(
+        (0..rows.num_rows())
+            .map(|row| (
+                rows.column(0).as_primitive::<UInt32Type>().value(row),
+                rows.column(1).as_primitive::<UInt32Type>().value(row),
+            ))
+            .collect::<Vec<_>>(),
+        [(4093, 7), (4094, 8), (4095, 9)]
+    );
 }
 
 /// A warp sync's state import, the finality of the block after it and the closing of that first

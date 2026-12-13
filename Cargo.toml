@@ -275,6 +275,7 @@ debug = false
 # The default lints: every lint that rustc reports by default. Negative priority lets
 # the single entries below override it.
 warnings = { level = "deny", priority = -1 } # CI-5
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(laws)'] } # LAW-3
 
 # Allow-by-default lints PlainStyle turns on.
 ambiguous_negative_literals = "deny" # ARITH-11

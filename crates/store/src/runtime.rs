@@ -725,7 +725,6 @@ fn row<T>(
     hash: &[u8; DIGEST_BYTES],
     decode: impl FnOnce(&[u8]) -> Result<T, StoreError>,
 ) -> Result<Option<T>, StoreError> {
-    crate::probe::count(crate::probe::Site::ReadBegun, 1);
     let read = store.core().db.begin_read()?;
     crate::probe::count(crate::probe::Site::TableOpened, 1);
     let table = match read.open_table(PREPARED) {

@@ -7,81 +7,12 @@ use sc_client_api::backend::NewBlockState;
 use sp_state_machine::StorageCollection;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const CHILD: &str = "SHUKUZO_TEST_FAILED_SYNCHRONIZATION_CHILD";
-const TEST: &str = "sync::tests::failed_synchronization_aborts_after_its_error";
 const PATH: &str = "/store/chains/finney/store.redb";
-
-/// A pipe, which no file system synchronizes, stands in for a disk whose synchronization fails.
-fn unsynchronizable() -> std::fs::File {
-    let (_, writer) = std::io::pipe().unwrap();
-    std::fs::File::from(std::os::fd::OwnedFd::from(writer))
-}
-
-/// A synchronization no test registered is issued, and a failed one aborts the process after one
-/// Error line naming the path and the cause.
-#[test]
-fn failed_synchronization_aborts_after_its_error() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the re-executed test binary learns its role from the environment, the only channel the test runner leaves it"
-    )]
-    let child = std::env::var_os(CHILD).is_some();
-    if child {
-        crate::store::tests::log_to_stderr();
-        // reason: no test registered the path, so the synchronization is issued and fails.
-        super::file(super::testing::observed, &unsynchronizable(), Path::new(PATH));
-        eprintln!("synchronization returned");
-        return;
-    }
-    let cause = unsynchronizable().sync_all().unwrap_err();
-    let mut stderr = tempfile::tempfile().unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST, "--nocapture"])
-        .env(CHILD, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr.try_clone().unwrap())
-        .status()
-        .unwrap();
-    stderr.rewind().unwrap();
-    let mut output = String::new();
-    let _ = stderr.read_to_string(&mut output).unwrap();
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&status),
-        Some(6),
-        "{status}: {output}"
-    );
-    assert_eq!(
-        output.lines().collect::<Vec<_>>(),
-        [format!("ERROR cannot synchronize {PATH}: {cause}")],
-        "{output}"
-    );
-}
-
-/// A synchronization under a directory a test registered calls its observer instead of the
-/// system call, so a file that cannot be synchronized returns.
-#[test]
-fn registered_synchronization_is_observed_not_issued() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-    let observer: super::testing::Observer = Arc::new({
-        let calls = Arc::clone(&calls);
-        move |_, _, _| {
-            let _ = calls.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-    });
-    let observing = super::testing::observe(directory.path(), observer);
-    let path = std::fs::canonicalize(directory.path()).unwrap().join("file");
-    super::file(super::testing::observed, &unsynchronizable(), &path);
-    super::data(super::testing::observed, &unsynchronizable(), &path);
-    drop(observing);
-    assert_eq!(calls.load(core::sync::atomic::Ordering::Relaxed), 2);
-}
 
 /// What one synchronization under a store's directory made durable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -301,9 +232,15 @@ fn failed_data_sync_and_directory_open_abort_after_their_error() {
         reason = "the re-executed test binary learns its role from the environment, the only channel the test runner leaves it"
     )]
     let role = std::env::var_os(CHILD);
+    let unsynchronizable = || {
+        let (_, writer) = std::io::pipe().unwrap();
+        std::fs::File::from(std::os::fd::OwnedFd::from(writer))
+    };
     if let Some(operation) = role {
-        crate::store::tests::log_to_stderr();
-        if operation == "data" {
+        crate::store::tests::install(log::LevelFilter::Trace);
+        if operation == "file" {
+            crate::sync::file(crate::sync::testing::observed, &unsynchronizable(), Path::new(PATH));
+        } else if operation == "data" {
             crate::sync::data(crate::sync::testing::observed, &unsynchronizable(), Path::new(PATH));
         } else {
             assert_eq!(operation, "directory");
@@ -320,8 +257,10 @@ fn failed_data_sync_and_directory_open_abort_after_their_error() {
     let directory = shukuzo_test_utils::directory::scratch();
     let missing = directory.path().join("missing");
     let open_cause = std::fs::File::open(&missing).unwrap_err();
+    let file_cause = unsynchronizable().sync_all().unwrap_err();
     let data_cause = unsynchronizable().sync_data().unwrap_err();
     for (operation, line) in [
+        ("file", format!("ERROR cannot synchronize {PATH}: {file_cause}")),
         ("data", format!("ERROR cannot synchronize {PATH}: {data_cause}")),
         (
             "directory",

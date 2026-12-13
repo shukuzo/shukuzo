@@ -1246,7 +1246,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(BTreeSet::from([Entry::Extrinsics])),
+                entries: BTreeSet::from([Entry::Extrinsics]),
                 blocks: 4095..=4095,
             }],
             None,
@@ -1478,7 +1478,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         shukuzo_store::Settlement::Settled(4092),
     );
     assert_ne!(before, store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file());
-    let visible = store.availability(4092..=4095).unwrap();
+    let visible = store.availability(4092..=4095, store.head().unwrap().0).unwrap();
     let required = BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
     assert_eq!(
         shukuzo_store::availability::require(&visible, &required).unwrap_err().kind(),

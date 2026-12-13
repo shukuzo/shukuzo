@@ -338,11 +338,16 @@ fn applied<R: Rows>(
 mod tests {
     use std::path::Path;
 
-    use redb::{ReadableDatabase as _, TableDefinition, TableHandle as _};
-    use shukuzo_core::merkle::StorageBytes;
+    use hash_db::HashDB as _;
+    use redb::{
+        ReadableDatabase as _, ReadableTableMetadata as _, TableDefinition, TableHandle as _,
+    };
     use shukuzo_core::merkle::testing::RawRow;
-    use sp_runtime::traits::BlakeTwo256;
-    use sp_storage::ChildInfo;
+    use shukuzo_core::merkle::{self, Entry, Key, MerkleValues, StorageBytes};
+    use sp_runtime::traits::{BlakeTwo256, Hash as _};
+    use sp_storage::{ChildInfo, StateVersion};
+    use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
+    use trie_db::TrieDBNodeIterator;
 
     use crate::StoreError;
     use crate::state::flat::{self, ChildKey, History, Row};
@@ -398,6 +403,9 @@ mod tests {
             let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
             let transaction = database.begin_write().unwrap();
             let mut flat = flat::Tables::open(&transaction).unwrap();
+            let (_, empty) = crate::state::tries::imported(&flat).unwrap();
+            assert_eq!(empty.elements(), []);
+            assert_eq!(empty.root(), merkle::EMPTY_TRIE_ROOT);
             let (state, children) = (&mut flat.main, &mut flat.children);
             let data = [
                 (Vec::new(), vec![1; 80]),
@@ -409,8 +417,16 @@ mod tests {
                 ([vec![0x11; 32], vec![1]].concat(), vec![7; 31]),
                 ([vec![0x11; 31], vec![0x12]].concat(), vec![8; 32]),
                 (vec![0x12], Vec::new()),
+                ([vec![0x11; 32], vec![0]].concat(), vec![6; 64]),
+                (b":code".to_vec(), vec![8; 64]),
+                (vec![0x20; 31], vec![9; 96]),
+                ([vec![0x20; 32], vec![0]].concat(), vec![10; 64]),
+                (vec![0x80; 32], vec![11; 64]),
+                ([vec![0x80; 32], vec![0]].concat(), vec![12; 64]),
+                (vec![0xFF; 31], vec![13; 64]),
             ];
-            for (index, (key, value)) in data.iter().enumerate() {
+            let mut rows = Vec::new();
+            for (index, (key, value)) in data.into_iter().enumerate() {
                 let hashed = value.len() >= 33
                     && match layout {
                         0 => false,
@@ -423,6 +439,7 @@ mod tests {
                     Some(StorageBytes { hashed, bytes: value.as_slice() }),
                     History::at(0),
                 );
+                rows.push(RawRow { key, value: StorageBytes { hashed, bytes: value } });
             }
             let child_rows = (0..32_u8)
                 .map(|index| RawRow {
@@ -438,14 +455,18 @@ mod tests {
             ] {
                 let child_rows =
                     if child.storage_key() == b"a0" { &[][..] } else { child_rows.as_slice() };
-                let mut nodes = sp_trie::MemoryDB::<BlakeTwo256>::default();
-                let root = shukuzo_core::merkle::testing::rebuild(&mut nodes, child_rows).unwrap();
+                let mut nodes = MemoryDB::<BlakeTwo256>::default();
+                let root = merkle::testing::rebuild(&mut nodes, child_rows).unwrap();
                 flat::tests::set(
                     state,
                     &child.prefixed_storage_key().as_slice(),
                     Some(StorageBytes::inline(root.as_bytes())),
                     History::at(0),
                 );
+                rows.push(RawRow {
+                    key: child.prefixed_storage_key().to_vec(),
+                    value: StorageBytes { hashed: false, bytes: root.as_bytes().to_vec() },
+                });
                 for RawRow { key, value } in child_rows {
                     flat::tests::set(
                         children,
@@ -458,8 +479,63 @@ mod tests {
                     roots.push((Vec::from(child.storage_key()), root));
                 }
             }
-            let (expected, _) = crate::state::tests::merkle(state).unwrap();
-            let (head, actual) = super::imported(&flat).unwrap();
+            rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+            assert_eq!(state.head.len().unwrap(), rows.len() as u64);
+            let (memory, nodes) = crate::state::tests::merkle(state).unwrap();
+            let (head, actual) = crate::state::tries::imported(&flat).unwrap();
+            assert_eq!(memory.encode(), actual.encode());
+            let mut reference = MemoryDB::<BlakeTwo256>::default();
+            let root = merkle::testing::rebuild(&mut reference, &rows).unwrap();
+            if layout < 2 {
+                assert_eq!(
+                    root,
+                    BlakeTwo256::trie_root(
+                        rows.iter().map(|row| (row.key.clone(), row.value.bytes.clone())).collect(),
+                        if layout == 0 { StateVersion::V0 } else { StateVersion::V1 }
+                    )
+                );
+            }
+            let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&reference, &root).build();
+            let mut elements: Vec<merkle::Row> = Vec::new();
+            for RawRow { key, value: StorageBytes { hashed, bytes: value } } in &rows {
+                let entry = Entry::of(key).into_owned();
+                if elements.last().is_some_and(|previous| previous.entry == entry) {
+                    continue;
+                }
+                let (hashed, value) = match &entry {
+                    Key::Short(_) => (
+                        *hashed,
+                        if *hashed {
+                            BlakeTwo256::hash(value).as_bytes().to_vec()
+                        } else {
+                            value.clone()
+                        },
+                    ),
+                    Key::Prefix(_) | Key::ChildRoots => {
+                        let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
+                        nodes.prefix(entry.bytes()).unwrap();
+                        (false, nodes.next().unwrap().unwrap().2.data().to_vec())
+                    }
+                };
+                elements.push(merkle::Row { entry, value: StorageBytes { hashed, bytes: value } });
+            }
+            let expected = MerkleValues::new(elements).unwrap();
+
+            assert_eq!(
+                nodes.get(&root, hash_db::EMPTY_PREFIX),
+                reference.get(&root, hash_db::EMPTY_PREFIX)
+            );
+            for row in &rows {
+                assert_eq!(
+                    sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
+                        &nodes, &root, &row.key, None, None
+                    )
+                    .unwrap()
+                    .as_ref(),
+                    Some(&row.value.bytes)
+                );
+            }
+            assert_eq!(actual.root(), root, "layout {layout}");
             assert_eq!(actual.root(), expected.root(), "layout {layout}");
             assert_eq!(actual.encode(), expected.encode(), "layout {layout}");
             for index in 0..actual.elements().len() {

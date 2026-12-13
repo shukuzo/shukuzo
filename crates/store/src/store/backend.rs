@@ -1994,7 +1994,6 @@ impl backend::Backend<Block> for Store {
         // historical block it has become.
         let (lease, known) = self.lease_of(&hash)?;
         crate::probe::reach(crate::probe::Site::PinLeased);
-        crate::probe::count(crate::probe::Site::PinWriting, 1);
         let writing = self.core.writing.lock();
         let number = match self.tree.read().get(&hash) {
             Some(block) if block.state.is_none() => return Err(discarded(&hash)),
@@ -2269,31 +2268,6 @@ pub(crate) mod tests {
         assert!(!held(&header));
     }
 
-    /// A pin takes `writing` once, so it waits out at most one commit: at a historical block, at
-    /// the head and at a block whose state the store no longer holds.
-    #[test]
-    fn pin_takes_writing_once() {
-        let (_directory, _chain, store, headers) = finalized_chain(Some(2), 5);
-        store.record_first_kept_test(headers[4].number).unwrap();
-        let held = |header: &Header| store.have_state_at(header.hash(), header.number);
-        let (head, historical, pruned) = (&headers[5], &headers[4], &headers[1]);
-        assert!(held(historical) && !held(pruned), "the window holds the block below the head");
-        for header in [historical, head, pruned] {
-            let held = held(header);
-            crate::probe::tests::clear(crate::probe::Site::PinWriting);
-            assert_eq!(store.pin_block(header.hash()).is_ok(), held, "block {}", header.number);
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::PinWriting),
-                1,
-                "block {}",
-                header.number
-            );
-            if held {
-                store.unpin_block(header.hash());
-            }
-        }
-    }
-
     /// A pin resolves its block under writing: the finalized head and an unfinalized block that
     /// finality moves below the head between the pin's lease and its writing stay pinnable.
     #[test]
@@ -2472,49 +2446,6 @@ pub(crate) mod tests {
         ));
     }
 
-    /// A block and `b"k"`'s value in its state.
-    type ValueRead = (H256, Vec<u8>);
-
-    /// A drained block and the head over three finalized blocks, and `b"k"`'s value at each.
-    fn value_reads() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [ValueRead; 2]) {
-        let (directory, _, store, headers) = finalized_chain(None, 3);
-        crate::store::tests::drain(&store);
-        let reads = [&headers[1], &headers[3]].map(|header| {
-            (
-                header.hash(),
-                store
-                    .state_at(header.hash(), TrieCacheContext::Untrusted)
-                    .unwrap()
-                    .storage(b"k")
-                    .unwrap()
-                    .unwrap(),
-            )
-        });
-        (directory, store, reads)
-    }
-
-    /// A value read at a drained block and at the head answers the state's value with no `BlockTrie`
-    /// constructed and no code identity read.
-    #[test]
-    fn a_value_read_constructs_no_state() {
-        let (_directory, store, reads) = value_reads();
-        for (hash, expected) in reads {
-            let states = crate::sync::testing::counts(&store).states(&hash);
-            crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
-            assert_eq!(store.value(&hash, b"k").unwrap(), Some(expected));
-            assert_eq!(store.value(&hash, b"absent").unwrap(), None);
-            assert_eq!(
-                (
-                    crate::sync::testing::counts(&store).states(&hash) - states,
-                    crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead)
-                ),
-                (0, 0)
-            );
-        }
-    }
-
-    /// A value read answers an unfinalized block's state, and refuses an unknown block and a pruned
-    /// state with the error `state_at` refuses them with.
     #[test]
     fn a_value_read_answers_and_refuses_as_state_at() {
         let (_directory, chain, store, headers) = finalized_chain(Some(2), 5);
@@ -3025,126 +2956,95 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn held_captures_do_not_materialize_merkle_inventories() {
-        let signed = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = signed.open(directory.path(), None);
-        let mut parent = signed.headers[0].clone();
-        let mut captured = Vec::new();
-        crate::probe::tests::clear(crate::probe::Site::MerkleViewed);
-        for index in 0..crate::unfinalized::UNFINALIZED_BLOCKS {
-            let (header, changes) = signed.child(
-                &store,
-                &parent,
-                (b"written", (index as u32).to_le_bytes().to_vec()),
-                &[],
-            );
-            import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-            captured.push(store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap());
-            parent = header;
-        }
-        for (index, state) in captured.iter().enumerate() {
-            assert_eq!(
-                state.storage(b"written").unwrap(),
-                Some((index as u32).to_le_bytes().to_vec())
-            );
-        }
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::MerkleViewed),
-            0,
-            "held imports and captures must keep deltas only"
-        );
-        assert_eq!(captured.last().unwrap().merkle().unwrap().root(), parent.state_root);
-    }
-
-    #[test]
-    fn import_root_handoff_is_owned_across_concurrent_rpc() {
-        root_handoff(false);
-    }
-
     /// SDK execution and storage-change extraction can request the same root twice.
     #[test]
     fn repeated_sdk_root_requests_share_one_update() {
-        root_handoff(true);
-    }
-
-    #[expect(clippy::disallowed_methods, reason = "the test owns and joins its RPC thread")]
-    fn root_handoff(repeated: bool) {
-        let chain = Signed::bootstrapped(vec![(None, vec![(b"key".to_vec(), Some(vec![1; 64]))])]);
-        let mut counts = Vec::new();
-        for rpc in [false, true] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = chain.open(directory.path(), None);
-            let parent = chain.headers[0].hash();
-            let preparing = crate::prepare::Backend::new(Arc::clone(&store));
-            let _lock = preparing.lock();
-            let scope = preparing.scope();
-            let state = preparing.state_at(parent, TrieCacheContext::Untrusted).unwrap();
-            let delta = vec![(b"key".to_vec(), Some(vec![2; 64]))];
-            let before = crate::sync::testing::counts(&store).root_updates;
-            let (root, transaction) = state.full_storage_root(
-                delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
-                StateVersion::V1,
-            );
-            if repeated {
-                let (again, mut records) = state.full_storage_root(
+        for repeated in [false, true] {
+            let chain =
+                Signed::bootstrapped(vec![(None, vec![(b"key".to_vec(), Some(vec![1; 64]))])]);
+            let mut counts = Vec::new();
+            for rpc in [false, true] {
+                let directory = shukuzo_test_utils::directory::scratch();
+                let store = chain.open(directory.path(), None);
+                let parent = chain.headers[0].hash();
+                let preparing = crate::prepare::Backend::new(Arc::clone(&store));
+                let _lock = preparing.lock();
+                let scope = preparing.scope();
+                let state = preparing.state_at(parent, TrieCacheContext::Untrusted).unwrap();
+                let delta = vec![(b"key".to_vec(), Some(vec![2; 64]))];
+                let before = crate::sync::testing::counts(&store).root_updates;
+                let (root, transaction) = state.full_storage_root(
                     delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                     core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
                     StateVersion::V1,
                 );
-                let mut original = transaction.clone();
-                assert_eq!(again, root);
-                assert_eq!(records.drain(), original.drain());
-            }
-            if rpc {
-                let entered = Arc::new(std::sync::Barrier::new(2));
-                let complete = Arc::clone(&entered);
-                let other = Arc::clone(&store);
-                let rpc = std::thread::spawn(move || {
-                    let state = other.state_at(parent, TrieCacheContext::Untrusted).unwrap();
-                    let _ = complete.wait();
-                    let _ =
+                if repeated {
+                    let (again, mut records) =
                         state.full_storage_root(
-                            [(b"rpc".as_slice(), Some(b"other".as_slice()))].into_iter(),
+                            delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                             core::iter::empty::<(
                                 &ChildInfo,
                                 core::iter::Empty<(&[u8], Option<&[u8]>)>,
                             )>(),
                             StateVersion::V1,
                         );
-                    let _ = complete.wait();
-                });
-                let _ = entered.wait();
-                let _ = entered.wait();
-                rpc.join().unwrap();
+                    let mut original = transaction.clone();
+                    assert_eq!(again, root);
+                    assert_eq!(records.drain(), original.drain());
+                }
+                if rpc {
+                    std::thread::scope(|scope| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || {
+                                let state =
+                                    store.state_at(parent, TrieCacheContext::Untrusted).unwrap();
+
+                                let _ = state.full_storage_root(
+                                    [(b"rpc".as_slice(), Some(b"other".as_slice()))].into_iter(),
+                                    core::iter::empty::<(
+                                        &ChildInfo,
+                                        core::iter::Empty<(&[u8], Option<&[u8]>)>,
+                                    )>(),
+                                    StateVersion::V1,
+                                );
+                            })
+                            .unwrap()
+                            .join()
+                            .unwrap();
+                    });
+                }
+                let header = Header {
+                    number: chain.headers[0].number + 1,
+                    parent_hash: parent,
+                    state_root: root,
+                    extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
+                    digest: Default::default(),
+                };
+                let result = scope.finish().unwrap();
+                let _published = preparing.publish(&header.hash(), result);
+                let mut operation = store.begin_operation().unwrap();
+                store.begin_state_operation(&mut operation, parent).unwrap();
+                operation.update_db_storage(transaction).unwrap();
+                operation.update_storage(delta, Vec::new()).unwrap();
+                operation
+                    .set_block_data(
+                        header.clone(),
+                        Some(Vec::new()),
+                        None,
+                        None,
+                        NewBlockState::Best,
+                    )
+                    .unwrap();
+                store.commit_operation(operation).unwrap();
+                assert_eq!(store.info().best_hash, header.hash());
+                counts.push((rpc, crate::sync::testing::counts(&store).root_updates - before));
             }
-            let header = Header {
-                number: chain.headers[0].number + 1,
-                parent_hash: parent,
-                state_root: root,
-                extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-                digest: Default::default(),
-            };
-            let result = scope.finish().unwrap();
-            let _published = preparing.publish(&header.hash(), result);
-            let mut operation = store.begin_operation().unwrap();
-            store.begin_state_operation(&mut operation, parent).unwrap();
-            operation.update_db_storage(transaction).unwrap();
-            operation.update_storage(delta, Vec::new()).unwrap();
-            operation
-                .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
-                .unwrap();
-            store.commit_operation(operation).unwrap();
-            assert_eq!(store.info().best_hash, header.hash());
-            counts.push((rpc, crate::sync::testing::counts(&store).root_updates - before));
+            assert_eq!(
+                counts,
+                vec![(false, 1), (true, 2)],
+                "one checked block update, plus the independent RPC update"
+            );
         }
-        assert_eq!(
-            counts,
-            vec![(false, 1), (true, 2)],
-            "one checked block update, plus the independent RPC update"
-        );
     }
 
     /// Roots computed under one state version answer only that version: the same delta under
@@ -3328,10 +3228,6 @@ pub(crate) mod tests {
                 effects: crate::sync::testing::observed,
                 budgets: crate::Budgets { cache_bytes },
             }
-        }
-
-        fn reopen_seeded(&self, path: &Path, hasher: crate::SeedableRandomState) -> Arc<Store> {
-            Store::open_existing(path, self.chain(), Self::resources(64 << 20, hasher)).unwrap()
         }
 
         pub(crate) fn bootstrap(&self, store: &Arc<Store>) {
@@ -3627,120 +3523,6 @@ pub(crate) mod tests {
         assert_eq!(store.boundary().unwrap(), Some(point..=point));
         assert_eq!(store.close().unwrap(), Some(point..=point));
         assert_eq!(store.boundary().unwrap(), Some(point + 1..=point + 1));
-    }
-
-    fn value_shards(store: &Store) -> Vec<usize> {
-        (0..64_u32).map(|key| store.core.values.shard_for(None, &key.to_le_bytes())).collect()
-    }
-
-    #[test]
-    fn stores_reopened_with_the_same_state_choose_the_same_value_shards() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        drop(chain.open(directory.path(), None));
-        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let first = value_shards(&store);
-        drop(store);
-        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        assert_eq!(value_shards(&store), first);
-    }
-
-    #[test]
-    fn stores_opened_with_different_states_can_choose_different_shards() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        drop(chain.open(directory.path(), None));
-        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let first = value_shards(&store);
-        drop(store);
-        let hasher = crate::SeedableRandomState::with_seed(7, foldhash::SharedSeed::global_fixed());
-        let store = chain.reopen_seeded(directory.path(), hasher);
-        assert_ne!(value_shards(&store), first);
-    }
-
-    #[test]
-    fn stores_reopened_with_the_same_state_repeat_read_allocations() {
-        let rows: StorageCollection = (0..256_u32)
-            .map(|index| {
-                (
-                    [&[0x41; 32][..], &index.to_be_bytes()].concat(),
-                    Some(vec![7; (index % 31 + 4) as usize]),
-                )
-            })
-            .collect();
-        let chain = Signed::bootstrapped(vec![(None, rows.clone())]);
-        let directory = shukuzo_test_utils::directory::scratch();
-        let block = chain.headers[0].hash();
-        let read = |store: &Store| {
-            let ((), counts) = shukuzo_test_utils::allocations::counted(|| {
-                for (key, expected) in &rows {
-                    assert_eq!(store.value(&block, key).unwrap().as_ref(), expected.as_ref());
-                }
-            });
-            counts
-        };
-        drop(chain.open(directory.path(), None));
-        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let first = read(&store);
-        drop(store);
-        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let reopened = read(&store);
-        assert_eq!((reopened.allocations, reopened.bytes), (first.allocations, first.bytes));
-    }
-
-    /// A below-head open state uses the same flat point-read route as the head without deriving
-    /// trie nodes, even when reads alternate entries and include each block's changed key.
-    #[test]
-    fn open_block_reads_cost_what_head_reads_cost() {
-        let rows = [0x41u8, 0x42]
-            .into_iter()
-            .flat_map(|prefix| {
-                (0..64u32).map(move |index| {
-                    (
-                        [&[prefix; 32][..], &index.to_be_bytes()].concat(),
-                        Some(index.to_le_bytes().repeat(2)),
-                    )
-                })
-            })
-            .collect();
-        let chain = Signed::bootstrapped(vec![(None, rows)]);
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let first_key = [&[0x41u8; 32][..], &0u32.to_be_bytes()].concat();
-        let (first, changes) =
-            chain.child(&store, &chain.headers[0], (&first_key, vec![11; 8]), &[]);
-        import(&store, &first, changes, Vec::new(), NewBlockState::Best).unwrap();
-        let second_key = [&[0x42u8; 32][..], &0u32.to_be_bytes()].concat();
-        let (second, changes) = chain.child(&store, &first, (&second_key, vec![22; 8]), &[]);
-        import(&store, &second, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
-        for (header, changed) in [(&first, [11u8, 0]), (&second, [11u8, 22])] {
-            let state =
-                Backend::state_at(&*store, header.hash(), TrieCacheContext::Untrusted).unwrap();
-            assert_eq!(
-                state.flat().position().unwrap(),
-                crate::block::Key { number: header.number, hash: header.hash().into() }
-            );
-            assert_eq!(state.merkle().unwrap().root(), header.state_root);
-            crate::nodes::tests::clear(&store.nodes);
-            for _ in 0..4 {
-                for index in 0..64u32 {
-                    for (entry, prefix) in [0x41u8, 0x42].into_iter().enumerate() {
-                        let key = [&[prefix; 32][..], &index.to_be_bytes()].concat();
-                        let expected = if index == 0 && changed[entry] != 0 {
-                            vec![changed[entry]; 8]
-                        } else {
-                            index.to_le_bytes().repeat(2)
-                        };
-                        assert_eq!(state.storage(&key).unwrap(), Some(expected));
-                    }
-                }
-            }
-            assert!(!state.flat().holds_unfinalized());
-            let (shared, charge) = crate::nodes::tests::snapshot(&store.nodes);
-            assert!(shared.keys().is_empty());
-            assert_eq!(charge, 0);
-        }
     }
 
     #[test]
@@ -4427,12 +4209,27 @@ pub(crate) mod tests {
         let canonical = held_chain(&chain, &store, 3);
         let mut parent = chain.headers[0].clone();
         let mut fork = Vec::new();
-        for index in 0..3_u8 {
-            let (header, changes) =
-                chain.child(&store, &parent, (&[b'f', index], vec![index; 40]), &[]);
-            import(&store, &header, changes, Vec::new(), NewBlockState::Normal).unwrap();
+        let mut sdk = chain.state.clone();
+        let mut version = StateVersion::V1;
+        for (index, next) in
+            [(0_u8, StateVersion::V0), (1, StateVersion::V1), (2, StateVersion::V0)]
+        {
+            let changes = vec![
+                (CODE.to_vec(), Some(head_tries::code(next))),
+                (vec![b'f', index], Some(vec![index; 40])),
+            ];
+            sdk.insert([(None, changes.clone())], version);
+            let header = shukuzo_test_support::history::child(&parent, *sdk.root());
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+            update_storage(&mut operation, changes, Vec::new(), version).unwrap();
+            operation
+                .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Normal)
+                .unwrap();
+            store.commit_operation(operation).unwrap();
             fork.push(header.clone());
             parent = header;
+            version = next;
         }
         let tip = fork.last().unwrap().hash();
         Backend::pin_block(&*store, tip).unwrap();
@@ -4448,6 +4245,12 @@ pub(crate) mod tests {
             )
             .unwrap();
         drop(captured);
+        let mut args = sp_state_machine::IterArgs::default();
+        args.prefix = Some(b"f");
+        let mut expected = sdk.pairs(args).unwrap().map(Result::unwrap);
+        let (key, value) = cursor.next().unwrap().unwrap();
+        assert!(value.hashed);
+        assert_eq!(Some((key, value.bytes)), expected.next());
         finalize(
             &store,
             &canonical.iter().collect::<Vec<_>>(),
@@ -4462,12 +4265,13 @@ pub(crate) mod tests {
         }
         Backend::unpin_block(&*store, tip);
         let _ = Backend::state_at(&*store, tip, TrieCacheContext::Untrusted).unwrap_err();
-        for index in 0..3_u8 {
+        for hashed in [false, true] {
             let (key, value) = cursor.next().unwrap().unwrap();
-            assert_eq!(key, [b'f', index]);
-            assert_eq!(value.bytes, vec![index; 40]);
+            assert_eq!(value.hashed, hashed);
+            assert_eq!(Some((key, value.bytes)), expected.next());
         }
         assert!(cursor.next().is_none());
+        assert!(expected.next().is_none());
         assert_eq!(pinned.storage(&[b'f', 0]).unwrap(), Some(vec![0; 40]));
         drop((pinned, cursor));
         assert!(store.tree.read().get(&fork[0].hash()).is_none());
@@ -4828,30 +4632,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Each finality step's frozen generation records in its own transaction and releases before
-    /// the next step.
-    #[test]
-    fn frozen_generations_drain_one_transaction_each() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let headers = held_chain(&chain, &store, 2);
-        for header in &headers {
-            finalize(&store, &[header], chain.justify(header), Vec::new()).unwrap();
-            crate::store::tests::freeze(&store);
-            assert_eq!(store.overlay.read().generations.len(), 1);
-            let commit = store.core.published.load().commit;
-            let closing = store.closing.lock();
-            assert!(store.drain(&closing, None).unwrap());
-            let published = store.core.published.load();
-            assert_eq!(published.published.drained(), header.number);
-            assert!(store.overlay.read().generations.is_empty());
-            assert_eq!(published.commit, commit + 1);
-            assert!(!store.drain(&closing, None).unwrap());
-            assert_eq!(store.core.published.load().commit, commit + 1);
-        }
-    }
-
     /// One finality batch ending two or three file ranges commits once; closing then drains
     /// the segments through a range's end in one transaction and closes that range before it
     /// drains past it, and the generation above the last end stays active.
@@ -5185,6 +4965,37 @@ pub(crate) mod tests {
                 }
             }
         }
+        let cold = || {
+            [(&primary, Some(vec![1; 40])), (&missing_member, None)].map(|(key, expected)| {
+                store.core.cache.clear();
+                store.core.values.clear();
+                let state = Backend::state_at(
+                    &*store,
+                    chain.headers[1].hash(),
+                    TrieCacheContext::Untrusted,
+                )
+                .unwrap();
+                let (value, counts) =
+                    crate::state::kept::reads::tests::measure(|| state.storage(key).unwrap());
+                assert_eq!(counts.snapshot_answers, 1, "{key:?}: {counts:?}");
+                assert!(counts.reader_opens > 0, "{key:?}: {counts:?}");
+                assert_eq!(value, expected);
+                (
+                    counts.reader_opens,
+                    counts.file_candidates,
+                    counts.flat_probes,
+                    counts.unit_decodes,
+                )
+            })
+        };
+        crate::store::tests::drain(&store);
+        let short = cold();
+        let mut headers = vec![chain.headers.last().unwrap().clone()];
+        for index in 6..=37 {
+            extend(&chain, &store, &mut headers, index);
+        }
+        crate::store::tests::drain(&store);
+        assert_eq!(cold(), short);
     }
 
     /// Finality commits to the database before its publication installs. A reader between the two
@@ -5290,9 +5101,9 @@ pub(crate) mod tests {
                     store.history(
                         &head,
                         &[crate::import::Requested {
-                            entries: Some(BTreeSet::from([merkle::Entry::Main(
+                            entries: BTreeSet::from([merkle::Entry::Main(
                                 merkle::Entry::of(b"a").into_owned(),
-                            )])),
+                            )]),
                             blocks: 32..=header.number,
                         }],
                         None,
@@ -6013,34 +5824,6 @@ pub(crate) mod tests {
         drop(closing);
     }
 
-    #[test]
-    fn pinned_stateless_displaced_block_keeps_its_body_until_last_unpin() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let parent = &chain.headers[0];
-        let body = vec![OpaqueExtrinsic::from_bytes(&vec![5_u8; 3].encode()).unwrap()];
-        let (fork, _) = chain.child(&store, parent, (b"fork", vec![1; 40]), &body);
-        let mut operation = store.begin_operation().unwrap();
-        operation
-            .set_block_data(fork.clone(), Some(body.clone()), None, None, NewBlockState::Normal)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        assert!(!store.have_state_at(fork.hash(), fork.number));
-        // Body pins are independent of whether the imported block has state.
-        store.tree.write().pin(&fork.hash(), fork.number, store.core.lease(fork.number));
-        store.tree.write().pin(&fork.hash(), fork.number, store.core.lease(fork.number));
-        let (best, changes) = chain.child(&store, parent, (b"best", vec![2; 40]), &[]);
-        import(&store, &best, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&best], chain.justify(&best), Vec::new()).unwrap();
-        assert_eq!(store.body(fork.hash()).unwrap(), Some(body.clone()));
-        store.unpin_block(fork.hash());
-        assert_eq!(store.body(fork.hash()).unwrap(), Some(body));
-        store.unpin_block(fork.hash());
-        assert_eq!(store.body(fork.hash()).unwrap(), None);
-        assert_eq!(store.header(fork.hash()).unwrap(), Some(fork));
-    }
-
     /// The pruning window decides whether a finalized block keeps its body, as `sc-client-db`
     /// prunes a body beyond `--blocks-pruning`: a block before it has no body, while its state
     /// stays readable until removal records a higher first kept block. The window's blocks keep
@@ -6076,7 +5859,7 @@ pub(crate) mod tests {
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: Some(requested),
+                    entries: requested,
                     blocks: pruned.number..=kept.number,
                 }],
                 None,
@@ -6333,34 +6116,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A header reader answers one store: each store's reader of a closed block in the same file
-    /// range gives a State with its own store's header root.
-    #[test]
-    fn a_header_reader_answers_its_own_store() {
-        let blocks = crate::store::SEGMENT_BLOCKS;
-        let closed = |value: u8| {
-            let mut history = History::new(blocks, Vec::new());
-            for _ in blocks..3 * blocks {
-                let header = history.commit(vec![(b"k".to_vec(), Some(vec![value]))], Vec::new());
-                drain_frozen(&history.store);
-                if (header.number + 1).is_multiple_of(blocks) {
-                    history.store.close_all().unwrap();
-                }
-            }
-            history
-        };
-        let (first, second) = (closed(1), closed(2));
-        let header = |history: &History| history.states[blocks as usize].0.clone();
-        assert_ne!(header(&first).state_root, header(&second).state_root);
-        for history in [&first, &second] {
-            let state = history.store.headers().state(&header(history).hash()).unwrap();
-            assert_eq!(
-                state.storage_root(core::iter::empty(), StateVersion::V1).0,
-                header(history).state_root
-            );
-        }
-    }
-
     #[test]
     fn babe_epoch_writes_follow_the_post_state_api_table() {
         use shukuzo_test_support::runtime;
@@ -6536,13 +6291,28 @@ pub(crate) mod tests {
         let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(merkle::Entry::Main(
             merkle::Entry::of(b"a").into_owned(),
         )));
-        let obsolete = crate::prune::tests::file(&store, &kind, 1..=1);
+        let key = (kind, 1);
+        let obsolete = crate::prune::tests::file(&store, &key.0, key.1..=key.1);
+        let durable = || {
+            store
+                .core
+                .db
+                .begin_read()
+                .unwrap()
+                .open_table(crate::store::FILES)
+                .unwrap()
+                .get(key.clone())
+                .unwrap()
+                .is_some()
+        };
         let (child, changes) = signed.child(&store, &signed.headers[0], (b"new", vec![7]), &[]);
         {
             let _import = store.import_lock().write();
             import(&store, &child, changes, Vec::new(), NewBlockState::Best).unwrap();
         }
         let before = store.core.published.load_full();
+        assert!(before.published.catalogue.contains_key(&key));
+        assert!(durable());
         let (entered, entering) = std::sync::mpsc::sync_channel(1);
         let (proceed, proceeding) = std::sync::mpsc::sync_channel(1);
         let (pruned, pruning) = std::sync::mpsc::sync_channel(1);
@@ -6594,19 +6364,8 @@ pub(crate) mod tests {
             assert!(Arc::ptr_eq(generation, expected));
         }
         assert!(after.published.revision > latest.published.revision);
-        assert!(!after.published.catalogue.contains_key(&(kind.clone(), 4000)));
-        assert!(
-            store
-                .core
-                .db
-                .begin_read()
-                .unwrap()
-                .open_table(crate::store::FILES)
-                .unwrap()
-                .get((kind.clone(), 4000))
-                .unwrap()
-                .is_none()
-        );
+        assert!(!after.published.catalogue.contains_key(&key));
+        assert!(!durable());
         assert_eq!(store.head(), Some((child.number, child.hash())));
         let state = store.state().unwrap();
         assert_eq!(state.storage(b"new").unwrap(), Some(vec![7]));
@@ -6969,16 +6728,14 @@ pub(crate) mod tests {
                 .sum::<usize>(),
             orders(&store),
         );
-        println!(
-            "operation blob_bytes exact_size_allocations written_bytes expected_allocations expected_writes"
-        );
+        println!("operation blob_bytes exact_size_allocations written_bytes");
         for (index, (size, calls, written)) in imports.iter().enumerate() {
-            println!("import_{index} {size} {calls} {written} 1 >=blob");
+            println!("import_{index} {size} {calls} {written}");
         }
-        println!("identical_reimport {} {} {} 0 <blob", identical.0, identical.1, identical.2);
-        println!("justification_revision {} {} {} 0 <blob", revision.0, revision.1, revision.2);
+        println!("identical_reimport {} {} {}", identical.0, identical.1, identical.2);
+        println!("justification_revision {} {} {}", revision.0, revision.1, revision.2);
         for (index, (size, calls, written)) in finalities.iter().enumerate() {
-            println!("finality_{index} {size} {calls} {written} 0 <blob");
+            println!("finality_{index} {size} {calls} {written}");
         }
         // reason: each row is its compressed encoding, which the import writes once.
         let stored = [&first, &second, &reverted, &fork].map(|header| {

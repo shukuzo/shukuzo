@@ -230,7 +230,7 @@ async fn prepared_tables_end_with_statement() {
         .iter()
         .any(|listed| directory.path().join(listed.file.name()) == path);
     assert_eq!(path.exists(), named, "a completed statement releases its input");
-    assert_eq!(session.head().header().number, 4094);
+    assert_eq!(session.tables().head.header().number, 4094);
 }
 
 #[tokio::test]
@@ -289,18 +289,15 @@ async fn missing_raw_coverage(sql: &str, expected: &str) {
 }
 
 #[tokio::test]
-async fn temporal_state_requires_its_whole_window_before_reading() {
-    missing_raw_coverage("SELECT count(*) FROM state LIMIT 0", "no history is kept at block 0")
-        .await;
-}
-
-#[tokio::test]
-async fn temporal_diff_requires_both_endpoints_before_reading() {
-    missing_raw_coverage(
-        "SELECT count(*) FROM storage_diff(4091, 4095) LIMIT 0",
-        "no history is kept at block 4091",
-    )
-    .await;
+async fn temporal_changes_require_their_whole_window_before_reading() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
+    let states = super::raw_states(&super::ledger_map(), &prefix, 3, 2);
+    let (_directory, store, _, _) = super::closed(states, Default::default(), None, &[]);
+    let session = super::session(&store, 64 << 20).await;
+    let sql = "SELECT count(*) FROM table_changes('Ledger.Map', 4091, 4095) LIMIT 0";
+    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    let report = shukuzo_core::error::report(&error);
+    assert!(report.contains("no history is kept at block 4091"), "{report}");
 }
 
 #[tokio::test]

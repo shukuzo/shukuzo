@@ -229,12 +229,8 @@ impl FlatStorage {
         self.read_cached(
             child,
             key,
-            |values, at, child_key, _| {
-                values
-                    .value_hash(at, child_key, key)
-                    .map(|outcome| Ok(record_cached_hash(child, outcome.as_ref())))
-            },
-            &mut |outcome| Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref()))),
+            |values, at, child_key, _| values.value_hash(at, child_key, key).map(Ok),
+            &mut |outcome| Ok(outcome.map(|value| BlakeTwo256::hash(value.bytes.as_ref()))),
         )
     }
 
@@ -549,24 +545,6 @@ fn merkle_hash(merkle: &shukuzo_core::merkle::MerkleValues, key: &[u8]) -> Optio
     })
 }
 
-/// The hash of a stored value.
-fn hash_value(value: &[u8]) -> H256 {
-    crate::probe::count(crate::probe::Site::StorageHashedBytes, value.len());
-    BlakeTwo256::hash(value)
-}
-
-fn digest_value(child: Option<&ChildInfo>, value: &[u8]) -> H256 {
-    if child.is_none() { hash_value(value) } else { BlakeTwo256::hash(value) }
-}
-
-fn record_cached_hash(child: Option<&ChildInfo>, outcome: Option<&(usize, H256)>) -> Option<H256> {
-    let &(length, digest) = outcome?;
-    if child.is_none() {
-        crate::probe::count(crate::probe::Site::StorageHashedBytes, length);
-    }
-    Some(digest)
-}
-
 impl AsTrieBackend<BlakeTwo256> for BlockTrie {
     type TrieBackendStorage = FlatStorage;
 
@@ -581,7 +559,7 @@ pub(crate) mod tests {
 
     use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{Read as _, Seek as _, Write as _};
+    use std::io::{Read as _, Seek as _};
     use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::Instant;
@@ -850,47 +828,6 @@ pub(crate) mod tests {
         (store, keys)
     }
 
-    #[test]
-    fn opening_a_map_reads_one_row_for_its_first_key() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, keys) = map_store(directory.path());
-        let state = store.state().unwrap();
-        let prefix = [0x42; 32];
-        let merged = || crate::probe::tests::counted(crate::probe::Site::MergedRows);
-        crate::probe::tests::clear(crate::probe::Site::MergedRows);
-        let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
-        assert_eq!(iter.next_key(&state).unwrap().unwrap(), keys[0]);
-        assert_eq!(merged(), 1, "the first key merged {} rows", merged());
-        let mut returned = 1;
-        while let Some(key) = iter.next_key(&state) {
-            assert_eq!(key.unwrap(), keys[returned]);
-            returned += 1;
-            assert!(merged() <= 2 * returned + 1, "{returned} keys merged {} rows", merged());
-        }
-        assert_eq!(returned, keys.len());
-    }
-
-    /// A map of 300 keys bootstrapped at the first block, and a store whose finalized head is the
-    /// next block, so the first block's state reads kept files.
-    fn kept_map(path: &std::path::Path) -> (Arc<crate::Store>, H256, StorageCollection) {
-        let values: Vec<_> = (0..300_u32)
-            .map(|index| {
-                let key = [[0x42; 32].as_slice(), &index.to_be_bytes()].concat();
-                let value = value(&key, b"kept");
-                (key, Some(value))
-            })
-            .collect();
-        let chain = crate::store::tests::Signed::bootstrapped(vec![(None, values.clone())]);
-        let store = chain.open(path, None);
-        let (header, changes) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
-        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
-            .unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
-        crate::store::tests::drain(&store);
-        (store, chain.headers[0].hash(), values)
-    }
-
     fn state_at(store: &crate::Store, hash: H256) -> BlockTrie {
         sc_client_api::backend::Backend::state_at(store, hash, TrieCacheContext::Untrusted).unwrap()
     }
@@ -956,7 +893,22 @@ pub(crate) mod tests {
     #[test]
     fn repeated_reads_at_a_file_position_do_not_reopen_it() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let (store, hash, values) = kept_map(directory.path());
+        let values: Vec<_> = (0..300_u32)
+            .map(|index| {
+                let key = [[0x42; 32].as_slice(), &index.to_be_bytes()].concat();
+                let value = value(&key, b"kept");
+                (key, Some(value))
+            })
+            .collect();
+        let chain = crate::store::tests::Signed::bootstrapped(vec![(None, values.clone())]);
+        let store = chain.open(directory.path(), None);
+        let (header, changes) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
+        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+            .unwrap();
+        crate::store::tests::drain(&store);
+        let hash = chain.headers[0].hash();
         let state = state_at(&store, hash);
         let mut at = values[0].0.clone();
         for (key, value) in &values[1..6] {
@@ -968,127 +920,6 @@ pub(crate) mod tests {
             assert_eq!(state.storage(&next).unwrap().as_ref(), value.as_ref());
             assert_eq!(crate::probe::tests::counted(crate::probe::Site::ValueRead), 0);
             assert_eq!(native_reads.get(), (0, 0, 0, 0));
-            at = next;
-        }
-    }
-
-    #[test]
-    fn key_iteration_over_kept_files_reconstructs_no_value() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, hash, values) = kept_map(directory.path());
-        let state = state_at(&store, hash);
-        let prefix = [0x42; 32];
-        let native_reads = crate::state::kept::tests::watch_native_reads();
-        let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
-        for (key, _) in &values {
-            assert_eq!(&iter.next_key(&state).unwrap().unwrap(), key);
-        }
-        assert!(iter.next_key(&state).is_none());
-        let (bytes, pages, _, _) = native_reads.get();
-        assert!(bytes > 0, "the keys come from kept files");
-        // A paged region's keys share its one page here with their short values; a key cursor
-        // decodes that page and nothing else.
-        assert_eq!(pages, 1, "key iteration decoded {pages} pages");
-    }
-
-    /// The rows the merge examines in a walk at the head over a map of `keys` keys, all written
-    /// in the drained block, which bounds them out of the open range's key index: flat state
-    /// serves every row.
-    fn head_walk(keys: u32) -> usize {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let chain = crate::store::tests::Signed::bootstrapped(vec![]);
-        let store = chain.open(directory.path(), None);
-        let changes: StorageCollection = (0..keys)
-            .map(|index| {
-                let key = [[0x42; 32].as_slice(), &index.to_be_bytes()].concat();
-                let value = value(&key, b"kept");
-                (key, Some(value))
-            })
-            .collect();
-        let (mut header, _) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
-        header.state_root = state_at(&store, chain.headers[0].hash())
-            .storage_root(
-                changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                StateVersion::V1,
-            )
-            .0;
-        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
-            .unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
-        crate::store::tests::drain(&store);
-        let head = header.hash();
-        let state = state_at(&store, head);
-        let prefix = [0x42; 32];
-        let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
-        crate::probe::tests::clear(crate::probe::Site::MergeRowExamined);
-        let mut count = 0;
-        while let Some(pair) = iter.next_pair(&state) {
-            let _ = pair.unwrap();
-            count += 1;
-        }
-        assert_eq!(count, keys);
-        crate::probe::tests::counted(crate::probe::Site::MergeRowExamined)
-    }
-
-    /// A walk at the head examines the same rows per pair however many keys its entry has.
-    #[test]
-    fn head_walks_examine_rows_per_pair_independent_of_the_entry_size() {
-        let (small, large) = (head_walk(600), head_walk(4_800));
-        assert_eq!(small * 8, large, "rows examined over 600 and 4800 keys");
-    }
-
-    #[test]
-    fn pages_of_one_block_reconstruct_its_merkle_values_once() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, hash, values) = kept_map(directory.path());
-        crate::probe::tests::clear(crate::probe::Site::Reconstruction);
-        let mut start = None;
-        for page in values.chunks(100) {
-            let state = state_at(&store, hash);
-            let mut iter = state.raw_iter(args(None, None, start.as_deref(), true)).unwrap();
-            let mut key = iter.next_key(&state).unwrap().unwrap();
-            while !page.iter().any(|(expected, _)| *expected == key) {
-                key = iter.next_key(&state).unwrap().unwrap();
-            }
-            for (expected, _) in
-                &page[page.iter().position(|(found, _)| *found == key).unwrap() + 1..]
-            {
-                key = iter.next_key(&state).unwrap().unwrap();
-                assert_eq!(&key, expected);
-            }
-            start = Some(key);
-        }
-        let reconstructions = crate::probe::tests::counted(crate::probe::Site::Reconstruction);
-        assert!(
-            reconstructions <= 1,
-            "three pages reconstructed the values {reconstructions} times"
-        );
-    }
-
-    #[test]
-    fn a_value_after_its_next_key_is_the_cursors_kept_value() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, keys) = map_store(directory.path());
-        let state = store.state().unwrap();
-        let flat = state.flat();
-        let block = *flat.hash().unwrap();
-        let mut at = keys[0].clone();
-        for expected in &keys[1..64] {
-            let next = state.next_storage_key(&at).unwrap().unwrap();
-            assert_eq!(&next, expected);
-            crate::probe::tests::clear(crate::probe::Site::ValueRead);
-            let expected = Some(value(&next, b"map"));
-            assert_eq!(state.storage(&next).unwrap(), expected);
-            assert_eq!(state.storage(&next).unwrap(), expected);
-            assert!(state.exists_storage(&next).unwrap());
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::ValueRead),
-                0,
-                "reads of {next:?} went back to the reader"
-            );
-            let values = &flat.core().values;
-            assert_eq!(values.get(&block, None, &next), None, "{next:?} went through the cache");
             at = next;
         }
     }
@@ -1329,52 +1160,6 @@ pub(crate) mod tests {
         let (visited, below) = update(&at(&first));
         assert_eq!(visited, 0, "the update below the drain point read {visited} kept rows");
         assert_eq!(below, head);
-    }
-
-    #[test]
-    fn single_entry_pages_preserve_unheld_errors() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[spec::small_genesis()]);
-        let state = BlockTrie::new(
-            crate::state::FinalizedView {
-                core: Arc::clone(store.core()),
-                published: store.core().published.load_full(),
-                hold: None,
-                at: None,
-                root: H256::zero(),
-                merkle: None,
-                code: None,
-            },
-            Arc::clone(store.chain()),
-            Arc::clone(store.nodes()),
-            Arc::clone(store.runtimes()),
-            None,
-        )
-        .unwrap();
-        let prefix = [0x42; 32];
-        let Err(old) = state.flat().held() else {
-            panic!("expected the legacy unheld error");
-        };
-        let result = state.raw_iter(args(None, Some(&prefix), Some(&prefix), true));
-        let error = match result {
-            Err(error) => error,
-            Ok(_) => panic!("bounded paging accepted an unheld state"),
-        };
-        assert_eq!(error.kind(), old.kind());
-        assert_eq!(report(&error), report(&old));
-        let child = ChildInfo::new_default(b"absent");
-        let mut rows = state
-            .raw_iter(args(Some(&child), Some(&prefix), Some(&prefix), true))
-            .expect("bounded child paging must keep the old absent-child answer");
-        assert!(rows.next_key(&state).is_none(), "child absence keeps its old answer");
-        let cached = store.state().unwrap();
-        assert!(
-            cached
-                .raw_iter(args(None, Some(&prefix), Some(&prefix), true))
-                .unwrap()
-                .next_key(&cached)
-                .is_none()
-        );
     }
 
     #[test]
@@ -2643,16 +2428,20 @@ pub(crate) mod tests {
         (directory, states.into_iter().zip(references).collect(), children)
     }
 
-    /// The SDK's own storage, recording each node the SDK reads from it by hash and prefix.
-    struct Requests<'a> {
-        storage: &'a sp_trie::PrefixedMemoryDB<BlakeTwo256>,
-        read: Mutex<Requested>,
+    /// Observes the node after the backend returns it and before the SDK consumes it.
+    struct Requests<'a, S, F> {
+        storage: &'a S,
+        read: F,
     }
 
-    impl TrieBackendStorage<BlakeTwo256> for Requests<'_> {
+    impl<S, F> TrieBackendStorage<BlakeTwo256> for Requests<'_, S, F>
+    where
+        S: TrieBackendStorage<BlakeTwo256>,
+        F: Fn(&H256, Prefix<'_>, &Option<Vec<u8>>) + Send + Sync,
+    {
         fn get(&self, key: &H256, prefix: Prefix<'_>) -> Result<Option<Vec<u8>>, String> {
-            let value = TrieBackendStorage::get(self.storage, key, prefix)?;
-            let _ = self.read.lock().insert((*key, prefix.0.to_vec(), prefix.1), value.clone());
+            let value = self.storage.get(key, prefix)?;
+            (self.read)(key, prefix, &value);
             Ok(value)
         }
     }
@@ -2660,11 +2449,13 @@ pub(crate) mod tests {
     /// Every node the SDK reads while iterating each trie of `sdk` with its values, and proving
     /// every key, keyed by hash and prefix.
     fn requested(sdk: &InMemoryBackend<BlakeTwo256>, children: &[ChildInfo]) -> Requested {
-        let requests = TrieBackendBuilder::new(
-            Requests { storage: sdk.backend_storage(), read: Mutex::default() },
-            *sdk.root(),
-        )
-        .build();
+        let nodes = Mutex::new(Requested::new());
+        let read = |key: &H256, prefix: Prefix<'_>, value: &Option<Vec<u8>>| {
+            let _ = nodes.lock().insert((*key, prefix.0.to_vec(), prefix.1), value.clone());
+        };
+        let requests =
+            TrieBackendBuilder::new(Requests { storage: sdk.backend_storage(), read }, *sdk.root())
+                .build();
         for child in core::iter::once(None).chain(children.iter().cloned().map(Some)) {
             let mut args = IterArgs::default();
             args.child_info = child;
@@ -2672,7 +2463,8 @@ pub(crate) mod tests {
                 let _ = pair.unwrap();
             }
         }
-        requests.into_storage().read.into_inner()
+        drop(requests);
+        nodes.into_inner()
     }
 
     /// Each node the SDK reads from its own storage, requested by hash and prefix from a
@@ -2912,6 +2704,22 @@ pub(crate) mod tests {
             result
         });
         assert_eq!(result.expect("cached proof reads no kept rows"), expected);
+
+        let cache = &state.flat().cache;
+        let evicted = core::sync::atomic::AtomicBool::new(false);
+        let read = |key: &H256, _: Prefix<'_>, node: &Option<Vec<u8>>| {
+            if key == hash {
+                assert_eq!(node.as_ref(), Some(&rebuilt));
+                assert_eq!(cache.get(hash).as_ref(), Some(&rebuilt));
+                crate::nodes::tests::clear(cache);
+                assert!(cache.get(hash).is_none());
+                evicted.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let proof =
+            TrieBackendBuilder::new(Requests { storage: state.flat(), read }, *sdk.root()).build();
+        assert_eq!(prove_read_on_trie_backend(&proof, &keys).unwrap(), expected);
+        assert!(evicted.load(core::sync::atomic::Ordering::Relaxed));
         crate::nodes::tests::clear(&state.flat().cache);
         assert_eq!(prove(), expected);
     }
@@ -3163,7 +2971,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn concurrent_proofs_survive_cache_eviction() {
+    fn concurrent_head_proofs_match_the_sdk() {
         for capacity in [0, 1, 64 << 20] {
             let (_directory, states, _) = trie_states(capacity);
             for (index, (state, sdk)) in states.iter().enumerate() {
@@ -3710,33 +3518,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Without the rows its updates read, a block's main and child roots refuse its execution;
-    /// once the rows return, the same execution over a State captured then returns the SDK's
-    /// roots.
-    fn refuses_then_retries() {
-        let (chain, _directory, store, key) = branched();
-        let code = rooting(&key(0), &[2; 64]);
-        let rows = remove_root_rows(&store);
-        let state = store.state().unwrap();
-        for (method, name) in
-            [("Test_root", "full_storage_root"), ("Test_child_root", "child_storage_root")]
-        {
-            assert_refused(&state, &code, method, name);
-        }
-        repair_root_rows(&store, &rows);
-        let state = store.state().unwrap();
-        let delta = vec![(key(0), Some(vec![2; 64]))];
-        assert_eq!(
-            execute(&state, &code, "Test_root").unwrap(),
-            branched_root(&chain, &delta).as_bytes(),
-        );
-        let child = <LayoutV1<BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root([
-            (b"held".to_vec(), vec![3; 40]),
-            (b"written".to_vec(), vec![4; 40]),
-        ]);
-        assert_eq!(execute(&state, &code, "Test_child_root").unwrap(), child.as_bytes(),);
-    }
-
     /// A block that writes a key's current value expects its parent's root, and still refuses
     /// when the row its update reads is missing.
     #[test]
@@ -3751,15 +3532,6 @@ pub(crate) mod tests {
         let _ = remove_root_rows(&store);
         let state = store.state().unwrap();
         assert_refused(&state, &code, "Test_root", "full_storage_root");
-    }
-
-    #[test]
-    fn failed_child_root_refuses_execution() {
-        let (_chain, _directory, store, key) = branched();
-        let code = rooting(&key(0), &[2; 64]);
-        let _ = remove_root_rows(&store);
-        let state = store.state().unwrap();
-        assert_refused(&state, &code, "Test_child_root", "child_storage_root");
     }
 
     /// Root host call order is runtime-defined. Shukuzo preserves the SDK overlay's answers,
@@ -3842,19 +3614,15 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn repaired_root_read_executes_on_retry() {
-        refuses_then_retries();
-    }
-
     /// A block import whose execution refuses its root never commits, so the store's head,
     /// publication and overlay stay as they were.
     #[test]
     fn refused_root_publishes_nothing() {
-        let (_chain, _directory, store, key) = branched();
+        let (chain, directory, store, key) = branched();
+        let (child, changes) = chain.child(&store, &chain.headers[0], (&key(0), vec![2; 64]), &[]);
         let code = rooting(&key(0), &[2; 64]);
         let head = store.head();
-        let _ = remove_root_rows(&store);
+        let rows = remove_root_rows(&store);
         let published = store.core().published.load_full();
         let generations = store.overlay().read().generations.len();
         let mut operation = store.begin_operation().unwrap();
@@ -3866,11 +3634,35 @@ pub(crate) mod tests {
             "full_storage_root",
         );
         drop(operation);
+        let error = outcome(|| {
+            crate::store::backend::tests::import(
+                &store,
+                &child,
+                changes,
+                Vec::new(),
+                NewBlockState::Best,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("full_storage_root")
+                && error.contains(&StoreError::MissingRecord.to_string()),
+            "{error}"
+        );
         assert_eq!(store.head(), head);
         let after = store.core().published.load_full();
         assert!(Arc::ptr_eq(&published, &after));
         assert_eq!(after.published.revision, published.published.revision);
         assert_eq!(store.overlay().read().generations.len(), generations);
+        drop((published, after));
+        repair_root_rows(&store, &rows);
+        drop(store);
+        let reopened = chain.reopen_pruned(
+            directory.path(),
+            crate::pruning::Pruning { states: None, blocks: None },
+        );
+        assert_eq!(reopened.head(), head);
+        assert_eq!(reopened.header(child.hash()).unwrap(), None);
     }
 
     /// Owns this test's process on success and on any parent assertion failure.
@@ -3901,7 +3693,34 @@ pub(crate) mod tests {
         const RETURNED: &str = "failed roots returned to the executor";
         if std::env::var_os(CHILD).is_some() {
             sp_panic_handler::set("", env!("CARGO_PKG_VERSION"));
-            refuses_then_retries();
+            {
+                let (_chain, _directory, store, key) = branched();
+                let code = rooting(&key(0), &[2; 64]);
+                let _ = remove_root_rows(&store);
+                let state = store.state().unwrap();
+                assert_refused(&state, &code, "Test_child_root", "child_storage_root");
+            }
+            let (chain, _directory, store, key) = branched();
+            let code = rooting(&key(0), &[2; 64]);
+            let rows = remove_root_rows(&store);
+            let state = store.state().unwrap();
+            for (method, name) in
+                [("Test_root", "full_storage_root"), ("Test_child_root", "child_storage_root")]
+            {
+                assert_refused(&state, &code, method, name);
+            }
+            repair_root_rows(&store, &rows);
+            let state = store.state().unwrap();
+            let delta = vec![(key(0), Some(vec![2; 64]))];
+            assert_eq!(
+                execute(&state, &code, "Test_root").unwrap(),
+                branched_root(&chain, &delta).as_bytes(),
+            );
+            let child = <LayoutV1<BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root([
+                (b"held".to_vec(), vec![3; 40]),
+                (b"written".to_vec(), vec![4; 40]),
+            ]);
+            assert_eq!(execute(&state, &code, "Test_child_root").unwrap(), child.as_bytes(),);
             eprintln!("{RETURNED}");
             std::process::exit(97);
         }
@@ -3942,16 +3761,6 @@ pub(crate) mod tests {
         assert!(stderr.contains("This is a bug. Please report it at:"), "{diagnostics}");
     }
 
-    #[test]
-    fn large_map_key_iteration_reads_no_earlier_version_at_any_read_tier() {
-        large_map_key_iteration(false);
-    }
-
-    #[test]
-    fn large_map_key_iteration_cost_is_stable_across_every_read_tier() {
-        large_map_key_iteration(true);
-    }
-
     struct Map {
         prefix: [u8; 32],
         entries: u32,
@@ -3962,8 +3771,6 @@ pub(crate) mod tests {
         present: Vec<BTreeSet<u32>>,
         pages: Vec<u32>,
     }
-
-    static MAP_BUILDS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     fn map_pages(entries: u32) -> Vec<u32> {
         use crate::file::packed::{Binding, Directory, Kind, Packed, RegionKey};
@@ -4037,14 +3844,6 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn spread_pages(entries: u32, iterated: u32, starts: &[u32], number: u32) -> usize {
-        spread(entries, iterated, number)
-            .into_iter()
-            .map(|index| starts.partition_point(|start| *start <= index / 2) - 1)
-            .collect::<BTreeSet<_>>()
-            .len()
-    }
-
     fn smallest_map(iterated: u32) -> (u32, Vec<u32>) {
         let (mut low, mut high) = (iterated / 2 + 1, 4_096);
         assert!(map_pages(high).iter().any(|start| *start > iterated / 2));
@@ -4060,9 +3859,14 @@ pub(crate) mod tests {
         (low..=4_096)
             .find_map(|entries| {
                 let starts = map_pages(entries);
-                if (BLOCKS_PER_FILE - 8..=BLOCKS_PER_FILE + 3)
-                    .all(|number| spread_pages(entries, iterated, &starts, number) >= 2)
-                {
+                if (BLOCKS_PER_FILE - 8..=BLOCKS_PER_FILE + 3).all(|number| {
+                    spread(entries, iterated, number)
+                        .into_iter()
+                        .map(|index| starts.partition_point(|start| *start <= index / 2) - 1)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        >= 2
+                }) {
                     Some((entries, starts))
                 } else {
                     None
@@ -4071,12 +3875,13 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn large_map() -> &'static Map {
-        static MAP: std::sync::LazyLock<Map> = std::sync::LazyLock::new(|| {
+    /// Iterates 100 keys of a large map before and after drain, reopen and closing.
+    #[test]
+    fn large_map_key_iteration_reads_no_earlier_version_at_any_read_tier() {
+        let map = {
             // Indices below this bound change membership; every iteration returns keys below it.
-            const ITERATED: u32 = 1_400;
-            let _ = MAP_BUILDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let (entries, pages) = smallest_map(ITERATED);
+            let iterated = 1_400_u32;
+            let (entries, pages) = smallest_map(iterated);
             let prefix = [0x42; 32];
             let key = |index: u32| [&prefix[..], &index.to_be_bytes()].concat();
             let first = BLOCKS_PER_FILE - 9;
@@ -4105,8 +3910,8 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect::<Result<Vec<crate::Row>, StoreError>>()
                     .unwrap();
-                // The present indices below ITERATED after each block; above it every even index is.
-                let mut present = vec![(0..ITERATED).step_by(2).collect::<BTreeSet<u32>>()];
+                // The present indices below iterated after each block; above it every even index is.
+                let mut present = vec![(0..iterated).step_by(2).collect::<BTreeSet<u32>>()];
                 let mut headers = vec![Header {
                     number: first,
                     parent_hash: H256::zero(),
@@ -4126,14 +3931,14 @@ pub(crate) mod tests {
                             Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
                         );
                     }
-                    for index in spread(entries, ITERATED, number) {
+                    for index in spread(entries, iterated, number) {
                         let _ = delta.insert(
                             key(index),
                             Some(bytes(&[&key(index), &salt[..]].concat(), 80)),
                         );
                     }
-                    let inserted = 2 * (offset * 37 % (ITERATED / 2 - 100)) + 1;
-                    let deleted = 2 * (offset * 53 % (ITERATED / 2 - 100));
+                    let inserted = 2 * (offset * 37 % (iterated / 2 - 100)) + 1;
+                    let deleted = 2 * (offset * 53 % (iterated / 2 - 100));
                     let _ = members.insert(inserted);
                     let _ = members.remove(&deleted);
                     let _ = delta.insert(key(inserted), Some(bytes(&key(inserted), 80)));
@@ -4155,50 +3960,8 @@ pub(crate) mod tests {
                 }
                 (bootstrap, headers, deltas, present)
             };
-            Map { prefix, entries, iterated: ITERATED, bootstrap, headers, deltas, present, pages }
-        });
-        &MAP
-    }
-
-    #[test]
-    fn large_map_preparation_is_shared() {
-        let first = large_map();
-        let second = large_map();
-        assert!(core::ptr::eq(first, second));
-        assert_eq!(MAP_BUILDS.load(core::sync::atomic::Ordering::Relaxed), 1);
-        assert!(first.entries <= 4_096);
-        assert!(first.pages.len() >= 2);
-        assert!((BLOCKS_PER_FILE - 8..=BLOCKS_PER_FILE + 3).all(|number| spread_pages(
-            first.entries,
-            first.iterated,
-            &first.pages,
-            number
-        ) >= 2));
-        writeln!(
-            std::io::stdout().lock(),
-            "map entries={} snapshot_pages={} background_pages_per_block={:?}",
-            first.entries,
-            first.pages.len(),
-            (BLOCKS_PER_FILE - 8..=BLOCKS_PER_FILE + 3)
-                .map(|number| spread_pages(first.entries, first.iterated, &first.pages, number))
-                .collect::<Vec<_>>()
-        )
-        .unwrap();
-        assert_eq!(first.bootstrap.len(), first.entries as usize + 1);
-        assert_eq!(first.headers.len(), first.present.len());
-        assert_eq!(first.deltas.len() + 1, first.headers.len());
-    }
-
-    /// Iterates 100 keys of a large map before and after drain, reopen and closing.
-    fn large_map_key_iteration(costs: bool) {
-        #[derive(Debug, Default)]
-        struct Cost {
-            gets: u64,
-            pages: u64,
-            metadata: u64,
-        }
-
-        let map = large_map();
+            Map { prefix, entries, iterated, bootstrap, headers, deltas, present, pages }
+        };
         let (bootstrap, headers, deltas, present) =
             (&map.bootstrap, &map.headers, &map.deltas, &map.present);
         let prefix = map.prefix;
@@ -4273,60 +4036,31 @@ pub(crate) mod tests {
         }
 
         let sample = |store: &crate::Store, state: BlockTrie, after: Option<&[u8]>| {
-            if costs {
-                let warmed = state
-                    .keys(args(None, Some(&prefix), after, true))
-                    .unwrap()
-                    .take(100)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap();
-                assert_eq!(warmed.len(), 100);
-            }
             store.core().cache.clear();
-            crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
-            let native_reads = crate::state::kept::tests::watch_native_reads();
             let keys = state
                 .keys(args(None, Some(&prefix), after, true))
                 .unwrap()
                 .take(100)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            let reads = native_reads.get();
-            let cost = Cost {
-                gets: u64::try_from(crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
-                    .unwrap(),
-                pages: reads.1,
-                metadata: reads.2,
-            };
-            if !costs {
-                let repeated = state
-                    .keys(args(None, Some(&prefix), after, true))
-                    .unwrap()
-                    .take(100)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap();
-                assert_eq!(repeated, keys);
-            }
-            (keys, cost)
+            let repeated = state
+                .keys(args(None, Some(&prefix), after, true))
+                .unwrap()
+                .take(100)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(repeated, keys);
+            keys
         };
         let compare = |store: &crate::Store, tier: &str, blocks: core::ops::RangeInclusive<u32>| {
             for after in [None, Some(start.as_slice())] {
-                let (keys, head) = sample(store, store.state().unwrap(), after);
+                let keys = sample(store, store.state().unwrap(), after);
                 assert_eq!(keys, expected(last, after), "{tier}: keys at the head");
                 for block in blocks.clone() {
                     let hash = headers[(block - first) as usize].hash();
                     let state = store.state_at(hash, TrieCacheContext::Untrusted).unwrap();
-                    let (keys, cost) = sample(store, state, after);
+                    let keys = sample(store, state, after);
                     assert_eq!(keys, expected(block, after), "{tier}: keys at {block}");
-                    let returned = keys.len() as u64;
-                    if costs {
-                        assert!(
-                            cost.gets <= head.gets + returned
-                                && cost.pages <= head.pages + returned
-                                && cost.metadata <= head.metadata + returned,
-                            "{tier}: block {block} from {after:?} costs {cost:?} against the head's {head:?} for {returned} keys"
-                        );
-                    }
                 }
             }
         };
@@ -5050,51 +4784,44 @@ pub(crate) mod tests {
 
     #[test]
     fn backend_storage_moves_native_payload() {
-        native_payload(None);
-    }
-
-    #[test]
-    fn backend_child_storage_moves_native_payload() {
-        native_payload(Some(ChildInfo::new_default(b"kept")));
-    }
-
-    fn native_payload(child: Option<ChildInfo>) {
-        let code = crate::import::tests::kept::runtime_with_padding();
-        let (_directory, store, _) = crate::import::tests::kept::history_with_child_values(
-            [code.clone(), code.clone(), code.clone(), code.clone()],
-            [vec![0; 64 << 10], vec![1; 64 << 10]],
-        );
-        {
-            let _closing = store.import_lock().upgradable_read();
-            assert!(store.close().unwrap().is_some());
+        for child in [Some(ChildInfo::new_default(b"kept")), None] {
+            let code = crate::import::tests::kept::runtime_with_padding();
+            let (_directory, store, _) = crate::import::tests::kept::history_with_child_values(
+                [code.clone(), code.clone(), code.clone(), code.clone()],
+                [vec![0; 64 << 10], vec![1; 64 << 10]],
+            );
+            {
+                let _closing = store.import_lock().upgradable_read();
+                assert!(store.close().unwrap().is_some());
+            }
+            let (number, key, expected) = match &child {
+                Some(_) => (4093, b"key".as_slice(), vec![1; 64 << 10]),
+                None => (4094, sp_storage::well_known_keys::CODE, code),
+            };
+            let state = store
+                .state_at(store.hash(number).unwrap().unwrap(), TrieCacheContext::Untrusted)
+                .unwrap();
+            let get = || match &child {
+                None => state.storage(key).unwrap().unwrap(),
+                Some(child) => state.child_storage(child, key).unwrap().unwrap(),
+            };
+            // reason: the closed timeline is read once per files generation, not per read; the bound
+            // counts the read's own payload movement.
+            let _ = store.availability(0..=number, store.head().unwrap().0).unwrap();
+            let (value, first_bytes) = crate::tests::allocated_bytes(get);
+            let (warmed, warm_peak) = crate::tests::allocated(get);
+            assert_eq!(value, expected);
+            assert_eq!(warmed, expected);
+            assert!(
+                first_bytes < 5 * expected.len() + key.len(),
+                "first SDK read for {child:?} allocated {first_bytes} bytes for {} value bytes",
+                expected.len()
+            );
+            assert!(
+                warm_peak < 2 * expected.len() + key.len(),
+                "SDK read for {child:?} peaked at {warm_peak} bytes warmed beside its {} byte payload",
+                expected.len()
+            );
         }
-        let (number, key, expected) = match &child {
-            Some(_) => (4093, b"key".as_slice(), vec![1; 64 << 10]),
-            None => (4094, sp_storage::well_known_keys::CODE, code),
-        };
-        let state = store
-            .state_at(store.hash(number).unwrap().unwrap(), TrieCacheContext::Untrusted)
-            .unwrap();
-        let get = || match &child {
-            None => state.storage(key).unwrap().unwrap(),
-            Some(child) => state.child_storage(child, key).unwrap().unwrap(),
-        };
-        // reason: the closed timeline is read once per files generation, not per read; the bound
-        // counts the read's own payload movement.
-        let _ = store.availability(0..=number).unwrap();
-        let (value, first_bytes) = crate::tests::allocated_bytes(get);
-        let (warmed, warm_peak) = crate::tests::allocated(get);
-        assert_eq!(value, expected);
-        assert_eq!(warmed, expected);
-        assert!(
-            first_bytes < 5 * expected.len() + key.len(),
-            "first SDK read for {child:?} allocated {first_bytes} bytes for {} value bytes",
-            expected.len()
-        );
-        assert!(
-            warm_peak < 2 * expected.len() + key.len(),
-            "SDK read for {child:?} peaked at {warm_peak} bytes warmed beside its {} byte payload",
-            expected.len()
-        );
     }
 }

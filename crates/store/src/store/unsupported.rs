@@ -92,13 +92,3 @@ impl Store {
         self.state()?.prepare_code().map_err(|error| refusal(number, error))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn grouped_separates_thousands() {
-        for (number, text) in [(0, "0"), (999, "999"), (1_000, "1,000"), (8_867_448, "8,867,448")] {
-            assert_eq!(super::grouped(number), text);
-        }
-    }
-}

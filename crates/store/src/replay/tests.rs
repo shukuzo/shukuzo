@@ -196,51 +196,51 @@ fn key(at: u8) -> Vec<u8> {
     [[0x3A_u8; 32].as_slice(), &[at]].concat()
 }
 
-/// Commits the four segments of a file range, each block writing `main`'s rows, closes them and
-/// replays their Changes file, requiring every block's rows back from one pass that decodes each
-/// page once and holds what the pass needs rather than the reader budget; returns the file's
-/// counts.
-fn replayed_once(main: impl Fn(u32) -> Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Counts {
-    let blocks_per_file = 4 * crate::store::SEGMENT_BLOCKS;
-    let range = blocks_per_file..=2 * blocks_per_file - 1;
-    let mut history = History::new(blocks_per_file, Vec::new());
-    let mut committed = Vec::new();
-    for number in range.clone() {
-        let main = main(number);
-        let _ = history.commit(main.clone(), Vec::new());
-        drain_frozen(&history.store);
-        committed.push((number, main));
-    }
-    let store = &history.store;
-    store.close_all().unwrap();
-    let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
-    let published = store.core().published.load_full();
-    let [(_, kept)] = <[_; 1]>::try_from(
-        published.published.catalogue.range(&kind, range.clone()).collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let pin = kept.held(&store.chain().genesis_hash(), &kind);
-    let counts = pin.sized().unwrap().descriptor().counts;
-    let mut received = Received::open(
-        std::fs::File::open(store.core().directory.join(pin.file().name())).unwrap(),
-        &pin.file(),
-        range,
-        store.chain(),
-    )
-    .unwrap();
-    for (number, main) in committed {
-        assert_eq!(received.rows(number).unwrap(), (main, Vec::new()), "{number}");
-    }
-    let [region] = &received.regions[..] else { panic!("one Changes region") };
-    assert_eq!(region.rows.reads().unit_decodes, counts.pages + counts.array_pages, "{counts:?}");
-    assert!(received.workspace() < REPLAY_BYTES, "{}", received.workspace());
-    counts
-}
-
 /// A Changes file over four segments, whose hot keys' arrays fill several Array pages in each
 /// segment between cold keys' inline versions on several Keys pages, replays in one pass.
 #[test]
 fn a_replay_decodes_each_page_once() {
+    let replayed_once = |main: fn(u32) -> sp_state_machine::StorageCollection| {
+        let blocks_per_file = 4 * crate::store::SEGMENT_BLOCKS;
+        let range = blocks_per_file..=2 * blocks_per_file - 1;
+        let mut history = History::new(blocks_per_file, Vec::new());
+        let mut committed = Vec::new();
+        for number in range.clone() {
+            let main = main(number);
+            let _ = history.commit(main.clone(), Vec::new());
+            drain_frozen(&history.store);
+            committed.push((number, main));
+        }
+        let store = &history.store;
+        store.close_all().unwrap();
+        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
+        let published = store.core().published.load_full();
+        let [(_, kept)] = <[_; 1]>::try_from(
+            published.published.catalogue.range(&kind, range.clone()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let pin = kept.held(&store.chain().genesis_hash(), &kind);
+        let counts = pin.sized().unwrap().descriptor().counts;
+        let mut received = Received::open(
+            std::fs::File::open(store.core().directory.join(pin.file().name())).unwrap(),
+            &pin.file(),
+            range,
+            store.chain(),
+        )
+        .unwrap();
+        for (number, main) in committed {
+            assert_eq!(received.rows(number).unwrap(), (main, Vec::new()), "{number}");
+        }
+        let [region] = &received.regions[..] else { panic!("one Changes region") };
+        assert_eq!(
+            region.rows.reads().unit_decodes,
+            counts.pages + counts.array_pages,
+            "{counts:?}"
+        );
+        assert!(received.workspace() < REPLAY_BYTES, "{}", received.workspace());
+        counts
+    };
+
     let counts = replayed_once(|number| {
         (0..64_u8)
             .filter_map(|at| {
@@ -257,12 +257,6 @@ fn a_replay_decodes_each_page_once() {
             .collect()
     });
     assert!(counts.pages > 1 && counts.array_pages > 4, "{counts:?}");
-}
-
-/// A Changes file of hot keys alone, each written every block with a value whose later versions
-/// differ in one byte, so its arrays rebuild many times the bytes they store, replays in one pass.
-#[test]
-fn a_replay_of_hot_keys_alone_decodes_each_page_once() {
     let counts = replayed_once(|number| {
         let value = |at: u8| [[at; 44].as_slice(), &number.to_le_bytes()].concat();
         (0..64_u8).map(|at| (key(at), Some(value(at)))).collect()

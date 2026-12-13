@@ -559,44 +559,43 @@ async fn validity_results_keep_unknown_invalid_and_success_at_each_api_version()
     let node = Node::new();
     let queue = node.queue();
     let transaction = transaction(development::extrinsic(37));
-    for (index, expected) in [
-        validity(),
-        Err(UnknownTransaction::CannotLookup.into()),
-        Err(InvalidTransaction::BadProof.into()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let version = index as u32 + 1;
-        let hash = node.runtime(Some(expected.clone()), version);
-        let api = node.partial.parts.client.runtime_api();
-        #[expect(deprecated, reason = "each older API is called without initialization first")]
-        let uninitialized = match version {
-            1 => api.validate_transaction_before_version_2(hash, transaction.data.as_ref().clone()),
-            2 => api.validate_transaction_before_version_3(
-                hash,
-                TransactionSource::External,
-                transaction.data.as_ref().clone(),
-            ),
-            _ => api.validate_transaction(
-                hash,
-                TransactionSource::External,
-                transaction.data.as_ref().clone(),
-                hash,
-            ),
-        };
-        assert_eq!(uninitialized.is_err(), version < 3);
-        let validation =
-            queue.validate(&transaction, TransactionSource::External, node.at(hash)).unwrap();
-        let result =
-            tokio::time::timeout(ANSWER, crate::pool::validation::Validation::wait(validation))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(result.validity(), expected);
-        assert_eq!(result.at(), hash);
+    for version in 1..=3 {
+        for expected in [
+            validity(),
+            Err(UnknownTransaction::CannotLookup.into()),
+            Err(InvalidTransaction::BadProof.into()),
+        ] {
+            let hash = node.runtime(Some(expected.clone()), version);
+            let api = node.partial.parts.client.runtime_api();
+            #[expect(deprecated, reason = "each older API is called without initialization first")]
+            let uninitialized = match version {
+                1 => api
+                    .validate_transaction_before_version_2(hash, transaction.data.as_ref().clone()),
+                2 => api.validate_transaction_before_version_3(
+                    hash,
+                    TransactionSource::External,
+                    transaction.data.as_ref().clone(),
+                ),
+                _ => api.validate_transaction(
+                    hash,
+                    TransactionSource::External,
+                    transaction.data.as_ref().clone(),
+                    hash,
+                ),
+            };
+            assert_eq!(uninitialized.is_err(), version < 3);
+            let validation =
+                queue.validate(&transaction, TransactionSource::External, node.at(hash)).unwrap();
+            let result =
+                tokio::time::timeout(ANSWER, crate::pool::validation::Validation::wait(validation))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(result.validity(), expected);
+            assert_eq!(result.at(), hash);
+        }
     }
-    assert_eq!(queue.calls(), 3);
+    assert_eq!(queue.calls(), 9);
     drop((transaction, queue));
     node.shutdown().await;
 }

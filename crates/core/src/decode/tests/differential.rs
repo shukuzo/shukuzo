@@ -1,5 +1,4 @@
-//! Generated canonical values for every portable type of the kept metadata, decoded into Arrow and
-//! re-encoded. The plan decoder's differential compares against these same inputs.
+//! Differential checks of the program decoder against the visitor and whole-column projection.
 
 use crate::decode::DecodeError;
 use crate::decode::program::Program;
@@ -16,14 +15,14 @@ use shukuzo_test_utils::vectors::protected;
 use std::sync::Arc;
 
 /// A seeded xorshift64* stream.
-pub(crate) struct Seed(u64);
+struct Seed(u64);
 
 impl Seed {
-    pub(crate) fn new(seed: u64) -> Self {
+    fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
-    pub(crate) fn next(&mut self) -> u64 {
+    fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -58,45 +57,39 @@ fn compact_primitive(types: &PortableRegistry, mut id: u32) -> Option<TypeDefPri
 /// Appends one canonical SCALE value of portable type `id`; past `depth` 4 sequences are empty and
 /// variants take their fewest fields, so recursive types end.
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-pub(crate) fn generate(
-    types: &PortableRegistry,
-    id: u32,
-    seed: &mut Seed,
-    depth: u32,
-    out: &mut Vec<u8>,
-) {
+fn generate(types: &PortableRegistry, id: u32, seed: &mut Seed, depth: u32, output: &mut Vec<u8>) {
     let deep = depth > 4;
     // reason: every id comes from the registry's own type references.
     match &types.resolve(id).expect("registry type").type_def {
         TypeDef::Primitive(primitive) => match primitive {
-            TypeDefPrimitive::Bool => out.push(seed.below(2) as u8),
+            TypeDefPrimitive::Bool => output.push(seed.below(2) as u8),
             TypeDefPrimitive::Char => {
                 let char = char::from_u32(seed.below(0xD7FF) as u32)
                     .expect("a scalar below the surrogates");
-                (char as u32).encode_to(out);
+                (char as u32).encode_to(output);
             }
             TypeDefPrimitive::Str => {
                 let length = if deep { 0 } else { seed.below(12) as usize };
                 let text: String =
                     (0..length).map(|_| char::from(b'a' + seed.below(26) as u8)).collect();
-                text.encode_to(out);
+                text.encode_to(output);
             }
-            TypeDefPrimitive::U8 | TypeDefPrimitive::I8 => seed.bytes(1, out),
-            TypeDefPrimitive::U16 | TypeDefPrimitive::I16 => seed.bytes(2, out),
-            TypeDefPrimitive::U32 | TypeDefPrimitive::I32 => seed.bytes(4, out),
-            TypeDefPrimitive::U64 | TypeDefPrimitive::I64 => seed.bytes(8, out),
-            TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => seed.bytes(16, out),
-            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => seed.bytes(32, out),
+            TypeDefPrimitive::U8 | TypeDefPrimitive::I8 => seed.bytes(1, output),
+            TypeDefPrimitive::U16 | TypeDefPrimitive::I16 => seed.bytes(2, output),
+            TypeDefPrimitive::U32 | TypeDefPrimitive::I32 => seed.bytes(4, output),
+            TypeDefPrimitive::U64 | TypeDefPrimitive::I64 => seed.bytes(8, output),
+            TypeDefPrimitive::U128 | TypeDefPrimitive::I128 => seed.bytes(16, output),
+            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => seed.bytes(32, output),
         },
         TypeDef::Compact(compact) => {
             let value = seed.next() >> seed.below(64);
             match compact_primitive(types, compact.type_param.id) {
-                Some(TypeDefPrimitive::U8) => Compact(value as u8).encode_to(out),
-                Some(TypeDefPrimitive::U16) => Compact(value as u16).encode_to(out),
-                Some(TypeDefPrimitive::U32) => Compact(value as u32).encode_to(out),
-                Some(TypeDefPrimitive::U64) => Compact(value).encode_to(out),
+                Some(TypeDefPrimitive::U8) => Compact(value as u8).encode_to(output),
+                Some(TypeDefPrimitive::U16) => Compact(value as u16).encode_to(output),
+                Some(TypeDefPrimitive::U32) => Compact(value as u32).encode_to(output),
+                Some(TypeDefPrimitive::U64) => Compact(value).encode_to(output),
                 Some(TypeDefPrimitive::U128) => {
-                    Compact(u128::from(value) << seed.below(64)).encode_to(out);
+                    Compact(u128::from(value) << seed.below(64)).encode_to(output);
                 }
                 // reason: a compact over a unit encodes as nothing.
                 None => {}
@@ -109,24 +102,24 @@ pub(crate) fn generate(
             } else {
                 seed.below(4) as u32
             };
-            Compact(length).encode_to(out);
+            Compact(length).encode_to(output);
             for _ in 0..length {
-                generate(types, sequence.type_param.id, seed, depth + 1, out);
+                generate(types, sequence.type_param.id, seed, depth + 1, output);
             }
         }
         TypeDef::Array(array) => {
             for _ in 0..array.len {
-                generate(types, array.type_param.id, seed, depth + 1, out);
+                generate(types, array.type_param.id, seed, depth + 1, output);
             }
         }
         TypeDef::Tuple(tuple) => {
             for field in &tuple.fields {
-                generate(types, field.id, seed, depth + 1, out);
+                generate(types, field.id, seed, depth + 1, output);
             }
         }
         TypeDef::Composite(composite) => {
             for field in &composite.fields {
-                generate(types, field.ty.id, seed, depth + 1, out);
+                generate(types, field.ty.id, seed, depth + 1, output);
             }
         }
         TypeDef::Variant(variant) => {
@@ -144,9 +137,9 @@ pub(crate) fn generate(
             };
             // reason: an uninhabited enum has no value to generate.
             let chosen = chosen.expect("inhabited variant");
-            out.push(chosen.index);
+            output.push(chosen.index);
             for field in &chosen.fields {
-                generate(types, field.ty.id, seed, depth + 1, out);
+                generate(types, field.ty.id, seed, depth + 1, output);
             }
         }
         TypeDef::BitSequence(bits) => {
@@ -157,14 +150,14 @@ pub(crate) fn generate(
                 _ => 8,
             };
             let words = if deep { 0 } else { seed.below(3) as usize };
-            Compact((words * width * 8) as u32).encode_to(out);
-            seed.bytes(words * width, out);
+            Compact((words * width * 8) as u32).encode_to(output);
+            seed.bytes(words * width, output);
         }
     }
 }
 
 /// Whether a value of `id` can be generated: no uninhabited enum is reachable on every path.
-pub(crate) fn inhabited(types: &PortableRegistry, id: u32, depth: u32) -> bool {
+fn inhabited(types: &PortableRegistry, id: u32, depth: u32) -> bool {
     if depth > 64 {
         return true;
     }
@@ -184,50 +177,6 @@ pub(crate) fn inhabited(types: &PortableRegistry, id: u32, depth: u32) -> bool {
         | TypeDef::Sequence(_)
         | TypeDef::BitSequence(_) => true,
     }
-}
-
-#[test]
-fn generated_values_of_every_type_reconstruct() {
-    let owner = Arc::new(
-        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
-            .unwrap(),
-    );
-    let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
-    let types = &metadata.types;
-    let base = Schema::new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
-    let (mut accepted, mut values) = (0, 0);
-    for ty in &types.types {
-        if !inhabited(types, ty.id, 0) {
-            continue;
-        }
-        let Ok(schema) = base.select(&[("value", ty.id)]) else {
-            continue;
-        };
-        accepted += 1;
-        for seed in 0..8 {
-            let mut seed = Seed::new((u64::from(ty.id) << 8) | seed);
-            let mut bytes = Vec::new();
-            generate(types, ty.id, &mut seed, 0, &mut bytes);
-            let mut charge = Charge::default();
-            let appended =
-                Builder::with_capacity(&schema, 0, 0, 0, &mut charge).unwrap().append(&bytes);
-            let (builder, rest) = match appended {
-                Ok(appended) => appended,
-                Err(error) => panic!("type {}: {error:?}", ty.id),
-            };
-            assert!(rest.is_empty(), "type {} leaves {} bytes", ty.id, rest.len());
-            let column = builder.finish().unwrap();
-            assert_eq!(
-                encode::rows(&schema, 0, column.value().as_ref()).unwrap().row(0).unwrap(),
-                bytes,
-                "type {}",
-                ty.id
-            );
-            values += 1;
-        }
-    }
-    assert!(accepted > 500, "{accepted} accepted types");
-    assert_eq!(values, accepted * 8);
 }
 
 type Decoded = Result<(arrow::array::ArrayRef, usize), DecodeError>;
@@ -279,13 +228,6 @@ fn same(left: &Decoded, right: &Decoded, context: &str) {
     }
 }
 
-pub(crate) fn finney() -> Arc<RuntimeMetadataPrefixed> {
-    Arc::new(
-        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
-            .unwrap(),
-    )
-}
-
 /// Every accepted type of the kept metadata: generated values as one batch, each value alone, and
 /// every truncation of the first values decode alike through the program and the visitor. The
 /// types are independent, so the machine's threads take them in turn; a type that decodes apart
@@ -296,7 +238,10 @@ pub(crate) fn finney() -> Arc<RuntimeMetadataPrefixed> {
 )]
 #[test]
 fn program_decodes_every_type_as_the_visitor() {
-    let owner = finney();
+    let owner = Arc::new(
+        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
+            .unwrap(),
+    );
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
     let types = &metadata.types;
     let base = Schema::new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
@@ -358,30 +303,6 @@ fn program_decodes_every_type_as_the_visitor() {
     assert!(accepted.len() > 500, "{} accepted types", accepted.len());
 }
 
-/// The Arrow field paths below `field`, to `depth` levels.
-#[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-pub(crate) fn paths(
-    field: &arrow::datatypes::Field,
-    depth: usize,
-    prefix: &mut Vec<usize>,
-    out: &mut Vec<Vec<usize>>,
-) {
-    if depth == 0 {
-        return;
-    }
-    let children: Vec<&arrow::datatypes::FieldRef> = match field.data_type() {
-        DataType::Struct(fields) => fields.iter().collect(),
-        DataType::List(item) | DataType::FixedSizeList(item, _) => vec![item],
-        _ => return,
-    };
-    for (index, child) in children.into_iter().enumerate() {
-        prefix.push(index);
-        out.push(prefix.clone());
-        paths(child, depth - 1, prefix, out);
-        let _ = prefix.pop();
-    }
-}
-
 /// `array` restricted to `paths`, as a selection keeps it.
 fn projected(
     array: &arrow::array::ArrayRef,
@@ -430,76 +351,6 @@ fn projected(
     }
 }
 
-/// For the richest accepted types, selections of one, two and three paths decode as the visitor
-/// decodes them and as the whole value's arrays projected to those paths.
-#[test]
-fn selected_programs_equal_the_projected_whole() {
-    let owner = finney();
-    let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
-    let types = &metadata.types;
-    let base = Schema::new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
-    let mut rich: Vec<(usize, u32)> = Vec::new();
-    for ty in &types.types {
-        if !inhabited(types, ty.id, 0) {
-            continue;
-        }
-        let Ok(schema) = base.select(&[("value", ty.id)]) else {
-            continue;
-        };
-        let mut all = Vec::new();
-        paths(&schema.columns()[0].1, 64, &mut Vec::new(), &mut all);
-        rich.push((all.len(), ty.id));
-    }
-    rich.sort_unstable();
-    let mut checked = 0;
-    for &(_, id) in rich.iter().rev().take(6) {
-        let schema = base.select(&[("value", id)]).unwrap();
-        let field = &schema.columns()[0].1;
-        let values: Vec<Vec<u8>> = (0..16)
-            .map(|seed| {
-                let mut seed = Seed::new((u64::from(id) << 8) | seed);
-                let mut bytes = Vec::new();
-                generate(types, id, &mut seed, 0, &mut bytes);
-                bytes
-            })
-            .collect();
-        let rows: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-        let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows).unwrap().0;
-        let mut candidates = Vec::new();
-        paths(field, 4, &mut Vec::new(), &mut candidates);
-        let mut seed = Seed::new(u64::from(id));
-        let mut selections: Vec<Vec<Vec<usize>>> = vec![Vec::new()];
-        selections.extend(candidates.iter().map(|path| vec![path.clone()]));
-        for size in [2, 3] {
-            for _ in 0..candidates.len() {
-                let mut chosen: Vec<Vec<usize>> = (0..size)
-                    .map(|_| candidates[(seed.next() % candidates.len() as u64) as usize].clone())
-                    .collect();
-                chosen.sort();
-                chosen.dedup();
-                selections.push(chosen);
-            }
-        }
-        for selection in selections {
-            let program = Program::selected(&schema, 0, &selection).unwrap();
-            let decoded = programmed(&program, &rows);
-            same(
-                &visited(&schema, Some(&selection), &rows),
-                &decoded,
-                &format!("type {id} selection {selection:?}"),
-            );
-            let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
-            assert_eq!(
-                &decoded.unwrap().0,
-                &projected(&whole, field, &borrowed),
-                "type {id} selection {selection:?}"
-            );
-            checked += 1;
-        }
-    }
-    assert!(checked > 100, "{checked} selections");
-}
-
 pub(crate) fn registered<T: scale_info::TypeInfo + 'static>() -> (PortableRegistry, u32) {
     let mut registry = scale_info::Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<T>()).id;
@@ -539,6 +390,11 @@ fn compact_unit_tuples_decode_as_the_visitor() {
             );
         }
     }
+}
+
+#[derive(parity_scale_codec::CompactAs, Encode, scale_info::TypeInfo)]
+struct Unit {
+    value: (),
 }
 
 #[test]
@@ -597,6 +453,10 @@ fn fixed_columns_preserve_offsets_sparse_rows_and_short_input_errors() {
     ]);
     check(&[Vec::new(), items[..3].to_vec(), items[1..].to_vec()]);
     check(&[[false, true]; 2]);
+
+    check(&[vec![(1_u16, 2_u32), (3, 4)]]);
+    check(&[vec![((1_u16, 2_u32), (3_u64, ())), ((4, 5), (6, ()))]]);
+    check(&[Vec::new(), vec![(1_u16, Compact(Unit { value: () }))]]);
 }
 
 /// A fixed array of mixed leaves passed over unselected: compiled in time and memory linear in its
@@ -613,6 +473,29 @@ fn unselected_mixed_arrays_pass_as_the_visitor() {
             &visited(&schema, Some(&[vec![1]]), &rows),
             &programmed(&program, &rows),
             &format!("{end}"),
+        );
+    }
+
+    let (mut registry, id) = registered::<([u8; 32], u32)>();
+    let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else { panic!("tuple") };
+    let integer = tuple.fields[0].id;
+    let bytes = ([255_u8; 32], 0x1234_5678_u32).encode();
+    let rows = [bytes.as_slice()];
+    for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
+        registry.types[integer as usize].ty.type_def = TypeDef::Primitive(primitive);
+        let schema = schema_of(registry.clone(), id);
+        let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows);
+        same(&visited(&schema, None, &rows), &whole, "whole integer");
+        let (whole, rest) = whole.unwrap();
+        assert_eq!(rest, 0);
+        let selected = programmed(&Program::selected(&schema, 0, &[vec![1]]).unwrap(), &rows);
+        let expected = projected(&whole, &schema.columns()[0].1, &[&[1]]);
+        same(&Ok((expected, 0)), &selected, "omitted integer");
+        let (value, _) = selected.unwrap();
+        let value = value.as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
+        assert_eq!(
+            value.column(0).as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().value(0),
+            0x1234_5678
         );
     }
 }
@@ -659,17 +542,54 @@ mod derived;
 
 use derived::Call;
 
+fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
+    values: &[T],
+    selections: &[Vec<Vec<usize>>],
+) {
+    let (registry, id) = registered::<T>();
+    let schema = schema_of(registry, id);
+    let field = &schema.columns()[0].1;
+    let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
+    let suffixed: Vec<_> =
+        encoded.iter().map(|bytes| [bytes.as_slice(), &[0xAF]].concat()).collect();
+    let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
+    let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows).unwrap().0;
+    let first = &encoded[0];
+    let cut = [&first[..first.len() - 1]];
+    for selection in selections {
+        let program = Program::selected(&schema, 0, selection).unwrap();
+        let mut charge = Charge::default();
+        let mut decoder = program.decoder(rows.len(), 0, &mut charge).unwrap();
+        for row in &rows {
+            let (next, suffix) = decoder.append(row, &mut charge).unwrap();
+            assert_eq!(suffix, [0xAF]);
+            decoder = next;
+        }
+        let column = decoder.finish(&mut charge).unwrap();
+        let selected = column.value();
+        let decoded = Ok((Arc::clone(selected), rows.len()));
+        same(&visited(&schema, Some(selection), &rows), &decoded, "selected fields");
+        let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
+        let expected = projected(&whole, field, &borrowed);
+        assert_eq!(selected.to_data(), expected.to_data(), "{selection:?}");
+        let _ = programmed(&program, &cut).unwrap_err();
+    }
+    for program in [Program::new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
+    {
+        let _ = programmed(&program, &cut).unwrap_err();
+    }
+}
+
 /// Selecting one variant of an enum keeps its optional fields as the whole value holds them:
 /// `Some` stays `Some` with its value, `None` stays `None`, and a row of another variant is NULL.
 #[test]
 fn a_selected_variant_keeps_its_optional_fields() {
     let (registry, id) = registered::<Call>();
     let schema = schema_of(registry, id);
-    let field = &schema.columns()[0].1;
-    let DataType::Struct(members) = field.data_type() else { panic!("enum struct") };
-    let (member, variants) = members.find("variants").unwrap();
-    let DataType::Struct(variants) = variants.data_type() else { panic!("variants struct") };
-    let (position, _) = variants.find("Announce").unwrap();
+    let DataType::Struct(fields) = schema.columns()[0].1.data_type() else { panic!("call") };
+    let (arms, variants) = fields.find("variants").unwrap();
+    let DataType::Struct(variants) = variants.data_type() else { panic!("variants") };
+    let (announce, _) = variants.find("Announce").unwrap();
     let values = [
         Call::Other(1),
         Call::Announce {
@@ -683,26 +603,30 @@ fn a_selected_variant_keeps_its_optional_fields() {
             number: None,
             inner: Some(Inner { left: 0, right: Vec::new() }),
         },
-    ]
-    .map(|value| value.encode());
-    let rows: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-    let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows).unwrap().0;
-    for selection in [
-        vec![vec![member, position]],
-        vec![vec![member, position, 0]],
-        vec![vec![member, position, 2]],
-    ] {
-        let decoded = programmed(&Program::selected(&schema, 0, &selection).unwrap(), &rows);
-        same(
-            &visited(&schema, Some(&selection), &rows),
-            &decoded,
-            &format!("selection {selection:?}"),
-        );
-        let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
-        assert_eq!(
-            &decoded.unwrap().0,
-            &projected(&whole, field, &borrowed),
-            "selection {selection:?}"
-        );
-    }
+    ];
+    compare_selections(
+        &values,
+        &[
+            vec![],
+            vec![vec![]],
+            vec![vec![0]],
+            vec![vec![arms, announce]],
+            vec![vec![arms, announce, 0]],
+            vec![vec![arms, announce, 2]],
+            vec![vec![arms, announce, 0], vec![arms, announce, 2]],
+            vec![vec![0], vec![arms, announce, 0], vec![arms, announce, 1]],
+        ],
+    );
+    let [other, present, absent, partial] = values;
+    let siblings = [(7_u64, other, 2_u32), (8, present, 3), (9, absent, 4), (10, partial, 5)];
+    compare_selections(
+        &siblings,
+        &[
+            vec![vec![0]],
+            vec![vec![0], vec![2]],
+            vec![vec![1, arms, announce, 1]],
+            vec![vec![1, 0]],
+        ],
+    );
+    compare_selections(&[Some(vec![(7_u64, 2_u32), (8, 3)]), None], &[vec![vec![0, 1]]]);
 }

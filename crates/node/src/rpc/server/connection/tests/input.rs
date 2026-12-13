@@ -470,7 +470,7 @@ async fn websocket_answer(stream: &mut TcpStream) -> Value {
     websocket_value(stream).await
 }
 
-async fn websocket_value(stream: &mut TcpStream) -> Value {
+pub(crate) async fn websocket_value(stream: &mut TcpStream) -> Value {
     loop {
         let opcode = stream.read_u8().await.unwrap();
         assert_eq!(opcode & 0x80, 0x80, "a final response frame");
@@ -664,7 +664,8 @@ async fn every_socket(occupancy: Occupancy) {
     #[expect(clippy::disallowed_types, reason = "the callbacks count answers for the polling test")]
     let completed = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
-    let methods = checking_module(&root, &entered, &completed, &release);
+    let module = checking_module(&root, &entered, &completed, &release);
+    let methods = Arc::new(Methods::from(module));
     let local = tokio::task::LocalSet::new();
     let mut serving = Vec::new();
     let mut clients = Vec::new();
@@ -836,7 +837,7 @@ fn checking_module(
     entered: &Arc<AtomicUsize>,
     completed: &Arc<AtomicUsize>,
     release: &Arc<Semaphore>,
-) -> Arc<Methods> {
+) -> RpcModule<()> {
     let counted = Arc::clone(entered);
     let released = Arc::clone(release);
     let finished = Arc::clone(completed);
@@ -867,7 +868,7 @@ fn checking_module(
             }
         })
         .unwrap();
-    Arc::new(Methods::from(module))
+    module
 }
 
 #[expect(
@@ -933,6 +934,58 @@ async fn full_input_root_pauses_both_listeners_without_losing_requests() {
 #[tokio::test]
 async fn every_socket_shares_one_input_byte_ceiling_across_both_listeners() {
     every_socket(Occupancy::Free).await;
+
+    let mut config = crate::rpc::server::tests::configuration();
+    let endpoint = crate::rpc::server::tests::endpoint(&config, "127.0.0.1:0".parse().unwrap());
+    config.addr = Some(vec![endpoint; LISTENERS]);
+    let bound = crate::rpc::server::bind(&config).unwrap();
+    let root = Arc::clone(bound.input());
+    #[expect(clippy::disallowed_types, reason = "the listener callbacks count entries and answers")]
+    let (entered, completed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let release = Arc::new(Semaphore::new(0));
+    let (server, _methods) = crate::rpc::server::start(
+        &std::sync::Weak::new(),
+        bound,
+        None,
+        &tokio::runtime::Handle::current(),
+        checking_module(&root, &entered, &completed, &release),
+        Vec::new(),
+        None,
+        Arc::new(Semaphore::new(2)),
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let [first, second] = server.listen_addrs() else { panic!("two listeners") };
+    let mut http = TcpStream::connect(*first).await.unwrap();
+    let mut ws = TcpStream::connect(*second).await.unwrap();
+    let (packet, ws_bytes) = sized_request(1, Transport::WebSocket, 4096);
+    let (post, http_bytes) = sized_request(2, Transport::Http, 8192);
+    wait::completed("both listeners draw input credit and return their replies", async {
+        ws.write_all(&packet).await.unwrap();
+        upgrade(&mut ws).await;
+        until_completed(&entered, 1).await;
+        assert!(root.remaining() <= root.limit() - ws_bytes);
+        http.write_all(&post).await.unwrap();
+        until_completed(&entered, 2).await;
+        assert!(root.remaining() <= root.limit() - ws_bytes - http_bytes);
+        let mut grant = std::pin::pin!(root.charge_wait(root.remaining() + 1));
+        assert!(futures::poll!(grant.as_mut()).is_pending());
+        release.add_permits(2);
+        assert_eq!(
+            websocket_value(&mut ws).await,
+            json!({"jsonrpc":"2.0","id":1,"result":ws_bytes})
+        );
+        assert_eq!(
+            crate::rpc::server::connection::tests::answer(&mut http, &mut Vec::new()).await,
+            json!({"jsonrpc":"2.0","id":2,"result":http_bytes})
+        );
+        drop(grant.await.unwrap());
+        assert_eq!(completed.load(Ordering::Relaxed), 2);
+    })
+    .await;
+    let stopped = server.handle().clone();
+    drop((http, ws, server));
+    wait::completed("the RPC server stops", stopped.stopped()).await;
 }
 
 #[derive(Clone, Copy)]

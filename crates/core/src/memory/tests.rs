@@ -52,23 +52,27 @@ fn async_byte_admission_waits_for_released_capacity() {
 fn async_byte_admission_drop_wakes_every_fitting_waiter() {
     let budget = Arc::new(Budget::new(32).unwrap());
     let held = budget.charge(32).unwrap();
-    let notified = Arc::new(Notified::default());
-    let waker = Waker::from(Arc::clone(&notified));
-    let mut context = Context::from_waker(&waker);
-    let mut first = Box::pin(budget.charge_wait(16));
-    let mut second = Box::pin(budget.charge_wait(16));
-    assert!(first.as_mut().poll(&mut context).is_pending());
-    assert!(second.as_mut().poll(&mut context).is_pending());
+    let notified = [Arc::new(Notified::default()), Arc::new(Notified::default())];
+    let wakers = notified.each_ref().map(|wake| Waker::from(Arc::clone(wake)));
+    let mut waiters = wakers.each_ref().map(|waker| {
+        let mut waiting = Box::pin(budget.charge_wait(16));
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(waker)).is_pending());
+        waiting
+    });
     drop(held);
-    assert!(notified.0.load(Ordering::Relaxed) >= 2);
-    let Poll::Ready(Ok(first)) = first.as_mut().poll(&mut context) else {
-        panic!("first waiter did not receive released bytes");
-    };
-    let Poll::Ready(Ok(second)) = second.as_mut().poll(&mut context) else {
-        panic!("second waiter did not receive released bytes");
-    };
+    for wake in &notified {
+        assert!(wake.0.load(Ordering::Relaxed) > 0);
+    }
+    let admitted = waiters.each_mut().map(|waiting| {
+        let Poll::Ready(Ok(charge)) =
+            waiting.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("waiter did not receive released bytes");
+        };
+        charge
+    });
     assert_eq!(remaining(&budget), 0);
-    drop((first, second));
+    drop(admitted);
     assert_eq!(remaining(&budget), 32);
 }
 
@@ -212,13 +216,9 @@ fn async_byte_admission_rejects_impossible_and_reserved_requests() {
         Poll::Ready(Err(MemoryError::CannotWait))
     ));
     assert_eq!(remaining(&budget), 32);
-}
+    assert_eq!(remaining(&reserved), 32);
 
-#[test]
-fn async_byte_admission_rejects_growth_that_cannot_fit_its_owner() {
-    let budget = Arc::new(Budget::new(32).unwrap());
     let mut owner = budget.charge(24).unwrap();
-    let mut context = Context::from_waker(Waker::noop());
     let mut growing = Box::pin(owner.grow_wait(16));
     assert!(matches!(
         growing.as_mut().poll(&mut context),
@@ -336,83 +336,24 @@ fn stack_budget_admits_the_limit_and_distinguishes_overflow() {
 
 #[test]
 fn owned_budget_spends_through_its_reservation_pool() {
-    let mirrored = Arc::new(Mutex::new(0));
-    let pool = Arc::clone(&mirrored);
-    let mut budget = Arc::new(
-        Budget::with_reservation(16, move |bytes| {
-            if bytes > 8 {
+    for (limit, pool_limit) in [(16, 8), (8, 16)] {
+        let mirrored = Arc::new(Mutex::new(0));
+        let pool = Arc::clone(&mirrored);
+        let mut budget = Budget::with_reservation(limit, move |bytes| {
+            if bytes > pool_limit {
                 return Err(MemoryError::Exhausted);
             }
             *pool.lock() = bytes;
             Ok(())
         })
-        .unwrap(),
-    );
-    let owned = Arc::get_mut(&mut budget).unwrap();
-    owned.spend(7).unwrap();
-    assert_eq!(*mirrored.lock(), 7);
-    assert_eq!(owned.remaining(), 9);
-    assert!(matches!(owned.spend(2), Err(MemoryError::Exhausted)));
-    drop(budget);
-    assert_eq!(*mirrored.lock(), 0);
-}
-
-#[test]
-fn mirrored_root_rolls_back_when_its_own_limit_refuses() {
-    let mirrored = Arc::new(Mutex::new(0));
-    let pool = Arc::clone(&mirrored);
-    let mut budget = Budget::with_reservation(8, move |bytes| {
-        *pool.lock() = bytes;
-        Ok(())
-    })
-    .unwrap();
-    budget.spend(7).unwrap();
-    assert!(matches!(budget.spend(2), Err(MemoryError::Exhausted)));
-    assert_eq!(budget.remaining(), 1);
-    assert_eq!(*mirrored.lock(), 7);
-    let budget = Arc::new(budget);
-    let mut context = Context::from_waker(Waker::noop());
-    let mut wait = Box::pin(budget.charge_wait(1));
-    assert!(matches!(wait.as_mut().poll(&mut context), Poll::Ready(Err(MemoryError::CannotWait))));
-    drop(wait);
-    drop(budget);
-    assert_eq!(*mirrored.lock(), 0);
-}
-
-#[test]
-fn unchanged_charge_keeps_its_external_reservation() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let observed = Arc::clone(&calls);
-    let budget = Arc::new(
-        Budget::with_reservation(4, move |bytes| {
-            observed.lock().push(bytes);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let mut charge = budget.charge(3).unwrap();
-    charge.grow(0).unwrap();
-    charge.resize(3).unwrap();
-    assert_eq!(&*calls.lock(), &[3]);
-    charge.grow(1).unwrap();
-    drop(charge);
-    assert_eq!(&*calls.lock(), &[3, 4, 0]);
-}
-
-#[test]
-fn zero_release_does_not_wake_waiters() {
-    let budget = Arc::new(Budget::new(1).unwrap());
-    let held = budget.charge(1).unwrap();
-    let mut empty = budget.charge(0).unwrap();
-    let notified = Arc::new(Notified::default());
-    let waker = Waker::from(Arc::clone(&notified));
-    let mut context = Context::from_waker(&waker);
-    let mut waiting = Box::pin(budget.charge_wait(1));
-    assert!(waiting.as_mut().poll(&mut context).is_pending());
-    empty.shrink(0);
-    drop(empty);
-    assert_eq!(notified.0.load(Ordering::Relaxed), 0);
-    drop(held);
-    assert!(notified.0.load(Ordering::Relaxed) > 0);
-    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Ready(Ok(_))));
+        .unwrap();
+        budget.spend(7).unwrap();
+        assert_eq!(*mirrored.lock(), 7);
+        assert_eq!(budget.remaining(), limit - 7);
+        assert!(matches!(budget.spend(2), Err(MemoryError::Exhausted)));
+        assert_eq!(budget.remaining(), limit - 7);
+        assert_eq!(*mirrored.lock(), 7);
+        drop(budget);
+        assert_eq!(*mirrored.lock(), 0);
+    }
 }

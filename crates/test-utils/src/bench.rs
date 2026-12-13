@@ -9,6 +9,16 @@ use core::cell::Cell;
 use core::hint::black_box;
 use std::io;
 
+pub mod counts;
+
+/// A scratch store directory with a staging area for history files.
+pub fn store_directory() -> crate::directory::Scratch {
+    let directory = crate::directory::scratch();
+    std::fs::create_dir(directory.path().join("pending"))
+        .expect("the pending directory is created");
+    directory
+}
+
 /// Which measurements can be checked for one subject.
 ///
 /// * `Direct` checks all four resource counters because only the subject can change them.

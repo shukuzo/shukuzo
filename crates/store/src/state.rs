@@ -494,7 +494,6 @@ pub(crate) fn successor(
     previous: &MerkleValues,
     rows: MerkleDelta,
 ) -> Result<MerkleValues, StoreError> {
-    crate::probe::count(crate::probe::Site::MerkleViewed, 1);
     Ok(previous.apply(rows, |key, _| key.len() * 2)?)
 }
 

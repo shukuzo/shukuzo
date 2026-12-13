@@ -906,7 +906,7 @@ fn history(
     }
 
     crate::availability::tests::assert_intervals(&receiver);
-    let visible = receiver.availability(first..=end).unwrap();
+    let visible = receiver.availability(first..=end, receiver.head().unwrap().0).unwrap();
     let required = BTreeSet::from([code.clone()]);
     assert_eq!(
         crate::availability::require(&visible, &required).unwrap_err().kind(),
@@ -960,7 +960,7 @@ fn prepared_index(
         .history(
             &head,
             &[crate::import::Requested {
-                entries: Some(BTreeSet::from([index.clone()])),
+                entries: BTreeSet::from([index.clone()]),
                 blocks: blocks.clone(),
             }],
             None,

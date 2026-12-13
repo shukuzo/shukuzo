@@ -64,8 +64,6 @@ pub(crate) enum SqlError {
     Read(StoreError),
     /// The query's memory pool refused a reservation.
     Reserve(Box<DataFusionError>),
-    /// The allocator refused capacity for the state fold.
-    ReserveRows(std::collections::TryReserveError),
     /// A size does not fit its type.
     SizeOverflow,
     /// The statement holds more bytes than a statement may.
@@ -104,7 +102,6 @@ impl SqlError {
             Self::CountOverflow
             | Self::OutOfMemory
             | Self::Reserve(_)
-            | Self::ReserveRows(_)
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
@@ -154,9 +151,7 @@ impl fmt::Display for SqlError {
             Self::MissingHistory { head } => {
                 write!(f, "requested history exceeds imported head {head}")
             }
-            Self::OutOfMemory | Self::ReserveRows(_) => {
-                f.write_str("allocator refused the request")
-            }
+            Self::OutOfMemory => f.write_str("allocator refused the request"),
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => fmt::Display::fmt(source, f),
             // reason: the pool words its refusal whole, so the reservation adds nothing to it.
@@ -189,7 +184,6 @@ impl error::Error for SqlError {
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
             Self::Reserve(source) => Some(source.as_ref()),
-            Self::ReserveRows(source) => Some(source),
             Self::CountOverflow
             | Self::InvalidRange
             | Self::InvalidTimestamp { block: _ }

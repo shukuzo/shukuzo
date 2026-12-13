@@ -1,9 +1,10 @@
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
-use shukuzo_core::merkle::StorageBytes;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
@@ -78,10 +79,17 @@ pub(crate) fn metadata(store: &Arc<Store>, head: &Finalized, context: CallContex
 pub(crate) fn places(store: &Arc<Store>, range: RangeInclusive<u32>, run: impl Fn(&str)) {
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = store.first_complete_block().unwrap()..=*range.end();
-    let requested = [Requested { entries: None, blocks: blocks.clone() }];
     let sources = || {
+        let entries: BTreeSet<Entry> = store
+            .availability(blocks.clone(), head.header().number)
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.available.iter())
+            .filter(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_)))
+            .cloned()
+            .collect();
+        let requested = [Requested { entries: entries.clone(), blocks: blocks.clone() }];
         let history = store.history(&head, &requested, None).unwrap();
-        let (entries, _charge) = history.entries(&blocks).unwrap();
         let mut files = 0;
         for entry in &entries {
             history

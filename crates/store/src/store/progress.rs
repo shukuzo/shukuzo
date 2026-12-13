@@ -204,7 +204,8 @@ impl Future for Changed {
 mod tests {
     use core::error;
     use core::pin::Pin;
-    use core::task::{Context, Poll};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::task::{Context, Poll, Waker};
     use core::time::Duration;
     use std::sync::Arc;
 
@@ -215,6 +216,14 @@ mod tests {
         /// A bare listener, for tests that observe whether a waiter has registered.
         pub(crate) fn probe(&self) -> super::EventListener {
             self.committed.listen()
+        }
+    }
+
+    struct Woken(AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
         }
     }
 
@@ -254,9 +263,13 @@ mod tests {
         let mut pending = progress.changed().unwrap();
         let mut unpolled = progress.changed().unwrap();
         let blocking = progress.changed().unwrap();
-        let mut context = Context::from_waker(core::task::Waker::noop());
+        let signal = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut context = Context::from_waker(&waker);
         assert!(Pin::new(&mut pending).poll(&mut context).is_pending());
+        assert!(!signal.0.load(Ordering::Relaxed));
         let error = fail(&progress, failure());
+        assert!(signal.0.load(Ordering::Relaxed));
         let same = |ended: Result<(), StoreError>| own(ended, &error);
         let Poll::Ready(woken) = Pin::new(&mut pending).poll(&mut context) else {
             panic!("a pending wait was not woken by the failure");
@@ -332,9 +345,13 @@ mod tests {
         let mut pending = progress.changed().unwrap();
         let mut unpolled = progress.changed().unwrap();
         let blocking = progress.changed().unwrap();
-        let mut context = Context::from_waker(core::task::Waker::noop());
+        let signal = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut context = Context::from_waker(&waker);
         assert!(Pin::new(&mut pending).poll(&mut context).is_pending());
+        assert!(!signal.0.load(Ordering::Relaxed));
         assert!(stopping(progress.end(End::Stopping(Cause::Terminate)), Cause::Terminate));
+        assert!(signal.0.load(Ordering::Relaxed));
         let orderly = |waited: Result<(), StoreError>| {
             let error = waited.unwrap_err();
             error.kind() == crate::ErrorKind::Ended
@@ -352,7 +369,7 @@ mod tests {
         #[expect(
             clippy::disallowed_methods,
             reason = "the waiter is not joined, so a wait the stop does not end fails at the \
-                      bounded receive instead of hanging the test"
+                  bounded receive instead of hanging the test"
         )]
         let _ = std::thread::spawn(move || done.send(blocking.wait()).unwrap());
         assert!(orderly(waited.recv_timeout(Duration::from_secs(10)).unwrap()));
@@ -372,14 +389,6 @@ mod tests {
             "the store's own failure during a stop is its end"
         );
         assert!(own(progress.changed().map(drop), &closing));
-    }
-
-    /// A crossing follows the orderly row of `End`'s transitions: it ends a progress with none,
-    /// reaches every wait as `ErrorKind::Ended` naming its set and block, keeps itself against a
-    /// stop and another worker's failure, gives way only to the store's own failure, and leaves a
-    /// stop or a failure already set.
-    #[test]
-    fn a_crossing_is_an_orderly_end() {
         let crossed = |end: End| matches!(end, End::Crossed { set: 7, block: 2 });
         let crossing = || End::Crossed { set: 7, block: 2 };
         let progress = Progress::start();

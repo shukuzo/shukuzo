@@ -28,7 +28,7 @@ type Sdk = BTreeMap<H256, InMemoryBackend<BlakeTwo256>>;
 const CHILDREN: [&[u8]; 4] = [b"a", b"a0", b"ap", b"aq"];
 
 /// A runtime declaring `version`.
-fn code(version: StateVersion) -> Vec<u8> {
+pub(crate) fn code(version: StateVersion) -> Vec<u8> {
     let system = u8::from(version);
     let declared = shukuzo_test_support::runtime::version(
         "head",

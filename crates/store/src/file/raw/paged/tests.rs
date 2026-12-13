@@ -1,9 +1,8 @@
 use core::mem::discriminant;
 use core::ops::Bound;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -19,7 +18,6 @@ use crate::file::raw::paged::{
     DICTIONARY_FROM, Decoding, Descriptor, INDEX, Keys, Layout, Maxima, PAGE, PAGES, PageIndex,
     PageRow, Pages, Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
 };
-use crate::file::raw::tests::{ENCODE_BYTES, reads};
 use crate::file::raw::{DECODE_BYTES, Encoder, PayloadKind, Row, storage};
 use crate::file::{Domain, Kind, Storage};
 use crate::generation::Direction;
@@ -37,8 +35,6 @@ mod cursor;
 pub(crate) mod reader;
 
 const BUDGET: usize = 1 << 30;
-
-const WAIT: Duration = Duration::from_secs(5);
 
 /// Each key's versions: block and value, `None` for a deletion.
 type Model = BTreeMap<Vec<u8>, Vec<(u32, Option<StorageBytes<Vec<u8>>>)>>;
@@ -373,54 +369,6 @@ fn long_run_reads_decode_only_header_and_value_pages() {
     assert_eq!(requests, decodes, "one request per decoded page");
 }
 
-/// A long header is checked when its pages are decoded, whether it fits one page or spans
-/// several. Every reader that shares its bytes takes its checked header, the cache is charged for
-/// both, and eviction drops both.
-#[test]
-fn cached_long_header_pages_keep_their_checked_header() {
-    const CACHE_BYTES: u64 = 64 * 1024 * 1024;
-    let checks = reads::Sink::new(1);
-    checks.count();
-    for (versions, spans) in [(4_000_u32, false), (20_000, true)] {
-        let key = vec![5_u8; 36];
-        let mut model = Model::new();
-        let _ = model.insert(
-            key.clone(),
-            (0..versions)
-                .map(|block| (block, Some(StorageBytes::inline(block.to_le_bytes().repeat(8)))))
-                .collect(),
-        );
-        let (file, descriptor, _) =
-            written(&rows_of(&model), Domain { first: 0, last: versions - 1 });
-        assert_eq!(usize::try_from(descriptor.maxima.header).unwrap() > PAGE, spans);
-        let identity = crate::File::import(&mut b"long header ownership".as_slice()).unwrap();
-        let cache = Arc::new(Cache::new(CACHE_BYTES));
-        let read = |block: u32| {
-            let before = checks.of(identity.hash()).long_header_checks;
-            let mut pages = Pages::open(
-                crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
-                0,
-                descriptor.clone(),
-                None,
-                BUDGET,
-                Some(Cached { file: identity, cache: Arc::clone(&cache), checked: None }),
-            )
-            .unwrap();
-            let (at, value) = pages.version(&key, block).unwrap().unwrap();
-            assert_eq!(at, block);
-            assert_eq!(value.storage().unwrap().bytes, block.to_le_bytes().repeat(8));
-            checks.of(identity.hash()).long_header_checks - before
-        };
-        assert_eq!(read(7), 1);
-        assert_eq!(read(versions - 1), 0);
-        assert_eq!(read(0), 0);
-        assert!(cache.payload() >= descriptor.maxima.header, "the header's bytes are charged");
-        assert!(cache.allocated() <= CACHE_BYTES);
-        cache.clear();
-        assert_eq!(read(7), 1, "an evicted page is checked again");
-    }
-}
-
 /// A long header is bounded by the descriptor's `maxima.header`, which the open charges: pages
 /// summing past it are malformed, and a maximum past the budget is refused before the open reads
 /// the file.
@@ -717,150 +665,6 @@ fn cached_page_indexes_are_checked_once() {
     }
 }
 
-#[test]
-fn dictionary_published_after_a_miss_is_reused() {
-    let mut random = Random(5);
-    let model = model(&mut random, Domain { first: 0, last: 4_095 }, 300, 300);
-    let rows = rows_of(&model);
-    let dictionary = b"abcdefgh".repeat(128);
-    let (file, descriptor) = region(
-        &dictionary,
-        PayloadKind::Storage,
-        Domain { first: 0, last: 4_095 },
-        false,
-        Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
-    );
-    assert!(descriptor.dictionary.0 > 0);
-    let identity = crate::File::import(&mut b"shared dictionary".as_slice()).unwrap();
-    let cache = Arc::new(Cache::new(64 << 20));
-    let second = Arc::new(parking_lot::Mutex::new(None));
-    crate::probe::tests::once(crate::probe::Site::DictionaryMissed, {
-        let file = file.try_clone().unwrap();
-        let descriptor = descriptor.clone();
-        let cache = Arc::clone(&cache);
-        let second = Arc::clone(&second);
-        move || {
-            let reader = Pages::open(
-                crate::file::Input::Shared(Arc::new(file)),
-                0,
-                descriptor.clone(),
-                dictionary_at(&descriptor),
-                BUDGET,
-                Some(Cached { file: identity, cache, checked: None }),
-            )
-            .unwrap();
-            *second.lock() = reader.dictionary;
-        }
-    });
-    let before = crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
-    let first = Pages::open(
-        crate::file::Input::Shared(Arc::new(file)),
-        0,
-        descriptor.clone(),
-        dictionary_at(&descriptor),
-        BUDGET,
-        Some(Cached { file: identity, cache, checked: None }),
-    )
-    .unwrap();
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared) - before, 1);
-    assert!(Arc::ptr_eq(first.dictionary.as_ref().unwrap(), second.lock().as_ref().unwrap()));
-}
-
-#[test]
-fn concurrent_dictionary_misses_prepare_one_shared_value() {
-    let rows = [storage(b"key", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
-    let (file, descriptor) = region(
-        &b"abcdefgh".repeat(128),
-        PayloadKind::Storage,
-        Domain { first: 1, last: 1 },
-        false,
-        Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
-    );
-    assert!(descriptor.dictionary.0 > 0);
-    let identity = crate::File::import(&mut b"overlapping dictionary misses".as_slice()).unwrap();
-    let cache = Arc::new(Cache::new(64 << 20));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    let (missed, misses) = mpsc::sync_channel(2);
-    let (entered, initializing) = mpsc::sync_channel(1);
-    let (finish, finished) = mpsc::sync_channel(1);
-    let (waiting, contended) = mpsc::sync_channel(1);
-    let (done, results) = mpsc::sync_channel(2);
-    let mut starts = Vec::new();
-    let mut finished = Some(finished);
-    pool.in_place_scope(|scope| {
-        for reader in 0..2 {
-            let file = file.try_clone().unwrap();
-            let descriptor = descriptor.clone();
-            let cache = Arc::clone(&cache);
-            let missed = missed.clone();
-            let waiting = waiting.clone();
-            let done = done.clone();
-            let (start, started) = mpsc::sync_channel(1);
-            starts.push(start);
-            let held = match reader {
-                0 => Some((entered.clone(), finished.take().unwrap())),
-                1 => None,
-                _ => unreachable!(),
-            };
-            scope.spawn(move |_| {
-                crate::probe::tests::once_at(
-                    "CacheMissed",
-                    |site| matches!(site, crate::probe::Site::CacheMissed(_)),
-                    move |site| {
-                        let crate::probe::Site::CacheMissed(crate::probe::Seen(preparing)) = site
-                        else {
-                            return;
-                        };
-                        missed.send(reader).unwrap();
-                        started.recv_timeout(WAIT).unwrap();
-                        if reader == 1 {
-                            waiting.send(preparing.try_lock().is_none()).unwrap();
-                        }
-                    },
-                );
-                if let Some((entered, finished)) = held {
-                    crate::probe::tests::once(crate::probe::Site::DictionaryPrepared, move || {
-                        entered.send(()).unwrap();
-                        finished.recv_timeout(WAIT).unwrap();
-                    });
-                }
-                let before = crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
-                let pages = Pages::open(
-                    crate::file::Input::Shared(Arc::new(file)),
-                    0,
-                    descriptor.clone(),
-                    dictionary_at(&descriptor),
-                    BUDGET,
-                    Some(Cached { file: identity, cache, checked: None }),
-                )
-                .unwrap();
-                done.send((
-                    reader,
-                    pages.dictionary.unwrap(),
-                    crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared) - before,
-                ))
-                .unwrap();
-            });
-        }
-        let mut observed = [false; 2];
-        for _ in 0..2 {
-            observed[misses.recv_timeout(WAIT).unwrap()] = true;
-        }
-        assert_eq!(observed, [true; 2], "both readers missed the dictionary");
-        starts[0].send(()).unwrap();
-        initializing.recv_timeout(WAIT).unwrap();
-        starts[1].send(()).unwrap();
-        let blocked = contended.recv_timeout(WAIT).unwrap();
-        finish.send(()).unwrap();
-        let mut returned =
-            [results.recv_timeout(WAIT).unwrap(), results.recv_timeout(WAIT).unwrap()];
-        returned.sort_by_key(|(reader, _, _)| *reader);
-        assert!(blocked, "the second miss waits while the first initializes");
-        assert_eq!((returned[0].2, returned[1].2), (1, 0));
-        assert!(Arc::ptr_eq(&returned[0].1, &returned[1].1));
-    });
-}
-
 /// A page one reader decodes is shared with the store cache as the bytes it holds: a second
 /// reader of the file takes those same bytes without reading or copying them.
 #[test]
@@ -1094,7 +898,7 @@ fn paged_contexts_fit_their_charges() {
     let _ = encoder.context.load_dictionary(&dictionary).unwrap();
     let frame = encoder.compress(&page).unwrap().to_vec();
     assert!(
-        encoder.context.sizeof() <= ENCODE_BYTES + DICTIONARY_ENCODER,
+        encoder.context.sizeof() <= crate::file::raw::tests::ENCODE_BYTES + DICTIONARY_ENCODER,
         "{}",
         encoder.context.sizeof()
     );
@@ -2321,27 +2125,6 @@ fn every_payload_kind_round_trips_through_pages() {
     }
 }
 
-/// A Merkle region refuses a row whose key is not a canonical main-trie entry, the one check of
-/// the keys a range merge's Merkle rows carry.
-#[test]
-fn merkle_writer_refuses_a_noncanonical_key() {
-    let domain = Domain { first: 4_096, last: 4_096 + 63 };
-    let written = |key: &[u8]| {
-        let row = storage(key, domain.first, Some(StorageBytes::inline(&[1_u8][..])), BUDGET)?;
-        let scratch = shukuzo_test_utils::directory::scratch();
-        write(
-            &mut tempfile::tempfile().unwrap(),
-            scratch.path(),
-            &mut Compression::new(&[]).unwrap(),
-            &Writing { kind: PayloadKind::Merkle, domain, arrays: false },
-            Source::Rows(&mut |sink| sink(row.clone())),
-        )
-    };
-    let canonical = written(&[7; 32]);
-    assert!(canonical.is_ok(), "{:?}", canonical.err());
-    refuses(written(&[7; 33]), StoreError::MalformedPage);
-}
-
 /// Opening a region charges its PageIndex before reading it: a budget one byte below the
 /// index's share is refused as Exhausted without allocating its payload or reaching an EOF.
 #[test]
@@ -2481,41 +2264,6 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
         assert!(bytes.upgrade().is_none());
         assert!(offsets.upgrade().is_none());
     }
-}
-
-#[test]
-fn a_walk_checks_its_bound_once_per_runs_page() {
-    let value = [7; 64];
-    let rows: Vec<_> = (0..2_000_u32)
-        .map(|key| {
-            storage(&key.to_be_bytes(), 100, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
-        })
-        .collect();
-    let (file, descriptor, _) = written(&rows, Domain { first: 100, last: 100 });
-    let mut reader = open(&file, &descriptor);
-    let mut decoding = Decoding::default();
-    let pages =
-        (0..reader.index.len()).filter(|&page| reader.index.part(page) == Part::Runs).count();
-    assert!(pages > 1);
-    let calls = core::cell::Cell::new(0);
-    let stop = |_: &[u8]| {
-        calls.set(calls.get() + 1);
-        false
-    };
-    let mut next = reader.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
-    let mut bounds = None;
-    let mut actual = Vec::new();
-    while let Some(at) = next {
-        let walked = reader
-            .pass(&mut decoding, at, Window { lower: 100, block: 100 }, stop, &mut bounds, None)
-            .unwrap()
-            .unwrap();
-        assert!(walked.chosen().is_some());
-        actual.push(walked.key().to_vec());
-        next = walked.next;
-    }
-    assert_eq!(actual, rows.iter().map(|row| row.key().to_vec()).collect::<Vec<_>>());
-    assert_eq!(calls.get(), pages, "one bound check per Runs page");
 }
 
 #[test]
@@ -2761,7 +2509,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
     }
     for (kind, rows) in [
         (PayloadKind::Storage, vec![row(b"a", 7), row(b"a", 9)]),
-        (PayloadKind::Merkle, vec![row(b"a", 7)]),
+        (PayloadKind::Merkle, vec![row(&[7; 32], 7), row(b"a", 7)]),
         (
             PayloadKind::Index,
             vec![

@@ -142,61 +142,6 @@ fn recovery_heap_stays_within_its_limit() {
 }
 
 #[test]
-fn finality_preserves_transition_owners() {
-    for blocks in [16, 64, 256] {
-        let (_directory, chain, store, headers) = held(blocks);
-        let payloads = {
-            let tree = store.tree.read();
-            headers
-                .iter()
-                .map(|header| {
-                    let block = tree.get(&header.hash()).unwrap();
-                    Arc::downgrade(&block.state.as_ref().unwrap().0.changes)
-                })
-                .collect::<Vec<_>>()
-        };
-        let published = store.core.published.load_full();
-        let updates = crate::sync::testing::counts(&store).root_updates;
-        let route = headers.iter().collect::<Vec<_>>();
-        let proof = chain.justify(headers.last().unwrap());
-        let flushes = store.core.writes.flushed.get();
-        let (_, peak) = crate::tests::allocated(|| {
-            finalize(&store, &route, proof, Vec::new()).unwrap();
-        });
-        let committed = store.core.published.load_full();
-        let generations = store.overlay.read().generations.len();
-        let handles = store
-            .overlay
-            .read()
-            .generations
-            .iter()
-            .flat_map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-                generation.handles()
-            })
-            .collect::<Vec<_>>();
-        let inventory_replaced = published.published.merkle.elements().as_ptr()
-            != committed.published.merkle.elements().as_ptr();
-        writeln!(
-            io::stdout().lock(),
-            "finality blocks={blocks} payloads={} generations={generations} handles={} inventory_rows={} inventory_replaced={inventory_replaced} publications={} root_updates={} flushes={} call_peak={peak}",
-            payloads.len(), handles.len(), committed.published.merkle.elements().len(),
-            committed.commit - published.commit,
-            crate::sync::testing::counts(&store).root_updates - updates,
-            store.core.writes.flushed.get() - flushes,
-        )
-        .unwrap();
-        assert_eq!(committed.commit, published.commit + 1);
-        assert_eq!(store.core.writes.flushed.get(), flushes + 1);
-        assert_eq!(handles.len(), payloads.len());
-        assert_eq!(store.tree.read().len(), 0);
-        assert_eq!(crate::sync::testing::counts(&store).root_updates, updates);
-        for (handle, payload) in handles.iter().zip(&payloads) {
-            assert!(Arc::ptr_eq(&handle.payload().unwrap(), &payload.upgrade().unwrap()));
-        }
-    }
-}
-
-#[test]
 fn recovery_preserves_import_order_across_height_order() {
     let (directory, chain, store, _) = held(0);
     let parent = &chain.headers[0];

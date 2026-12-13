@@ -2,12 +2,11 @@ mod merge;
 pub(crate) mod point;
 
 use core::fmt;
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use shukuzo_core::merkle::{Entry, StorageBytes};
-use sp_core::storage::ChildInfo;
+use shukuzo_core::merkle::Entry;
 use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
 
 use crate::availability::{Provenance, Rows};
@@ -31,7 +30,6 @@ pub struct History {
     /// snapshot a requested entry reads from.
     asked: u32,
     entries: Vec<Entry>,
-    all: bool,
     origin: Option<close::HistoryStart>,
     window: RangeInclusive<u32>,
     /// The blocks through the head whose state the capture's publication keeps
@@ -61,7 +59,6 @@ impl fmt::Debug for History {
 struct Selection {
     blocks: RangeInclusive<u32>,
     entries: Vec<Entry>,
-    all: bool,
 }
 
 impl Selection {
@@ -72,7 +69,7 @@ impl Selection {
     ) -> Result<(availability::selection::Files, u32), StoreError> {
         availability::selection::files(
             catalogue,
-            if self.all { None } else { Some(&self.entries) },
+            &self.entries,
             *self.blocks.start(),
             *self.blocks.end(),
             charge,
@@ -118,12 +115,11 @@ pub enum LookupSource {
     Signers(RangeInclusive<u32>),
 }
 
-/// The entries one input of a capture reads, all where none are named, and the blocks it reads
-/// them at.
+/// The entries one input of a capture reads and the blocks it reads them at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requested {
-    /// The entries read, or `None` for every entry.
-    pub entries: Option<BTreeSet<Entry>>,
+    /// The entries read.
+    pub entries: BTreeSet<Entry>,
     /// The blocks read.
     pub blocks: RangeInclusive<u32>,
 }
@@ -136,7 +132,6 @@ fn select(
 ) -> Result<Selection, StoreError> {
     let mut blocks = *first.start()..=(*first.end()).min(head.header().number);
     let mut entries = Vec::new();
-    let mut all = false;
     for Requested { entries: requested, blocks: range } in inputs {
         availability::nonempty(range)?;
         if *range.start() > head.header().number {
@@ -144,10 +139,6 @@ fn select(
         }
         blocks = (*blocks.start()).min(*range.start())
             ..=(*blocks.end()).max((*range.end()).min(head.header().number));
-        let Some(requested) = requested else {
-            all = true;
-            continue;
-        };
         for entry in requested {
             keep_input(&mut entries, entry, charge)?;
         }
@@ -161,32 +152,19 @@ fn select(
     }
     entries.sort_unstable();
     entries.dedup();
-    if all || entries.iter().any(|entry| matches!(entry, Entry::Index(_))) {
+    if entries.iter().any(|entry| matches!(entry, Entry::Index(_))) {
         // reason: index sources are typed by each block's execution code at its parent state.
         blocks = blocks.start().saturating_sub(1)..=*blocks.end();
     }
-    Ok(Selection { blocks, entries, all })
+    Ok(Selection { blocks, entries })
 }
 
-/// The index entries a capture prepares: those named, and every one the inventory holds where all
-/// indices are requested.
+/// The index entries a capture prepares: those named.
 fn selected_indices(
     entries: &[Entry],
-    all_inventory: Option<&availability::selection::Files>,
     working: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeSet<Entry>, StoreError> {
-    let mut selected = availability::entries(
-        entries.iter().filter(|entry| matches!(entry, Entry::Index(_))),
-        working,
-    )?;
-    if let Some(inventory) = all_inventory {
-        for (entry, _) in inventory.iter().filter(|(entry, _)| matches!(entry, Entry::Index(_))) {
-            let (_, path) = index::identity::decode(entry)?;
-            let logical = Entry::Index(scale_info::Path { segments: Vec::from(path) });
-            availability::insert(&mut selected, &logical, working)?;
-        }
-    }
-    Ok(selected)
+    availability::entries(entries.iter().filter(|entry| matches!(entry, Entry::Index(_))), working)
 }
 
 pub(crate) fn capture(
@@ -222,7 +200,6 @@ struct Capture<'store> {
 /// What a capture holds once its first block is leased and its sources are bound.
 struct Pinned {
     entries: Vec<Entry>,
-    all: bool,
     blocks: RangeInclusive<u32>,
     asked: u32,
     sources: Arc<crate::store::Committed>,
@@ -250,16 +227,13 @@ fn pin(
     let catalogue = published.public_catalogue();
     let mut file_charge = crate::import::charge(budget, 0)?;
     let (mut inventory, mut from) = selection.files(&catalogue, &mut file_charge)?;
-    let indexes = if selection.all { Some(&inventory) } else { None };
-    let selected = selected_indices(&selection.entries, indexes, working)?;
+    let selected = selected_indices(&selection.entries, working)?;
     let (declarations, indices, schema_charge) =
         index_schemas(capture, published, &selected, from..=end, working)?;
     let mut scoped = Vec::new();
     let mut scoped_charge = crate::import::charge(budget, 0)?;
-    if !selection.all && !selected.is_empty() {
+    if !selected.is_empty() {
         index_inputs(&indices, &mut selection.entries, charge)?;
-        selection.entries.sort_unstable();
-        selection.entries.dedup();
         for entry in &selection.entries {
             keep_input(&mut scoped, entry, &mut scoped_charge)?;
         }
@@ -267,12 +241,11 @@ fn pin(
             let physical = Occurrence::Keys.entry(logical)?;
             keep_input(&mut scoped, &physical, &mut scoped_charge)?;
         }
-        scoped.sort_unstable();
         drop((inventory, file_charge));
         file_charge = crate::import::charge(budget, 0)?;
         (inventory, from) = availability::selection::files(
             &catalogue,
-            Some(&scoped),
+            &scoped,
             *selection.blocks.start(),
             end,
             &mut file_charge,
@@ -280,21 +253,14 @@ fn pin(
     }
     charge.absorb(schema_charge);
     charge.absorb(file_charge);
-    let Selection { entries, all, blocks: requested } = selection;
+    let Selection { entries, blocks: requested } = selection;
     let blocks = from..=end;
-    let names = if all {
-        None
-    } else if scoped.is_empty() {
-        Some(entries.as_slice())
-    } else {
-        Some(scoped.as_slice())
-    };
+    let names = if scoped.is_empty() { entries.as_slice() } else { scoped.as_slice() };
     let sources =
         Arc::new(published.history(names, &blocks, store.chain().blocks_per_file(), budget)?);
     let origin = published.history_start(store.chain().blocks_per_file())?;
     Ok(Pinned {
         entries,
-        all,
         blocks,
         asked: *requested.start(),
         sources,
@@ -432,18 +398,8 @@ fn finish(
     let Capture { view, head, budget, lookups: _ } = *capture;
     let store = view.store();
     let published = view.committed();
-    let Pinned {
-        entries,
-        all,
-        blocks,
-        asked,
-        sources,
-        inventory,
-        hold,
-        origin,
-        indices,
-        declarations,
-    } = pinned;
+    let Pinned { entries, blocks, asked, sources, inventory, hold, origin, indices, declarations } =
+        pinned;
     let metadata = published.metadata()?;
     let window = view.window();
     let states = published.published.states(head.header().number);
@@ -476,7 +432,6 @@ fn finish(
         blocks,
         asked,
         entries,
-        all,
         origin,
         window,
         states,
@@ -518,12 +473,10 @@ impl History {
         if let Some(rows) = cached.as_ref() {
             return Ok(Arc::clone(rows));
         }
-        let report =
-            if self.all { availability::Report::All } else { availability::Report::Requested };
         let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
         let requested = availability::entries(&self.entries, &mut working)?;
         let rows = Arc::new(self.project(
-            availability::Request { requested: &requested, report },
+            &requested,
             &(self.asked..=*self.blocks.end()),
             self.budget.as_ref(),
         )?);
@@ -533,7 +486,7 @@ impl History {
 
     fn project(
         &self,
-        request: availability::Request<'_>,
+        requested: &BTreeSet<Entry>,
         blocks: &RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Rows, StoreError> {
@@ -541,8 +494,8 @@ impl History {
             &self.core,
             &self.sources,
             blocks,
-            request,
-            &self.inventory,
+            self.head.header().number,
+            requested,
             self.origin,
             budget,
         )
@@ -1078,7 +1031,7 @@ impl History {
         blocks: &RangeInclusive<u32>,
     ) -> Result<(), StoreError> {
         availability::requested(blocks, &self.head)?;
-        let selected = self.all || self.entries.binary_search(entry).is_ok();
+        let selected = self.entries.binary_search(entry).is_ok();
         if blocks.start() < self.blocks.start() || blocks.end() > self.blocks.end() || !selected {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }
@@ -1397,12 +1350,6 @@ impl History {
         self.sources.published.kept_from(block)
     }
 
-    /// Checks the complete raw state of every requested block on this capture.
-    pub fn require_states(&self, blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
-        availability::requested(blocks, &self.head)?;
-        crate::store::require_kept(&self.states, blocks)
-    }
-
     /// The first retained write of the state component that serves `block`.
     pub fn first_write(&self, block: u32) -> Option<u32> {
         let component = self.states.iter().position(|state| state.contains(&block))?;
@@ -1469,7 +1416,7 @@ impl History {
     ) -> Result<(), StoreError> {
         availability::requested(blocks, &self.head)?;
         let beyond = *blocks.start() < *self.blocks.start() || *blocks.end() > *self.blocks.end();
-        let outside = beyond || (!self.all && self.entries.binary_search(entry).is_err());
+        let outside = beyond || self.entries.binary_search(entry).is_err();
         if outside {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }
@@ -1511,68 +1458,8 @@ impl History {
         Ok(rows)
     }
 
-    /// The storage entries the capture holds by the end of `blocks`: those its files keep and,
-    /// in an all-entry capture, each its committed open rows write, including one first created
-    /// in the overlay and so in no file. Each is kept wherever [`Self::kept`] keeps state. The
-    /// charge holds the set's allocation until it drops.
-    pub fn entries(
-        &self,
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<(BTreeSet<Entry>, shukuzo_core::memory::Charge), StoreError> {
-        availability::requested(blocks, &self.head)?;
-        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let mut entries = BTreeSet::new();
-        self.filed_names(&mut entries, *blocks.end(), &mut working)?;
-        if self.all {
-            let span = *self.blocks.start()..=(*blocks.end()).min(*self.blocks.end());
-            if !span.is_empty() {
-                self.unfiled_names(&mut entries, &span, &mut working)?;
-            }
-        }
-        entries.retain(|entry| matches!(entry, Entry::Main(_) | Entry::Child(_)));
-        Ok((entries, working))
-    }
-
-    /// Proves the open names whose existence is not already established by a native file.
-    fn unfiled_names(
-        &self,
-        names: &mut BTreeSet<Entry>,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        let mut working = crate::import::charge(charge.budget(), 0)?;
-        let mut candidates = BTreeSet::new();
-        availability::selection::open_names(
-            &self.sources,
-            blocks,
-            &mut candidates,
-            &mut working,
-            Some(names),
-        )?;
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let projected = self.project(
-            availability::Request {
-                requested: &candidates,
-                report: availability::Report::Requested,
-            },
-            blocks,
-            working.budget(),
-        )?;
-        for row in projected.iter() {
-            let present =
-                row.available.as_slice().iter().filter(|entry| !row.absent.contains(entry));
-            for entry in present {
-                availability::insert(names, entry, charge)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The entries `rows` reports: the requested ones, those the captured files keep by the
-    /// range's end and, in an all-entry capture, each storage entry its committed open rows write,
-    /// including one first created in the overlay and so in no file.
+    /// The entries `rows` reports: the requested ones and those the captured files keep by the
+    /// range's end.
     fn reported(
         &self,
         requested: &BTreeSet<Entry>,
@@ -1580,16 +1467,6 @@ impl History {
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<BTreeSet<Entry>, StoreError> {
         let mut entries = availability::entries(requested, charge)?;
-        if self.all {
-            let projected = self.projected()?;
-            for row in projected.iter().take_while(|row| row.at <= *blocks.end()) {
-                let present =
-                    row.available.as_slice().iter().filter(|entry| !row.absent.contains(entry));
-                for entry in present {
-                    availability::insert(&mut entries, entry, charge)?;
-                }
-            }
-        }
         self.filed_names(&mut entries, *blocks.end(), charge)?;
         Ok(entries)
     }
@@ -1602,7 +1479,7 @@ impl History {
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for (entry, first) in &self.inventory {
-            if *first <= end && (self.all || self.entries.binary_search(entry).is_ok()) {
+            if *first <= end && self.entries.binary_search(entry).is_ok() {
                 availability::insert(names, entry, charge)?;
             }
         }
@@ -1617,8 +1494,7 @@ impl History {
         entries: &BTreeSet<Entry>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Rows, StoreError> {
-        let unselected =
-            !self.all && requested.iter().any(|entry| self.entries.binary_search(entry).is_err());
+        let unselected = requested.iter().any(|entry| self.entries.binary_search(entry).is_err());
         if *blocks.start() < *self.blocks.start()
             || *blocks.end() > *self.blocks.end()
             || unselected
@@ -1627,11 +1503,7 @@ impl History {
         }
         if entries.len() == 1 && entries == requested {
             // Each Index prerequisite is scoped to its declaration's own range.
-            return self.project(
-                availability::Request { requested, report: availability::Report::Requested },
-                &blocks,
-                budget,
-            );
+            return self.project(requested, &blocks, budget);
         }
         if *blocks.start() < self.asked {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
@@ -1660,121 +1532,6 @@ impl History {
             }
         }
         Ok(rows)
-    }
-
-    /// Passes each key of `entry` under `prefix` at the captured block `block`, with its value, in
-    /// key order to `each`, through the store's one read of a block's trie.
-    pub fn pairs<E, Each: FnMut(&[u8], &[u8]) -> ControlFlow<E>>(
-        &self,
-        entry: &Entry,
-        block: u32,
-        prefix: &[u8],
-        mut each: Each,
-    ) -> Result<ControlFlow<E>, StoreError> {
-        self.kept_at(entry, &(block..=block), self.budget.as_ref())?;
-        // reason: the trie's selection clones the entry's key for the read's lifetime.
-        let _cloning_guard = crate::import::charge(
-            self.budget.as_ref(),
-            parity_scale_codec::Encode::encoded_size(entry),
-        )?;
-        let trie = match entry {
-            Entry::Child(key) => crate::state::kept::Entries::Child(ChildInfo::new_default(key)),
-            Entry::Main(key) => crate::state::kept::Entries::Single(key.clone()),
-            Entry::Extrinsics | Entry::Index(_) => {
-                return Err(StoreError::UnsupportedEntry);
-            }
-        };
-        let from = match prefix {
-            [] => Bound::Unbounded,
-            [_, ..] => Bound::Included(prefix),
-        };
-        let rows = crate::state::kept::HistoryRows::<crate::file::Row>::new(
-            &Arc::new(crate::state::kept::Publication::held(
-                &self.core,
-                Arc::clone(&self.sources),
-                Some(self.body_source.hold(block)),
-                block,
-            )?),
-            &self.chain.genesis_hash(),
-            Some(block),
-            trie,
-            self.budget.as_ref(),
-            &(from, Bound::Unbounded),
-        )?;
-        for row in rows {
-            let (key, StorageBytes { hashed: _, bytes: value }) = row?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            if let ControlFlow::Break(error) = each(&key, &value) {
-                return Ok(ControlFlow::Break(error));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// Resolves each requested key's value at the captured block `block` through the store's
-    /// one value read, through the capture's tables and catalogue. `admit` admits
-    /// each read's workspace and payload, which end with the read's `set`. The requested keys
-    /// are in ascending order.
-    pub fn values<
-        V,
-        E,
-        Needs: Fn(&V) -> bool,
-        Set: FnMut(&mut V, Option<&[u8]>) -> ControlFlow<E>,
-    >(
-        &self,
-        entry: &Entry,
-        block: u32,
-        requested: &mut [(Box<[u8]>, V)],
-        needs_flat: Needs,
-        mut set: Set,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<ControlFlow<E>, StoreError> {
-        self.kept_at(entry, &(block..=block), self.budget.as_ref())?;
-        let _child_guard = crate::import::charge(
-            self.budget.as_ref(),
-            match entry {
-                Entry::Child(key) => key.len(),
-                Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => 0,
-            },
-        )?;
-        let child = match entry {
-            Entry::Child(key) => Some(ChildInfo::new_default(key)),
-            Entry::Main(_) => None,
-            Entry::Extrinsics | Entry::Index(_) => {
-                return Err(StoreError::UnsupportedEntry);
-            }
-        };
-        // One reader answers every key, so the values come from one publication's view.
-        let publication = crate::state::kept::Publication::held(
-            &self.core,
-            Arc::clone(&self.sources),
-            Some(self.body_source.hold(block)),
-            block,
-        )?
-        .charged(self.budget.as_ref());
-        for (key, slot) in requested {
-            if !needs_flat(slot) {
-                continue;
-            }
-            let result = crate::state::kept::value(
-                &publication,
-                &self.chain.genesis_hash(),
-                block,
-                None,
-                &crate::state::kept::Target { child: child.as_ref(), key },
-                &mut admit.split(0),
-                &mut |value| {
-                    let value = value.map(|value| value.bytes);
-                    Ok(set(slot, value.as_deref()))
-                },
-            )?;
-            if let ControlFlow::Break(error) = result {
-                return Ok(ControlFlow::Break(error));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
     }
 }
 
@@ -1868,7 +1625,7 @@ mod tests {
             .history(
                 &heads[0],
                 &[crate::import::Requested {
-                    entries: Some(BTreeSet::from([Entry::Extrinsics])),
+                    entries: BTreeSet::from([Entry::Extrinsics]),
                     blocks: 4072..=4072,
                 }],
                 None,
@@ -1894,20 +1651,23 @@ mod tests {
         let (_directory, store, _) =
             crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
         let head = store.authority_set().head().unwrap().clone();
-        let captured = store
-            .history(
-                &head,
-                &[crate::import::Requested { entries: None, blocks: 4092..=4095 }],
-                None,
-            )
-            .unwrap();
-        let span = captured.blocks.clone();
         let kept = Entry::Child(b"kept".as_slice().into());
         let entries = [
             kept.clone(),
             Entry::Child(b"never".as_slice().into()),
             Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned()),
         ];
+        let captured = store
+            .history(
+                &head,
+                &[crate::import::Requested {
+                    entries: BTreeSet::from(entries.clone()),
+                    blocks: 4092..=4095,
+                }],
+                None,
+            )
+            .unwrap();
+        let span = captured.blocks.clone();
         let mut working = shukuzo_core::memory::Charge::default();
         for entry in &entries {
             let whole = captured.empty_ranges(entry, &span, &mut working).unwrap();
@@ -1966,7 +1726,8 @@ mod tests {
             }
             let head = store.authority_set().head().unwrap().clone();
             let blocks = recovery.headers[1].number..=head.header().number;
-            let asked = crate::import::Requested { entries: None, blocks: blocks.clone() };
+            let both = BTreeSet::from([short.clone(), child.clone()]);
+            let asked = crate::import::Requested { entries: both, blocks: blocks.clone() };
             let captured = store.history(&head, &[asked], None).unwrap();
             let span = captured.blocks.clone();
             assert_eq!(captured.sources.published.drained() >= *span.end(), drained);
@@ -2016,7 +1777,7 @@ mod tests {
                 captured.point_row(&short, *span.end(), b"long", applied, &mut admit);
             assert!(matches!(foreign, Err(crate::StoreError::InvalidPrefix)));
             let only = BTreeSet::from([child.clone()]);
-            let asked = crate::import::Requested { entries: Some(only), blocks };
+            let asked = crate::import::Requested { entries: only, blocks };
             let narrow = store.history(&head, &[asked], None).unwrap();
             let (omitted, _) = narrow.point_row(&short, *span.end(), b"short", applied, &mut admit);
             assert!(matches!(omitted, Err(crate::StoreError::MissingHistory { .. })));
@@ -2024,20 +1785,27 @@ mod tests {
         assert!(hidden > 0);
     }
 
-    /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of 4095
-    /// binds its sources from there; its storage report still covers only the blocks it was asked
+    /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of every
+    /// entry kept at 4095 binds its sources from there; its storage report still covers only the blocks it was asked
     /// for.
     #[test]
-    fn all_entry_capture_projects_the_asked_blocks() {
+    fn capture_projects_the_asked_blocks() {
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
             crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
         let head = store.authority_set().head().unwrap().clone();
         let window = 4095..=4095;
+        let entries: BTreeSet<Entry> = store
+            .availability(window.clone(), head.header().number)
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.available.iter().chain(row.absent.iter()))
+            .cloned()
+            .collect();
         let captured = store
             .history(
                 &head,
-                &[crate::import::Requested { entries: None, blocks: window.clone() }],
+                &[crate::import::Requested { entries: entries.clone(), blocks: window.clone() }],
                 None,
             )
             .unwrap();
@@ -2049,8 +1817,8 @@ mod tests {
             "the window's parent"
         );
         assert_eq!(
-            captured.rows(&BTreeSet::new(), window.clone(), None).unwrap(),
-            store.availability(window).unwrap()
+            captured.rows(&entries, window.clone(), None).unwrap(),
+            store.availability(window, head.header().number).unwrap()
         );
     }
 }

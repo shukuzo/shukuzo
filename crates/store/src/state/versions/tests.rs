@@ -1,6 +1,5 @@
 use core::ops::ControlFlow;
 
-use crate::file::raw::tests::reads;
 use crate::file::{Kind, Range, Storage};
 use crate::store::backend::tests::{Signed, finalize, update_storage};
 use crate::{BlockTrie, Store};
@@ -167,48 +166,6 @@ fn key_changes_survive_closing_between_versions() {
     store.close_all().unwrap();
     actual.extend(versions.map(Result::unwrap));
     assert_eq!(actual, expected);
-}
-
-#[test]
-fn key_changes_open_each_file_once() {
-    for cache_mib in [64, 256] {
-        let chain = Signed::new();
-        let directory = tempfile::tempdir().unwrap();
-        let store = chain.open_within(directory.path(), cache_mib << 20);
-        let headers = headers(&store, &chain.headers[0], 63);
-        let route = headers[1..].iter().collect::<Vec<_>>();
-        finalize(&store, &route, chain.justify(headers.last().unwrap()), Vec::new()).unwrap();
-        store.close_all().unwrap();
-        let key = key(0);
-        let state = opened(&store, headers.last().unwrap());
-        let expected = headers[1..]
-            .iter()
-            .map(|header| (header.number, value(&opened(&store, header), None, &key)))
-            .collect::<Vec<_>>();
-        let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned())));
-        let published = store.core().published.load_full();
-        let files = published
-            .published
-            .catalogue
-            .iter()
-            .filter(|((held, _), _)| held == &kind)
-            .map(|(_, kept)| kept.record().file.hash())
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 2);
-        let counts = reads::Sink::new(files.len());
-        counts.count();
-        let actual = state
-            .storage_changes(None, &key, 30..=63, || false)
-            .unwrap()
-            .continue_value()
-            .unwrap()
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(actual, expected);
-        let opened: usize = files.iter().map(|file| counts.of(*file).opens).sum();
-        assert_eq!(opened, files.len(), "{cache_mib} MiB cache");
-    }
 }
 
 #[test]

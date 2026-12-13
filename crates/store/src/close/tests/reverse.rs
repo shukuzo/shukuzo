@@ -30,7 +30,7 @@ fn capture(store: &Arc<Store>, entry: &Entry) -> History {
         .history(
             &store.finalized(None).unwrap().unwrap(),
             &[crate::import::Requested {
-                entries: Some(BTreeSet::from([entry.clone()])),
+                entries: BTreeSet::from([entry.clone()]),
                 blocks: 29..=31,
             }],
             None,

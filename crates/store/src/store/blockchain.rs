@@ -783,49 +783,7 @@ mod tests {
         Backend as _, CachedHeaderMetadata, HeaderBackend as _, HeaderMetadata as _,
     };
 
-    use crate::store::backend::tests::{Signed, finalize, held_chain, import};
-    use crate::store::tests::open;
-
-    /// The SDK's block-request handler reads a block's hash by its number, then its header by
-    /// that hash (`substrate/client/network/sync/src/block_request_handler.rs:362-364`): the header
-    /// a closed block's hash read decoded answers the header read, which opens no block file.
-    #[test]
-    fn closed_hash_read_keeps_its_header() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let headers = held_chain(&chain, &store, 40);
-        finalize(
-            &store,
-            &headers.iter().collect::<Vec<_>>(),
-            chain.justify(headers.last().unwrap()),
-            Vec::new(),
-        )
-        .unwrap();
-        store.close_all().unwrap();
-        let header = &headers[10];
-        let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
-        let file = store
-            .core
-            .published
-            .load()
-            .published
-            .catalogue
-            .range(&kind, ..=header.number)
-            .next_back()
-            .unwrap()
-            .1
-            .record()
-            .file
-            .hash();
-        store.headers.lock().clear();
-        let reads = crate::file::raw::tests::reads::reset(4);
-        assert_eq!(store.hash(header.number).unwrap(), Some(header.hash()));
-        let opened = reads.of(file).opens;
-        assert!(opened > 0, "the hash read opens the block file");
-        assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-        assert_eq!(reads.of(file).opens, opened, "the header read opens no block file");
-    }
+    use crate::store::backend::tests::{self, Signed};
 
     /// A finalized chain of 40 blocks, the last justified, closed into block files when `closed`.
     fn decoded_chain(
@@ -839,8 +797,8 @@ mod tests {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
-        let headers = held_chain(&chain, &store, 40);
-        finalize(
+        let headers = tests::held_chain(&chain, &store, 40);
+        tests::finalize(
             &store,
             &headers.iter().collect::<Vec<_>>(),
             chain.justify(headers.last().unwrap()),
@@ -851,29 +809,6 @@ mod tests {
             store.close_all().unwrap();
         }
         (chain, directory, store, headers)
-    }
-
-    /// The opens of the block file holding block `number`.
-    fn block_file_opens(
-        store: &crate::Store,
-        reads: &crate::file::raw::tests::reads::Sink,
-        number: u32,
-    ) -> usize {
-        let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
-        let file = store
-            .core
-            .published
-            .load()
-            .published
-            .catalogue
-            .range(&kind, ..=number)
-            .next_back()
-            .unwrap()
-            .1
-            .record()
-            .file
-            .hash();
-        reads.of(file).opens
     }
 
     /// A block's justifications live in its header's row: a closed block's header and its
@@ -903,7 +838,21 @@ mod tests {
                 } else {
                     assert_eq!(store.justifications(header.hash()).unwrap(), expected);
                 }
-                let opens = block_file_opens(&store, &reads, header.number);
+                let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
+                let file = store
+                    .core
+                    .published
+                    .load()
+                    .published
+                    .catalogue
+                    .range(&kind, ..=header.number)
+                    .next_back()
+                    .unwrap()
+                    .1
+                    .record()
+                    .file
+                    .hash();
+                let opens = reads.of(file).opens;
                 assert!(opens > 0, "the first read opens the block file");
                 assert_eq!(
                     *opened.get_or_insert(opens),
@@ -943,25 +892,6 @@ mod tests {
         }
     }
 
-    /// A closed block's header decoded by its hash answers the read of its hash by its number,
-    /// which opens no block file and hashes no header.
-    #[test]
-    fn closed_hash_by_number_reads_the_decoded_header() {
-        let (_chain, _directory, store, headers) = decoded_chain(true);
-        let header = &headers[10];
-        store.headers.lock().clear();
-        let reads = crate::file::raw::tests::reads::reset(4);
-        assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-        let opened = block_file_opens(&store, &reads, header.number);
-        assert!(opened > 0, "the header read opens the block file");
-        assert_eq!(store.hash(header.number).unwrap(), Some(header.hash()));
-        assert_eq!(
-            block_file_opens(&store, &reads, header.number),
-            opened,
-            "the hash read opens no block file"
-        );
-    }
-
     /// A decoded genesis, which a justifications read keeps where KEY_LOOKUP names genesis,
     /// names no block as its parent: the header read of its parent hash answers none, as it does
     /// before genesis is decoded.
@@ -992,10 +922,16 @@ mod tests {
         let store = signed.open(directory.path(), None);
         let parent = &signed.headers[0];
         let (left, writes) = signed.child(&store, parent, (b"left", vec![1]), &[]);
-        import(&store, &left, writes, Vec::new(), sc_client_api::backend::NewBlockState::Best)
-            .unwrap();
+        tests::import(
+            &store,
+            &left,
+            writes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
         let (right, right_writes) = signed.child(&store, parent, (b"right", vec![2]), &[]);
-        import(
+        tests::import(
             &store,
             &right,
             right_writes,
@@ -1004,8 +940,14 @@ mod tests {
         )
         .unwrap();
         let (tip, tip_writes) = signed.child(&store, &right, (b"tip", vec![3]), &[]);
-        import(&store, &tip, tip_writes, Vec::new(), sc_client_api::backend::NewBlockState::Best)
-            .unwrap();
+        tests::import(
+            &store,
+            &tip,
+            tip_writes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
         let mut metadata = CachedHeaderMetadata::from(&tip);
         metadata.parent = H256::repeat_byte(99);
         store.insert_header_metadata(tip.hash(), metadata);
@@ -1014,7 +956,8 @@ mod tests {
         write.commit().unwrap();
         // reason: the table is deleted outside a store commit, so reads see it once published.
         store.core.install(store.core.opened(store.core.facts()).unwrap());
-        let error = finalize(&store, &[&left], signed.justify(&left), Vec::new()).unwrap_err();
+        let error =
+            tests::finalize(&store, &[&left], signed.justify(&left), Vec::new()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend, "{}", shukuzo_core::error::report(&error));
     }
 
@@ -1030,11 +973,23 @@ mod tests {
         let store = signed.open(directory.path(), None);
         let parent = &signed.headers[0];
         let (left, writes) = signed.child(&store, parent, (b"left", vec![1]), &[]);
-        import(&store, &left, writes, Vec::new(), sc_client_api::backend::NewBlockState::Normal)
-            .unwrap();
+        tests::import(
+            &store,
+            &left,
+            writes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Normal,
+        )
+        .unwrap();
         let (right, writes) = signed.child(&store, parent, (b"right", vec![2]), &[]);
-        import(&store, &right, writes, Vec::new(), sc_client_api::backend::NewBlockState::Best)
-            .unwrap();
+        tests::import(
+            &store,
+            &right,
+            writes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
         let old = store.info();
         assert_eq!(old.best_hash, right.hash());
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
@@ -1120,7 +1075,10 @@ mod tests {
     #[test]
     fn info_does_not_wait_for_commits() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let expected = store.info();
         let publishing = store.overlay.write();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);

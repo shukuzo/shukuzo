@@ -86,7 +86,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         let context = tests::context(&session);
         let records = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
         let (_, source) = tests::table(
-            &tests::statement(&session),
+            &tests::statement(&session, [records.clone()]),
             records.clone(),
             4094..=4095,
             tests::fields(session.tables(), records, 4094..=4095),
@@ -107,7 +107,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         assert_eq!(rows.row(0).unwrap(), events, "{number} event vector");
 
         let (_, source) = tests::table(
-            &tests::statement(&session),
+            &tests::statement(&session, [Entry::Extrinsics]),
             Entry::Extrinsics,
             4094..=4095,
             tests::fields(session.tables(), Entry::Extrinsics, 4094..=4095),

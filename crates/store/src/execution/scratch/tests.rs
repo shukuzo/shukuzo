@@ -1700,86 +1700,82 @@ fn seed_publication_recovers_at_its_synchronization_boundaries() {
     }
 }
 
-#[track_caller]
-fn refuse_future_checkpoint(recovery_required: bool) {
-    let (_directory, store, backend) = crate::execution::tests::starting();
-    let state = backend.blockchain.execution.read();
-    let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
-    let accepted = scratch.directory().to_owned();
-    let root = accepted.parent().unwrap();
-    let previous = accepted.join("state.redb");
-    let file = scratch.db.begin_write().unwrap();
-    let _ = file
-        .open_table(crate::execution::scratch::WORKING)
-        .unwrap()
-        .insert(b"unfinished".as_slice(), (b"node".as_slice(), 1))
-        .unwrap();
-    crate::sync::commit(file, &scratch.writes).unwrap();
-    drop(state);
-    drop((scratch, backend));
-
-    let spill = accepted.join("spill");
-    let disposable = root.join("seed-disposable");
-    let foreign = root.join("z-foreign");
-    for directory in [&spill, &disposable, &foreign] {
-        fs::create_dir(directory).unwrap();
-    }
-    let spill = spill.join("segment");
-    let disposable = disposable.join("state.redb");
-    fs::write(&spill, b"working spill").unwrap();
-    fs::write(&disposable, b"unpublished seed").unwrap();
-
-    let foreign = foreign.join("state.redb");
-    let db = redb::Database::create(&foreign).unwrap();
-    let write = db.begin_write().unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert((), [3, 0, 0, 0, 255].as_slice()).unwrap();
-    write.commit().unwrap();
-    drop(db);
-    if recovery_required {
-        let mut bytes = fs::read(&foreign).unwrap();
-        bytes[9] = (bytes[9] | 2) & !4;
-        fs::write(&foreign, bytes).unwrap();
-        assert!(matches!(
-            redb::ReadOnlyDatabase::open(&foreign),
-            Err(redb::DatabaseError::RepairAborted)
-        ));
-    }
-
-    let files = [&previous, &foreign, &spill, &disposable];
-    let before = files.map(|path| fs::read(path).unwrap());
-    let expected = "execution checkpoint version 3 is not version 2, the one this binary opens; \
-         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
-    let error =
-        crate::execution::admit_directory(&store.core().directory, crate::store::Roots::Opening)
-            .unwrap_err();
-    let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
-        panic!("{error}");
-    };
-    assert_eq!(refused, foreign);
-    assert_eq!(cause.to_string(), expected);
-    let error = crate::execution::Backend::stored(&store, 1 << 20).unwrap_err();
-    assert_eq!(error.to_string(), expected);
-    for (path, bytes) in files.into_iter().zip(before) {
-        assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
-    }
-    fs::remove_dir_all(foreign.parent().unwrap()).unwrap();
-    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
-    let end = saved.number();
-    assert_eq!(end, 0);
-    let restored = saved.restore().unwrap().backend().unwrap();
-    assert_eq!(restored.blockchain.execution.read().number, end);
-    assert!(!spill.exists());
-    assert!(!disposable.exists());
-}
-
-#[test]
-fn future_checkpoint_leaves_all_accepted_and_disposable_state_unchanged() {
-    refuse_future_checkpoint(false);
-}
-
 #[test]
 fn recovery_required_future_checkpoint_leaves_all_accepted_and_disposable_state_unchanged() {
-    refuse_future_checkpoint(true);
+    for recovery_required in [false, true] {
+        let (_directory, store, backend) = crate::execution::tests::starting();
+        let state = backend.blockchain.execution.read();
+        let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
+        let accepted = scratch.directory().to_owned();
+        let root = accepted.parent().unwrap();
+        let previous = accepted.join("state.redb");
+        let file = scratch.db.begin_write().unwrap();
+        let _ = file
+            .open_table(crate::execution::scratch::WORKING)
+            .unwrap()
+            .insert(b"unfinished".as_slice(), (b"node".as_slice(), 1))
+            .unwrap();
+        crate::sync::commit(file, &scratch.writes).unwrap();
+        drop(state);
+        drop((scratch, backend));
+
+        let spill = accepted.join("spill");
+        let disposable = root.join("seed-disposable");
+        let foreign = root.join("z-foreign");
+        for directory in [&spill, &disposable, &foreign] {
+            fs::create_dir(directory).unwrap();
+        }
+        let spill = spill.join("segment");
+        let disposable = disposable.join("state.redb");
+        fs::write(&spill, b"working spill").unwrap();
+        fs::write(&disposable, b"unpublished seed").unwrap();
+
+        let foreign = foreign.join("state.redb");
+        let db = redb::Database::create(&foreign).unwrap();
+        let write = db.begin_write().unwrap();
+        let _ =
+            write.open_table(METADATA).unwrap().insert((), [3, 0, 0, 0, 255].as_slice()).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        if recovery_required {
+            let mut bytes = fs::read(&foreign).unwrap();
+            bytes[9] = (bytes[9] | 2) & !4;
+            fs::write(&foreign, bytes).unwrap();
+            assert!(matches!(
+                redb::ReadOnlyDatabase::open(&foreign),
+                Err(redb::DatabaseError::RepairAborted)
+            ));
+        }
+
+        let files = [&previous, &foreign, &spill, &disposable];
+        let before = files.map(|path| fs::read(path).unwrap());
+        let expected = "execution checkpoint version 3 is not version 2, the one this binary opens; \
+         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
+        let error = crate::execution::admit_directory(
+            &store.core().directory,
+            crate::store::Roots::Opening,
+        )
+        .unwrap_err();
+        let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(refused, foreign);
+        assert_eq!(cause.to_string(), expected);
+        let error = crate::execution::Backend::stored(&store, 1 << 20).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        for (path, bytes) in files.into_iter().zip(before) {
+            assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+        fs::remove_dir_all(foreign.parent().unwrap()).unwrap();
+        let saved =
+            crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
+        let end = saved.number();
+        assert_eq!(end, 0);
+        let restored = saved.restore().unwrap().backend().unwrap();
+        assert_eq!(restored.blockchain.execution.read().number, end);
+        assert!(!spill.exists());
+        assert!(!disposable.exists());
+    }
 }
 
 #[test]

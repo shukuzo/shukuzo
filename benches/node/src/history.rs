@@ -3,7 +3,7 @@
 //! before that boundary is beside direct writes of its output bytes, excluding encoding, catalogue
 //! and scratch transactions. The pre-boundary case has backfilled bodies without state history;
 //! the other cases reuse it.
-use crate::{network, persisted};
+use crate::network;
 use shukuzo_core::merkle::StorageBytes;
 
 use core::num::NonZeroU32;
@@ -15,6 +15,7 @@ use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
+use shukuzo_store::testing::persisted;
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{generated, history, spec};
 use shukuzo_test_utils::bench::bench;
@@ -201,8 +202,7 @@ pub(crate) fn run() {
         let mut contexts = Vec::new();
         bench(&format!("prepare historical parent {place}"), 2, || {
             let local = shukuzo_test_utils::directory::scratch();
-            std::fs::create_dir(local.path().join("state")).unwrap();
-            persisted::copy(&source.join("state"), &local.path().join("state"));
+            shukuzo_test_utils::directory::copy(&source.join("state"), &local.path().join("state"));
             let store = Store::open(
                 &local.path().join("state"),
                 chain.clone(),
@@ -284,7 +284,8 @@ pub(crate) fn run() {
             let files = persisted::produced(&directory, &before);
             assert_ne!(files, []);
             let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
-            let directories: Vec<_> = (0..2).map(|_| persisted::directory()).collect();
+            let directories: Vec<_> =
+                (0..2).map(|_| shukuzo_test_utils::bench::store_directory()).collect();
             let mut pending = directories.iter();
             bench(
                 &format!(

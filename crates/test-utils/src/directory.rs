@@ -49,6 +49,11 @@ pub fn fifo(path: &Path) {
 /// it built.
 pub fn copy(from: &Path, to: &Path) {
     fs::create_dir(to).expect("create copy");
+    copy_contents(from, to);
+}
+
+/// Copies the contents of `from` into an existing empty directory `to`.
+pub fn copy_contents(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).expect("read copied directory") {
         let entry = entry.expect("copied entry");
         let target = to.join(entry.file_name());

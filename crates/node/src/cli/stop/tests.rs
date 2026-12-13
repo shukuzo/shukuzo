@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -313,7 +314,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
         let capture = store
             .history(
                 &finalized,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
                 None,
             )
             .unwrap();
@@ -385,7 +386,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         let capture = store
             .history(
                 &finalized,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
                 None,
             )
             .unwrap();
@@ -594,7 +595,7 @@ fn failed_shutdown_waits_for_the_database_close() {
     let capture = store
         .history(
             &finalized,
-            &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+            &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
             None,
         )
         .unwrap();
@@ -654,7 +655,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     let capture = store
         .history(
             &finalized,
-            &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+            &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
             None,
         )
         .unwrap();
@@ -775,7 +776,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
         let capture = store
             .history(
                 &finalized,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
                 None,
             )
             .unwrap();
@@ -853,7 +854,7 @@ fn failed_start_after_the_open_waits_for_a_surviving_capture() {
         let capture = store
             .history(
                 &finalized,
-                &[shukuzo_store::import::Requested { entries: None, blocks: 0..=0 }],
+                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
                 None,
             )
             .unwrap();

@@ -9388,7 +9388,6 @@ dependencies = [
  "sp-trie",
  "sp-version",
  "sp-wasm-interface",
- "tempfile",
  "tracing",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
@@ -9588,7 +9587,6 @@ dependencies = [
  "sp-state-machine",
  "sp-storage",
  "sp-trie",
- "tempfile",
  "tokio",
  "tonic",
  "wat",
@@ -9795,7 +9793,6 @@ dependencies = [
  "sp-state-machine",
  "sp-storage",
  "sp-trie",
- "tempfile",
 ]
 
 [[package]]
@@ -9814,6 +9811,7 @@ dependencies = [
  "sc-service",
  "scale-info",
  "serde_json",
+ "shukuzo-core",
  "shukuzo-executor",
  "shukuzo-test-utils",
  "sp-consensus-aura",

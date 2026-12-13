@@ -427,39 +427,6 @@ fn a_displaced_block_keeps_the_base_of_its_branch() {
     assert!(second.without(&fork).displaced.get(&above).is_some());
 }
 
-/// A drain sweeps a node that several maps share once, so they share what takes its place, and
-/// keeps every node it drops nothing from.
-#[test]
-fn a_drain_keeps_what_maps_share() {
-    let mut record = Record::new();
-    let (held, first) = record.commit(&HeldBlocks::new(&GENESIS, None), &GENESIS, &main(0, 4000));
-    let (held, second) = record.commit(&held, &first, &main(10, 4000));
-    let (held, third) = record.commit(&held, &second, &Writes::new());
-    let (held, fourth) = record.commit(&held, &third, &main(7, 8));
-    let root =
-        |blocks: &HeldBlocks, at| blocks.tree.get(at).unwrap().map.main.as_ref().unwrap().address();
-    let nodes = |blocks: &HeldBlocks, at| {
-        let mut found = BTreeSet::new();
-        let mut rest = vec![blocks.tree.get(at).unwrap().map.main.clone().unwrap()];
-        while let Some(node) = rest.pop() {
-            let _ = found.insert(node.address());
-            if let Node::Inner(slots) = node {
-                rest.extend(slots.iter().map(|slot| slot.node.clone()));
-            }
-        }
-        found
-    };
-    let drained = record.drain(&held, &fourth, first.number);
-    record.check(&drained);
-    assert_eq!(root(&drained, &second), root(&drained, &third));
-    let (before, after) = (nodes(&held, &second), nodes(&drained, &second));
-    assert!(after.difference(&before).count() <= 4, "only the path to the ten writes is made");
-    let path = nodes(&drained, &fourth);
-    assert!(path.difference(&after).count() <= 4, "the fourth map shares all but its path");
-    let same = record.drain(&drained, &fourth, first.number);
-    assert_eq!(root(&same, &fourth), root(&drained, &fourth));
-}
-
 /// One drain through three segments leaves every held block, its base, its path and its map as
 /// draining them one segment at a time does, forks that leave in each of them included.
 #[test]

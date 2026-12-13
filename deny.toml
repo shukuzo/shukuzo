@@ -11,7 +11,7 @@ all-features = true
 
 [advisories]
 # A vulnerability, an unsound release or a yanked version anywhere in the graph
-# is an error: it is compiled into the program. An unmaintained crate is an
+# is an error, because it is compiled into the program. An unmaintained crate is an
 # error where the workspace depends on it directly. Deeper in the graph it is
 # the choice of the dependency that pulls it in (DEP-1).
 yanked = "deny"
@@ -113,12 +113,29 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" },
     { allow = ["MPL-2.0"], crate = "webpki-roots" },
 ]
-# The list is a policy, not an inventory: an entry no crate uses is fine.
+# A license on the list that no crate uses is fine.
 unused-allowed-license = "allow"
 
 # A package that is not published needs no license (API-8).
 [licenses.private]
 ignore = true
+
+# Releases whose manifest writes its license in a form SPDX has withdrawn. Each expression is
+# what the named files of that release state.
+[[licenses.clarify]]
+name = "array-bytes"
+version = "=6.2.3"
+expression = "Apache-2.0 OR GPL-3.0-only"
+license-files = [
+    { path = "LICENSE-APACHE2", hash = 0xdf01c19a },
+    { path = "LICENSE-GPL3", hash = 0xe497def1 },
+]
+
+[[licenses.clarify]]
+name = "proc-macro-warning"
+version = "=1.84.1"
+expression = "GPL-3.0-only OR Apache-2.0"
+license-files = [{ path = "README.md", hash = 0xc8f788a6 }]
 
 [bans]
 multiple-versions = "deny"
@@ -131,39 +148,39 @@ skip-tree = [
 wildcards = "deny"
 # A path dependency inside this workspace has no version.
 allow-wildcard-paths = true
-# Refused as a dependency of a package of the workspace (DEP-12). The gate lets
-# a refused crate through where only a crate outside the workspace depends on
-# it: that crate was allowed as a whole (DEP-1).
+# Banned as a dependency of a package of the workspace (DEP-12). The gate lets
+# a banned crate through where only crates outside the workspace depend on it,
+# because those crates were allowed as a whole (DEP-1).
 deny = [
-    { crate = "anyhow", reason = "an error is an enum of the failures that can happen, not an erased box" },
-    { crate = "eyre", reason = "an error is an enum of the failures that can happen, not an erased box" },
-    { crate = "thiserror", reason = "write the Display and Error impls" },
-    { crate = "snafu", reason = "write the Display and Error impls" },
-    { crate = "derive_more", reason = "the derive list is fixed: write the impl" },
-    { crate = "async-trait", reason = "write `async fn` in the trait" },
-    { crate = "derive_builder", reason = "a value is built with a struct literal that names every field" },
-    { crate = "typed-builder", reason = "a value is built with a struct literal that names every field" },
-    { crate = "bon", reason = "a value is built with a struct literal that names every field" },
-    { crate = "derive-new", reason = "write the constructor" },
-    { crate = "educe", reason = "the derive list is fixed: write the impl" },
-    { crate = "derivative", reason = "the derive list is fixed: write the impl" },
-    { crate = "smart-default", reason = "a default value is a named constant" },
-    { crate = "strum", reason = "write the match: the names and the conversions of an enum are written out" },
-    { crate = "strum_macros", reason = "write the match: the names and the conversions of an enum are written out" },
-    { crate = "num_enum", reason = "write the TryFrom impl as a match" },
-    { crate = "getset", reason = "a field is read by its name, or through a method that is written" },
-    { crate = "enum_dispatch", reason = "write the match that forwards each call" },
-    { crate = "delegate", reason = "write the method that forwards the call" },
-    { crate = "lazy_static", reason = "a lazily initialized value is global state: build the value in main" },
-    { crate = "once_cell", reason = "a lazily initialized value is global state: build the value in main" },
-    { crate = "ctor", reason = "no code runs before main" },
-    { crate = "inventory", reason = "a registry filled at link time is a hidden global: write the table" },
-    { crate = "linkme", reason = "a registry filled at link time is a hidden global: write the table" },
-    { crate = "paste", reason = "a name is written out, not assembled by a macro" },
-    # Refused by the workspace: { crate = "...", wrappers = ["..."], reason = "..." }, where
+    { crate = "anyhow", reason = "ERR-1: return a workspace error enum" },
+    { crate = "eyre", reason = "ERR-1: return a workspace error enum" },
+    { crate = "thiserror", reason = "ERR-5: write `Display` and `Error` by hand where callers need them" },
+    { crate = "snafu", reason = "ERR-5: write `Display` and `Error` by hand where callers need them" },
+    { crate = "derive_more", reason = "MACRO-3: write the impl by hand" },
+    { crate = "async-trait", reason = "ASYNC-16: write `async fn` in a crate-internal trait, return `impl Future + Send` from a public one and a boxed future at `dyn`" },
+    { crate = "derive_builder", reason = "STRUCT-3: write a struct with a `DEFAULT` constant and struct update syntax" },
+    { crate = "typed-builder", reason = "STRUCT-3: write a struct with a `DEFAULT` constant and struct update syntax" },
+    { crate = "bon", reason = "STRUCT-3: write a struct with a `DEFAULT` constant and struct update syntax" },
+    { crate = "derive-new", reason = "MACRO-3: write the constructor by hand" },
+    { crate = "educe", reason = "MACRO-3: use the built-in derives or write the impl by hand" },
+    { crate = "derivative", reason = "MACRO-3: use the built-in derives or write the impl by hand" },
+    { crate = "smart-default", reason = "OPS-7: write the default value as a named constant" },
+    { crate = "strum", reason = "MACRO-3: write a `match` over all variants" },
+    { crate = "strum_macros", reason = "MACRO-3: write a `match` over all variants" },
+    { crate = "num_enum", reason = "MACRO-3: write a `match` over all variants" },
+    { crate = "getset", reason = "MACRO-3: write a public field or the method by hand" },
+    { crate = "enum_dispatch", reason = "MACRO-3: write the `match` that forwards each call" },
+    { crate = "delegate", reason = "MACRO-3: write the method that forwards the call" },
+    { crate = "lazy_static", reason = "RES-1: build the value in `main` and pass it down" },
+    { crate = "once_cell", reason = "RES-1: build the value in `main` and pass it down" },
+    { crate = "ctor", reason = "RES-2: make the call in `main`" },
+    { crate = "inventory", reason = "PAT-13: write the table by hand" },
+    { crate = "linkme", reason = "PAT-13: write the table by hand" },
+    { crate = "paste", reason = "MACRO-3: write the name at the call site" },
+    # Banned by the workspace: { crate = "...", wrappers = ["..."], reason = "..." }, where
     # wrappers names the packages that may depend on the crate.
     # The workspace's own refusals follow this line.
-    { crate = "shukuzo-core", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-core_bench", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench", "shukuzo-replay"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
+    { crate = "shukuzo-core", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-test-support", "shukuzo-core_bench", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench", "shukuzo-replay"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
     { crate = "shukuzo-executor", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-test-support", "shukuzo-executor_bench", "shukuzo-node_bench", "shukuzo-replay"], reason = "the executor sits beside core, below the store" },
     { crate = "shukuzo-store", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench", "shukuzo-replay"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
     { crate = "shukuzo-sql", wrappers = ["shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node" },

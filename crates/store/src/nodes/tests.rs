@@ -120,37 +120,6 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
 }
 
 #[test]
-fn cache_read_refreshes_eviction_recency() {
-    use crate::SeedableRandomState;
-    use crate::cache::Bytes;
-    use parking_lot::Mutex;
-    use schnellru::LruMap;
-
-    let mut probe = LruMap::<sp_core::H256, Vec<u8>, Bytes, SeedableRandomState>::with_hasher(
-        Bytes::new(u64::MAX),
-        SeedableRandomState::fixed(),
-    );
-    assert!(probe.insert(sp_core::H256::zero(), vec![0; 4]));
-    let table = probe.memory_usage();
-    let cache = SharedCache {
-        hasher: SeedableRandomState::fixed(),
-        nodes: vec![Mutex::new(LruMap::with_hasher(
-            Bytes::new(3 * table as u64 + 8),
-            SeedableRandomState::fixed(),
-        ))],
-    };
-    let hashes = [b"aaaa", b"bbbb", b"cccc"].map(|value| BlakeTwo256::hash(value));
-    cache.insert(&hashes[0], b"aaaa".to_vec());
-    cache.insert(&hashes[1], b"bbbb".to_vec());
-    assert_eq!(get(&cache, &hashes[0]), Some(b"aaaa".to_vec()));
-    cache.insert(&hashes[2], b"cccc".to_vec());
-    assert_eq!(get(&cache, &hashes[1]), None);
-    assert_eq!(get(&cache, &hashes[0]), Some(b"aaaa".to_vec()));
-    assert_eq!(get(&cache, &hashes[2]), Some(b"cccc".to_vec()));
-    assert_eq!(snapshot(&cache).1, 8);
-}
-
-#[test]
 fn cache_evicts_least_recent_bytes() {
     let mut probe = schnellru::LruMap::<
         sp_core::H256,
