@@ -1,4 +1,3 @@
-use crate::decode::{DecodeError, Depth};
 use arrow::array::{
     ArrayBuilder, ArrayData, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
     FixedSizeBinaryBuilder, FixedSizeListBuilder, ListBuilder, StringViewBuilder, StructBuilder,
@@ -6,6 +5,7 @@ use arrow::array::{
 use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
 
+use crate::decode::{DecodeError, Depth};
 use crate::memory::{Charge, MemoryError};
 
 pub(crate) fn reserve(admit: &mut Charge, bytes: usize) -> Result<(), DecodeError> {
@@ -80,7 +80,7 @@ pub(crate) fn builder(
         | DataType::Int64
         | DataType::Decimal256(_, _)
         | DataType::FixedSizeBinary(_) => {}
-        // reason: Schema admits only these Arrow datatypes.
+        // reason: the schema admits only these Arrow datatypes.
         _ => unreachable!("accepted SCALE Arrow mapping"),
     }
     Ok(())
@@ -178,7 +178,7 @@ pub(crate) fn width(data: &DataType) -> usize {
         | DataType::List(_) => 5,
         DataType::BinaryView | DataType::Utf8View => 17,
         DataType::Boolean | DataType::Struct(_) | DataType::FixedSizeList(_, _) => 1,
-        // reason: Schema admits only these Arrow datatypes.
+        // reason: the schema admits only these Arrow datatypes.
         _ => unreachable!("accepted SCALE Arrow mapping"),
     }
 }

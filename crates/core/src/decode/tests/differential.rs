@@ -1,5 +1,13 @@
 //! Differential checks of the program decoder against the visitor and whole-column projection.
 
+use std::sync::Arc;
+
+use arrow::array::{Array as _, AsArray as _};
+use arrow::datatypes::DataType;
+use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use parity_scale_codec::{Compact, DecodeAll as _, Encode};
+use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
+
 use crate::decode::DecodeError;
 use crate::decode::program::Program;
 use crate::decode::tests::ReferenceError;
@@ -7,12 +15,6 @@ use crate::decode::tests::visitor::Builder;
 use crate::encode;
 use crate::memory::Charge;
 use crate::schema::Schema;
-use arrow::datatypes::DataType;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::{Compact, DecodeAll as _, Encode};
-use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
-use shukuzo_test_utils::vectors::protected;
-use std::sync::Arc;
 
 /// A seeded xorshift64* stream.
 struct Seed(u64);
@@ -33,8 +35,8 @@ impl Seed {
         self.next() % bound
     }
 
-    fn bytes(&mut self, count: usize, out: &mut Vec<u8>) {
-        out.extend((0..count).map(|_| self.next() as u8));
+    fn bytes(&mut self, count: usize, output: &mut Vec<u8>) {
+        output.extend((0..count).map(|_| self.next() as u8));
     }
 }
 
@@ -222,7 +224,10 @@ fn same(left: &Decoded, right: &Decoded, context: &str) {
             assert_eq!(left_rest, right_rest, "{context}");
         }
         (Err(left), Err(right)) => {
-            assert!(super::same_refusal(left, right), "{context}: {left:?} versus {right:?}")
+            assert!(
+                crate::decode::tests::same_refusal(left, right),
+                "{context}: {left:?} versus {right:?}"
+            )
         }
         (left, right) => panic!("{context}: {left:?} versus {right:?}"),
     }
@@ -239,12 +244,14 @@ fn same(left: &Decoded, right: &Decoded, context: &str) {
 #[test]
 fn program_decodes_every_type_as_the_visitor() {
     let owner = Arc::new(
-        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
-            .unwrap(),
+        RuntimeMetadataPrefixed::decode_all(
+            &mut &shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale")[..],
+        )
+        .unwrap(),
     );
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
     let types = &metadata.types;
-    let base = Schema::new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
+    let base = Schema::try_new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
     let mut accepted = Vec::new();
     for ty in &types.types {
         if !inhabited(types, ty.id, 0) {
@@ -256,7 +263,7 @@ fn program_decodes_every_type_as_the_visitor() {
         accepted.push((ty.id, schema));
     }
     let check = |(id, schema): &(u32, Schema)| {
-        let program = Program::new(schema, 0).unwrap();
+        let program = Program::try_new(schema, 0).unwrap();
         let values: Vec<Vec<u8>> = (0..8)
             .map(|seed| {
                 let mut seed = Seed::new((u64::from(*id) << 8) | seed);
@@ -309,7 +316,6 @@ fn projected(
     field: &arrow::datatypes::FieldRef,
     paths: &[&[usize]],
 ) -> arrow::array::ArrayRef {
-    use arrow::array::{Array as _, AsArray as _};
     if paths.iter().any(|path| path.is_empty()) {
         return Arc::clone(array);
     }
@@ -358,7 +364,7 @@ pub(crate) fn registered<T: scale_info::TypeInfo + 'static>() -> (PortableRegist
 }
 
 pub(crate) fn schema_of(registry: PortableRegistry, id: u32) -> Schema {
-    Schema::new(
+    Schema::try_new(
         crate::schema::tests::metadata(registry),
         &crate::schema::tests::IDENTITY,
         &[("value", id)],
@@ -380,7 +386,7 @@ fn compact_unit_tuples_decode_as_the_visitor() {
     for paths in [None, Some(vec![]), Some(vec![vec![0]])] {
         let program = match &paths {
             Some(paths) => Program::selected(&schema, 0, paths).unwrap(),
-            None => Program::new(&schema, 0).unwrap(),
+            None => Program::try_new(&schema, 0).unwrap(),
         };
         for rows in [&[][..], &[&[][..], &[7][..]][..]] {
             same(
@@ -397,43 +403,43 @@ struct Unit {
     value: (),
 }
 
-#[test]
-fn fixed_columns_preserve_offsets_sparse_rows_and_short_input_errors() {
-    fn check<T: Encode + scale_info::TypeInfo + 'static>(values: &[T]) {
-        let (registry, id) = registered::<T>();
-        let schema = schema_of(registry, id);
-        let program = Program::new(&schema, 0).unwrap();
-        let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-        let suffixed: Vec<_> =
-            encoded.iter().map(|bytes| [bytes.as_slice(), &[0xA7, 0x19]].concat()).collect();
-        let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
-        let mut inputs = rows.clone();
-        let mut charge = Charge::default();
-        let column = program
-            .decoder(rows.len(), 0, &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap()
-            .finish(&mut charge)
-            .unwrap();
-        assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
-        let bulk = Ok((Arc::clone(column.value()), inputs.iter().map(|rest| rest.len()).sum()));
-        same(&visited(&schema, None, &rows), &bulk, "fixed columns in a batch");
-        same(&programmed(&program, &rows), &bulk, "fixed columns appended separately");
-        let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
-        for (row, bytes) in encoded.iter().enumerate() {
-            assert_eq!(encode.row(row).unwrap(), *bytes);
-            for end in 0..bytes.len() {
-                let rows = [&bytes[..end]];
-                same(
-                    &visited(&schema, None, &rows),
-                    &programmed(&program, &rows),
-                    "short fixed columns",
-                );
-            }
+fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T]) {
+    let (registry, id) = registered::<T>();
+    let schema = schema_of(registry, id);
+    let program = Program::try_new(&schema, 0).unwrap();
+    let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
+    let suffixed: Vec<_> =
+        encoded.iter().map(|bytes| [bytes.as_slice(), &[0xA7, 0x19]].concat()).collect();
+    let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
+    let mut inputs = rows.clone();
+    let mut charge = Charge::default();
+    let column = program
+        .decoder(rows.len(), 0, &mut charge)
+        .unwrap()
+        .extend(&mut inputs, &mut charge)
+        .unwrap()
+        .finish(&mut charge)
+        .unwrap();
+    assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
+    let bulk = Ok((Arc::clone(column.value()), inputs.iter().map(|rest| rest.len()).sum()));
+    same(&visited(&schema, None, &rows), &bulk, "fixed columns in a batch");
+    same(&programmed(&program, &rows), &bulk, "fixed columns appended separately");
+    let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
+    for (row, bytes) in encoded.iter().enumerate() {
+        assert_eq!(encode.row(row).unwrap(), *bytes);
+        for end in 0..bytes.len() {
+            let rows = [&bytes[..end]];
+            same(
+                &visited(&schema, None, &rows),
+                &programmed(&program, &rows),
+                "short fixed columns",
+            );
         }
     }
+}
 
+#[test]
+fn fixed_columns_preserve_offsets_sparse_rows_and_short_input_errors() {
     let items = core::array::from_fn::<_, 4, _>(|index| {
         (
             index as u16 * 257,
@@ -444,19 +450,19 @@ fn fixed_columns_preserve_offsets_sparse_rows_and_short_input_errors() {
             (),
         )
     });
-    check(&[
+    check_fixed_columns(&[
         Some(items),
         None,
         Some(items.map(|(short, pair, bytes, wide, signed, unit)| {
             (short, pair, bytes, wide / 3, signed / 3, unit)
         })),
     ]);
-    check(&[Vec::new(), items[..3].to_vec(), items[1..].to_vec()]);
-    check(&[[false, true]; 2]);
+    check_fixed_columns(&[Vec::new(), items[..3].to_vec(), items[1..].to_vec()]);
+    check_fixed_columns(&[[false, true]; 2]);
 
-    check(&[vec![(1_u16, 2_u32), (3, 4)]]);
-    check(&[vec![((1_u16, 2_u32), (3_u64, ())), ((4, 5), (6, ()))]]);
-    check(&[Vec::new(), vec![(1_u16, Compact(Unit { value: () }))]]);
+    check_fixed_columns(&[vec![(1_u16, 2_u32), (3, 4)]]);
+    check_fixed_columns(&[vec![((1_u16, 2_u32), (3_u64, ())), ((4, 5), (6, ()))]]);
+    check_fixed_columns(&[Vec::new(), vec![(1_u16, Compact(Unit { value: () }))]]);
 }
 
 /// A fixed array of mixed leaves passed over unselected: compiled in time and memory linear in its
@@ -484,7 +490,7 @@ fn unselected_mixed_arrays_pass_as_the_visitor() {
     for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
         registry.types[integer as usize].ty.type_def = TypeDef::Primitive(primitive);
         let schema = schema_of(registry.clone(), id);
-        let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows);
+        let whole = programmed(&Program::try_new(&schema, 0).unwrap(), &rows);
         same(&visited(&schema, None, &rows), &whole, "whole integer");
         let (whole, rest) = whole.unwrap();
         assert_eq!(rest, 0);
@@ -522,7 +528,8 @@ fn arrays_beyond_usize_compile_and_refuse_short_input() {
         ));
     }
     let schema = schema_of(builder.finish(), id);
-    for program in [Program::new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
+    for program in
+        [Program::try_new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
     {
         assert_eq!(
             programmed(&program, &[&[1, 2, 3]]).unwrap_err().kind(),
@@ -553,7 +560,7 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
     let suffixed: Vec<_> =
         encoded.iter().map(|bytes| [bytes.as_slice(), &[0xAF]].concat()).collect();
     let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
-    let whole = programmed(&Program::new(&schema, 0).unwrap(), &rows).unwrap().0;
+    let whole = programmed(&Program::try_new(&schema, 0).unwrap(), &rows).unwrap().0;
     let first = &encoded[0];
     let cut = [&first[..first.len() - 1]];
     for selection in selections {
@@ -574,7 +581,8 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
         assert_eq!(selected.to_data(), expected.to_data(), "{selection:?}");
         let _ = programmed(&program, &cut).unwrap_err();
     }
-    for program in [Program::new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
+    for program in
+        [Program::try_new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
     {
         let _ = programmed(&program, &cut).unwrap_err();
     }

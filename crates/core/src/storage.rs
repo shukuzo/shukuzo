@@ -1,14 +1,18 @@
+//! Decodes storage keys into typed Arrow columns.
+
+use core::{error, fmt};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryArray};
+use arrow::datatypes::{DataType, FieldRef};
+use frame_decode::storage::StorageHasher;
+
 use crate::decode::program::Program;
 use crate::decode::{Column, DecodeError, admission};
 use crate::encode::{self, EncodeError};
 use crate::error::ErrorKind;
 use crate::memory::{Charge, MemoryError};
 use crate::schema::Schema;
-use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryArray};
-use arrow::datatypes::{DataType, FieldRef};
-use core::{error, fmt};
-use frame_decode::storage::StorageHasher;
-use std::sync::Arc;
 
 /// Reasons storage keys are not decoded or encoded.
 #[derive(Debug)]
@@ -123,7 +127,7 @@ enum Part<'programs> {
 
 impl<'programs> KeyBatch<'programs> {
     /// Keep the charge alive while the returned arrays are in use.
-    pub fn new(
+    pub fn try_new(
         keys: &'programs [Program],
         hashers: &[StorageHasher],
         suffixes: &[&[u8]],
@@ -449,10 +453,6 @@ impl fmt::Debug for Key<'_> {
 
 impl Key<'_> {
     /// The key part of row `row`: the hash prefix followed by the encoded value, or the stored hash.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError`] when the row is missing, its hash is null, or its value does not fit the schema.
     pub fn row(&self, row: usize) -> Result<Vec<u8>, StorageError> {
         match &self.encoder {
             Encoder::Reversible(encode) => {
@@ -483,7 +483,7 @@ impl Key<'_> {
 }
 
 /// Writes the hash of a reversible key's SCALE bytes into its reserved prefix.
-fn hash_prefix<const WIDTH: usize>(key: &mut [u8], hash: impl FnOnce(&[u8]) -> [u8; WIDTH]) {
+fn hash_prefix<const WIDTH: usize, F: FnOnce(&[u8]) -> [u8; WIDTH]>(key: &mut [u8], hash: F) {
     let (prefix, value) = key.split_first_chunk_mut::<WIDTH>().expect("a key has its prefix");
     *prefix = hash(value);
 }

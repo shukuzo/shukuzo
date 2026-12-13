@@ -12,8 +12,8 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use sc_network::service::traits::RequestResponseConfig as _;
 use sc_network_sync::{SyncEvent, SyncingService};
 use shukuzo_core::block::Block;
-use shukuzo_test_support::{generated, history, justification};
-use shukuzo_test_utils::wait;
+use shukuzo_test_support::{generated, history, justification, network};
+use shukuzo_test_utils::{process, wait};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
 use sp_state_machine::backend::AsTrieBackend as _;
@@ -22,230 +22,221 @@ use sp_storage::StateVersion;
 use crate::execution::state::tests::{answer, config, connect};
 use crate::execution::worker::{Setup, Wire, ancestry, ancestry_from, serial, worker};
 use crate::execution::{Connection, ExecutionError, Import, Scheduler, Span, Step};
-use shukuzo_test_support::network::request_peer;
-
-/// A held state response cannot stop status, head pause updates, peer changes or shutdown.
-#[tokio::test]
-async fn historical_reception_keeps_worker_events_live() {
-    reception_keeps_worker_events_live(false).await;
-}
 
 /// A checked seed behind a sliding floor is retired before the worker receives at the floor.
 #[tokio::test]
 async fn pruned_scratch_does_not_stop_worker() {
-    reception_keeps_worker_events_live(true).await;
-}
-
-async fn reception_keeps_worker_events_live(saved: bool) {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (chain, storage) = shukuzo_store::chain::Request::new(
-        &document,
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(32),
-        None,
-    )
-    .unwrap();
-    let store = shukuzo_store::testing::open(
-        directory.path(),
-        chain,
-        Some(shukuzo_store::pruning::Pruning {
-            states: NonZeroU32::new(if saved { 4 } else { 2 }),
-            blocks: NonZeroU32::new(if saved { 4 } else { 2 }),
-        }),
-        shukuzo_store::sync::testing::observed,
-    );
-    let first = history::child(store.chain().genesis(), store.chain().genesis().state_root);
-    let mut ancestors = vec![store.chain().genesis().clone(), first.clone()];
-    if saved {
-        for _ in 0..2 {
+    for window in [2, 4] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let document = generated::document(&[(generated::genesis().hash(), 0)]);
+        let (chain, storage) = shukuzo_store::chain::Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
+        let store = shukuzo_store::testing::open(
+            directory.path(),
+            chain,
+            Some(shukuzo_store::pruning::Pruning {
+                states: NonZeroU32::new(window),
+                blocks: NonZeroU32::new(window),
+            }),
+            shukuzo_store::sync::testing::observed,
+        );
+        let first = history::child(store.chain().genesis(), store.chain().genesis().state_root);
+        let mut ancestors = vec![store.chain().genesis().clone(), first.clone()];
+        for _ in 2..window {
             let parent = ancestors.last().unwrap();
             ancestors.push(history::child(parent, parent.state_root));
         }
-    }
-    let parent = ancestors.last().unwrap();
-    let target = history::child(parent, parent.state_root);
-    let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    store
-        .warp(&[shukuzo_store::finality::WarpSyncFragment {
-            header: target.clone(),
-            justification: justification::justification(&target, &[signer], 1, 0),
-        }])
-        .unwrap();
-    let mut operation = store.begin_operation().unwrap();
-    let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
-    operation
-        .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
-    let _ = shukuzo_store::testing::record_ancestry(
-        &store,
-        ancestors.into_iter().rev().map(|header| (header, Vec::new())).collect(),
-    )
-    .unwrap();
-    assert_eq!(store.window().start, 1);
-    let scratch = if saved {
-        let source = store.state().unwrap();
-        let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
-            source.as_trie_backend(),
-            usize::MAX,
-            &[],
-        )
-        .unwrap();
-        drop(source);
-        let backend = shukuzo_store::execution::Backend::received(Arc::clone(&store), 1)
-            .unwrap()
-            .unwrap()
-            .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
+        let parent = ancestors.last().unwrap();
+        let target = history::child(parent, parent.state_root);
+        let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+        store
+            .warp(&[shukuzo_store::finality::WarpSyncFragment {
+                header: target.clone(),
+                justification: justification::justification(&target, &[signer], 1, 0),
+            }])
             .unwrap();
-        let run = shukuzo_store::execution::Run::new(
-            Arc::clone(&backend),
-            crate::service::EXECUTION_CACHE_BYTES,
-        )
-        .unwrap();
-        let path = backend.scratch_directory().unwrap();
-        drop((run, backend));
-        let header = history::child(&target, target.state_root);
         let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, target.hash()).unwrap();
-        operation.update_storage(Vec::new(), Vec::new()).unwrap();
+        let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
         operation
-            .set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Final)
+            .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        assert_eq!(store.window().start, 2);
-        Some(path)
-    } else {
-        None
-    };
-    let genesis = store.chain().genesis_hash();
-    let (old_config, old_requests) = config(genesis);
-    let protocol = old_config.protocol_name().clone();
-    let old = request_peer(&genesis, &[], old_config);
-    let (new_config, new_requests) = config(genesis);
-    let new = request_peer(&genesis, &[], new_config);
-    let receiver = request_peer(&genesis, &[&old, &new], config(genesis).0);
-    connect(&receiver, &old, &protocol, &old_requests).await;
-    connect(&receiver, &new, &protocol, &new_requests).await;
-    let major = Arc::new(AtomicBool::new(false));
-    let (commands, _commands) = sc_utils::mpsc::tracing_unbounded("execution-test", 1);
-    let sync = Arc::new(SyncingService::<Block>::new(
-        commands,
-        Arc::new(AtomicUsize::new(2)),
-        Arc::clone(&major),
-    ));
-    let (mut events, peers) = futures::channel::mpsc::channel(4);
-    let (noticed, acknowledged) = tokio::sync::oneshot::channel();
-    let mut noticed = Some(noticed);
-    let new_peer = new.network().local_peer_id();
-    let peers = peers.inspect(move |event| {
-        if matches!(event, SyncEvent::PeerConnected(peer) if *peer == new_peer) {
-            noticed.take().expect("one connection").send(()).unwrap();
-        }
-    });
-    events.send(SyncEvent::PeerConnected(old.network().local_peer_id())).await.unwrap();
-    let (_logging, written) = crate::cli::logging::tests::collecting();
-    let requests = Arc::new(
-        shukuzo_store::execution::Requests::open(
-            Arc::clone(&store),
-            crate::service::STATE_REQUEST_CACHE_BYTES,
+        let _ = shukuzo_store::testing::record_ancestry(
+            &store,
+            ancestors.into_iter().rev().map(|header| (header, Vec::new())).collect(),
         )
-        .unwrap(),
-    );
-    let (published, execution) = tokio::sync::watch::channel(None);
-    let timeout = config(store.chain().genesis_hash()).0.request_timeout;
-    let driver = worker(
-        store,
-        Setup {
-            slots: NonZeroUsize::new(1).unwrap(),
-            genesis: Arc::new(storage),
-            sync,
-            clock: tokio::time::interval(Duration::from_secs(1)),
-            config: sc_service::ClientConfig::default(),
-        },
-        Wire {
-            network: Arc::clone(receiver.network()),
-            protocol: (protocol, timeout),
-            parallel: 1,
-            requests,
-        },
-        peers,
-        published,
-    );
-    tokio::pin!(driver);
-    let request = wait::value(
-        "the old peer receives the execution worker's state request",
-        shukuzo_test_utils::process::PROGRESS,
-        || "no state request received".to_owned(),
-        async { format!("execution worker ended: {:?}", driver.as_mut().await) },
-        old_requests.recv(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        written()
-            .lines()
-            .all(|line| !line.contains(" shukuzo::sync: Execution ") || !line.contains(" paused=")),
-        "periodic execution lines must come from published status: {}",
-        written()
-    );
-    if let Some(scratch) = scratch {
-        assert!(!scratch.exists(), "obsolete checked scratch was not retired");
-    }
-    let before_pause = execution.borrow().clone().unwrap();
-    assert!(!before_pause.paused);
-    tokio::time::pause();
-    major.store(true, Ordering::Relaxed);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::time::resume();
-    wait::value(
-        "the execution worker reports that it paused",
-        Duration::from_secs(5),
-        &written,
-        async { format!("execution worker ended before pausing: {:?}", driver.as_mut().await) },
-        futures::future::poll_fn(|_| {
-            if execution.borrow().as_ref().is_some_and(|status| status.paused) {
-                core::task::Poll::Ready(())
-            } else {
-                core::task::Poll::Pending
+        .unwrap();
+        assert_eq!(store.window().start, 1);
+        let scratch = if window == 4 {
+            let source = store.state().unwrap();
+            let (proof, _) =
+                sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
+                    source.as_trie_backend(),
+                    usize::MAX,
+                    &[],
+                )
+                .unwrap();
+            drop(source);
+            let backend = shukuzo_store::execution::Backend::received(Arc::clone(&store), 1)
+                .unwrap()
+                .unwrap()
+                .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
+                .unwrap();
+            let run = shukuzo_store::execution::Run::new(
+                Arc::clone(&backend),
+                crate::service::EXECUTION_CACHE_BYTES,
+            )
+            .unwrap();
+            let path = backend.scratch_directory().unwrap();
+            drop((run, backend));
+            let header = history::child(&target, target.state_root);
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, target.hash()).unwrap();
+            operation.update_storage(Vec::new(), Vec::new()).unwrap();
+            operation
+                .set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Final)
+                .unwrap();
+            store.commit_operation(operation).unwrap();
+            assert_eq!(store.window().start, 2);
+            Some(path)
+        } else {
+            None
+        };
+        let genesis = store.chain().genesis_hash();
+        let (old_config, old_requests) = config(genesis);
+        let protocol = old_config.protocol_name().clone();
+        let old = network::request_peer(&genesis, &[], old_config);
+        let (new_config, new_requests) = config(genesis);
+        let new = network::request_peer(&genesis, &[], new_config);
+        let receiver = network::request_peer(&genesis, &[&old, &new], config(genesis).0);
+        connect(&receiver, &old, &protocol, &old_requests).await;
+        connect(&receiver, &new, &protocol, &new_requests).await;
+        let major = Arc::new(AtomicBool::new(false));
+        let (commands, _commands) = sc_utils::mpsc::tracing_unbounded("execution-test", 1);
+        let sync = Arc::new(SyncingService::<Block>::new(
+            commands,
+            Arc::new(AtomicUsize::new(2)),
+            Arc::clone(&major),
+        ));
+        let (mut events, peers) = futures::channel::mpsc::channel(4);
+        let (noticed, acknowledged) = tokio::sync::oneshot::channel();
+        let mut noticed = Some(noticed);
+        let new_peer = new.network().local_peer_id();
+        let peers = peers.inspect(move |event| {
+            if matches!(event, SyncEvent::PeerConnected(peer) if *peer == new_peer) {
+                noticed.take().expect("one connection").send(()).unwrap();
             }
-        }),
-    )
-    .await;
-    let status = execution.borrow().clone().unwrap();
-    assert!(status.paused);
-    assert_eq!(status.slots.receiving, 1);
-    assert!(!before_pause.paused);
-    assert!(!written().contains("\"paused\""), "{}", written());
-    events.send(SyncEvent::PeerDisconnected(old.network().local_peer_id())).await.unwrap();
-    events.send(SyncEvent::PeerConnected(new.network().local_peer_id())).await.unwrap();
-    wait::value(
-        "the execution worker observes the new peer",
-        shukuzo_test_utils::process::PROGRESS,
-        || "the new peer is not acknowledged".to_owned(),
-        async {
-            format!("execution worker ended before peer changes: {:?}", driver.as_mut().await)
-        },
-        acknowledged,
-    )
-    .await
-    .unwrap();
-    let payload = request.payload.clone();
-    answer(request, Err(()));
-    let request = wait::value(
-        "the new peer receives the execution worker's state request",
-        shukuzo_test_utils::process::PROGRESS,
-        || "no state request received".to_owned(),
-        async { format!("execution worker ended: {:?}", driver.as_mut().await) },
-        new_requests.recv(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(request.payload, payload);
-    assert_matches!(old_requests.try_recv(), Err(async_channel::TryRecvError::Empty));
-    drop(events);
-    wait::completed("the execution worker ends", driver).await.unwrap();
-    drop(request);
+        });
+        events.send(SyncEvent::PeerConnected(old.network().local_peer_id())).await.unwrap();
+        let (_logging, written) = crate::cli::logging::tests::collecting();
+        let requests = Arc::new(
+            shukuzo_store::execution::Requests::open(
+                Arc::clone(&store),
+                crate::service::STATE_REQUEST_CACHE_BYTES,
+            )
+            .unwrap(),
+        );
+        let (published, execution) = tokio::sync::watch::channel(None);
+        let timeout = config(store.chain().genesis_hash()).0.request_timeout;
+        let driver = worker(
+            store,
+            Setup {
+                slots: NonZeroUsize::new(1).unwrap(),
+                genesis: Arc::new(storage),
+                sync,
+                clock: tokio::time::interval(Duration::from_secs(1)),
+                config: sc_service::ClientConfig::default(),
+            },
+            Wire {
+                network: Arc::clone(receiver.network()),
+                protocol: (protocol, timeout),
+                parallel: 1,
+                requests,
+            },
+            peers,
+            published,
+        );
+        tokio::pin!(driver);
+        let request = wait::value(
+            "the old peer receives the execution worker's state request",
+            process::PROGRESS,
+            || "no state request received".to_owned(),
+            async { format!("execution worker ended: {:?}", driver.as_mut().await) },
+            old_requests.recv(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            written()
+                .lines()
+                .all(|line| !line.contains(" shukuzo::sync: Execution ")
+                    || !line.contains(" paused=")),
+            "periodic execution lines must come from published status: {}",
+            written()
+        );
+        if let Some(scratch) = scratch {
+            assert!(!scratch.exists(), "obsolete checked scratch was not retired");
+        }
+        let before_pause = execution.borrow().clone().unwrap();
+        assert!(!before_pause.paused);
+        tokio::time::pause();
+        major.store(true, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        wait::value(
+            "the execution worker reports that it paused",
+            Duration::from_secs(5),
+            &written,
+            async { format!("execution worker ended before pausing: {:?}", driver.as_mut().await) },
+            futures::future::poll_fn(|_| {
+                if execution.borrow().as_ref().is_some_and(|status| status.paused) {
+                    core::task::Poll::Ready(())
+                } else {
+                    core::task::Poll::Pending
+                }
+            }),
+        )
+        .await;
+        let status = execution.borrow().clone().unwrap();
+        assert!(status.paused);
+        assert_eq!(status.slots.receiving, 1);
+        assert!(!before_pause.paused);
+        assert!(!written().contains("\"paused\""), "{}", written());
+        events.send(SyncEvent::PeerDisconnected(old.network().local_peer_id())).await.unwrap();
+        events.send(SyncEvent::PeerConnected(new.network().local_peer_id())).await.unwrap();
+        wait::value(
+            "the execution worker observes the new peer",
+            process::PROGRESS,
+            || "the new peer is not acknowledged".to_owned(),
+            async {
+                format!("execution worker ended before peer changes: {:?}", driver.as_mut().await)
+            },
+            acknowledged,
+        )
+        .await
+        .unwrap();
+        let payload = request.payload.clone();
+        answer(request, Err(()));
+        let request = wait::value(
+            "the new peer receives the execution worker's state request",
+            process::PROGRESS,
+            || "no state request received".to_owned(),
+            async { format!("execution worker ended: {:?}", driver.as_mut().await) },
+            new_requests.recv(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(request.payload, payload);
+        assert_matches!(old_requests.try_recv(), Err(async_channel::TryRecvError::Empty));
+        drop(events);
+        wait::completed("the execution worker ends", driver).await.unwrap();
+        drop(request);
+    }
 }
 
 /// A failed spill write is a storage failure whose saved scratch waits for restart.
@@ -265,7 +256,6 @@ async fn failed_execution(spill_failure: bool) {
     let end = if spill_failure { 1 } else { 32 };
     let refused = if !spill_failure { Some(end) } else { None };
     let (store, backend, config, headers) = configured_execution(directory.path(), end, refused);
-    let executions = directory.path().join("executions");
     let schedule = Scheduler::new(
         NonZeroUsize::new(1).unwrap(),
         Span { parent: 0, end },
@@ -276,25 +266,34 @@ async fn failed_execution(spill_failure: bool) {
     // reason: the worker opens its spill directory before its first block, which the pause holds
     // until that directory is replaced by a file.
     let (pause, paused) = tokio::sync::watch::channel(spill_failure);
-    let running = tokio::spawn(serial(Arc::clone(&store), run, backend, config, paused));
+    let mut running =
+        core::pin::pin!(serial(Arc::clone(&store), run, Arc::clone(&backend), config, paused));
     if spill_failure {
-        let spill = loop {
-            let opened = std::fs::read_dir(&executions)
-                .into_iter()
-                .flatten()
-                .filter_map(|scratch| std::fs::read_dir(scratch.ok()?.path().join("spill")).ok())
-                .flatten()
-                .find_map(Result::ok);
-            if let Some(entry) = opened {
-                break entry.path();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let spill = wait::value(
+            "the worker opens its spill",
+            process::PROGRESS,
+            || format!("scratch: {:?}", backend.scratch_directory()),
+            async { format!("worker stopped before spilling: {:?}", running.as_mut().await) },
+            core::future::poll_fn(|_| {
+                let Some(path) = backend.scratch_directory() else {
+                    return core::task::Poll::Pending;
+                };
+                let spill = path.join("spill");
+                if spill.try_exists().unwrap()
+                    && let Some(entry) = std::fs::read_dir(spill).unwrap().next()
+                {
+                    return core::task::Poll::Ready(entry.unwrap().path());
+                }
+                core::task::Poll::Pending
+            }),
+        )
+        .await;
         std::fs::remove_dir(&spill).unwrap();
         std::fs::write(&spill, b"not a directory").unwrap();
         pause.send(false).unwrap();
     }
-    let result = running.await.unwrap();
+    drop(backend);
+    let result = wait::completed("the execution worker ends", running).await;
     if spill_failure {
         assert!(
             matches!(result, Err(ExecutionError::Store(_))),
@@ -549,76 +548,67 @@ fn execution_over(
     (store, backend, config, headers)
 }
 
-/// The parent kills this process after the joining block records, before worker retirement.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the parent passes the scratch directory to this test process through its environment"
-)]
-#[tokio::test]
-async fn joining_scratch_process() {
-    let Some(directory) = std::env::var_os("SHUKUZO_JOIN_CRASH") else {
-        return;
-    };
-    let (store, backend, config, headers) =
-        configured_execution(std::path::Path::new(&directory), 32, None);
-    let source = store.state().unwrap();
-    let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
-        source.as_trie_backend(),
-        usize::MAX,
-        &[],
-    )
-    .unwrap();
-    drop(source);
-    let upper = shukuzo_store::execution::Backend::received(Arc::clone(&store), 31)
-        .unwrap()
-        .unwrap()
-        .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
-        .unwrap();
-    let _upper =
-        shukuzo_store::execution::Run::new(upper, crate::service::EXECUTION_CACHE_BYTES).unwrap();
-    let schedule = Scheduler::new(
-        NonZeroUsize::new(2).unwrap(),
-        Span { parent: 0, end: 31 },
-        Arc::clone(store.chain()),
-    );
-    schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
-    let mut run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
-    let recording =
-        Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
-    recording.end(31).unwrap();
-    loop {
-        let Step::Block(pending) = run.next() else {
-            panic!("the span ended before its joining block");
-        };
-        assert!(crate::execution::worker::import(&store, &recording, pending.number()).unwrap());
-        if pending.number() == 31 {
-            println!("JOIN_READY");
-            std::io::stdout().flush().unwrap();
-            let (_hold, killed) = mpsc::sync_channel::<()>(0);
-            wait::receive("the parent kills the joining child", &killed).unwrap();
-            panic!("the parent did not kill the joining child");
-        }
-        run = pending.progress(Duration::ZERO);
-    }
-}
-
 /// Twenty kills between a joining record and cleanup need no operator or duplicate-end recovery.
-#[test]
-fn joining_scratch_survives_twenty_kills() {
+#[tokio::test]
+async fn joining_scratch_survives_twenty_kills() {
+    if let Some(directory) = process::handed_directory() {
+        let (store, backend, config, headers) = configured_execution(&directory, 32, None);
+        let source = store.state().unwrap();
+        let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
+            source.as_trie_backend(),
+            usize::MAX,
+            &[],
+        )
+        .unwrap();
+        drop(source);
+        let upper = shukuzo_store::execution::Backend::received(Arc::clone(&store), 31)
+            .unwrap()
+            .unwrap()
+            .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
+            .unwrap();
+        let _upper =
+            shukuzo_store::execution::Run::new(upper, crate::service::EXECUTION_CACHE_BYTES)
+                .unwrap();
+        let schedule = Scheduler::new(
+            NonZeroUsize::new(2).unwrap(),
+            Span { parent: 0, end: 31 },
+            Arc::clone(store.chain()),
+        );
+        schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
+        let mut run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
+        let recording =
+            Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
+        recording.end(31).unwrap();
+        loop {
+            let Step::Block(pending) = run.next() else {
+                panic!("the span ended before its joining block");
+            };
+            assert!(
+                crate::execution::worker::import(&store, &recording, pending.number()).unwrap()
+            );
+            if pending.number() == 31 {
+                println!("JOIN_READY");
+                std::io::stdout().flush().unwrap();
+                let (_hold, killed) = mpsc::sync_channel::<()>(0);
+                wait::receive("the parent kills the joining child", &killed).unwrap();
+                panic!("the parent did not kill the joining child");
+            }
+            run = pending.progress(Duration::ZERO);
+        }
+    }
     let directory = shukuzo_test_utils::directory::scratch();
     for restart in 0..20 {
         let path = directory.path().join(restart.to_string());
         std::fs::create_dir(&path).unwrap();
-        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "execution::worker::tests::joining_scratch_process", "--nocapture"])
-            .env("SHUKUZO_JOIN_CRASH", &path)
+        let mut process = process::test_command_in(std::thread::current().name().unwrap(), &path)
+            .unwrap()
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         wait::stdout(
             &mut process,
             "the execution worker records its joined range",
-            shukuzo_test_utils::process::PROGRESS,
+            process::PROGRESS,
             |line| line.contains("JOIN_READY"),
         );
         process.kill().unwrap();
@@ -789,28 +779,19 @@ async fn rising_window_executes_from_the_requested_starting_state() {
 /// block, which keeps the warp target's trust, and grows range by range.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_slot_executes_the_window_from_its_first_block() {
-    let validated = executes_window(100, 159, 0).await;
-    assert!(validated.windows(2).all(|pair| pair[0] < pair[1]), "{validated:?}");
-    // The starting state at the window's first block, #60, joins the prefix before any block
-    // executes; every later end closes a file range.
-    let ends = [60, 63, 95, 127, 159];
-    for (seen, end) in validated.iter().enumerate() {
-        assert!(
-            ends.contains(end),
-            "validated #{end} is neither the window's first block nor a range end {ends:?}; the \
-             last three seen through it {:?}, all seen {validated:?}",
-            &validated[seen.saturating_sub(2)..=seen]
-        );
+    for (kept, ends) in [(100, &[60, 63, 95, 127, 159][..]), (96, &[64, 95, 127, 159])] {
+        let validated = executes_window(kept, 159, 0).await;
+        assert!(validated.windows(2).all(|pair| pair[0] < pair[1]), "{validated:?}");
+        for (seen, end) in validated.iter().enumerate() {
+            assert!(
+                ends.contains(end),
+                "validated #{end} is neither the window's first block nor a range end {ends:?}; the \
+                 last three seen through it {:?}, all seen {validated:?}",
+                &validated[seen.saturating_sub(2)..=seen]
+            );
+        }
+        assert_eq!(validated.last(), Some(&159), "{validated:?}");
     }
-    assert_eq!(validated.last(), Some(&159), "{validated:?}");
-}
-
-/// A window whose first block, #64, opens a file range executes from it: the window's own pair
-/// #64-#65 and the range-end pair #63-#64 are two links, never one from #64 to the next range end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_window_opening_a_file_range_executes_from_its_first_block() {
-    let validated = executes_window(96, 159, 0).await;
-    assert_eq!(validated.last(), Some(&159), "{validated:?}");
 }
 
 /// Executes a pruning window of `window` blocks below the warp target `target_number` with one
@@ -901,8 +882,8 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     let genesis = store.chain().genesis_hash();
     let (peer_config, peer_requests) = config(genesis);
     let protocol = peer_config.protocol_name().clone();
-    let peer = request_peer(&genesis, &[], peer_config);
-    let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
+    let peer = network::request_peer(&genesis, &[], peer_config);
+    let receiver = network::request_peer(&genesis, &[&peer], config(genesis).0);
     connect(&receiver, &peer, &protocol, &peer_requests).await;
     let (commands, _commands) = sc_utils::mpsc::tracing_unbounded("rising-window", 1);
     let sync = Arc::new(SyncingService::<Block>::new(

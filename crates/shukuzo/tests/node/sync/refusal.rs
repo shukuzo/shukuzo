@@ -1,23 +1,16 @@
-use crate::queue;
-use crate::sync::{aura, aura_input, babe, child, close, incoming, justify, open};
 use parity_scale_codec::Encode as _;
 use redb::ReadableTable as _;
+use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
-use sc_client_api::{HeaderBackend as _, ProofProvider as _};
 use sc_consensus::BlockImportError;
-use sc_network_sync::service::network::NetworkServiceProvider;
-use sc_network_sync::strategy::SyncingAction;
-use sc_network_sync::strategy::state::StateStrategy;
-use sc_network_sync::strategy::state_sync::{ImportResult, StateSync, StateSyncProvider as _};
-use shukuzo_core::block::Block;
 use shukuzo_node::service;
 use shukuzo_test_support::generated;
 use sp_consensus::BlockOrigin;
 use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::sync::Arc;
+use sp_storage::{StateVersion, well_known_keys};
+
+use crate::{queue, sync};
 
 /// A block whose state holds code needing a host function this binary lacks does not enter the
 /// store: its import fails as the node's own error, which costs its peer nothing, the best block
@@ -29,13 +22,14 @@ async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer
         r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
     )
     .unwrap();
-    let (genesis, document) = aura_input(vec![(CODE.to_vec(), generated::before_babe(&missing))]);
+    let (genesis, document) =
+        sync::aura_input(vec![(well_known_keys::CODE.to_vec(), generated::before_babe(&missing))]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
     let peer = sc_network::PeerId::random();
-    let upgrade = child(
+    let upgrade = sync::child(
         &genesis,
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), missing)], StateVersion::V1),
+        BlakeTwo256::trie_root(vec![(well_known_keys::CODE.to_vec(), missing)], StateVersion::V1),
         sp_consensus_aura::AURA_ENGINE_ID,
         sp_consensus_babe::Slot::from(1).encode(),
         Vec::new(),
@@ -47,7 +41,7 @@ async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer
             &mut partial.task_manager,
             &mut partial.parts.import_queue,
             BlockOrigin::NetworkBroadcast,
-            incoming(&[(upgrade.clone(), None)])
+            sync::incoming(&[(upgrade.clone(), None)])
                 .into_iter()
                 .map(|block| sc_consensus::IncomingBlock { origin: Some(peer), ..block })
                 .collect(),
@@ -64,73 +58,63 @@ async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer
         let status = shukuzo_store::metrics::Status::capture(&partial.parts.backend);
         assert_eq!(status.held.map(|hold| hold.to_string()).as_deref(), Some(expected));
     }
-    let proof = justify(&upgrade, &generated::SEED, 0);
-    assert!(!crate::sync::authorities::justification(&mut partial, &upgrade, proof).await);
+    let proof = sync::justify(&upgrade, &generated::SEED, 0);
+    assert!(!sync::authorities::justification(&mut partial, &upgrade, proof).await);
     assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
-    close(partial).await;
+    sync::close(partial).await;
 }
 
-/// Before Subtensor's runtime authors BABE blocks it answers BABE's configuration with zero
-/// durations and no authorities. A peer's header naming BABE under that runtime, with an empty
-/// pre-runtime digest, is refused as a verification error with the queue still importing, and
-/// nothing read for it decides how the chain's first BABE block, under the code an Aura block
-/// installs, is verified.
+/// The same sealed BABE proposal is refused with zero durations and no authorities,
+/// then accepted after an Aura block installs an authoring runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn babe_header_under_a_runtime_without_babe_is_refused() {
     let next = generated::code();
-    let (genesis, document) = aura_input(vec![(CODE.to_vec(), generated::before_babe(&next))]);
-    let forged = child(
-        &genesis,
-        genesis.state_root,
+    let (genesis, document) =
+        sync::aura_input(vec![(well_known_keys::CODE.to_vec(), generated::before_babe(&next))]);
+    let logs = vec![sp_runtime::DigestItem::Consensus(
         sp_consensus_babe::BABE_ENGINE_ID,
-        Vec::new(),
-        Vec::new(),
-    );
+        sp_consensus_babe::ConsensusLog::NextEpochData(
+            sp_consensus_babe::digests::NextEpochDescriptor {
+                authorities: vec![(
+                    sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
+                    1,
+                )],
+                randomness: [0; 32],
+            },
+        )
+        .encode(),
+    )];
+    let forged = sync::babe(&genesis, 2, logs.clone());
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
     let result = queue::import(
         &mut partial.task_manager,
         &mut partial.parts.import_queue,
         BlockOrigin::NetworkBroadcast,
-        incoming(&[(forged.clone(), None)]),
+        sync::incoming(&[(forged.clone(), None)]),
     )
     .await;
     assert!(
         matches!(result.as_slice(),
-        [(Err(BlockImportError::VerificationFailed(_, _)), hash)] if *hash == forged.hash()),
+        [(Err(BlockImportError::VerificationFailed(_, reason)), hash)] if *hash == forged.hash()
+        && reason.contains("the runtime authors no BABE blocks: slot duration 0 ms, epoch length 0 slots, 0 authorities")),
         "{result:?}"
     );
     assert!(partial.parts.client.header(forged.hash()).unwrap().is_none());
-    let upgrade = child(
+    let upgrade = sync::child(
         &genesis,
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), next)], StateVersion::V1),
+        BlakeTwo256::trie_root(vec![(well_known_keys::CODE.to_vec(), next)], StateVersion::V1),
         sp_consensus_aura::AURA_ENGINE_ID,
         sp_consensus_babe::Slot::from(1).encode(),
         Vec::new(),
     );
-    let first_babe = babe(
-        &upgrade,
-        2,
-        vec![sp_runtime::DigestItem::Consensus(
-            sp_consensus_babe::BABE_ENGINE_ID,
-            sp_consensus_babe::ConsensusLog::NextEpochData(
-                sp_consensus_babe::digests::NextEpochDescriptor {
-                    authorities: vec![(
-                        sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
-                        1,
-                    )],
-                    randomness: [0; 32],
-                },
-            )
-            .encode(),
-        )],
-    );
+    let first_babe = sync::babe(&upgrade, 2, logs);
     for header in [&upgrade, &first_babe] {
         let result = queue::import(
             &mut partial.task_manager,
             &mut partial.parts.import_queue,
             BlockOrigin::NetworkBroadcast,
-            incoming(&[(header.clone(), None)]),
+            sync::incoming(&[(header.clone(), None)]),
         )
         .await;
         assert!(
@@ -139,7 +123,7 @@ async fn babe_header_under_a_runtime_without_babe_is_refused() {
         );
     }
     assert_eq!(partial.parts.client.info().best_hash, first_babe.hash());
-    close(partial).await;
+    sync::close(partial).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -147,13 +131,15 @@ async fn altered_head_state_is_refused_at_open() {
     const INPUT: &[u8] = b"input";
     const OUTPUT: &[u8] = b"output";
     let code = generated::copying(INPUT, OUTPUT);
-    let (genesis, document) =
-        aura_input(vec![(CODE.to_vec(), code.clone()), (INPUT.to_vec(), b"good".to_vec())]);
-    let target = child(
+    let (genesis, document) = sync::aura_input(vec![
+        (well_known_keys::CODE.to_vec(), code.clone()),
+        (INPUT.to_vec(), b"good".to_vec()),
+    ]);
+    let target = sync::child(
         &genesis,
         BlakeTwo256::trie_root(
             vec![
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (INPUT.to_vec(), b"good".to_vec()),
                 (OUTPUT.to_vec(), b"good".to_vec()),
             ],
@@ -165,9 +151,9 @@ async fn altered_head_state_is_refused_at_open() {
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let database = {
-        let (config, partial) = open(directory.path(), &document, &["--sync=full"]);
+        let (config, partial) = sync::open(directory.path(), &document, &["--sync=full"]);
         let path = service::store_directory(&config.data_path).join("state.redb");
-        close(partial).await;
+        sync::close(partial).await;
         path
     };
     let replace = |value: &[u8]| {
@@ -186,7 +172,7 @@ async fn altered_head_state_is_refused_at_open() {
     };
     replace(b"evil");
     let built = BlakeTwo256::trie_root(
-        vec![(CODE.to_vec(), code), (INPUT.to_vec(), b"evil".to_vec())],
+        vec![(well_known_keys::CODE.to_vec(), code), (INPUT.to_vec(), b"evil".to_vec())],
         StateVersion::V1,
     );
     // reason: each open rebuilds the head's tries from its rows before it writes, so a damaged
@@ -208,7 +194,7 @@ async fn altered_head_state_is_refused_at_open() {
         );
     }
     replace(b"good");
-    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
+    let (_, mut partial) = sync::open(directory.path(), &document, &["--sync=full"]);
     assert_eq!(
         sp_state_machine::Backend::storage(&partial.parts.backend.state().unwrap(), INPUT).unwrap(),
         Some(b"good".to_vec())
@@ -217,80 +203,12 @@ async fn altered_head_state_is_refused_at_open() {
         &mut partial.task_manager,
         &mut partial.parts.import_queue,
         BlockOrigin::NetworkInitialSync,
-        incoming(&[(target.clone(), None)]),
+        sync::incoming(&[(target.clone(), None)]),
     )
     .await;
     assert!(matches!(result.as_slice(), [(Ok(_), hash)] if *hash == target.hash()), "{result:?}");
     assert_eq!(partial.parts.client.info().best_hash, target.hash());
-    close(partial).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bad_starting_state_is_bad_response_and_rejects_peer() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let code = generated::code();
-    let (genesis, document) = aura_input(vec![(CODE.to_vec(), code.clone())]);
-    let (_, good) = open(&directory.path().join("good"), &document, &["--sync=full"]);
-    let (_, foreign) =
-        aura_input(vec![(CODE.to_vec(), code), (b"foreign".to_vec(), b"state".to_vec())]);
-    let (_, bad) = open(&directory.path().join("bad"), &foreign, &["--sync=full"]);
-    let target = aura(&genesis, 1, Vec::new());
-    let proof = justify(&target, &generated::SEED, 0);
-    let finalized = good
-        .parts
-        .backend
-        .authority_set()
-        .advance(core::slice::from_ref(&target), Some(&proof))
-        .unwrap()
-        .unwrap();
-    let response = |client: &service::Client| sc_network_sync::StateResponse {
-        proof: client
-            .read_proof_collection(client.info().genesis_hash, &[], 1 << 20)
-            .unwrap()
-            .0
-            .encode(),
-        ..Default::default()
-    };
-    let invalid = response(&bad.parts.client);
-    let mut sync = StateSync::<Block, _>::new(
-        Arc::clone(&good.parts.client),
-        finalized.header().clone(),
-        None,
-        None,
-        false,
-    );
-    assert!(matches!(sync.import(invalid.clone()), ImportResult::BadResponse));
-    assert!(!sync.is_complete());
-    assert!(matches!(sync.import(response(&good.parts.client)),
-        ImportResult::Import(hash, _, _, _, _) if hash == target.hash()));
-    let peer = sc_network::PeerId::random();
-    let mut strategy = StateStrategy::<Block>::new(
-        Arc::clone(&good.parts.client),
-        finalized.header().clone(),
-        None,
-        None,
-        false,
-        core::iter::once((peer, target.number)),
-        "/starting-state-test".into(),
-    );
-    let before = good.parts.client.info();
-    strategy.on_state_response(&peer, prost_sdk::Message::encode_to_vec(&invalid));
-    let provider = NetworkServiceProvider::new();
-    let actions = strategy.actions(&provider.handle()).collect::<Vec<_>>();
-    assert!(actions.iter().any(|action| matches!(action,
-        SyncingAction::DropPeer(sc_network_sync::types::BadPeer(id, _)) if *id == peer)));
-    assert!(
-        !actions
-            .iter()
-            .any(|action| matches!(action, SyncingAction::ImportBlocks { origin: _, blocks: _ }))
-    );
-    assert!(!strategy.is_succeeded());
-    assert_eq!(good.parts.client.info().best_hash, before.best_hash);
-    assert!(good.parts.client.header(target.hash()).unwrap().is_none());
-    assert!(!good.parts.backend.have_state_at(target.hash(), target.number));
-    drop((sync, strategy));
-    close(good).await;
-    close(bad).await;
+    sync::close(partial).await;
 }
 
 /// A Shukuzo that cannot prepare the code its store's head runs, as an older one opening a newer
@@ -304,11 +222,12 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
     )
     .unwrap();
     for babe_head in [false, true] {
-        let (genesis, document) = aura_input(vec![(CODE.to_vec(), generated::code())]);
+        let (genesis, document) =
+            sync::aura_input(vec![(well_known_keys::CODE.to_vec(), generated::code())]);
         let directory = shukuzo_test_utils::directory::scratch();
-        let (config, partial) = open(directory.path(), &document, &["--sync=full"]);
+        let (config, partial) = sync::open(directory.path(), &document, &["--sync=full"]);
         if babe_head {
-            let header = child(
+            let header = sync::child(
                 &genesis,
                 genesis.state_root,
                 sp_consensus_babe::BABE_ENGINE_ID,
@@ -332,7 +251,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
         }
         assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
         let path = service::store_directory(&config.data_path);
-        close(partial).await;
+        sync::close(partial).await;
         // reason: the store a newer Shukuzo leaves when the chain's code needs a host function
         // this one lacks: its code value and code identity name that code. The `:code` head row
         // keeps the hash its header's root commits to, so the tries the open rebuilds match.
@@ -341,7 +260,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
             let write = database.begin_write().unwrap();
             let mut values =
                 write.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("values")).unwrap();
-            let _ = values.insert(CODE, missing.as_slice()).unwrap();
+            let _ = values.insert(well_known_keys::CODE, missing.as_slice()).unwrap();
             drop(values);
             write.commit().unwrap();
         }

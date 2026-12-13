@@ -1,8 +1,9 @@
+use std::sync::Arc;
+
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use futures::TryStreamExt as _;
-use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;

@@ -59,7 +59,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (count, width, bytes) in
         [(0, 4, 32), (1, 4, 32), (16, 4, 32), (256, 4, 32), (16, 4, 0), (16, 4, 4096), (16, 32, 32)]

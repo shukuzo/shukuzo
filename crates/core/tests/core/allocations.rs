@@ -8,18 +8,14 @@ use arrow::datatypes::{DataType, Field, FieldRef, UInt32Type, UInt64Type};
 use frame_decode::storage::StorageHasher;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use scale_info::Path;
+use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::{DecodeError, select};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_core::merkle::{
-    Element, Entry, Key, MerkleValues, Row, StorageBytes, descendant_depths,
-};
-use shukuzo_core::scale::decode_all_with;
+use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
 use shukuzo_core::schema::Schema;
-use shukuzo_core::storage;
-use shukuzo_core::storage::KeyBatch;
-use shukuzo_test_utils::allocations::{Calls, Counting, counted};
+use shukuzo_core::storage::{self, KeyBatch};
+use shukuzo_test_utils::allocations::{Calls, Counting};
 use sp_runtime::generic::Era;
 use sp_runtime::traits::BlakeTwo256;
 use trie_db::node::Value;
@@ -34,7 +30,7 @@ static ALLOCATOR: Counting<System> = Counting(System);
 #[test]
 fn storage_key_decoding_allocates_one_scratch_and_parts_vector() {
     let schema = schema::<Vec<u8>>();
-    let programs = [Program::new(&schema, 0).unwrap()];
+    let programs = [Program::try_new(&schema, 0).unwrap()];
     for bytes in [0, 32] {
         let encoded = vec![7_u8; bytes].encode();
         for hasher in
@@ -54,7 +50,7 @@ fn storage_key_decoding_allocates_one_scratch_and_parts_vector() {
                 let suffixes = vec![suffix.as_slice(); count];
                 let mut inputs = vec![encoded.as_slice(); count];
                 let mut charge = Charge::default();
-                let (column, direct) = counted(|| {
+                let (column, direct) = shukuzo_test_utils::allocations::counted(|| {
                     programs[0]
                         .decoder(count, encoded.len() * count, &mut charge)
                         .unwrap()
@@ -63,8 +59,9 @@ fn storage_key_decoding_allocates_one_scratch_and_parts_vector() {
                         .finish(&mut charge)
                         .unwrap()
                 });
-                let (batch, calls) = counted(|| {
-                    KeyBatch::new(&programs, &[hasher], &suffixes, &mut Charge::default()).unwrap()
+                let (batch, calls) = shukuzo_test_utils::allocations::counted(|| {
+                    KeyBatch::try_new(&programs, &[hasher], &suffixes, &mut Charge::default())
+                        .unwrap()
                 });
                 let (field, values) = batch.columns().next().unwrap();
                 assert_eq!(field, column.field());
@@ -84,11 +81,13 @@ fn storage_key_encoding_allocates_each_suffix_once() {
         for hasher in
             [StorageHasher::Identity, StorageHasher::Twox64Concat, StorageHasher::Blake2_128Concat]
         {
-            let (encode, binding) =
-                counted(|| storage::key(hasher, &schema, 0, column.value().as_ref()).unwrap());
+            let (encode, binding) = shukuzo_test_utils::allocations::counted(|| {
+                storage::key(hasher, &schema, 0, column.value().as_ref()).unwrap()
+            });
             assert_eq!(binding.allocations, 0, "{hasher:?}");
             assert_eq!(binding.bytes, 0, "{hasher:?}");
-            let (suffix, calls) = counted(|| encode.row(0).unwrap());
+            let (suffix, calls) =
+                shukuzo_test_utils::allocations::counted(|| encode.row(0).unwrap());
             let width = hasher.len_excluding_key();
             assert_eq!(&suffix[width..], encoded);
             assert_eq!(calls.allocations, 1, "{hasher:?}");
@@ -99,11 +98,11 @@ fn storage_key_encoding_allocates_each_suffix_once() {
 
 #[test]
 fn merkle_absent_deletion_shares_payloads_with_bounded_allocations() {
-    for count in [1usize, 309] {
+    for count in [1_usize, 309] {
         let mut keys: Vec<_> =
             (0..count).map(|index| sp_crypto_hashing::blake2_256(&index.to_le_bytes())).collect();
         keys.sort_unstable();
-        let depths = descendant_depths(keys.iter().map(<[u8; 32]>::as_slice));
+        let depths = shukuzo_core::merkle::descendant_depths(keys.iter().map(<[u8; 32]>::as_slice));
         let rows = keys
             .iter()
             .zip(depths)
@@ -121,12 +120,15 @@ fn merkle_absent_deletion_shares_payloads_with_bounded_allocations() {
         let root = parent.root();
         let deletion = vec![(Entry::of(&[0xFF; 31]).into_owned(), None)];
         assert!(parent.position(deletion[0].0.bytes()).is_none());
-        let (next, calls) = counted(|| parent.apply(deletion, |_, _| panic!("no new row")));
+        let (next, calls) = shukuzo_test_utils::allocations::counted(|| {
+            parent.apply(deletion, |_, _| panic!("no new row"))
+        });
         let next = next.unwrap();
         assert!(calls.allocations <= 5, "{calls:?}");
         assert_eq!(next.root(), root);
         for (old, new) in parent.elements().iter().zip(next.elements()) {
-            let (Element::Prefix { node: old, .. }, Element::Prefix { node: new, .. }) = (old, new)
+            let (Element::Prefix { node: old, id: _ }, Element::Prefix { node: new, id: _ }) =
+                (old, new)
             else {
                 panic!("prefix entries")
             };
@@ -151,14 +153,16 @@ fn entry_skip_allocates_nothing_and_matches_owned_decode() {
         let mut encoded = entry.encode();
         encoded.push(0xA7);
         let mut owned = encoded.as_slice();
-        let (decoded, calls) = counted(|| Entry::decode(&mut owned).unwrap());
+        let (decoded, calls) =
+            shukuzo_test_utils::allocations::counted(|| Entry::decode(&mut owned).unwrap());
         let owned_allocations = calls.allocations;
         assert_eq!(decoded, entry);
         if matches!(entry, Entry::Main(Key::Short(_)) | Entry::Child(_) | Entry::Index(_)) {
             assert!(owned_allocations > 0);
         }
         let mut skipped = encoded.as_slice();
-        let (result, calls) = counted(|| Entry::skip(&mut skipped));
+        let (result, calls) =
+            shukuzo_test_utils::allocations::counted(|| Entry::skip(&mut skipped));
         result.unwrap();
         assert_eq!(calls.allocations, 0);
         assert_eq!(skipped, owned);
@@ -174,22 +178,25 @@ fn entry_skip_allocates_nothing_and_matches_owned_decode() {
     }
 }
 
+#[derive(Encode, scale_info::TypeInfo)]
+struct Inner {
+    values: Vec<u64>,
+}
+
+#[derive(Encode, scale_info::TypeInfo)]
+struct Outer {
+    inner: Vec<Inner>,
+    values: Vec<u64>,
+}
+
+#[derive(Encode, scale_info::TypeInfo)]
+struct Nested {
+    children: Vec<Self>,
+    values: Vec<u64>,
+}
+
 #[test]
 fn list_and_recursive_growth_is_admitted_before_allocation() {
-    #[derive(Encode, scale_info::TypeInfo)]
-    struct Inner {
-        values: Vec<u64>,
-    }
-    #[derive(Encode, scale_info::TypeInfo)]
-    struct Outer {
-        inner: Vec<Inner>,
-        values: Vec<u64>,
-    }
-    #[derive(Encode, scale_info::TypeInfo)]
-    struct Nested {
-        children: Vec<Self>,
-        values: Vec<u64>,
-    }
     let values = vec![7_u64; 4096];
     let cases = [
         (schema::<Vec<Vec<u64>>>(), vec![values.clone()].encode()),
@@ -223,7 +230,7 @@ fn list_and_recursive_growth_is_admitted_before_allocation() {
     );
 
     let schema = schema::<Vec<u64>>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let encoded = values.encode();
     let growth = 3 * values.len() * (size_of::<u64>() + 1);
     let requests = Arc::new(AtomicUsize::new(0));
@@ -242,7 +249,8 @@ fn list_and_recursive_growth_is_admitted_before_allocation() {
     let mut charge = budget.charge(0).unwrap();
     let decoder = program.decoder(1, encoded.len(), &mut charge).unwrap();
     let other = budget.charge(budget.limit() - charge.bytes() - growth + 1).unwrap();
-    let (result, calls) = counted(|| decoder.append(&encoded, &mut charge));
+    let (result, calls) =
+        shukuzo_test_utils::allocations::counted(|| decoder.append(&encoded, &mut charge));
     let error = result.unwrap_err();
     assert_eq!(requests.load(Ordering::Relaxed), 1);
     assert_eq!(error.kind(), ErrorKind::Exhausted);
@@ -290,9 +298,10 @@ fn refuses(schema: &Schema, encoded: &[u8], escaped: &str, allocation: usize, by
     })
     .unwrap();
     let mut charge = Arc::new(budget).charge(0).unwrap();
-    let program = Program::new(schema, 0).unwrap();
-    let (result, calls) =
-        counted(|| program.decoder(1, bytes, &mut charge)?.append(encoded, &mut charge));
+    let program = Program::try_new(schema, 0).unwrap();
+    let (result, calls) = shukuzo_test_utils::allocations::counted(|| {
+        program.decoder(1, bytes, &mut charge)?.append(encoded, &mut charge)
+    });
     assert!(result.is_err(), "{escaped}");
     let error = result.err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Exhausted);
@@ -314,12 +323,14 @@ fn selecting_wide_leaf_paths_allocates_only_the_result_and_one_scratch() {
         );
         let paths: Vec<_> = (0..width).map(|index| vec![index]).collect();
         let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-        let (expected, floor) = counted(|| {
+        let (expected, floor) = shukuzo_test_utils::allocations::counted(|| {
             Arc::new(
                 field.as_ref().clone().with_data_type(DataType::Struct(children.clone().into())),
             )
         });
-        let (selected, calls) = counted(|| select(&field, &paths).unwrap());
+        let (selected, calls) = shukuzo_test_utils::allocations::counted(|| {
+            shukuzo_core::decode::select(&field, &paths).unwrap()
+        });
         assert_eq!(selected, expected);
         let DataType::Struct(fields) = selected.data_type() else {
             panic!("selected leaf paths keep their struct");
@@ -349,7 +360,7 @@ struct Fixed {
 /// Runs `program` over `values` as one batch: the allocations it made.
 fn batch(program: &Program, values: &[Vec<u8>]) -> usize {
     let mut inputs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-    let (column, calls) = counted(|| {
+    let (column, calls) = shukuzo_test_utils::allocations::counted(|| {
         let mut charge = Charge::default();
         program
             .decoder(values.len(), 0, &mut charge)
@@ -382,62 +393,56 @@ fn fixed(count: u32) -> Vec<Vec<u8>> {
 #[test]
 fn a_fixed_layout_batch_costs_the_same_allocations_for_any_row_count() {
     let schema = schema::<Fixed>();
-    let whole = Program::new(&schema, 0).unwrap();
+    let whole = Program::try_new(&schema, 0).unwrap();
     assert_eq!(batch(&whole, &fixed(1)), batch(&whole, &fixed(1000)));
     let balance = Program::selected(&schema, 0, &[vec![0]]).unwrap();
     assert_eq!(batch(&balance, &fixed(1)), batch(&balance, &fixed(1000)));
 }
 
+fn array_allocations<const N: usize>(count: usize) -> Calls {
+    let schema = schema::<[u32; N]>();
+    let program = Program::try_new(&schema, 0).unwrap();
+    let values: Vec<[u32; N]> = (0..count)
+        .map(|row| core::array::from_fn(|item| (row * N + item) as u32 ^ 0x8123_4567))
+        .collect();
+    let encoded: Vec<_> = values
+        .iter()
+        .map(|value| {
+            let mut bytes = value.encode();
+            bytes.extend_from_slice(&[0xA7, 0x19]);
+            bytes
+        })
+        .collect();
+    let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
+    let (column, mut calls) = shukuzo_test_utils::allocations::counted(|| {
+        let mut charge = Charge::default();
+        program
+            .decoder(count, 0, &mut charge)
+            .unwrap()
+            .extend(&mut inputs, &mut charge)
+            .unwrap()
+            .finish(&mut charge)
+            .unwrap()
+    });
+    assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
+    let expected: Vec<_> = values.iter().flatten().copied().collect();
+    assert_eq!(
+        column.value().as_fixed_size_list().values().as_primitive::<UInt32Type>().values().as_ref(),
+        expected.as_slice(),
+    );
+    let encode = shukuzo_core::encode::rows(&schema, 0, column.value().as_ref()).unwrap();
+    for (row, value) in values.iter().enumerate() {
+        assert_eq!(encode.row(row).unwrap(), value.encode());
+    }
+    calls.bytes -= (count * N * size_of::<u32>()) as u64;
+    calls
+}
+
 #[test]
 fn fixed_array_width_adds_only_the_scalar_column_bytes() {
-    fn decode<const N: usize>(count: usize) -> Calls {
-        let schema = schema::<[u32; N]>();
-        let program = Program::new(&schema, 0).unwrap();
-        let values: Vec<[u32; N]> = (0..count)
-            .map(|row| core::array::from_fn(|item| (row * N + item) as u32 ^ 0x8123_4567))
-            .collect();
-        let encoded: Vec<_> = values
-            .iter()
-            .map(|value| {
-                let mut bytes = value.encode();
-                bytes.extend_from_slice(&[0xA7, 0x19]);
-                bytes
-            })
-            .collect();
-        let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-        let (column, mut calls) = counted(|| {
-            let mut charge = Charge::default();
-            program
-                .decoder(count, 0, &mut charge)
-                .unwrap()
-                .extend(&mut inputs, &mut charge)
-                .unwrap()
-                .finish(&mut charge)
-                .unwrap()
-        });
-        assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
-        let expected: Vec<_> = values.iter().flatten().copied().collect();
-        assert_eq!(
-            column
-                .value()
-                .as_fixed_size_list()
-                .values()
-                .as_primitive::<UInt32Type>()
-                .values()
-                .as_ref(),
-            expected.as_slice(),
-        );
-        let encode = shukuzo_core::encode::rows(&schema, 0, column.value().as_ref()).unwrap();
-        for (row, value) in values.iter().enumerate() {
-            assert_eq!(encode.row(row).unwrap(), value.encode());
-        }
-        calls.bytes -= (count * N * size_of::<u32>()) as u64;
-        calls
-    }
-
     for count in [16, 256] {
-        let narrow = decode::<4>(count);
-        for wide in [decode::<16>(count), decode::<64>(count)] {
+        let narrow = array_allocations::<4>(count);
+        for wide in [array_allocations::<16>(count), array_allocations::<64>(count)] {
             assert_eq!(wide.allocations, narrow.allocations, "{count} rows");
             assert_eq!(
                 wide.bytes, narrow.bytes,
@@ -453,20 +458,30 @@ fn a_larger_selection_holds_more_bytes() {
     let schema = schema::<Fixed>();
     let one = Program::selected(&schema, 0, &[vec![0]]).unwrap();
     let two = Program::selected(&schema, 0, &[vec![0], vec![2]]).unwrap();
-    let whole = Program::new(&schema, 0).unwrap();
-    assert!(one.size() < two.size(), "{} {}", one.size(), two.size());
-    assert!(two.size() < whole.size(), "{} {}", two.size(), whole.size());
+    let whole = Program::try_new(&schema, 0).unwrap();
+    assert!(
+        one.retained_bytes() < two.retained_bytes(),
+        "{} {}",
+        one.retained_bytes(),
+        two.retained_bytes()
+    );
+    assert!(
+        two.retained_bytes() < whole.retained_bytes(),
+        "{} {}",
+        two.retained_bytes(),
+        whole.retained_bytes()
+    );
     for program in [&one, &two, &whole] {
-        assert!(program.size() >= size_of::<Program>() + program.field().size());
+        assert!(program.retained_bytes() >= size_of::<Program>() + program.field().size());
     }
 }
 
 #[test]
 fn scale_refuses_a_vector_without_allocating_its_buffer() {
     let bytes = vec![7_u8; 8192].encode();
-    let ((result, remaining), refused) = counted(|| {
+    let ((result, remaining), refused) = shukuzo_test_utils::allocations::counted(|| {
         let mut budget = Budget::new(1).unwrap();
-        let result = decode_all_with::<Vec<u8>, _, _, _>(
+        let result = shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
             &bytes,
             |bytes| budget.spend(bytes),
             |error| panic!("allocation refusal should stay typed: {error}"),
@@ -479,8 +494,8 @@ fn scale_refuses_a_vector_without_allocating_its_buffer() {
     assert_eq!(refused.bytes, 0);
 
     let mut budget = Budget::new(8192).unwrap();
-    let (value, admitted) = counted(|| {
-        decode_all_with::<Vec<u8>, _, _, _>(
+    let (value, admitted) = shukuzo_test_utils::allocations::counted(|| {
+        shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
             &bytes,
             |bytes| budget.spend(bytes),
             |error| panic!("the exact limit should admit the vector: {error}"),
@@ -498,7 +513,9 @@ fn scanner_reserves_its_workspace_before_allocating() {
     let schema = schema::<Option<Vec<(u32, Compact<u32>)>>>();
     let reported: BTreeSet<_> = schema.registry().types.iter().map(|ty| ty.id).collect();
     let mut charge = crate::support::decode::limited(1);
-    let (result, refused) = counted(|| Program::scanner(&schema, 0, &reported, &mut charge));
+    let (result, refused) = shukuzo_test_utils::allocations::counted(|| {
+        Program::scanner(&schema, 0, &reported, &mut charge)
+    });
     let DecodeError::InsufficientMemory { requested } = result.unwrap_err() else {
         panic!("expected the scanner workspace to exceed the budget")
     };
@@ -507,10 +524,11 @@ fn scanner_reserves_its_workspace_before_allocating() {
     assert_eq!(refused.allocations, 0);
 
     let mut charge = crate::support::decode::limited(requested);
-    let (program, compiled) =
-        counted(|| Program::scanner(&schema, 0, &reported, &mut charge).unwrap());
+    let (program, compiled) = shukuzo_test_utils::allocations::counted(|| {
+        Program::scanner(&schema, 0, &reported, &mut charge).unwrap()
+    });
     assert_eq!(charge.bytes(), requested);
-    assert!(program.size() < requested);
+    assert!(program.retained_bytes() < requested);
     assert!(compiled.allocations > 0);
     assert!(usize::try_from(compiled.bytes).unwrap() <= requested);
 }
@@ -520,7 +538,7 @@ fn scanner_reserves_its_workspace_before_allocating() {
 #[test]
 fn unchosen_arms_of_one_type_are_one_array() {
     let schema = schema::<Era>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let mut charge = Charge::default();
     let immortal = program
         .decoder(1, 0, &mut charge)

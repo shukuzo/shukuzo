@@ -1,3 +1,5 @@
+//! Ethereum identities and envelopes authenticated by a native header.
+
 use ethereum::BlockV3;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Error};
 use sp_core::H256;
@@ -98,15 +100,16 @@ pub fn identities(encoded: &[u8]) -> Result<Identities, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CURRENT_BLOCK, CURRENT_RECEIPTS, CURRENT_STATUSES};
     use sp_crypto_hashing::twox_128;
+
+    use crate::block::ethereum;
 
     #[test]
     fn the_keys_are_the_pallet_storage_keys() {
         for (key, item) in [
-            (CURRENT_BLOCK, &b"CurrentBlock"[..]),
-            (CURRENT_RECEIPTS, b"CurrentReceipts"),
-            (CURRENT_STATUSES, b"CurrentTransactionStatuses"),
+            (ethereum::CURRENT_BLOCK, &b"CurrentBlock"[..]),
+            (ethereum::CURRENT_RECEIPTS, b"CurrentReceipts"),
+            (ethereum::CURRENT_STATUSES, b"CurrentTransactionStatuses"),
         ] {
             assert_eq!(key[..], [twox_128(b"Ethereum"), twox_128(item)].concat());
         }

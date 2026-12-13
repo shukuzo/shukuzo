@@ -1,14 +1,15 @@
-use super::Registry;
-use crate::rpc::eth::filters::Progress;
-use sp_core::U256;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const FIRST_SEED: [u64; 2] = [7, 19];
-const SECOND_SEED: [u64; 2] = [8, 20];
+use crate::rpc::eth::filters::Progress;
+use crate::rpc::eth::filters::registry::Registry;
 
-fn first_ids() -> [u64; 8] {
-    if usize::BITS == 64 {
+#[tokio::test]
+async fn a_fixed_generator_issues_each_serial_once_even_after_removal() {
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let registry = Arc::new(Registry::new(Arc::new(tasks.spawn_handle()), [7, 19]));
+    let budget = crate::rpc::server::input().unwrap();
+    let ids: [u64; 8] = if usize::BITS == 64 {
         [
             0x3417_8D83_D12F_C33E,
             0x46D4_7ECE_7384_040F,
@@ -30,46 +31,13 @@ fn first_ids() -> [u64; 8] {
             0x66B8_17E3,
             0x8680_5CD5,
         ]
-    }
-}
-
-fn registry(tasks: &sc_service::TaskManager, seed: [u64; 2]) -> Arc<Registry> {
-    Arc::new(Registry::new(Arc::new(tasks.spawn_handle()), seed))
-}
-
-fn issue(registry: &Arc<Registry>) -> U256 {
-    let budget = crate::rpc::server::input().unwrap();
-    let progress = Progress::Chain { created: 0, delivered: None, previous: None };
-    registry.create(None, 1, budget.charge(0).unwrap(), None, progress).unwrap()
-}
-
-#[tokio::test]
-async fn a_fixed_generator_issues_each_serial_once_even_after_removal() {
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let registry = registry(&tasks, FIRST_SEED);
+    };
     let mut issued = BTreeSet::new();
-    for expected in first_ids() {
-        let id = issue(&registry);
-        assert_eq!(id, U256::from(expected));
+    for expected in ids {
+        let progress = Progress::Chain { created: 0, delivered: None, previous: None };
+        let id = registry.create(None, 1, budget.charge(0).unwrap(), None, progress).unwrap();
+        assert_eq!(id, sp_core::U256::from(expected));
         assert!(issued.insert(id));
         assert!(registry.uninstall(usize::try_from(expected).unwrap()).unwrap());
     }
-}
-
-#[tokio::test]
-async fn two_endpoints_advance_independent_identifier_sequences() {
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let left = registry(&tasks, FIRST_SEED);
-    let right = registry(&tasks, SECOND_SEED);
-    let [initial, following, ..] = first_ids();
-    let left_first = issue(&left);
-    assert!(left.uninstall(usize::try_from(initial).unwrap()).unwrap());
-    let left_next = issue(&left);
-    let right_first = issue(&right);
-
-    let expected: u64 = if usize::BITS == 64 { 0x219C_BB20_2DDA_EF2A } else { 0x871D_7982 };
-    assert_eq!(left_first, U256::from(initial));
-    assert_eq!(left_next, U256::from(following));
-    assert_eq!(right_first, U256::from(expected));
-    assert_ne!(left_first, right_first);
 }

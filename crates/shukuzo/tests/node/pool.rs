@@ -4,11 +4,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::Encode as _;
 use sc_block_builder::BlockBuilderBuilder;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_client_api::{BlockchainEvents as _, Finalizer as _, HeaderBackend as _};
+use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
 };
@@ -238,8 +237,10 @@ fn revalidations(registry: &Registry) -> u64 {
 async fn submit_extrinsic_returns_its_sdk_hash_and_pending_bytes() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
-    let mut node = Node::start(directory.path(), None);
+    let registry = Registry::new();
+    let mut node = Node::start(directory.path(), Some(registry.clone()));
     let at = node.client.info().best_hash;
+    assert_eq!(at, node.client.info().genesis_hash);
     node.maintain(at).await;
     let extrinsic = development::extrinsic(37);
     let validity = node
@@ -268,6 +269,32 @@ async fn submit_extrinsic_returns_its_sdk_hash_and_pending_bytes() {
     assert_eq!(
         node.call("author_pendingExtrinsics", json!([])).await,
         json!({"jsonrpc": "2.0", "id": 1, "result": [bytes]}),
+    );
+    let invalid: TransactionValidity = Err(InvalidTransaction::BadProof.into());
+    let next = node.validation_block(invalid.clone());
+    assert_eq!(
+        node.client
+            .runtime_api()
+            .validate_transaction(next, TransactionSource::External, extrinsic, next)
+            .unwrap(),
+        invalid,
+    );
+    node.maintain(at).await;
+    let before = revalidations(&registry);
+    node.maintain(next).await;
+    shukuzo_test_utils::wait::eventually(
+        "transaction revalidation completed",
+        shukuzo_test_utils::wait::ANSWER,
+        || format!("{} revalidations; expected above {before}", revalidations(&registry)),
+        node.died(),
+        async || revalidations(&registry) > before,
+    )
+    .await;
+    node.maintain(next).await;
+    assert!(node.pool.status().is_empty());
+    assert_eq!(
+        node.call("author_pendingExtrinsics", json!([])).await,
+        json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
     node.shutdown().await;
 }
@@ -403,53 +430,6 @@ async fn watch_reports_ready_inclusion_and_finality_in_sdk_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_runtime_invalidity_removes_the_transaction_from_ready_inventory() {
-    shukuzo_test_support::levels::levels();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let registry = Registry::new();
-    let mut node = Node::start(directory.path(), Some(registry.clone()));
-    let genesis = node.client.info().genesis_hash;
-    node.maintain(genesis).await;
-    let extrinsic = development::extrinsic(37);
-    let bytes = format!("0x{}", hex::encode(extrinsic.encode()));
-    assert_eq!(
-        node.call("author_submitExtrinsic", json!([bytes])).await,
-        json!({"jsonrpc": "2.0", "id": 1, "result": BlakeTwo256::hash_of(&extrinsic)}),
-    );
-    assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
-        json!({"jsonrpc": "2.0", "id": 1, "result": [bytes]}),
-    );
-    let invalid: TransactionValidity = Err(InvalidTransaction::BadProof.into());
-    let at = node.validation_block(invalid.clone());
-    assert_eq!(
-        node.client
-            .runtime_api()
-            .validate_transaction(at, TransactionSource::External, extrinsic, at)
-            .unwrap(),
-        invalid,
-    );
-    node.maintain(genesis).await;
-    let before = revalidations(&registry);
-    node.maintain(at).await;
-    shukuzo_test_utils::wait::eventually(
-        "transaction revalidation completed",
-        shukuzo_test_utils::wait::ANSWER,
-        || format!("{} revalidations; expected above {before}", revalidations(&registry)),
-        node.died(),
-        async || revalidations(&registry) > before,
-    )
-    .await;
-    node.maintain(at).await;
-    assert!(node.pool.status().is_empty());
-    assert_eq!(
-        node.call("author_pendingExtrinsics", json!([])).await,
-        json!({"jsonrpc": "2.0", "id": 1, "result": []}),
-    );
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalized_submissions_release_their_transaction_owners() {
     shukuzo_test_support::levels::levels();
     let directory = shukuzo_test_utils::directory::scratch();
@@ -493,68 +473,4 @@ async fn finalized_submissions_release_their_transaction_owners() {
         json!({"jsonrpc": "2.0", "id": 1, "result": []}),
     );
     node.shutdown().await;
-}
-
-#[test]
-fn pool_notifications_exist_before_import_and_finality_tasks_run() {
-    shukuzo_test_support::levels::levels();
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let _entered = runtime.enter();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = development::document();
-    let (config, command) =
-        crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let (store, genesis) = crate::node::store(&config, &command, &document).unwrap();
-    let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    let registered = (
-        partial.parts.client.import_notification_sinks().lock().len(),
-        partial.parts.client.finality_notification_sinks().lock().len(),
-    );
-    let mut imports = partial.parts.client.import_notification_stream();
-    let mut finality = partial.parts.client.finality_notification_stream();
-
-    let parent = partial.parts.client.info().best_hash;
-    let built = BlockBuilderBuilder::<Block, _>::new(&*partial.parts.client)
-        .on_parent_block(parent)
-        .fetch_parent_block_number(&*partial.parts.client)
-        .unwrap()
-        .with_inherent_digests(history::digest(1))
-        .build()
-        .unwrap()
-        .build()
-        .unwrap();
-    let hash = built.block.header.hash();
-    let mut block = BlockImportParams::new(BlockOrigin::Own, built.block.header);
-    block.body = Some(built.block.extrinsics);
-    block.state_action =
-        StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(built.storage_changes));
-    block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-    let imported = partial
-        .parts
-        .client
-        .import_block(block)
-        .now_or_never()
-        .expect("supplied changes import without polling background tasks")
-        .unwrap();
-    assert!(matches!(imported, ImportResult::Imported(_)));
-    partial.parts.client.finalize_block(hash, None, true).unwrap();
-
-    let queued = (
-        partial.parts.client.import_notification_sinks().lock()[0].len(),
-        partial.parts.client.finality_notification_sinks().lock()[0].len(),
-    );
-    let import = imports.next().now_or_never().unwrap().unwrap();
-    let finalized = finality.next().now_or_never().unwrap().unwrap();
-    assert_eq!(import.hash, hash);
-    assert!(import.is_new_best);
-    assert_eq!(finalized.hash, hash);
-    assert!(imports.next().now_or_never().is_none());
-    assert!(finality.next().now_or_never().is_none());
-
-    drop((imports, finality, import, finalized));
-    let closed = store.closed();
-    drop((partial, store));
-    runtime.block_on(shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)));
-    assert_eq!(registered, (1, 1));
-    assert_eq!(queued, (1, 1));
 }

@@ -36,7 +36,7 @@ pub(crate) fn run() {
         panic!("events are a sequence")
     };
     let id = sequence.type_param.id;
-    let schema = Schema::new(Arc::clone(&metadata), &identity, &[("record", id)]).unwrap();
+    let schema = Schema::try_new(Arc::clone(&metadata), &identity, &[("record", id)]).unwrap();
     let accounts: BTreeSet<_> = schema
         .registry()
         .types

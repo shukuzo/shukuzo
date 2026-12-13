@@ -5,6 +5,9 @@ mod proofs;
 mod trie_roots;
 
 use core::assert_matches;
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_executor::error::Error;
@@ -13,11 +16,9 @@ use shukuzo_executor::{Executor, MissingImports, OutputAdmission};
 use sp_core::traits::{
     CallContext, CodeExecutor as _, ReadRuntimeVersion as _, WrappedRuntimeCode,
 };
-use sp_state_machine::{BasicExternalities, ReadOnlyExternalities, new_in_mem};
-use std::borrow::Cow;
-use std::sync::Arc;
+use sp_state_machine::{BasicExternalities, ReadOnlyExternalities};
 
-use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version, with_func_name};
+use crate::wasm;
 
 /// An entry point that returns its input.
 pub(crate) const ECHO: &str = r#"(func (export "echo") (param $ptr i32) (param $len i32) (result i64)
@@ -57,7 +58,7 @@ impl Pair {
         data: &[u8],
     ) -> [Result<Vec<u8>, Error>; 2] {
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
-        let code = code(&fetcher, heap_pages);
+        let code = wasm::code(&fetcher, heap_pages);
         let mut ext = BasicExternalities::default();
         [
             self.sdk.call(&mut ext, &code, method, data, context).0,
@@ -72,7 +73,7 @@ impl Pair {
     /// Both executors' `runtime_version` and `read_runtime_version` of `wasm`.
     fn versions(&self, wasm: &[u8]) -> [String; 4] {
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
-        let code = code(&fetcher, None);
+        let code = wasm::code(&fetcher, None);
         let mut ext = BasicExternalities::default();
         [
             format!("{:?}", self.sdk.runtime_version(&mut ext, &code)),
@@ -106,7 +107,7 @@ fn memory_forms_answer_as_the_sdk() {
     let success = format!("{:?}", Ok::<_, Error>(input.to_vec()));
     let unexported = r#"Err(Other("memory is not exported under `memory` name"))"#;
     for (field, expected) in [
-        (MEMORY, success.as_str()),
+        (wasm::MEMORY, success.as_str()),
         (r#"(import "env" "memory" (memory 1))"#, success.as_str()),
         (r#"(import "env" "heap" (memory 1))"#, unexported),
         ("(memory 1)", unexported),
@@ -116,7 +117,10 @@ fn memory_forms_answer_as_the_sdk() {
             r#"Err(Other("the `memory` export should have memory type"))"#,
         ),
     ] {
-        assert_answers(pair.onchain(&runtime(&[field, HEAP_BASE, ECHO]), "echo", input), expected);
+        assert_answers(
+            pair.onchain(&wasm::runtime(&[field, wasm::HEAP_BASE, ECHO]), "echo", input),
+            expected,
+        );
     }
 }
 
@@ -131,7 +135,10 @@ fn heap_base_forms_answer_as_the_sdk() {
             r#"Err(Other("__heap_base is not a i32"))"#,
         ),
     ] {
-        assert_answers(pair.onchain(&runtime(&[MEMORY, field, ECHO]), "echo", &[]), expected);
+        assert_answers(
+            pair.onchain(&wasm::runtime(&[wasm::MEMORY, field, ECHO]), "echo", &[]),
+            expected,
+        );
     }
 }
 
@@ -149,7 +156,10 @@ fn entry_point_forms_answer_as_the_sdk() {
             r#"Err(Other("Exported function 'echo' has invalid signature."))"#,
         ),
     ] {
-        assert_answers(pair.onchain(&runtime(&[MEMORY, HEAP_BASE, field]), "echo", &[]), expected);
+        assert_answers(
+            pair.onchain(&wasm::runtime(&[wasm::MEMORY, wasm::HEAP_BASE, field]), "echo", &[]),
+            expected,
+        );
     }
 }
 
@@ -160,11 +170,11 @@ fn a_hostile_heap_base_answers_as_the_sdk() {
     let pair = Pair::new();
     let hostile = r#"(global (export "__heap_base") i32 (i32.const -1))"#;
     assert_answers(
-        pair.onchain(&runtime(&[MEMORY, hostile]), "echo", &[]),
+        pair.onchain(&wasm::runtime(&[wasm::MEMORY, hostile]), "echo", &[]),
         r#"Err(Other("Exported method echo is not found"))"#,
     );
     assert_answers(
-        pair.onchain(&runtime(&[MEMORY, hostile, ECHO]), "echo", &[]),
+        pair.onchain(&wasm::runtime(&[wasm::MEMORY, hostile, ECHO]), "echo", &[]),
         r#"Err(RuntimePanicked("attempt to multiply with overflow"))"#,
     );
 }
@@ -191,7 +201,11 @@ fn imports_answer_as_the_sdk() {
         ),
     ] {
         assert_answers(
-            pair.onchain(&runtime(&[field, MEMORY, HEAP_BASE, ECHO]), "echo", &[]),
+            pair.onchain(
+                &wasm::runtime(&[field, wasm::MEMORY, wasm::HEAP_BASE, ECHO]),
+                "echo",
+                &[],
+            ),
             expected,
         );
     }
@@ -203,13 +217,18 @@ fn imports_answer_as_the_sdk() {
 #[test]
 fn a_missing_import_is_held_in_place_of_the_runtime() {
     let pair = Pair::new();
-    let missing =
-        runtime(&[r#"(import "env" "ext_missing_version_1" (func))"#, MEMORY, HEAP_BASE, ECHO]);
-    let other = runtime(&[r#"(import "other" "f" (func))"#, MEMORY, HEAP_BASE, ECHO]);
+    let missing = wasm::runtime(&[
+        r#"(import "env" "ext_missing_version_1" (func))"#,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
+        ECHO,
+    ]);
+    let other =
+        wasm::runtime(&[r#"(import "other" "f" (func))"#, wasm::MEMORY, wasm::HEAP_BASE, ECHO]);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(missing.as_slice()));
     let unheld = WrappedRuntimeCode(Cow::Borrowed(other.as_slice()));
-    let other = code(&unheld, None);
-    let code = code(&fetcher, None);
+    let other = wasm::code(&unheld, None);
+    let code = wasm::code(&fetcher, None);
     let mut ext = BasicExternalities::default();
     let failure = pair.ours.execute_call(&mut ext, &code, "echo", &[], CallContext::Onchain);
     let Err(shukuzo_executor::Failure::Unpreparable(refusal)) = failure else {
@@ -237,9 +256,9 @@ fn traps_and_panics_answer_as_the_sdk() {
     let pair = Pair::new();
     let _ = assert_refusals(
         pair.onchain(
-            &runtime(&[
-                MEMORY,
-                HEAP_BASE,
+            &wasm::runtime(&[
+                wasm::MEMORY,
+                wasm::HEAP_BASE,
                 r#"(func (export "echo") (param i32 i32) (result i64) unreachable)"#,
             ]),
             "echo",
@@ -249,10 +268,10 @@ fn traps_and_panics_answer_as_the_sdk() {
     );
     let _ = assert_refusals(
         pair.onchain(
-            &runtime(&[
+            &wasm::runtime(&[
                 r#"(import "env" "ext_panic_handler_abort_on_panic_version_1" (func $abort (param i64)))"#,
-                MEMORY,
-                HEAP_BASE,
+                wasm::MEMORY,
+                wasm::HEAP_BASE,
                 r#"(data (i32.const 0) "boom")"#,
                 r#"(func (export "echo") (param i32 i32) (result i64)
                     (call $abort (i64.const 0x400000000))
@@ -264,10 +283,10 @@ fn traps_and_panics_answer_as_the_sdk() {
         r#"Err(AbortedDueToPanic(MessageWithBacktrace { message: "boom", backtrace: Some("#,
     );
     let mangled = "_ZN4core9panicking18panic_bounds_check17h576f605a1331a0a1E";
-    let named = with_func_name(
-        runtime(&[
-            MEMORY,
-            HEAP_BASE,
+    let named = wasm::with_func_name(
+        wasm::runtime(&[
+            wasm::MEMORY,
+            wasm::HEAP_BASE,
             &format!(r#"(func (export "{mangled}") (param i32 i32) (result i64) unreachable)"#),
         ]),
         0,
@@ -287,9 +306,9 @@ fn traps_and_panics_answer_as_the_sdk() {
 fn memory_bounds_answer_as_the_sdk() {
     let pair = Pair::new();
     let returning = |answer: &str| {
-        runtime(&[
-            MEMORY,
-            HEAP_BASE,
+        wasm::runtime(&[
+            wasm::MEMORY,
+            wasm::HEAP_BASE,
             &format!(r#"(func (export "echo") (param i32 i32) (result i64) (i64.const {answer}))"#),
         ])
     };
@@ -302,9 +321,9 @@ fn memory_bounds_answer_as_the_sdk() {
         "Err(OutputExceedsBounds)",
     );
     assert_answers(pair.onchain(&returning("0x0000000000010000"), "echo", &[]), "Ok([])");
-    let one_page = runtime(&[
+    let one_page = wasm::runtime(&[
         r#"(memory (export "memory") 1 1)"#,
-        HEAP_BASE,
+        wasm::HEAP_BASE,
         r#"(data (i32.const 65535) "\ab")"#,
         r#"(func (export "last_byte") (param i32 i32) (result i64)
             (i64.const 0x000000010000ffff))
@@ -328,10 +347,10 @@ fn memory_bounds_answer_as_the_sdk() {
     }
     let refusal = assert_refusals(
         pair.onchain(
-            &runtime(&[
+            &wasm::runtime(&[
                 r#"(import "env" "ext_misc_print_utf8_version_1" (func $print (param i64)))"#,
-                MEMORY,
-                HEAP_BASE,
+                wasm::MEMORY,
+                wasm::HEAP_BASE,
                 r#"(func (export "echo") (param i32 i32) (result i64)
                     (call $print (i64.const 0x00000010fffffff8))
                     (i64.const 0))"#,
@@ -347,22 +366,22 @@ fn memory_bounds_answer_as_the_sdk() {
 #[test]
 fn output_admission_sees_the_validated_length_once() {
     let pair = Pair::new();
-    let wasm = runtime(&[
-        MEMORY,
-        HEAP_BASE,
+    let wasm = wasm::runtime(&[
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         ECHO,
         r#"(func (export "invalid") (param i32 i32) (result i64)
             (i64.const 0x00000001ffffffff))"#,
     ]);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    let code = code(&fetcher, None);
+    let code = wasm::code(&fetcher, None);
     let input = b"known output";
     let expected = pair
         .sdk
         .call(&mut BasicExternalities::default(), &code, "echo", input, CallContext::Offchain)
         .0
         .unwrap();
-    let backend = new_in_mem::<sp_core::Blake2Hasher>();
+    let backend = sp_state_machine::new_in_mem::<sp_core::Blake2Hasher>();
     let mut direct = ReadOnlyExternalities::from(&backend);
     let unextended = pair.ours.call(&mut direct, &code, "echo", input, CallContext::Offchain).0;
     assert_eq!(unextended.unwrap(), expected);
@@ -401,9 +420,9 @@ fn output_admission_sees_the_validated_length_once() {
 #[test]
 fn heap_exhaustion_at_the_page_boundary_answers_as_the_sdk() {
     let pair = Pair::new();
-    let wasm = runtime(&[
+    let wasm = wasm::runtime(&[
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
-        MEMORY,
+        wasm::MEMORY,
         r#"(global (export "__heap_base") i32 (i32.const 32744))"#,
         r#"(func (export "fill") (param i32 i32) (result i64)
             (i32.store (i32.const 0) (call $malloc (i32.const 32768)))
@@ -441,11 +460,11 @@ fn allocator_calls_answer_as_the_sdk() {
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
         r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
     ];
-    let sequence = runtime(&[
+    let sequence = wasm::runtime(&[
         imports[0],
         imports[1],
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(func (export "sequence") (param i32 i32) (result i64)
             (local $first i32) (local $second i32)
             (local.set $first (call $malloc (i32.const 8)))
@@ -464,11 +483,11 @@ fn allocator_calls_answer_as_the_sdk() {
     assert!(sdk.starts_with("Ok(["), "{sdk}");
     assert_eq!(ours, sdk);
     let refusing = |body: &str| {
-        runtime(&[
+        wasm::runtime(&[
             imports[0],
             imports[1],
-            MEMORY,
-            HEAP_BASE,
+            wasm::MEMORY,
+            wasm::HEAP_BASE,
             &format!(
                 r#"(func (export "refused") (param i32 i32) (result i64) {body} (i64.const 0))"#
             ),
@@ -504,10 +523,10 @@ const TWOX_128: &str =
 #[test]
 fn hash_calls_answer_as_the_sdk() {
     let pair = Pair::new();
-    let hashes = runtime(&[
+    let hashes = wasm::runtime(&[
         TWOX_128,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(data (i32.const 0) "shukuzo")"#,
         r#"(func (export "hashes") (param i32 i32) (result i64)
             (local $first i32) (local $second i32)
@@ -532,10 +551,10 @@ fn hash_calls_answer_as_the_sdk() {
     assert_eq!(ours, sdk);
     let refusal = assert_refusals(
         pair.onchain(
-            &runtime(&[
+            &wasm::runtime(&[
                 TWOX_128,
-                MEMORY,
-                HEAP_BASE,
+                wasm::MEMORY,
+                wasm::HEAP_BASE,
                 r#"(func (export "unbounded") (param i32 i32) (result i64)
                     (drop (call $twox_128 (i64.const 0x00000010fffffff8)))
                     (i64.const 0))"#,
@@ -549,10 +568,10 @@ fn hash_calls_answer_as_the_sdk() {
         refusal.contains("memory read is out of bounds: could not marshal the 'data' argument through the WASM FFI boundary while executing 'twox_128' from interface 'Hashing'"),
         "{refusal}"
     );
-    let exhausted = runtime(&[
+    let exhausted = wasm::runtime(&[
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
         TWOX_128,
-        MEMORY,
+        wasm::MEMORY,
         r#"(global (export "__heap_base") i32 (i32.const 32744))"#,
         r#"(func (export "exhausted") (param i32 i32) (result i64)
             (drop (call $malloc (i32.const 32768)))
@@ -584,11 +603,15 @@ fn an_unwinding_allocator_answers_as_the_sdk() {
         )
     };
     assert_answers(
-        pair.onchain(&runtime(&[malloc, memory, heap_base, &unwinding("unwind")]), "unwind", &[]),
+        pair.onchain(
+            &wasm::runtime(&[malloc, memory, heap_base, &unwinding("unwind")]),
+            "unwind",
+            &[],
+        ),
         r#"Err(RuntimePanicked("Allocator is always set and only unavailable when doing an allocation/deallocation; qed"))"#,
     );
     let [sdk, ours, sdk_read, ours_read] =
-        pair.versions(&legacy(&[malloc, memory, heap_base, &unwinding("Core_version")]));
+        pair.versions(&wasm::legacy(&[malloc, memory, heap_base, &unwinding("Core_version")]));
     assert_eq!(
         sdk,
         r#"Err(RuntimeConstruction(Instantiation("panic in call to get runtime version")))"#
@@ -608,11 +631,11 @@ fn an_overflowing_input_answers_as_the_sdk() {
         format!(r#"(func (export "{name}") (param i32 i32) (result i64) (i64.const 0))"#)
     };
     assert_answers(
-        pair.onchain(&runtime(&[memory, heap_base, &entry("input")]), "input", &[]),
+        pair.onchain(&wasm::runtime(&[memory, heap_base, &entry("input")]), "input", &[]),
         r#"Err(RuntimePanicked("attempt to add with overflow"))"#,
     );
     let [sdk, ours, sdk_read, ours_read] =
-        pair.versions(&legacy(&[memory, heap_base, &entry("Core_version")]));
+        pair.versions(&wasm::legacy(&[memory, heap_base, &entry("Core_version")]));
     assert_eq!(
         sdk,
         r#"Err(RuntimeConstruction(Instantiation("panic in call to get runtime version")))"#
@@ -627,9 +650,9 @@ fn an_overflowing_input_answers_as_the_sdk() {
 #[test]
 fn heap_pages_select_the_memory_as_the_sdk() {
     let pair = Pair::new();
-    let wasm = runtime(&[
-        MEMORY,
-        HEAP_BASE,
+    let wasm = wasm::runtime(&[
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(func (export "pages") (param i32 i32) (result i64)
             (i32.store (i32.const 0) (memory.size))
             (i64.const 0x400000000))"#,
@@ -662,30 +685,30 @@ fn assert_versions(pair: &Pair, wasm: &[u8], prepared: &str, read: &str) {
 #[test]
 fn versions_answer_as_the_sdk() {
     let pair = Pair::new();
-    let embedded = version(1);
+    let embedded = wasm::version(1);
     assert_versions(
         &pair,
-        &runtime(&[MEMORY, HEAP_BASE]),
+        &wasm::runtime(&[wasm::MEMORY, wasm::HEAP_BASE]),
         &format!("{:?}", Ok::<_, Error>(embedded.clone())),
         &format!("{:?}", Ok::<_, String>(embedded.encode())),
     );
-    let answered = version(2);
+    let answered = wasm::version(2);
     let answer = answering(&answered.encode());
     assert_versions(
         &pair,
-        &legacy(&[MEMORY, HEAP_BASE, &answer]),
+        &wasm::legacy(&[wasm::MEMORY, wasm::HEAP_BASE, &answer]),
         &format!("{:?}", Ok::<_, Error>(answered.clone())),
         &format!("{:?}", Ok::<_, String>(answered.encode())),
     );
     assert_versions(
         &pair,
-        &legacy(&[MEMORY, HEAP_BASE]),
+        &wasm::legacy(&[wasm::MEMORY, wasm::HEAP_BASE]),
         r#"Err(ApiError("Unknown version"))"#,
         r#"Err("Other: Exported method Core_version is not found")"#,
     );
     assert_versions(
         &pair,
-        &legacy(&[MEMORY, HEAP_BASE, &answering(&[1])]),
+        &wasm::legacy(&[wasm::MEMORY, wasm::HEAP_BASE, &answering(&[1])]),
         r#"Err(RuntimeConstruction(Instantiation("failed to decode \"Core_version\" result using old runtime version")))"#,
         &format!("{:?}", Ok::<_, String>(vec![1_u8])),
     );
@@ -693,14 +716,14 @@ fn versions_answer_as_the_sdk() {
     let missing = r#"(import "env" "ext_missing_version_1" (func $missing))"#;
     assert_versions(
         &pair,
-        &legacy(&[missing, MEMORY, HEAP_BASE, &answer]),
+        &wasm::legacy(&[missing, wasm::MEMORY, wasm::HEAP_BASE, &answer]),
         r#"Err(RuntimeConstruction(Other("runtime requires function imports which are not present on the host: 'env:ext_missing_version_1'")))"#,
         &format!("{:?}", Ok::<_, String>(answered.encode())),
     );
-    let [_, _, sdk_read, ours_read] = pair.versions(&legacy(&[
+    let [_, _, sdk_read, ours_read] = pair.versions(&wasm::legacy(&[
         missing,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(func (export "Core_version") (param i32 i32) (result i64) (call $missing) (i64.const 0))"#,
     ]));
     assert!(
@@ -724,10 +747,10 @@ fn versions_answer_as_the_sdk() {
 #[test]
 fn a_start_function_calling_the_host_is_refused() {
     let pair = Pair::new();
-    let wasm = runtime(&[
+    let wasm = wasm::runtime(&[
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         "(func $start (drop (call $malloc (i32.const 8))))",
         "(start $start)",
         ECHO,
@@ -772,14 +795,14 @@ fn uncached_calls_answer_as_the_sdk() {
             format!("{:?}", pair.ours.uncached_call(blob(), &mut ext, missing, method, &[1, 2, 3])),
         ]
     };
-    let malformed = legacy(&[MEMORY, HEAP_BASE, ECHO, &answering(&[0xFF])]);
+    let malformed = wasm::legacy(&[wasm::MEMORY, wasm::HEAP_BASE, ECHO, &answering(&[0xFF])]);
     let answers = uncached(&malformed, false, "echo");
     assert_eq!(answers[0], "Ok([1, 2, 3])");
     assert_eq!(answers[1], answers[0]);
-    let missing = legacy(&[
+    let missing = wasm::legacy(&[
         r#"(import "env" "ext_missing_version_1" (func $missing))"#,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         ECHO,
         r#"(func (export "calls_missing") (param i32 i32) (result i64) call $missing i64.const 0)"#,
     ]);
@@ -800,46 +823,56 @@ fn uncached_calls_answer_as_the_sdk() {
 #[test]
 fn disabled_wasm_features_are_refused_as_the_sdk() {
     let pair = Pair::new();
-    let allowed = runtime(&[MEMORY, HEAP_BASE, ECHO]);
+    let allowed = wasm::runtime(&[wasm::MEMORY, wasm::HEAP_BASE, ECHO]);
     assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
     for (feature, memory, extra, refusal) in [
-        ("simd", MEMORY, "(func (drop (v128.const i32x4 0 0 0 0)))", "cannot deserialize module"),
-        ("reference types", MEMORY, "(func (drop (ref.null func)))", "cannot deserialize module"),
+        (
+            "simd",
+            wasm::MEMORY,
+            "(func (drop (v128.const i32x4 0 0 0 0)))",
+            "cannot deserialize module",
+        ),
+        (
+            "reference types",
+            wasm::MEMORY,
+            "(func (drop (ref.null func)))",
+            "cannot deserialize module",
+        ),
         (
             "bulk memory",
-            MEMORY,
+            wasm::MEMORY,
             "(func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0)))",
             "cannot deserialize module: UnknownOpcode(252)",
         ),
         (
             "wide arithmetic",
-            MEMORY,
+            wasm::MEMORY,
             "(func i64.const 1 i64.const 2 i64.mul_wide_u drop drop)",
             "cannot deserialize module: UnknownOpcode(252)",
         ),
         (
             "sign extension",
-            MEMORY,
+            wasm::MEMORY,
             "(func (drop (i32.extend8_s (i32.const 0))))",
             "cannot deserialize module: UnknownOpcode(192)",
         ),
         (
             "multi value",
-            MEMORY,
+            wasm::MEMORY,
             "(func (result i32 i32) (i32.const 0) (i32.const 0))",
             "cannot deserialize module",
         ),
         (
             "multi value block",
-            MEMORY,
+            wasm::MEMORY,
             "(func (i32.const 0) (block (param i32) (result i32)) drop)",
             "cannot deserialize module",
         ),
-        ("multi memory", MEMORY, "(memory 1)", "cannot create module"),
+        ("multi memory", wasm::MEMORY, "(memory 1)", "cannot create module"),
         ("threads", r#"(memory (export "memory") 1 2 shared)"#, "", "cannot deserialize module"),
         ("memory64", r#"(memory (export "memory") i64 1)"#, "", "cannot deserialize module"),
     ] {
-        let wasm = runtime(&[memory, HEAP_BASE, ECHO, extra]);
+        let wasm = wasm::runtime(&[memory, wasm::HEAP_BASE, ECHO, extra]);
         let refused =
             assert_refusals(pair.onchain(&wasm, "echo", b"ok"), "Err(RuntimeConstruction(");
         assert!(refused.contains(refusal), "{feature}: {refused}");
@@ -862,13 +895,14 @@ fn disabled_wasm_features_are_refused_as_the_sdk() {
 #[test]
 fn instance_size_is_bounded_as_the_sdk() {
     let pair = Pair::new();
-    let with = |imports: usize| runtime(&[&imported(imports), MEMORY, HEAP_BASE, ECHO]);
+    let with =
+        |imports: usize| wasm::runtime(&[&imported(imports), wasm::MEMORY, wasm::HEAP_BASE, ECHO]);
     let sdk_accepts = |imports| pair.onchain(&with(imports), "echo", b"ok")[0].is_ok();
     // 8,192 imported functions take 128 KiB alone.
     let (mut fits, mut over) = (0, 8_192);
     assert!(sdk_accepts(fits) && !sdk_accepts(over));
     while over - fits > 1 {
-        let middle = (fits + over) / 2;
+        let middle = usize::midpoint(fits, over);
         if sdk_accepts(middle) {
             fits = middle;
         } else {
@@ -975,20 +1009,20 @@ fn allocator_trace_subscriber_panics_answer_as_the_sdk() {
         let body = r#"(func (export "alloc_and_free") (param i32 i32) (result i64)
             (call $free (call $malloc (i32.const 8)))
             (i64.const 0))"#;
-        let wasm = runtime(&[malloc, free, MEMORY, HEAP_BASE, body]);
-        let legacy_wasm = legacy(&[
+        let wasm = wasm::runtime(&[malloc, free, wasm::MEMORY, wasm::HEAP_BASE, body]);
+        let legacy_wasm = wasm::legacy(&[
             malloc,
             free,
-            MEMORY,
-            HEAP_BASE,
+            wasm::MEMORY,
+            wasm::HEAP_BASE,
             r#"(func (export "Core_version") (param i32 i32) (result i64)
                 (call $free (call $malloc (i32.const 8)))
                 (i64.const 0))"#,
         ]);
-        let start_wasm = runtime(&[
+        let start_wasm = wasm::runtime(&[
             malloc,
-            MEMORY,
-            HEAP_BASE,
+            wasm::MEMORY,
+            wasm::HEAP_BASE,
             "(func $start (drop (call $malloc (i32.const 8))))",
             "(start $start)",
             ECHO,
@@ -1110,11 +1144,11 @@ fn static_memory_grow_refusal_keeps_allocator_pages_as_the_sdk() {
     let pair = Pair::new();
     let malloc = r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#;
     let free = r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#;
-    let wasm = runtime(&[
+    let wasm = wasm::runtime(&[
         malloc,
         free,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(func (export "grow_and_alloc") (param i32 i32) (result i64)
             (local $grown i32)
             (local $pages i32)

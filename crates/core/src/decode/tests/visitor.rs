@@ -1,26 +1,26 @@
 //! The scale-decode visitor: one value at a time through upstream's visitor, the decoder the
 //! program's output and refusals are held to.
 
-use crate::decode::tests::records::{Records, Visitor};
-use crate::decode::tests::{ReferenceError, records};
-use crate::decode::{self, Column, Depth, NESTED_TYPES, admission, select};
-use crate::memory::Charge;
-use crate::scale::MAX_RECURSION;
-use crate::schema::{Mapping, Schema};
 use arrow::array::ArrayBuilder;
 use arrow::datatypes::FieldRef;
+
+use crate::decode::tests::ReferenceError;
+use crate::decode::tests::records::{self, Records, Visitor};
+use crate::decode::{self, Column, Depth, admission};
+use crate::memory::Charge;
+use crate::schema::{Mapping, Schema};
 #[expect(
     clippy::disallowed_types,
     reason = "TypeResolver resolves through a shared reference, and one thread owns the Copy counters"
 )]
 use core::cell::Cell;
 use core::fmt;
-use parity_scale_codec::{Compact, Decode as _};
-use scale_decode::visitor;
-use scale_decode::visitor::types::{Array, Composite, Sequence, Tuple, Variant};
-use scale_decode::visitor::{DecodeAsTypeResult, Unexpected, decode_with_visitor};
-use scale_type_resolver::{ResolvedTypeVisitor, TypeResolver};
 use std::sync::Arc;
+
+use parity_scale_codec::{Compact, Decode as _};
+use scale_decode::visitor::types::{Array, Composite, Sequence, Tuple, Variant};
+use scale_decode::visitor::{self, DecodeAsTypeResult, Unexpected};
+use scale_type_resolver::{ResolvedTypeVisitor, TypeResolver};
 
 #[expect(
     clippy::disallowed_types,
@@ -43,7 +43,7 @@ impl<'schema> Resolver<'schema> {
         Self {
             schema,
             depths: vec![Cell::new(0); schema.registry().types.len()],
-            nesting: Cell::new(NESTED_TYPES),
+            nesting: Cell::new(decode::NESTED_TYPES),
             failed: Cell::new(false),
         }
     }
@@ -87,7 +87,8 @@ impl TypeResolver for Resolver<'_> {
         let slot = usize::try_from(type_id).expect("a type id fits in usize");
         let depth = self.depths.get(slot).expect("every type id has a depth slot");
         let outer = self.nesting.get();
-        let Some(inner) = outer.descend().filter(|_| depth.get() <= MAX_RECURSION) else {
+        let Some(inner) = outer.descend().filter(|_| depth.get() <= crate::scale::MAX_RECURSION)
+        else {
             self.failed.set(true);
             return Err(ResolveError::RecursionTooDeep);
         };
@@ -165,11 +166,37 @@ impl<'s, 'a> Builder<'s, 'a> {
         admit: &'a mut Charge,
     ) -> Result<Self, ReferenceError> {
         admission::vector::<&[usize]>(admit, paths.len())?;
-        let field = select(
+        let field = decode::select(
             &schema.column(column).map_err(decode::DecodeError::from)?.1,
             &paths.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         )?;
         Self::start(schema, column, field, rows, bytes, admit)
+    }
+
+    /// Append a canonical SCALE root and return its unconsumed input.
+    pub(crate) fn append(mut self, input: &[u8]) -> Result<(Self, &[u8]), ReferenceError> {
+        self.admit_row()?;
+        let (id, field) = &self.schema.columns()[self.column];
+        let mut cursor = input;
+        let types = &self.resolver;
+        visitor::decode_with_visitor(
+            &mut cursor,
+            *id,
+            types,
+            Visitor::selected(types, &mut self.records, self.value.as_mut(), &self.field, field),
+        )?;
+        Ok((self, cursor))
+    }
+
+    /// The finished column.
+    pub(crate) fn finish(mut self) -> Result<Column<'s>, ReferenceError> {
+        let field = &self.field;
+        records::null(self.value.as_mut(), field.data_type(), 0)?;
+        Ok(Column {
+            program: core::marker::PhantomData,
+            field: self.field,
+            value: self.value.finish(),
+        })
     }
 
     fn start(
@@ -192,21 +219,6 @@ impl<'s, 'a> Builder<'s, 'a> {
         })
     }
 
-    /// Append a canonical SCALE root and return its unconsumed input.
-    pub(crate) fn append(mut self, input: &[u8]) -> Result<(Self, &[u8]), ReferenceError> {
-        self.admit_row()?;
-        let (id, field) = &self.schema.columns()[self.column];
-        let mut cursor = input;
-        let types = &self.resolver;
-        decode_with_visitor(
-            &mut cursor,
-            *id,
-            types,
-            Visitor::selected(types, &mut self.records, self.value.as_mut(), &self.field, field),
-        )?;
-        Ok((self, cursor))
-    }
-
     fn admit_row(&mut self) -> Result<(), ReferenceError> {
         let rows = self.value.len();
         if rows >= self.records.rows() {
@@ -214,17 +226,6 @@ impl<'s, 'a> Builder<'s, 'a> {
             admission::growth(self.records.admit(), self.field.data_type(), count, Depth::ROOT)?;
         }
         Ok(())
-    }
-
-    /// The finished column.
-    pub(crate) fn finish(mut self) -> Result<Column<'s>, ReferenceError> {
-        let field = &self.field;
-        records::null(self.value.as_mut(), field.data_type(), 0)?;
-        Ok(Column {
-            _program: core::marker::PhantomData,
-            field: self.field,
-            value: self.value.finish(),
-        })
     }
 }
 
@@ -240,9 +241,9 @@ impl<'t, 's> Values<'t, 's> {
         Self { resolver, admit }
     }
 
-    fn items(
+    fn items<F: FnMut(Values<'_, 's>) -> Option<Result<(), ReferenceError>>>(
         self,
-        mut next: impl FnMut(Values<'_, 's>) -> Option<Result<(), ReferenceError>>,
+        mut next: F,
     ) -> Result<(), ReferenceError> {
         while let Some(result) = next(Values::ignore(self.resolver, self.admit)) {
             result?;
@@ -374,7 +375,7 @@ fn workspace(admit: &mut Charge, schema: &Schema) -> Result<(), ReferenceError> 
             | scale_info::TypeDef::Compact(_)
             | scale_info::TypeDef::BitSequence(_) => 0,
         };
-        let depth = if schema.recursive(portable.id) { MAX_RECURSION + 1 } else { 1 };
+        let depth = if schema.recursive(portable.id) { crate::scale::MAX_RECURSION + 1 } else { 1 };
         if fields > 16 {
             admission::vector::<scale_type_resolver::Field<'_, u32>>(
                 admit,

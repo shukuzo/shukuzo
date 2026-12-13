@@ -1,13 +1,15 @@
 //! The recorded Finney runtimes (`runtime-blocks`): each runtime's last executed block, its
 //! extrinsics and the read proof of its parent state, and the chain spec's code substitute.
 
-use crate::{Block, Header};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
 use parity_scale_codec::DecodeAll;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sp_core::H256;
 use sp_trie::StorageProof;
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+
+use crate::{Block, Header};
 
 /// One runtime's recorded block: the state before it, by its read proof, and the block itself.
 pub(crate) struct Recorded {
@@ -50,9 +52,9 @@ fn read<T: DecodeAll>(path: &Path) -> T {
     T::decode_all(&mut bytes.as_slice()).expect("the recorded file decodes")
 }
 
+const CHUNK: u32 = 512;
 /// Header `number` from the recording's 512-header chunks, which end before its target.
 fn chunked(number: u32) -> Header {
-    const CHUNK: u32 = 512;
     let first = number / CHUNK * CHUNK;
     let path = directory().join(format!("headers/{first:010}.scale.zst"));
     let file = std::fs::File::open(&path).expect("the recorded header chunk opens");

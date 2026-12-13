@@ -40,7 +40,7 @@ pub(crate) fn run() {
                 bit_order_type: ids[4].into(),
             });
             let schema = portable(registry, id);
-            let program = Program::new(&schema, 0).unwrap();
+            let program = Program::try_new(&schema, 0).unwrap();
             let format = Format::new(store, order);
             for bits in [0, 1, width + 1, 4096] {
                 let values: Vec<Vec<bool>> = (0..COUNT)

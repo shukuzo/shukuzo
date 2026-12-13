@@ -28,7 +28,7 @@ fn events_are_the_system_changes() {
     let key = encode_storage_key_prefix("System", "Events");
     let info = portable.storage_info("System", "Events").unwrap();
     let SelectedStorage { schema, hashers } =
-        Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[])
+        Schema::try_new(Arc::clone(metadata.original()), &metadata.identity(), &[])
             .unwrap()
             .storage(&info)
             .unwrap();

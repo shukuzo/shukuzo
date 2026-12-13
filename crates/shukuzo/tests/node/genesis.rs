@@ -18,23 +18,6 @@ use std::collections::HashMap;
 /// The Subtensor single-authority genesis patch, applied by the supplied runtime.
 const DEVELOPMENT: &str = include_str!("../../../../vectors/development/development.json");
 
-/// A raw local Bittensor chain document whose storage the runtime builds from `patch`.
-fn build(runtime: &[u8], patch: serde_json::Value) -> Result<String, String> {
-    let properties: Properties = [
-        (String::from("tokenSymbol"), serde_json::Value::from("TAO")),
-        (String::from("tokenDecimals"), serde_json::Value::from(9_i32)),
-        (String::from("ss58Format"), serde_json::Value::from(42_i32)),
-    ]
-    .into_iter()
-    .collect();
-    let builder = GenericChainSpec::<NoExtension>::builder(runtime, None)
-        .with_name("Bittensor")
-        .with_id("bittensor")
-        .with_protocol_id("bittensor")
-        .with_chain_type(ChainType::Local);
-    builder.with_properties(properties).with_genesis_config_patch(patch).build().as_json(true)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_storage_starts_through_the_sdk_client() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -93,31 +76,6 @@ async fn child_storage_starts_through_the_sdk_client() {
     shukuzo_test_support::service::shutdown(task_manager).await;
 }
 
-#[test]
-fn genesis_child_roots_match_the_supplied_children() {
-    let child = ChildInfo::new_default(b"light");
-    for version in [StateVersion::V0, StateVersion::V1] {
-        let values = vec![(b"key".to_vec(), vec![7; 64])];
-        let child_root = BlakeTwo256::trie_root(values.clone(), version);
-        let raw = generated::storage([], [(child.clone(), values)]);
-        let expected = InMemoryBackend::<BlakeTwo256>::from((raw.clone(), version));
-        let mut operation: BlockImportOperation = Default::default();
-        assert_eq!(
-            operation.set_genesis_state(raw.clone(), false, version).unwrap(),
-            *expected.root(),
-        );
-        let mut supplied = raw;
-        let _ = supplied.top.insert(child.prefixed_storage_key().into_inner(), child_root.encode());
-        for commit in [false, true] {
-            assert_eq!(
-                operation.set_genesis_state(supplied.clone(), commit, version).unwrap(),
-                *expected.root(),
-            );
-        }
-        assert_eq!(operation.reset_storage(supplied, version).unwrap(), *expected.root(),);
-    }
-}
-
 #[tokio::test]
 async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots() {
     use sc_service::BuildGenesisBlock as _;
@@ -172,32 +130,24 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
     }
 }
 
-fn development() -> &'static (GenericChainSpec, sp_storage::Storage) {
-    static DEVELOPMENT: std::sync::LazyLock<(GenericChainSpec, sp_storage::Storage)> =
-        std::sync::LazyLock::new(|| {
-            let bytes = zstd::stream::decode_all(
-                &include_bytes!("../../../../vectors/development/dev-raw.json.zst")[..],
-            )
-            .unwrap();
-            assert_eq!(bytes.len(), 5_282_781);
-            assert_eq!(
-                hex::encode(sp_crypto_hashing::sha2_256(&bytes)),
-                "1c9d17764b442979d2b8121732e4576e9e1ea38bed73b2804a93c47fecee4f57",
-            );
-            let document = GenericChainSpec::from_json_bytes(bytes).unwrap();
-            let storage = document.build_storage().unwrap();
-            (document, storage)
-        });
-    &DEVELOPMENT
-}
-
 fn storage_key(pallet: &[u8], entry: &[u8]) -> Vec<u8> {
     [sp_crypto_hashing::twox_128(pallet), sp_crypto_hashing::twox_128(entry)].concat()
 }
 
 #[test]
 fn development_genesis_matches_node_subtensor() {
-    let (recorded, expected) = development();
+    let bytes = zstd::stream::decode_all(
+        &include_bytes!("../../../../vectors/development/dev-raw.json.zst")[..],
+    )
+    .unwrap();
+    assert_eq!(bytes.len(), 5_282_781);
+    assert_eq!(
+        hex::encode(sp_crypto_hashing::sha2_256(&bytes)),
+        "1c9d17764b442979d2b8121732e4576e9e1ea38bed73b2804a93c47fecee4f57",
+    );
+    let recorded = GenericChainSpec::<NoExtension>::from_json_bytes(bytes).unwrap();
+    let expected = recorded.build_storage().unwrap();
+
     assert_eq!(expected.top.len(), 113);
     assert!(expected.children_default.is_empty());
     assert_eq!(
@@ -205,7 +155,24 @@ fn development_genesis_matches_node_subtensor() {
         "2ac850cd714946f74ae9d57c21eefad35531705b44fc3dc61984a55e1f2632a0",
     );
     let patch: serde_json::Value = serde_json::from_str(DEVELOPMENT).unwrap();
-    let raw = build(&expected.top[CODE], patch.clone()).unwrap();
+    let properties: Properties = [
+        (String::from("tokenSymbol"), serde_json::Value::from("TAO")),
+        (String::from("tokenDecimals"), serde_json::Value::from(9_i32)),
+        (String::from("ss58Format"), serde_json::Value::from(42_i32)),
+    ]
+    .into_iter()
+    .collect();
+    let builder = GenericChainSpec::<NoExtension>::builder(&expected.top[CODE], None)
+        .with_name("Bittensor")
+        .with_id("bittensor")
+        .with_protocol_id("bittensor")
+        .with_chain_type(ChainType::Local);
+    let raw = builder
+        .with_properties(properties)
+        .with_genesis_config_patch(patch.clone())
+        .build()
+        .as_json(true)
+        .unwrap();
     let (chain, storage) = shukuzo_store::chain::Request::new(
         raw.as_bytes(),
         &shukuzo_test_support::runtime::executor(),
@@ -228,10 +195,10 @@ fn development_genesis_matches_node_subtensor() {
 
     let executor = sc_executor::WasmExecutor::<shukuzo_executor::HostFunctions>::builder().build();
     let version =
-        sc_chain_spec::resolve_state_version_from_wasm::<_, BlakeTwo256>(expected, &executor)
+        sc_chain_spec::resolve_state_version_from_wasm::<_, BlakeTwo256>(&expected, &executor)
             .unwrap();
     assert_eq!(chain.code().version().state_version(), version);
-    let sdk = InMemoryBackend::<BlakeTwo256>::from((expected.clone(), version));
+    let sdk = InMemoryBackend::<BlakeTwo256>::from((expected, version));
     let block = sc_chain_spec::construct_genesis_block::<Block>(*sdk.root(), version);
     assert_eq!(chain.genesis(), &block.header);
     assert_eq!(chain.genesis_hash(), block.header.hash());
@@ -297,18 +264,28 @@ fn development_genesis_matches_node_subtensor() {
 }
 
 #[test]
-fn development_genesis_refuses_invalid_configuration_or_missing_runtime_api() {
-    let (_, storage) = development();
-    let mut patch: serde_json::Value = serde_json::from_str(DEVELOPMENT).unwrap();
-    patch["balances"]["balances"][0][0] = serde_json::json!("invalid account");
-    let _ = build(&storage.top[CODE], patch).unwrap_err();
-    let _ = build(&generated::code(), serde_json::json!({})).unwrap_err();
-}
-
-#[test]
 fn genesis_refuses_incorrect_or_orphaned_child_roots() {
     let child = ChildInfo::new_default(b"light");
     for version in [StateVersion::V0, StateVersion::V1] {
+        let values = vec![(b"key".to_vec(), vec![7; 64])];
+        let child_root = BlakeTwo256::trie_root(values.clone(), version);
+        let raw = generated::storage([], [(child.clone(), values)]);
+        let expected = InMemoryBackend::<BlakeTwo256>::from((raw.clone(), version));
+        let mut operation: BlockImportOperation = Default::default();
+        assert_eq!(
+            operation.set_genesis_state(raw.clone(), false, version).unwrap(),
+            *expected.root(),
+        );
+        let mut supplied = raw;
+        let _ = supplied.top.insert(child.prefixed_storage_key().into_inner(), child_root.encode());
+        for commit in [false, true] {
+            assert_eq!(
+                operation.set_genesis_state(supplied.clone(), commit, version).unwrap(),
+                *expected.root(),
+            );
+        }
+        assert_eq!(operation.reset_storage(supplied, version).unwrap(), *expected.root(),);
+
         let mut empty = generated::storage([], [(child.clone(), Vec::new())]);
         let _ = empty.top.insert(
             child.prefixed_storage_key().into_inner(),

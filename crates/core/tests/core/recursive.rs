@@ -8,7 +8,7 @@ use arrow::datatypes::DataType;
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode;
-use scale_info::{TypeInfo, meta_type};
+use scale_info::TypeInfo;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode::{self, EncodeError};
 use shukuzo_core::schema::Schema;
@@ -59,8 +59,8 @@ fn recursive_values_are_their_bytes_and_metadata_identity() {
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Twox64Concat],
-                    key: meta_type::<u32>(),
-                    value: meta_type::<Forest>(),
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Forest>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
@@ -74,14 +74,21 @@ fn recursive_values_are_their_bytes_and_metadata_identity() {
     };
     let metadata = v14::RuntimeMetadataV14::new(
         vec![pallet],
-        v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: Vec::new() },
-        meta_type::<()>(),
+        v14::ExtrinsicMetadata {
+            ty: scale_info::meta_type::<()>(),
+            version: 4,
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
     );
     let metadata = Arc::new(RuntimeMetadataPrefixed::from(metadata));
     let RuntimeMetadata::V14(declared) = &metadata.1 else { unreachable!("V14 metadata") };
     let info = declared.storage_info("Types", "Nodes").unwrap();
-    let schema =
-        Schema::new(Arc::clone(&metadata), &IDENTITY, &[]).unwrap().storage(&info).unwrap().schema;
+    let schema = Schema::try_new(Arc::clone(&metadata), &IDENTITY, &[])
+        .unwrap()
+        .storage(&info)
+        .unwrap()
+        .schema;
     let [(_, key), (_, value)] = schema.columns() else { panic!("one key and a value") };
     assert_eq!(key.data_type(), &DataType::UInt32);
     let DataType::Struct(members) = value.data_type() else { panic!("forest struct") };
@@ -104,7 +111,7 @@ fn recursive_values_are_their_bytes_and_metadata_identity() {
         Forest { count: 0, first: leaf(6), rest: Vec::new(), maybe: None },
     ];
     let encoded = forests.each_ref().map(Encode::encode);
-    let program = Program::new(&schema, 1).unwrap();
+    let program = Program::try_new(&schema, 1).unwrap();
     let decoded =
         crate::support::decode::rows(&program, &encoded.each_ref().map(Vec::as_slice)).unwrap();
     let value = decoded.value().as_struct();
@@ -156,8 +163,8 @@ fn recursive_values_are_their_bytes_and_metadata_identity() {
         assert!(
             matches!(
                 (member, &error),
-                ("encoded", EncodeError::UnexpectedBytes { count: 1, .. })
-                    | ("metadata_identity", EncodeError::IdentityMismatch { .. })
+                ("encoded", EncodeError::UnexpectedBytes { count: 1, ty: _ })
+                    | ("metadata_identity", EncodeError::IdentityMismatch { ty: _ })
             ),
             "{member}: {error}"
         );

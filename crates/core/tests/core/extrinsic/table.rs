@@ -3,20 +3,18 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _};
-use frame_decode::extrinsics::{ExtrinsicInfoError, ExtrinsicTypeInfo as _, decode_extrinsic};
+use frame_decode::extrinsics::{ExtrinsicInfoError, ExtrinsicTypeInfo as _};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::build::Fields;
-use scale_info::{MetaType, Path, Type, TypeDef, TypeInfo, TypeParameter, meta_type};
+use scale_info::{MetaType, Path, Type, TypeDef, TypeInfo, TypeParameter};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::ExtrinsicError;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_test_utils::vectors::protected;
 use sp_runtime::generic::{Preamble, UncheckedExtrinsic};
 
 use crate::extrinsic::{Call, Ledger, metadata, table};
-use crate::support::decode::column;
 
 /// A runtime of the protected V14 vector: spec version, metadata, the identity a store gives
 /// it and its bodies by block.
@@ -24,7 +22,8 @@ pub(crate) type Runtime = (u64, Arc<RuntimeMetadataPrefixed>, [u8; 32], Vec<(u64
 
 pub(crate) fn runtimes() -> Vec<Runtime> {
     let vector: serde_json::Value =
-        serde_json::from_slice(&protected("v14-bodies/bodies.json")).unwrap();
+        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
+            .unwrap();
     let runtimes = vector["runtimes"].as_array().unwrap();
     assert_eq!(runtimes.len(), 43);
     runtimes
@@ -33,7 +32,9 @@ pub(crate) fn runtimes() -> Vec<Runtime> {
             let spec = runtime["spec_version"].as_u64().unwrap();
             let mut bytes = Vec::new();
             let _ = flate2::read::GzDecoder::new(
-                &protected(format!("v14-bodies/metadata/{spec}.scale.gz"))[..],
+                &shukuzo_test_utils::vectors::protected(format!(
+                    "v14-bodies/metadata/{spec}.scale.gz"
+                ))[..],
             )
             .read_to_end(&mut bytes)
             .unwrap();
@@ -74,7 +75,7 @@ fn field<'a>(value: &'a ArrayRef, name: &str) -> &'a ArrayRef {
 fn v14_rows_match_frame_decode() {
     for (spec, metadata, identity, blocks) in runtimes() {
         let declared = declared(&metadata);
-        let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+        let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
         let types = table.types();
         let roots: Vec<u32> = types.columns().iter().map(|(id, _)| *id).collect();
         let signature = declared.extrinsic_signature_info().unwrap();
@@ -88,7 +89,12 @@ fn v14_rows_match_frame_decode() {
         for (number, extrinsics) in blocks {
             for (index, bytes) in extrinsics.iter().enumerate() {
                 let at = format!("spec {spec} block {number} extrinsic {index}");
-                let decoded = decode_extrinsic(&mut &bytes[..], declared, &declared.types).unwrap();
+                let decoded = frame_decode::extrinsics::decode_extrinsic(
+                    &mut &bytes[..],
+                    declared,
+                    &declared.types,
+                )
+                .unwrap();
                 let row = table.rows(&[Some(bytes)], &mut Charge::default()).unwrap();
                 assert_eq!(
                     crate::support::extrinsic::encode(&table, row.as_ref()).unwrap()(0).unwrap(),
@@ -120,7 +126,7 @@ fn v14_rows_match_frame_decode() {
                 }
                 for (root, name, range) in parts {
                     let mut input = &bytes[range];
-                    let expected = column(types, root, &mut input).unwrap();
+                    let expected = crate::support::decode::column(types, root, &mut input).unwrap();
                     assert!(input.is_empty(), "{at}: {name}");
                     let actual = match root {
                         0..3 => field(&row, name),
@@ -201,8 +207,8 @@ fn v14_tables_equal_their_v15_declaration() {
                 types: declared.types,
             }),
         );
-        let first = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-        let second = Table::new(Arc::new(v15), &identity).unwrap().unwrap();
+        let first = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+        let second = Table::try_new(Arc::new(v15), &identity).unwrap().unwrap();
         assert_eq!(first.field(), second.field(), "spec {spec}");
         assert_eq!(first.types().columns(), second.types().columns());
         assert!(first.compatible(&second), "spec {spec}");
@@ -224,15 +230,15 @@ impl TypeInfo for Extrinsic {
         Type::builder()
             .path(Path::new("UncheckedExtrinsic", module_path!()))
             .type_params(vec![
-                TypeParameter::new("Address", Some(meta_type::<[u8; 32]>())),
-                TypeParameter::new("Signature", Some(meta_type::<[u8; 64]>())),
+                TypeParameter::new("Address", Some(scale_info::meta_type::<[u8; 32]>())),
+                TypeParameter::new("Signature", Some(scale_info::meta_type::<[u8; 64]>())),
             ])
             .composite(Fields::unnamed().field(|field| field.ty::<Vec<u8>>()))
     }
 }
 
 fn declaring(ty: MetaType) -> Arc<RuntimeMetadataPrefixed> {
-    let unit = meta_type::<()>();
+    let unit = scale_info::meta_type::<()>();
     Arc::new(RuntimeMetadataPrefixed(
         frame_metadata::META_RESERVED,
         RuntimeMetadata::V14(v14::RuntimeMetadataV14::new(
@@ -246,12 +252,12 @@ fn declaring(ty: MetaType) -> Arc<RuntimeMetadataPrefixed> {
 #[test]
 fn v14_declaration_requires_its_extrinsic_parameters() {
     assert!(matches!(
-        Table::new(declaring(meta_type::<()>()), &crate::support::schema::IDENTITY),
+        Table::try_new(declaring(scale_info::meta_type::<()>()), &crate::support::schema::IDENTITY),
         Err(ExtrinsicError::MissingCall)
     ));
-    let metadata = declaring(meta_type::<Extrinsic>());
+    let metadata = declaring(scale_info::meta_type::<Extrinsic>());
     assert!(matches!(
-        Table::new(metadata, &crate::support::schema::IDENTITY),
+        Table::try_new(metadata, &crate::support::schema::IDENTITY),
         Err(ExtrinsicError::MissingCall)
     ));
 }
@@ -273,7 +279,7 @@ fn same_buffers(left: &arrow::array::ArrayData, right: &arrow::array::ArrayData)
 
 #[test]
 fn selected_extrinsic_fields_match_complete_output() {
-    let table = table(metadata(meta_type::<u64>()));
+    let table = table(metadata(scale_info::meta_type::<u64>()));
     let mut signed = Preamble::<_, _, _>::Signed(7_u64, [9_u8; 64], 3_u16).encode();
     signed.extend(Call::Ledger(Ledger::Value(5)).encode());
     let signed = signed.encode();
@@ -345,9 +351,10 @@ fn selected_extrinsic_fields_match_complete_output() {
 
 #[test]
 fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
-    let metadata = declaring(meta_type::<UncheckedExtrinsic<[u8; 32], Call, [u8; 64], ()>>());
+    let metadata =
+        declaring(scale_info::meta_type::<UncheckedExtrinsic<[u8; 32], Call, [u8; 64], ()>>());
     let complete =
-        Table::new(Arc::clone(&metadata), &crate::support::schema::IDENTITY).unwrap().unwrap();
+        Table::try_new(Arc::clone(&metadata), &crate::support::schema::IDENTITY).unwrap().unwrap();
     let mut payload = Preamble::<_, _, _>::Signed([7_u8; 32], [9_u8; 64], ()).encode();
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     let encoded = payload.encode();
@@ -372,7 +379,7 @@ fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
             frame_metadata::META_RESERVED,
             RuntimeMetadata::V14(damaged),
         ));
-        let error = Table::new(metadata, &crate::support::schema::IDENTITY).unwrap_err();
+        let error = Table::try_new(metadata, &crate::support::schema::IDENTITY).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
         assert!(matches!(error, ExtrinsicError::ReadSignature(actual) if *actual == expected));
     }

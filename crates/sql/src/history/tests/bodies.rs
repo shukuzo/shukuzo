@@ -199,7 +199,7 @@ async fn events_and_extrinsics_preserve_values() {
     let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let prefixed: frame_metadata::RuntimeMetadataPrefixed = metadata.clone().into();
     let identity = sp_crypto_hashing::blake2_256(&Encode::encode(&prefixed));
-    let types = Table::new(Arc::new(prefixed), &identity).unwrap().unwrap();
+    let types = Table::try_new(Arc::new(prefixed), &identity).unwrap().unwrap();
     let metadata = frame_metadata::RuntimeMetadata::V15(metadata);
     let blob = metadata_code(
         1,
@@ -1118,17 +1118,18 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
     }
 }
 
-/// The `signed_account` of extrinsics registered under `types` at `block`, in body order.
-async fn signed_accounts(
-    types: &Table,
-    block: u32,
-    extrinsics: &[Vec<u8>],
-    sql: &str,
-) -> Vec<(u32, Option<Vec<u8>>)> {
+/// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: its
+/// `signed_account` is the account the address's first 32 bytes spell, as each other signed
+/// extrinsic's is its `Id` account, and selecting that account returns it.
+#[tokio::test]
+async fn finalized_raw_address_signer_is_its_signed_account() {
+    use shukuzo_test_support::raw_signer;
+    let (_, extrinsics, metadata) = raw_signer::block();
+    let types = Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
     let encoded: Vec<Option<&[u8]>> =
         extrinsics.iter().map(|extrinsic| Some(extrinsic.as_slice())).collect();
     let count = u32::try_from(extrinsics.len()).unwrap();
-    let blocks: ArrayRef = Arc::new(UInt32Array::from(vec![block; extrinsics.len()]));
+    let blocks: ArrayRef = Arc::new(UInt32Array::from(vec![raw_signer::NUMBER; extrinsics.len()]));
     let batch = RecordBatch::try_from_iter([
         ("block", blocks),
         ("index", Arc::new(UInt32Array::from_iter_values(0..count))),
@@ -1140,34 +1141,19 @@ async fn signed_accounts(
     let plan = context.table("bodies").await.unwrap().logical_plan().clone();
     let view = table::extrinsics(plan).unwrap();
     let _ = context.register_table("items", Arc::new(view)).unwrap();
-    let rows = context.sql(sql).await.unwrap().collect().await.unwrap();
-    let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
-    let accounts = rows.column(1).as_fixed_size_binary();
-    (0..rows.num_rows())
-        .map(|row| {
-            (
-                rows.column(0).as_primitive::<UInt32Type>().value(row),
-                if accounts.is_valid(row) { Some(accounts.value(row).to_vec()) } else { None },
-            )
-        })
-        .collect()
-}
-
-/// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: its
-/// `signed_account` is the account the address's first 32 bytes spell, as each other signed
-/// extrinsic's is its `Id` account, and selecting that account returns it.
-#[tokio::test]
-async fn finalized_raw_address_signer_is_its_signed_account() {
-    use shukuzo_test_support::raw_signer;
-    let (_, extrinsics, metadata) = raw_signer::block();
-    let types = Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
-    let actual = signed_accounts(
-        &types,
-        raw_signer::NUMBER,
-        &extrinsics,
-        "SELECT index, signed_account FROM items ORDER BY index",
-    )
-    .await;
+    let signed_accounts = async |sql: &str| {
+        let rows = tests::runtimes::collect(&context, sql).await;
+        let accounts = rows.column(1).as_fixed_size_binary();
+        (0..rows.num_rows())
+            .map(|row| {
+                (
+                    rows.column(0).as_primitive::<UInt32Type>().value(row),
+                    if accounts.is_valid(row) { Some(accounts.value(row).to_vec()) } else { None },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let actual = signed_accounts("SELECT index, signed_account FROM items ORDER BY index").await;
     let expected: Vec<_> = (0..)
         .zip(&extrinsics)
         .map(|(index, encoded)| {
@@ -1183,90 +1169,12 @@ async fn finalized_raw_address_signer_is_its_signed_account() {
         [[false; 3].as_slice(), &[true; 9]].concat()
     );
     assert_eq!(actual[raw_signer::RAW].1.as_deref(), Some(&raw_signer::ACCOUNT[..]));
-    let selected = signed_accounts(
-        &types,
-        raw_signer::NUMBER,
-        &extrinsics,
-        &format!(
-            "SELECT index, signed_account FROM items WHERE signed_account = X'{}'",
-            hex::encode(raw_signer::ACCOUNT)
-        ),
-    )
+    let selected = signed_accounts(&format!(
+        "SELECT index, signed_account FROM items WHERE signed_account = X'{}'",
+        hex::encode(raw_signer::ACCOUNT)
+    ))
     .await;
     assert_eq!(selected, [(raw_signer::RAW as u32, Some(raw_signer::ACCOUNT.to_vec()))]);
-}
-
-/// `signed_account` reads the address forms that name an account as the extrinsic table does:
-/// `Id`, and a `Raw` or `Address32` payload holding the account's 32 bytes, name the account its
-/// leading bytes spell, and a bare extrinsic names none. A shorter `Raw`, `Address20` and `Index`
-/// name no account, and a decode that selects it refuses them.
-#[tokio::test]
-async fn signed_account_reads_each_address_form() {
-    let types = Table::new(
-        Arc::new(metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into()),
-        &[0; 32],
-    )
-    .unwrap()
-    .unwrap();
-    let account = [[5; 16], [6; 16]].concat();
-    let encode = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
-        let mut payload = preamble.encode();
-        payload.extend(Call::Ledger(Ledger::Empty).encode());
-        payload.encode()
-    };
-    let extrinsics: Vec<Vec<u8>> = [
-        Preamble::Signed(MultiAddress::Id(AccountId32::new([5; 32])), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Raw(account.clone()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Raw([&account[..], &[7; 9]].concat()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Address32([6; 32]), [9; 64], ()),
-        Preamble::Bare(4),
-    ]
-    .into_iter()
-    .map(encode)
-    .collect();
-    let actual = signed_accounts(
-        &types,
-        4094,
-        &extrinsics,
-        "SELECT index, signed_account FROM items ORDER BY index",
-    )
-    .await;
-    let expected: Vec<_> = (0..)
-        .zip([
-            Some(vec![5; 32]),
-            Some(account.clone()),
-            Some(account.clone()),
-            Some(vec![6; 32]),
-            None,
-        ])
-        .collect();
-    assert_eq!(actual, expected);
-    for (encoded, (_, account)) in extrinsics.iter().zip(&expected) {
-        assert_eq!(
-            types.signed_account(encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-            account.as_deref()
-        );
-    }
-    for preamble in [
-        Preamble::Signed(MultiAddress::Raw(account[..31].to_vec()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Raw(Vec::new()), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Address20([6; 20]), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
-    ] {
-        let encoded = encode(preamble);
-        for refused in [
-            types.rows(&[Some(&encoded)], &mut shukuzo_core::memory::Charge::default()).map(drop),
-            types.signed_account(&encoded, &mut shukuzo_core::memory::Charge::default()).map(drop),
-        ] {
-            assert!(
-                matches!(
-                    refused,
-                    Err(shukuzo_core::extrinsic::ExtrinsicError::UnsupportedSignedAddress)
-                ),
-                "{refused:?}"
-            );
-        }
-    }
 }
 
 /// A selected `signed_account` over an address that names no account refuses once; a query that

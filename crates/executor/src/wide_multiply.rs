@@ -1,6 +1,7 @@
 //! Lowers exact compiler builtin bodies without changing Wasm backtrace offsets.
 
 use core::ops::Range;
+
 use wasm_encoder::{Encode as _, Instruction};
 use wasmparser::{Parser, Payload, ValType};
 

@@ -1,6 +1,6 @@
-use super::{STORAGE_KEY_BYTES, overlay_node_bytes, overlay_row_bytes};
 use crate::rpc::RpcError;
 use crate::rpc::eth::EthError;
+use crate::rpc::eth::simulation::overrides;
 use crate::rpc::eth::tests::{
     Native, import_storage, measured_input, native, override_request_at_limit,
 };
@@ -25,15 +25,15 @@ fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
     ];
     for order in orders {
         let mut changes = OverlayedChanges::<BlakeTwo256>::default();
-        let root = overlay_node_bytes(changes.changes());
-        let row = overlay_row_bytes(changes.changes()) + STORAGE_KEY_BYTES;
+        let root = overrides::overlay_node_bytes(changes.changes());
+        let row = overrides::overlay_row_bytes(changes.changes()) + overrides::STORAGE_KEY_BYTES;
         let actual = peak(1_usize);
         for index in 0..ROWS {
             let key = order(index);
-            let mut bytes = vec![0; STORAGE_KEY_BYTES];
+            let mut bytes = vec![0; overrides::STORAGE_KEY_BYTES];
             bytes[..size_of::<u32>()].copy_from_slice(&key.to_be_bytes());
             changes.set_storage(bytes, None);
-            let admitted = root + STORAGE_KEY_BYTES + row * (index as usize + 1);
+            let admitted = root + overrides::STORAGE_KEY_BYTES + row * (index as usize + 1);
             assert!(actual.bytes() <= admitted, "{index}: {} > {admitted}", actual.bytes());
         }
         assert_eq!(changes.changes().count(), ROWS as usize);
@@ -44,31 +44,17 @@ fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
 }
 
 #[tokio::test]
-async fn the_largest_full_replacement_charges_the_keys_and_live_overlay() {
-    const ADMITTED_ROWS: u32 = 458_074;
+async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
     let node = native(false);
-    let prefix = super::map_key(b"EVM", b"AccountStorages", H160::zero().as_bytes());
-    let rows = (0..ADMITTED_ROWS)
-        .map(|number| {
-            let mut key = Vec::with_capacity(STORAGE_KEY_BYTES);
-            key.extend_from_slice(&prefix);
-            super::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
-            (key, Some(vec![1; H256::len_bytes()]))
-        })
-        .collect();
-    let _ = import_storage(&node, rows);
-    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, H160::zero());
+    let (request, raw, slots) = override_request_at_limit();
+    let bytes = request.capacity();
+    let text = request[raw].to_owned();
+    drop(request);
+    measure_override(&node, text, slots, bytes, input_limit()).await;
 
-    let body = text.len();
-    measure_override(&node, text, ADMITTED_ROWS as usize, body, input_limit()).await;
-}
-
-#[tokio::test]
-async fn a_large_supplied_override_charges_the_decoded_slots_and_live_overlay() {
-    const SLOTS: u32 = 100_000;
-    let node = native(false);
     let mut text = format!(r#"{{"{:#x}":{{"stateDiff":{{"#, H160::zero());
-    for number in 0..SLOTS {
+    let requested = 100_000_u32;
+    for number in 0..requested {
         if number != 0 {
             text.push(',');
         }
@@ -78,17 +64,23 @@ async fn a_large_supplied_override_charges_the_decoded_slots_and_live_overlay() 
     text.push_str("}}}");
 
     let body = text.len();
-    measure_override(&node, text, SLOTS as usize, body, input_limit()).await;
-}
+    measure_override(&node, text, requested as usize, body, input_limit()).await;
 
-#[tokio::test]
-async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
-    let node = native(false);
-    let (request, raw, slots) = override_request_at_limit();
-    let bytes = request.capacity();
-    let text = request[raw].to_owned();
-    drop(request);
-    measure_override(&node, text, slots, bytes, input_limit()).await;
+    let prefix = overrides::map_key(b"EVM", b"AccountStorages", H160::zero().as_bytes());
+    let admitted_rows = 458_074_u32;
+    let rows = (0..admitted_rows)
+        .map(|number| {
+            let mut key = Vec::with_capacity(overrides::STORAGE_KEY_BYTES);
+            key.extend_from_slice(&prefix);
+            overrides::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
+            (key, Some(vec![1; H256::len_bytes()]))
+        })
+        .collect();
+    let _ = import_storage(&node, rows);
+    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, H160::zero());
+
+    let body = text.len();
+    measure_override(&node, text, admitted_rows as usize, body, input_limit()).await;
 }
 
 #[test]
@@ -98,8 +90,8 @@ fn two_request_limit_slot_maps_do_not_fit_the_input_budget_together() {
     let input = crate::rpc::server::input().unwrap();
     let _bodies =
         [input.charge(request.capacity()).unwrap(), input.charge(request.capacity()).unwrap()];
-    let _first = super::Accounts::decode(raw, &input).unwrap();
-    let second = super::Accounts::decode(raw, &input);
+    let _first = overrides::Accounts::decode(raw, &input).unwrap();
+    let second = overrides::Accounts::decode(raw, &input);
     assert!(matches!(second, Err(RpcError::Eth(EthError::OverrideMemory(MemoryError::Exhausted)))));
 }
 
@@ -134,7 +126,7 @@ async fn measure_override(node: &Native, text: String, rows: usize, body: usize,
             let _transport = input.charge(body).unwrap();
             let raw: &RawValue = serde_json::from_str(&text).unwrap();
             let actual = peak(1_usize);
-            let decoded = super::Accounts::decode(raw, &input)?;
+            let decoded = overrides::Accounts::decode(raw, &input)?;
             let decode_charge = charged(&input, body);
             assert!(actual.bytes() <= decode_charge);
             let decode_peak = actual.bytes();

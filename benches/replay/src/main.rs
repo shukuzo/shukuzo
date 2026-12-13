@@ -350,7 +350,7 @@ impl Replay {
     /// genesis storage the target commits first.
     fn open(document: &[u8], from: &Path, into: &Path) -> Result<(Self, Storage), RunError> {
         let executor =
-            Executor::new(DEFAULT_HEAP_ALLOC_PAGES, NonZeroU32::MIN, NonZeroU32::MIN, None)?;
+            Executor::try_new(DEFAULT_HEAP_ALLOC_PAGES, NonZeroU32::MIN, NonZeroU32::MIN, None)?;
         let admission = Store::admit_directory(from, CACHE_BYTES)?;
         let (existing, _) = Request::new(document, &executor, None, admission.chain())?;
         let source = admission.open_existing(existing, resources())?;

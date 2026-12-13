@@ -23,8 +23,8 @@ pub(crate) fn run() {
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<Vec<u8>>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::new(Arc::new(metadata), &[0; 32], &[("key", id)]).unwrap();
-    let programs = [Program::new(&schema, 0).unwrap()];
+    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("key", id)]).unwrap();
+    let programs = [Program::try_new(&schema, 0).unwrap()];
     let prefix = encode_storage_key_prefix("Pallet", "Map");
     for hasher in [
         StorageHasher::Identity,
@@ -63,7 +63,8 @@ pub(crate) fn run() {
                     format!("{count} opaque storage keys with {hasher:?}")
                 };
                 let decode = || {
-                    KeyBatch::new(&programs, &[hasher], &suffixes, &mut Charge::default()).unwrap()
+                    KeyBatch::try_new(&programs, &[hasher], &suffixes, &mut Charge::default())
+                        .unwrap()
                 };
                 let batch = decode();
                 let (field, column) = batch.columns().next().unwrap();

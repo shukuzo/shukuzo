@@ -146,24 +146,24 @@ fn async_byte_admission_growth_adds_only_the_released_bytes() {
     assert_eq!(remaining(&budget), 32);
 }
 
+struct Inspect {
+    budget: Arc<Budget>,
+    unlocked: AtomicBool,
+}
+
+impl Wake for Inspect {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let unlocked = self.budget.used.try_lock().is_some();
+        self.unlocked.store(unlocked, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn async_byte_admission_notifies_after_all_account_locks_are_released() {
-    struct Inspect {
-        budget: Arc<Budget>,
-        unlocked: AtomicBool,
-    }
-
-    impl Wake for Inspect {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let unlocked = self.budget.used.try_lock().is_some();
-            self.unlocked.store(unlocked, Ordering::Relaxed);
-        }
-    }
-
     let budget = Arc::new(Budget::new(32).unwrap());
     let mut held = budget.charge(32).unwrap();
     let inspect =

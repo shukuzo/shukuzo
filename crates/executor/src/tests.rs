@@ -6,8 +6,17 @@ use crate::{CallError, Executor, Site};
 use core::cell::Cell;
 use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use std::alloc::System;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Instant;
+
 use parity_scale_codec::Encode as _;
-use shukuzo_test_utils::allocations::{Counting, counted};
+use shukuzo_test_utils::allocations::Counting;
 use sp_core::traits::{
     CallContext, CodeExecutor as _, Externalities as _, FetchRuntimeCode, RuntimeCode,
     WrappedRuntimeCode,
@@ -15,9 +24,6 @@ use sp_core::traits::{
 use sp_core::{Pair as _, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::{FunctionContext as _, HostFunctions as _};
-use std::alloc::System;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
@@ -73,7 +79,7 @@ const MODULE: &str = r#"(module
 
 fn executor() -> Executor {
     let one = NonZeroU32::new(1).expect("one instance and runtime");
-    Executor::new(2, one, one, None).expect("executor")
+    Executor::try_new(2, one, one, None).expect("executor")
 }
 
 fn code<'a>(fetcher: &'a WrappedRuntimeCode<'a>) -> RuntimeCode<'a> {
@@ -96,12 +102,12 @@ fn host_bounds_errors_allocate_only_their_message() {
         heap: Some((memory.data_mut(&mut store), &mut heap)),
         panic_message: &mut panic_message,
     };
-    let (read, read_calls) = counted(|| {
+    let (read, read_calls) = shukuzo_test_utils::allocations::counted(|| {
         context
             .read_memory_into(sp_wasm_interface::Pointer::new(u32::MAX), &mut [0; 2])
             .expect_err("read beyond linear memory")
     });
-    let (write, write_calls) = counted(|| {
+    let (write, write_calls) = shukuzo_test_utils::allocations::counted(|| {
         context
             .write_memory(sp_wasm_interface::Pointer::new(u32::MAX), &[0; 2])
             .expect_err("write beyond linear memory")
@@ -147,13 +153,15 @@ fn runtime_cache_hits_allocate_nothing() {
     drop(
         executor.call(&mut ext, &code, "empty", &[], CallContext::Offchain).0.expect("empty call"),
     );
-    let (_, empty) = counted(|| {
+    let (_, empty) = shukuzo_test_utils::allocations::counted(|| {
         executor.call(&mut ext, &code, "empty", &[], CallContext::Offchain).0.expect("empty call")
     });
-    let (cached, calls) = counted(|| executor.runtime(&mut ext, &code, 2).expect("runtime"));
-    assert!(std::sync::Arc::ptr_eq(&runtime, &cached));
+    let (cached, calls) = shukuzo_test_utils::allocations::counted(|| {
+        executor.runtime(&mut ext, &code, 2).expect("runtime")
+    });
+    assert!(Arc::ptr_eq(&runtime, &cached));
     assert_eq!(calls.allocations, 0, "cache hit: {calls:?}; empty call: {empty:?}");
-    let (_, instance) = counted(|| {
+    let (_, instance) = shukuzo_test_utils::allocations::counted(|| {
         sc_executor::with_externalities_safe(
             &mut ext,
             AssertUnwindSafe(|| runtime.call(&executor.shared, "empty", &[], None)),
@@ -242,7 +250,7 @@ fn storage_writes_allocate_as_the_externalities() {
     });
 }
 
-fn storage_allocations(method: &str, mut direct: impl FnMut(&mut BasicExternalities)) {
+fn storage_allocations<F: FnMut(&mut BasicExternalities)>(method: &str, mut direct: F) {
     let _subscriber =
         tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
     let executor = executor();
@@ -259,10 +267,10 @@ fn storage_allocations(method: &str, mut direct: impl FnMut(&mut BasicExternalit
     };
     drop(call(10));
     drop(call(0));
-    let (_, empty) = counted(|| call(0));
-    let (_, ten) = counted(|| call(10));
+    let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
+    let (_, ten) = shukuzo_test_utils::allocations::counted(|| call(10));
     direct(&mut ext);
-    let (_, externalities) = counted(|| {
+    let (_, externalities) = shukuzo_test_utils::allocations::counted(|| {
         for _ in 0..10 {
             direct(&mut ext);
         }
@@ -342,7 +350,7 @@ fn hashing_host_calls_allocate_no_input_buffers() {
             };
             drop(call(16));
             drop(call(0));
-            let (_, empty) = counted(|| call(0));
+            let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
             for count in [1, 16] {
                 {
                     let before = host_calls();
@@ -353,7 +361,7 @@ fn hashing_host_calls_allocate_no_input_buffers() {
                         "{name}: host invocations"
                     );
                 }
-                let (answer, host) = counted(|| call(count));
+                let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
                 assert_eq!(
                     host, empty,
                     "{name}, {bytes} bytes, {count} host calls: {host:?}; no host calls: {empty:?}"
@@ -523,7 +531,7 @@ fn signature_host_calls_allocate_no_input_buffers() {
                 };
                 drop(call(16));
                 drop(call(0));
-                let (_, empty) = counted(|| call(0));
+                let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
                 for count in [1_u32, 16] {
                     {
                         let before = host_calls();
@@ -534,7 +542,7 @@ fn signature_host_calls_allocate_no_input_buffers() {
                             "{name}: host invocations"
                         );
                     }
-                    let (answer, host) = counted(|| call(count));
+                    let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
                     assert_eq!(answer, (if valid { count } else { 0 }).to_le_bytes());
                     let mut sdk_input = count.to_le_bytes().to_vec();
                     sdk_input.extend_from_slice(&signature);
@@ -756,7 +764,7 @@ fn recovery_allocations<const N: usize>(name: &str, recover: Recover<N>) {
         };
         drop(call(16));
         drop(call(0));
-        let (_, empty) = counted(|| call(0));
+        let (_, empty) = shukuzo_test_utils::allocations::counted(|| call(0));
         for count in [1_u32, 16] {
             {
                 let before = host_calls();
@@ -767,7 +775,7 @@ fn recovery_allocations<const N: usize>(name: &str, recover: Recover<N>) {
                     "{name}: host invocations"
                 );
             }
-            let (answer, host) = counted(|| call(count));
+            let (answer, host) = shukuzo_test_utils::allocations::counted(|| call(count));
             assert_eq!(answer, expected, "{name}, {count} calls");
             let mut sdk_input = count.to_le_bytes().to_vec();
             sdk_input.extend_from_slice(&length.to_le_bytes());
@@ -844,36 +852,31 @@ fn recovery_host_errors_answer_as_the_sdk() {
     }
 }
 
+/// Longest wait for a worker to enter or finish preparation.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+struct Fetch {
+    wasm: Vec<u8>,
+    count: AtomicUsize,
+    entered: SyncSender<usize>,
+    released: parking_lot::Mutex<Receiver<()>>,
+}
+
+impl FetchRuntimeCode for Fetch {
+    fn fetch_runtime_code(&self) -> Option<Cow<'_, [u8]>> {
+        let number = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.entered.send(number).expect("preparation entered");
+        self.released.lock().recv_timeout(DEADLINE).expect("preparation released");
+        Some(Cow::Borrowed(&self.wasm))
+    }
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "the test owns bounded worker completion and its deadline only fails a stalled caller"
 )]
 fn preparation_failures_release_waiters_and_allow_later_calls() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use core::time::Duration;
-    use std::sync::Arc;
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-    use std::time::Instant;
-
-    const DEADLINE: Duration = Duration::from_secs(10);
-
-    struct Fetch {
-        wasm: Vec<u8>,
-        count: AtomicUsize,
-        entered: SyncSender<usize>,
-        released: parking_lot::Mutex<Receiver<()>>,
-    }
-
-    impl FetchRuntimeCode for Fetch {
-        fn fetch_runtime_code(&self) -> Option<Cow<'_, [u8]>> {
-            let number = self.count.fetch_add(1, Ordering::SeqCst) + 1;
-            self.entered.send(number).expect("preparation entered");
-            self.released.lock().recv_timeout(DEADLINE).expect("preparation released");
-            Some(Cow::Borrowed(&self.wasm))
-        }
-    }
-
     let executor = executor();
     let invalid = r#"(module
         (memory (export "memory") 1)
@@ -881,8 +884,8 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         (func (export "Core_version") (param i32 i32) (result i64) (i64.const 0)))"#;
     let held = MODULE.replace("empty", "held");
     for (module, succeeds) in [(invalid, false), (held.as_str(), true)] {
-        let (entered, preparing) = sync_channel(1);
-        let (release, released) = sync_channel(1);
+        let (entered, preparing) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
         let fetcher = Arc::new(Fetch {
             wasm: wat::parse_str(module).expect("module"),
             count: AtomicUsize::new(0),
@@ -897,7 +900,7 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
             let executor = executor.clone();
             let fetcher = Arc::clone(&fetcher);
             let hash = id.code_hash.clone();
-            let (send, receive) = sync_channel(1);
+            let (send, receive) = mpsc::sync_channel(1);
             let _worker = std::thread::spawn(move || {
                 let answer = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let code =
@@ -976,7 +979,7 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         assert_eq!(fetcher.count.load(Ordering::SeqCst), if succeeds { 1 } else { 2 });
         assert!(executor.shared.runtimes.lock().preparing.is_empty());
     }
-    let (send, completion) = sync_channel(1);
+    let (send, completion) = mpsc::sync_channel(1);
     let _worker = std::thread::spawn(move || {
         let wasm = wat::parse_str(MODULE).expect("module");
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
@@ -997,16 +1000,17 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
     );
 }
 
+type Subtensor = (
+    sp_io::SubstrateHostFunctions,
+    frame_benchmarking::benchmarking::HostFunctions,
+    sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
+    cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
+);
+
 /// The executing tuple is Subtensor's, function for function: the executor declares the
 /// `frame-benchmarking` interface itself, and every name and signature equals the SDK crate's.
 #[test]
 fn executing_tuple_is_subtensors() {
-    type Subtensor = (
-        sp_io::SubstrateHostFunctions,
-        frame_benchmarking::benchmarking::HostFunctions,
-        sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
-        cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
-    );
     let signatures = |functions: Vec<&'static dyn sp_wasm_interface::Function>| {
         functions
             .into_iter()

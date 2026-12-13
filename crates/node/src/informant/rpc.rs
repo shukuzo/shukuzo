@@ -174,8 +174,7 @@ impl Response {
         if let Some(warp) = &self.warp {
             write!(progress, "  {}", warp.step.as_str()).expect("a String accepts every write");
             if let Some(target) = warp.target {
-                write!(progress, "  state #{}", grouped(target))
-                    .expect("a String accepts every write");
+                write!(progress, " #{}", grouped(target)).expect("a String accepts every write");
             }
             if let Some(percent) = warp.percent {
                 write!(progress, "  {percent}%").expect("a String accepts every write");
@@ -296,61 +295,44 @@ mod tests {
         }
     }
 
-    fn warp_response(warp: Warping) -> Response {
-        let (_directory, store, _) = crate::tests::closing_store();
-        let at = Moment::now();
-        Response::capture(&sample_status(&store, &at, Some(warp)), at.instant)
-    }
-
-    #[test]
-    fn rpc_status_names_the_unserved_warp_state_with_a_connected_peer() {
-        let response =
-            warp_response(Warping::Waiting { number: 8_867_448, hash: H256::repeat_byte(7) });
-        let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value["phase"], "warp");
-        assert_eq!(value["peers"], 1);
-        assert!(value["waiting"].is_null());
-        assert_eq!(
-            value["warp"],
-            serde_json::json!({
-                "step": "waiting", "target": 8_867_448, "percent": null, "bytes": null,
-            })
-        );
-        let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        assert!(response.render(&uri).lines().any(|line| {
-            line == "Sync      warp  waiting for peers serving state  state #8,867,448"
-        }));
-    }
-
-    #[test]
-    fn rpc_status_names_unproven_finality_with_a_connected_peer() {
-        let response = warp_response(Warping::Unproven);
-        let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value["phase"], "warp");
-        assert_eq!(value["peers"], 1);
-        assert!(value["waiting"].is_null());
-        assert_eq!(
-            value["warp"],
-            serde_json::json!({
-                "step": "unproven", "target": null, "percent": null, "bytes": null,
-            })
-        );
-        let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        assert!(
-            response
-                .render(&uri)
-                .lines()
-                .any(|line| { line == "Sync      warp  waiting for a peer that proves finality" })
-        );
-    }
-
     #[test]
     fn rpc_status_keeps_active_warp_steps() {
+        let (_directory, store, _) = crate::tests::closing_store();
+        let at = Moment::now();
+        let warp_response =
+            |warp| Response::capture(&sample_status(&store, &at, Some(warp)), at.instant);
         let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        for (warp, step, target, line) in [
+        let target = Some(8_867_448);
+        for (warp, step, target, progress, line) in [
+            (
+                Warping::Waiting { number: 8_867_448, hash: H256::repeat_byte(7) },
+                "waiting",
+                target,
+                None,
+                "Sync      warp  waiting for peers serving state #8,867,448",
+            ),
+            (
+                Warping::Unproven,
+                "unproven",
+                None,
+                None,
+                "Sync      warp  waiting for a peer that proves finality",
+            ),
+            (
+                Warping::Receiving {
+                    number: 8_867_448,
+                    hash: H256::repeat_byte(7),
+                    progress: crate::execution::state::Progress { percent: 61, bytes: 1 << 20 },
+                },
+                "receiving",
+                target,
+                Some((61, 1 << 20)),
+                "Sync      warp  downloading state #8,867,448  61%  1.0 MiB",
+            ),
             (
                 Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: 3 }),
                 "awaiting_peers",
+                None,
                 None,
                 "Sync      warp  waiting for peers",
             ),
@@ -358,57 +340,38 @@ mod tests {
                 Warping::Proving(WarpSyncPhase::DownloadingWarpProofs),
                 "downloading_warp_proofs",
                 None,
+                None,
                 "Sync      warp  downloading finality proofs",
             ),
             (
                 Warping::Proving(WarpSyncPhase::DownloadingTargetBlock),
                 "downloading_target_block",
                 None,
+                None,
                 "Sync      warp  downloading the target block",
             ),
             (
                 Warping::Importing { number: 8_867_448, hash: H256::repeat_byte(7) },
                 "importing",
-                Some(8_867_448),
-                "Sync      warp  importing state  state #8,867,448",
+                target,
+                None,
+                "Sync      warp  importing state #8,867,448",
             ),
         ] {
             let response = warp_response(warp);
             let value = serde_json::to_value(&response).unwrap();
             assert_eq!(value["phase"], "warp");
+            assert_eq!(value["peers"], 1);
+            assert!(value["waiting"].is_null());
+            let (percent, bytes) = progress.unzip();
             assert_eq!(
                 value["warp"],
                 serde_json::json!({
-                    "step": step, "target": target, "percent": null, "bytes": null,
+                    "step": step, "target": target, "percent": percent, "bytes": bytes,
                 })
             );
             assert!(response.render(&uri).lines().any(|actual| actual == line));
         }
-    }
-
-    #[test]
-    fn rpc_status_keeps_warp_state_progress() {
-        let response = warp_response(Warping::Receiving {
-            number: 8_867_448,
-            hash: H256::repeat_byte(7),
-            progress: crate::execution::state::Progress { percent: 61, bytes: 1 << 20 },
-        });
-        let value = serde_json::to_value(&response).unwrap();
-        assert_eq!(value["phase"], "warp");
-        assert_eq!(
-            value["warp"],
-            serde_json::json!({
-                "step": "receiving", "target": 8_867_448, "percent": 61, "bytes": 1 << 20,
-            })
-        );
-        let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        assert!(response.render(&uri).lines().any(|line| {
-            line == "Sync      warp  downloading state  state #8,867,448  61%  1.0 MiB"
-        }));
-    }
-
-    #[test]
-    fn rpc_status_ends_warp_when_sdk_proof_stage_finishes() {
         for phase in [
             WarpSyncPhase::DownloadingState,
             WarpSyncPhase::ImportingState,

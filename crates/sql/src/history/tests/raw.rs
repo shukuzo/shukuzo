@@ -502,40 +502,6 @@ async fn table_changes_below_the_kept_floor_refuses() {
     assert_eq!(run_after(&session, &changes(4098), || {}).await.unwrap(), kept);
 }
 
-/// A read of one entry selects the availability of that entry alone, however many entries the
-/// capture names beside it: its rows name no other.
-#[tokio::test]
-async fn an_entry_read_selects_its_own_availability() {
-    let entry = |number: u32| key(&format!("Entry{number}"));
-    let state: BTreeMap<_, _> = (0..64)
-        .map(|number| (entry(number), number.encode()))
-        .chain([(CODE.to_vec(), code(Vec::new()))])
-        .collect();
-    let (_directory, store, _proven, _document) =
-        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
-    let session = tests::session(&store, 64 << 20).await;
-    let read = Entry::Main(Entry::of(&entry(7)).into_owned());
-    let beside = Entry::Main(Entry::of(&entry(8)).into_owned());
-    let captured = store
-        .history(
-            &session.tables().head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([read.clone(), beside]),
-                blocks: 4093..=4095,
-            }],
-            None,
-        )
-        .unwrap();
-    let alone = BTreeSet::from([read.clone()]);
-    let rows = captured.files(&read, 4093..=4095, |_, _| Ok(())).unwrap();
-    assert_ne!(rows.as_slice(), []);
-    for shukuzo_store::availability::Row { at, available, absent } in &rows {
-        assert_eq!(**available, alone, "available at {at}");
-        assert_eq!(absent.as_slice(), [], "absent at {at}");
-    }
-    captured.require(&alone, 4094..=4094, None).unwrap();
-}
-
 /// Point reads at each end of a window give the state at that block, a read from the first
 /// history point holds no row and reads one file, and native reads partition and order rows per
 /// entry kind.

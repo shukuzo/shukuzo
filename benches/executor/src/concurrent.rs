@@ -71,7 +71,7 @@ pub(crate) fn run() {
                 );
                 let states: Vec<_> = (0..CALLS + 2)
                     .map(|_| {
-                        Executor::new(
+                        Executor::try_new(
                             HEAP_PAGES,
                             LIVE,
                             NonZeroU32::new(identities as u32).unwrap(),

@@ -4,9 +4,6 @@ use crate::history::tests::{closed, runtimes};
 use crate::session::{Head, Session};
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use core::assert_matches;
-use core::iter::once;
-use core::ops::RangeInclusive;
 use datafusion::common::ParamValues;
 use frame_metadata::v15;
 use parity_scale_codec::{Compact, Encode};
@@ -238,117 +235,6 @@ async fn arguments_use_indexed_key_domains() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn prepared_unclosed_index_ranges_do_not_repeat_open_rows() {
-    let key =
-        [frame_decode::storage::encode_storage_key_prefix("System", "First").as_slice(), &[3; 32]]
-            .concat();
-    let initial = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
-        (
-            frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec(),
-            Vec::<AccountRecord>::new().encode(),
-        ),
-        (key.clone(), 1_u32.encode()),
-    ]);
-    let states: Vec<_> = (0..6)
-        .map(|block| {
-            let mut state = initial.clone();
-            if block > 1 && block % 2 == 0 {
-                let _ = state.remove(&key);
-            }
-            state
-        })
-        .collect();
-    let entry = Entry::Index(path(AccountId32::type_info()));
-    let world = || {
-        let (_directory, store, headers, mut authority, _document) =
-            runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-        assert_eq!(tests::close(&store), Some(0..=0));
-        for at in 1..states.len() {
-            runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
-        }
-        (_directory, store)
-    };
-    let (_reference_directory, reference) = world();
-    let sql = "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
-            X'0303030303030303030303030303030303030303030303030303030303030303', 2, 5)
-            ORDER BY block, entry, key";
-    let mut session = tests::session(&reference, 64 << 20).await;
-    let expected = tests::rows(&mut session, sql).await;
-    assert_eq!(expected.num_rows(), 4);
-    drop(session);
-
-    for prepared in [
-        once(3..=3).collect(),
-        vec![3..=3, 2..=5],
-        vec![3..=3, 2..=5, 3..=4],
-        once(2..=4).collect(),
-        vec![2..=4, 3..=5],
-    ] {
-        let (_directory, store) = world();
-        for blocks in prepared {
-            prepare_index_range(&store, &entry, blocks);
-        }
-        assert_eq!(
-            native_index_ranges(&store, &entry),
-            Vec::<RangeInclusive<u32>>::new(),
-            "preparing open blocks publishes no native Index range"
-        );
-        let mut session = tests::session(&store, 64 << 20).await;
-        assert_eq!(
-            tests::rows(&mut session, sql).await,
-            expected,
-            "prepared open blocks answer as the raw Open span"
-        );
-    }
-}
-
-fn prepare_index_range(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive<u32>) {
-    let head = store.finalized(None).unwrap().unwrap();
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let history = Arc::new(
-        store
-            .history(
-                &head,
-                &[shukuzo_store::import::Requested {
-                    entries: BTreeSet::from([entry.clone()]),
-                    blocks: blocks.clone(),
-                }],
-                Some(&budget),
-            )
-            .unwrap(),
-    );
-    let _ = store
-        .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
-        .unwrap();
-}
-
-fn native_index_ranges(store: &Arc<Store>, entry: &Entry) -> Vec<RangeInclusive<u32>> {
-    let head = store.finalized(None).unwrap().unwrap();
-    let capture = store
-        .history(
-            &head,
-            &[shukuzo_store::import::Requested {
-                entries: BTreeSet::from([entry.clone()]),
-                blocks: 2..=5,
-            }],
-            None,
-        )
-        .unwrap();
-    let mut native = Vec::new();
-    let _ = capture
-        .files(entry, 2..=5, |source, blocks| {
-            if matches!(source, file::Storage::Changes(_)) {
-                native.push(blocks);
-            }
-            Ok(())
-        })
-        .unwrap();
-    native.sort_unstable_by_key(|range| (*range.start(), *range.end()));
-    native
 }
 
 #[tokio::test]
@@ -641,7 +527,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         let store = tests::reopen(directory.path(), &document);
         let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-        assert_matches!(
+        core::assert_matches!(
             store.changes(&snapshot, 4093).and_then(|input| {
                 let mut scan = input.scan_blocks(input.range(), None, 16 << 20)?;
                 scan.read(16 << 20)
@@ -774,7 +660,7 @@ async fn a_posted_event_needs_a_stored_value() {
         // reason: 4093 never writes the value, 4094 writes it and 4095 deletes it.
         let states = [None, Some(&stored), None]
             .map(|value| {
-                once((CODE.to_vec(), code.clone()))
+                core::iter::once((CODE.to_vec(), code.clone()))
                     .chain(value.map(|value| (events.clone(), value.clone())))
                     .collect()
             })
@@ -970,17 +856,16 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         })
         .collect();
     let entry = Entry::Index(path(AccountId32::type_info()));
-    let (_directory, store, headers, mut authority, _document) = runtimes::setup_keeping(
-        &states,
-        serde_json::json!({}),
-        serde_json::json!({}),
-        0,
-        shukuzo_store::pruning::Pruning::default(),
-    );
-    assert_eq!(tests::close(&store), Some(0..=0));
-    for at in 1..states.len() {
-        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
-    }
+    let world = || {
+        let (_directory, store, headers, mut authority, _document) =
+            runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+        assert_eq!(tests::close(&store), Some(0..=0));
+        for at in 1..states.len() {
+            runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
+        }
+        (_directory, store)
+    };
+    let (_reference_directory, store) = world();
     let sql = "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
         X'0303030303030303030303030303030303030303030303030303030303030303', 2, 5)
         ORDER BY block, entry, key";
@@ -1006,16 +891,63 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         )
     };
     assert!(unpublished(&store), "an Index query must publish nothing");
-    let repeated = tests::session(&store, 64 << 20).await;
-    let (plan, capture) =
-        repeated.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
-    let later = datafusion::dataframe::DataFrame::new(repeated.state().clone(), plan)
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(arrow::compute::concat_batches(&schema, &later).unwrap(), expected);
-    assert!(unpublished(&store), "an Index query must publish nothing");
-    drop((capture, later, repeated));
+    let check = async |store: &Arc<Store>| {
+        let repeated = tests::session(store, 64 << 20).await;
+        let (plan, _capture) =
+            repeated.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        let later = datafusion::dataframe::DataFrame::new(repeated.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(arrow::compute::concat_batches(&schema, &later).unwrap(), expected);
+        assert!(unpublished(store), "an Index query must publish nothing");
+    };
+    check(&store).await;
+    for prepared in [
+        core::iter::once(3..=3).collect(),
+        vec![3..=3, 2..=5],
+        vec![3..=3, 2..=5, 3..=4],
+        core::iter::once(2..=4).collect(),
+        vec![2..=4, 3..=5],
+    ] {
+        let (_directory, store) = world();
+
+        let head = store.finalized(None).unwrap().unwrap();
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let capture = |blocks| {
+            store
+                .history(
+                    &head,
+                    &[shukuzo_store::import::Requested {
+                        entries: BTreeSet::from([entry.clone()]),
+                        blocks,
+                    }],
+                    Some(&budget),
+                )
+                .unwrap()
+        };
+        for blocks in prepared {
+            let history = Arc::new(capture(blocks.clone()));
+            let _ = store
+                .prepare_lookup(
+                    history,
+                    entry.clone(),
+                    Occurrence::Keys,
+                    blocks,
+                    &[&[]],
+                    &budget,
+                    &|| true,
+                )
+                .unwrap();
+        }
+        let _ = capture(2..=5)
+            .files(&entry, 2..=5, |source, _| {
+                assert!(!matches!(source, file::Storage::Changes(_)));
+                Ok(())
+            })
+            .unwrap();
+        check(&store).await;
+    }
 }
 
 #[tokio::test]
@@ -1528,7 +1460,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
         let maps = [("First", meta_type::<AccountId32>()), ("Second", meta_type::<AccountId32>())]
             .into_iter()
             .map(|(name, key)| (name, key, meta_type::<u32>()))
-            .chain(once(("Signatures", meta_type::<AccountId32>(), signature)))
+            .chain(core::iter::once(("Signatures", meta_type::<AccountId32>(), signature)))
             .map(|(name, key, value)| v15::StorageEntryMetadata {
                 name,
                 modifier: v15::StorageEntryModifier::Optional,

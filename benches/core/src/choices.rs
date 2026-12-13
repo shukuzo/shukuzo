@@ -21,8 +21,9 @@ const CALLS: u32 = 64;
 pub(crate) fn run() {
     for count in [0, 1, 16, 64] {
         for versions in [1, 4] {
-            let table =
-                Table::new(agreements::metadata(count, versions), &[0xA5; 32]).unwrap().unwrap();
+            let table = Table::try_new(agreements::metadata(count, versions), &[0xA5; 32])
+                .unwrap()
+                .unwrap();
             let call = envelope::call(32);
             let mut bodies = Vec::new();
             let mut bare = Envelope::Bare(4).encode();
@@ -83,7 +84,7 @@ pub(crate) fn run() {
                 let expected = values(&full, &field);
                 let prepare = || table.selection(&paths).unwrap();
                 let selected = prepare();
-                assert!(selected.size() > 0);
+                assert!(selected.retained_bytes() > 0);
                 let actual =
                     table.rows_selection(&inputs, &selected, &mut Charge::default()).unwrap();
                 assert_eq!(actual.as_ref(), expected.as_ref(), "{name}");

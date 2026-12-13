@@ -42,7 +42,7 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
     let value_id = registry.register_type(&meta_type::<T>()).id;
     let element_id = registry.register_type(&meta_type::<E>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let owner = Schema::new(
+    let owner = Schema::try_new(
         Arc::new(metadata),
         &IDENTITY,
         &[

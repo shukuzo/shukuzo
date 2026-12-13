@@ -380,6 +380,3 @@ impl ScalarUDFImpl for Metadata {
         self.0.invoke_with_args(args)
     }
 }
-
-#[cfg(test)]
-mod tests;

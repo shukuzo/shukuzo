@@ -237,42 +237,26 @@ async fn storage_matches_the_runtime_at_the_head_and_an_older_kept_block() {
 }
 
 #[tokio::test]
-async fn direct_reads_share_the_state_call_memo() {
-    let mut node = native(false);
-    let head = import(&node, code(1));
-    let calls = node.calls();
-    node.module.merge(state_metadata_module(calls).unwrap()).unwrap();
-    let address = addresses()[1];
-    let api = "EthereumRuntimeRPCApi_account_basic";
-    let raw = plain(&node, api, &address.encode(), head.hash());
-    assert_eq!(
-        result(
-            &node.module,
-            "state_call",
-            json!([api, format!("0x{}", hex::encode(address.encode())), head.hash()])
-        )
-        .await,
-        json!(format!("0x{}", hex::encode(&raw)))
-    );
-    assert_eq!(node.memo.executions(), 1);
-    for rpc in ["eth_getBalance", "eth_getTransactionCount"] {
-        assert_eq!(
-            result(&node.module, rpc, json!([address, head.number])).await,
-            expected(rpc, &raw)
-        );
-        assert_eq!(node.memo.executions(), 1);
-    }
-    for rpc in ["eth_chainId", "net_version"] {
-        let raw = plain(&node, "EthereumRuntimeRPCApi_chain_id", &[], head.hash());
-        assert_eq!(result(&node.module, rpc, json!([])).await, expected(rpc, &raw));
-        assert_eq!(node.memo.executions(), 2);
-    }
-}
-
-#[tokio::test]
 async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
     let node = native(false);
     let head = import(&node, code(1));
+    assert_eq!(
+        result(&node.module, "eth_getTransactionCount", json!([addresses()[0], "pending"])).await,
+        "0x10000000000000000000000000000000000000001",
+    );
+    assert_eq!(node.memo.executions(), 0);
+    let address = addresses()[0];
+    for selector in [
+        format!(r#"{{"blockNumber":"invalid","blockNumber":"0x{:x}"}}"#, head.number),
+        format!(r#"{{"$serde_json::private::Number":"{}"}}"#, head.number),
+    ] {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["{address:?}",{selector}]}}"#
+        );
+        let answer = raw_response(&node.module, &request).await;
+        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
+        assert_eq!(answer["error"]["message"], "Invalid params");
+    }
     for rpc in ["eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt"] {
         let parameters = if rpc == "eth_getStorageAt" {
             vec![json!(addresses()[0]), json!(slots()[0])]
@@ -307,36 +291,6 @@ async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
         let mut future = parameters;
         future.push(json!(head.number + 1));
         assert_eq!(response(&node.module, rpc, json!(future)).await["error"]["code"], -32000);
-    }
-    assert_eq!(node.memo.executions(), 0);
-}
-
-#[tokio::test]
-async fn pending_nonce_reads_best_without_a_consensus_api() {
-    let node = native(false);
-    let _ = import(&node, code(1));
-    assert_eq!(
-        result(&node.module, "eth_getTransactionCount", json!([addresses()[0], "pending"])).await,
-        "0x10000000000000000000000000000000000000001",
-    );
-    assert_eq!(node.memo.executions(), 0);
-}
-
-#[tokio::test]
-async fn invalid_raw_selectors_do_not_execute() {
-    let node = native(false);
-    let head = import(&node, code(1));
-    let address = addresses()[0];
-    for selector in [
-        format!(r#"{{"blockNumber":"invalid","blockNumber":"0x{:x}"}}"#, head.number),
-        format!(r#"{{"$serde_json::private::Number":"{}"}}"#, head.number),
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["{address:?}",{selector}]}}"#
-        );
-        let answer = raw_response(&node.module, &request).await;
-        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
-        assert_eq!(answer["error"]["message"], "Invalid params");
     }
     assert_eq!(node.memo.executions(), 0);
 }
@@ -392,16 +346,20 @@ async fn direct_reads_refuse_runtime_failures_and_incomplete_answers() {
             assert!(answer.get("result").is_none());
         }
     }
+    let _ = import(&node, runtime::checking(&exports(1, 6), &[]));
+    let answer = response(&node.module, "net_version", json!([])).await;
+    assert!(answer.get("result").is_none());
+    assert_eq!(answer["error"], json!({"code":-32603,"message":"fetch runtime chain id failed"}));
 }
 
 #[tokio::test]
 async fn a_memo_hit_cannot_read_below_the_kept_window() {
-    let node = native(false);
+    let mut node = native(false);
     let earlier = import(&node, code(1));
     let head = import(&node, code(2));
     node.client.finalize_block(head.hash(), None, true).unwrap();
     let parameters = json!([addresses()[0], earlier.number]);
-    let expected = expected(
+    let balance = expected(
         "eth_getBalance",
         &plain(
             &node,
@@ -410,7 +368,7 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
             earlier.hash(),
         ),
     );
-    assert_eq!(result(&node.module, "eth_getBalance", parameters.clone()).await, expected);
+    assert_eq!(result(&node.module, "eth_getBalance", parameters.clone()).await, balance);
     assert_eq!(node.memo.executions(), 1);
     node.store.record_first_kept_test(head.number).unwrap();
     let answer = response(&node.module, "eth_getBalance", parameters).await;
@@ -424,6 +382,31 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
     );
     assert!(answer.get("result").is_none());
     assert_eq!(node.memo.executions(), 1);
+
+    let calls = node.calls();
+    node.module.merge(state_metadata_module(calls).unwrap()).unwrap();
+    let address = addresses()[1];
+    let api = "EthereumRuntimeRPCApi_account_basic";
+    let raw = plain(&node, api, &address.encode(), head.hash());
+    assert_eq!(
+        result(
+            &node.module,
+            "state_call",
+            json!([api, format!("0x{}", hex::encode(address.encode())), head.hash()])
+        )
+        .await,
+        json!(format!("0x{}", hex::encode(&raw)))
+    );
+    for rpc in ["eth_getBalance", "eth_getTransactionCount"] {
+        assert_eq!(
+            result(&node.module, rpc, json!([address, head.number])).await,
+            expected(rpc, &raw)
+        );
+    }
+    let raw = plain(&node, "EthereumRuntimeRPCApi_chain_id", &[], head.hash());
+    for rpc in ["eth_chainId", "net_version"] {
+        assert_eq!(result(&node.module, rpc, json!([])).await, expected(rpc, &raw));
+    }
 }
 
 #[tokio::test]
@@ -507,13 +490,4 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         assert_eq!(node.pool.available_permits(), 1);
     }
     drop((server, methods));
-}
-
-#[tokio::test]
-async fn net_version_reports_the_stock_error_when_chain_id_is_unavailable() {
-    let node = native(false);
-    let _ = import(&node, runtime::checking(&exports(1, 6), &[]));
-    let answer = response(&node.module, "net_version", json!([])).await;
-    assert!(answer.get("result").is_none());
-    assert_eq!(answer["error"], json!({"code":-32603,"message":"fetch runtime chain id failed"}));
 }

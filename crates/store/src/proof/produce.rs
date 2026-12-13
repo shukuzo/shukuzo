@@ -94,7 +94,7 @@ pub fn interval(
     entries: &BTreeSet<Entry>,
     query: Option<String>,
 ) -> Result<Proof, StoreError> {
-    if entries.is_empty() {
+    if entries.is_empty() || blocks.is_empty() {
         return Err(StoreError::InvalidRange);
     }
     let serving = *blocks.start();

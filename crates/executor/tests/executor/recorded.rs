@@ -2,7 +2,8 @@
 //! read proof of its parent state) through both executors, three calls each: `Core_version`,
 //! `Metadata_metadata` and `Core_execute_block`.
 
-use crate::recordings::{Recorded, Substitute, recordings, substitutes};
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode;
 use sc_executor::RuntimeVersionOf;
 use sp_core::H256;
@@ -15,7 +16,8 @@ use sp_runtime::traits::{BlakeTwo256, Hash};
 use sp_state_machine::backend::BackendRuntimeCode;
 use sp_state_machine::{OverlayedChanges, StateMachine, TrieBackend};
 use sp_trie::MemoryDB;
-use std::borrow::Cow;
+
+use crate::recordings::{Recorded, Substitute, recordings, substitutes};
 
 /// What one call answered, which both executors must answer byte for byte: its return bytes, the
 /// changes it left and their post-state root.

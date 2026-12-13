@@ -43,9 +43,13 @@ pub(crate) fn run() {
                     })
                     .collect();
                 let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
-                let executor =
-                    Executor::new(HEAP_PAGES, LIVE, NonZeroU32::new(kept as u32).unwrap(), None)
-                        .unwrap();
+                let executor = Executor::try_new(
+                    HEAP_PAGES,
+                    LIVE,
+                    NonZeroU32::new(kept as u32).unwrap(),
+                    None,
+                )
+                .unwrap();
                 let sdk = versions::sdk(kept);
                 let mut ext = BasicExternalities::new_empty();
                 let misses = if working > kept { working } else { 0 };

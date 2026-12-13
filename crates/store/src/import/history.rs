@@ -560,8 +560,7 @@ impl History {
                 kept.push(part);
             }
         }
-        kept.sort_unstable_by_key(|range| *range.start());
-        kept.dedup_by(crate::store::merge_adjacent);
+        crate::prune::coalesce(&mut kept);
         Ok(kept)
     }
 
@@ -1421,7 +1420,7 @@ impl History {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }
         if !matches!(entry, Entry::Extrinsics) {
-            return crate::store::require_kept(&self.states, blocks);
+            return availability::require_kept(&self.states, blocks);
         }
         self.kept_from(*blocks.start())?;
         let requested = BTreeSet::from([entry.clone()]);

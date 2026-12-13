@@ -83,8 +83,8 @@ fn measure(
         RuntimeMetadata::V16(native) => declarations(native, versions),
         _ => unreachable!("V14 and V16 extrinsic declarations"),
     };
-    let source = Schema::new(Arc::clone(&metadata), &identity, &[]).unwrap();
-    let expected = Table::from_schema(&source).unwrap();
+    let source = Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap();
+    let expected = Table::try_from_schema(&source).unwrap();
     let (signature, extensions) = extract();
     let columns = expected.types().columns();
     assert_eq!(columns[0].0, signature.address_id);
@@ -110,8 +110,8 @@ fn measure(
     assert_eq!(fields[4].name(), "extensions");
     assert_eq!(fields[5].name(), "signed_account");
     assert_eq!(view_cases::construct(expected.field()), **expected.field());
-    let cold = || Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-    let shared = || Table::from_schema(&source).unwrap();
+    let cold = || Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let shared = || Table::try_from_schema(&source).unwrap();
     for table in [cold(), shared()] {
         assert_eq!(table.field(), expected.field());
         assert_eq!(table.types().columns(), columns);

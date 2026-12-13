@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 use std::io::{BufRead as _, Read as _, Write as _};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, RecvTimeoutError};
 
 use crate::process::{INTERVAL, PROGRESS};
@@ -263,10 +263,6 @@ pub fn stdout<R: FnMut(&str) -> bool + Send + 'static>(
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
-}
-
-pub fn output(command: &mut Command) -> std::io::Result<std::process::Output> {
-    crate::process::output("the command returns its output", command, PROGRESS, None)
 }
 
 /// Waits for `event`, or fails with the watched worker's error or the last state at the deadline.

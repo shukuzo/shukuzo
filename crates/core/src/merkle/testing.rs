@@ -1,14 +1,13 @@
 //! The raw-row trie rebuild that tests and benches build expected tries with.
 
-use crate::merkle::{BRANCH_CHILDREN, MerkleError, StorageBytes, holding, placeholder};
 use hash_db::{HashDB, Prefix};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::LayoutV1;
 use trie_db::node::{Node, NodeHandle, Value};
-use trie_db::{
-    ChildReference, NibbleSlice, NodeCodec as _, ProcessEncodedNode, TrieRoot, trie_visit,
-};
+use trie_db::{ChildReference, NibbleSlice, NodeCodec as _, ProcessEncodedNode, TrieRoot};
+
+use crate::merkle::{MerkleError, StorageBytes};
 
 /// One key's value as a trie holds it, the input of [`rebuild`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +44,13 @@ pub fn rebuild<D: HashDB<BlakeTwo256, Vec<u8>>>(
     let layout = hashed.next();
     if hashed.all(|hashed| Some(hashed) == layout) {
         return Ok(if layout == Some(false) {
-            visit::<sp_trie::LayoutV0<BlakeTwo256>>(db, rows)
+            visit::<sp_trie::LayoutV0<BlakeTwo256>, _>(db, rows)
         } else {
-            visit::<LayoutV1<BlakeTwo256>>(db, rows)
+            visit::<LayoutV1<BlakeTwo256>, _>(db, rows)
         });
     }
     let mut substitution = RowSubstitution { rows, db, root: TrieRoot::default() };
-    trie_visit::<LayoutV1<BlakeTwo256>, _, _, _, _>(
+    trie_db::trie_visit::<LayoutV1<BlakeTwo256>, _, _, _, _>(
         rows.iter().enumerate().map(|(index, row)| (&row.key, index.to_le_bytes())),
         &mut substitution,
     );
@@ -59,12 +58,15 @@ pub fn rebuild<D: HashDB<BlakeTwo256, Vec<u8>>>(
     Ok(substitution.root.root.expect("trie_visit emitted its root"))
 }
 
-fn visit<L: trie_db::TrieLayout<Hash = BlakeTwo256>>(
-    db: &mut impl HashDB<BlakeTwo256, Vec<u8>>,
+fn visit<L: trie_db::TrieLayout<Hash = BlakeTwo256>, D: HashDB<BlakeTwo256, Vec<u8>>>(
+    db: &mut D,
     rows: &[RawRow],
 ) -> H256 {
     let mut builder = trie_db::TrieBuilder::<L, _>::new(db);
-    trie_visit::<L, _, _, _, _>(rows.iter().map(|row| (&row.key, &row.value.bytes)), &mut builder);
+    trie_db::trie_visit::<L, _, _, _, _>(
+        rows.iter().map(|row| (&row.key, &row.value.bytes)),
+        &mut builder,
+    );
     // reason: trie_visit always emits a root, including the empty input.
     builder.root.expect("trie_visit emitted its root")
 }
@@ -82,18 +84,19 @@ impl RowSubstitution<'_> {
     fn value<'node>(
         &mut self,
         partial: &NibbleSlice<'node>,
-        children: Option<&[Option<NodeHandle<'node>>; BRANCH_CHILDREN]>,
+        children: Option<&[Option<NodeHandle<'node>>; crate::merkle::BRANCH_CHILDREN]>,
         index: &[u8],
     ) -> Vec<u8> {
         let rows = self.rows;
-        let RawRow { key, value: StorageBytes { hashed, bytes: value } } =
-            rows.get(placeholder(index)).expect("an index names one row of the batch");
+        let RawRow { key, value: StorageBytes { hashed, bytes: value } } = rows
+            .get(crate::merkle::placeholder(index))
+            .expect("an index names one row of the batch");
         if *hashed && value.len() >= value_node_threshold() {
             // reason: SDK value nodes are stored under the full key, unlike the node's own prefix.
             let hash = self.db.insert((key, None), value);
-            holding(partial, children, Value::Node(hash.as_bytes()))
+            crate::merkle::holding(partial, children, Value::Node(hash.as_bytes()))
         } else {
-            holding(partial, children, Value::Inline(value))
+            crate::merkle::holding(partial, children, Value::Inline(value))
         }
     }
 }

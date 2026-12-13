@@ -73,7 +73,7 @@ async fn query_arguments_reencode_exactly() {
                 .metadata()
                 .unwrap()
                 .identity();
-        let index_types = Schema::new(
+        let index_types = Schema::try_new(
             Arc::new(shukuzo_test_support::runtime::registry_metadata(registry)),
             &identity,
             &[("value", id)],

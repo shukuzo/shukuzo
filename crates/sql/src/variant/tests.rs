@@ -1,9 +1,10 @@
-use crate::variant::Variant;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use arrow::array::{Array, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray, StructArray};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, FieldRef};
-use arrow::util::display::array_value_to_string;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::memory_pool::{
@@ -24,8 +25,8 @@ use shukuzo_core::decode::program::Program;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::schema::{OuterEnum, Schema};
-use std::collections::HashMap;
-use std::sync::Arc;
+
+use crate::variant::Variant;
 
 impl Variant {
     pub(crate) fn decodes(&self) -> usize {
@@ -51,7 +52,7 @@ fn runtime(spec: u64, bytes: &[u8], extrinsics: Vec<Vec<u8>>) -> Runtime {
     let identity = sp_crypto_hashing::blake2_256(bytes);
     Runtime {
         spec,
-        schema: Schema::new(Arc::clone(&metadata), &identity, &[]).unwrap(),
+        schema: Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap(),
         metadata,
         extrinsics,
     }
@@ -263,75 +264,71 @@ fn nested(
     }
 }
 
-/// Holds every call of `runtime`'s bodies to frame-decode: pallet, name and call bytes, and each
-/// argument `variant` gives re-encodes to the bytes frame-decode delimits for it. Returns the
-/// calls checked, nested ones included.
-fn calls(runtime: &Runtime) -> usize {
+/// The recorded calls in body order, decoded together under their own metadata.
+fn call_column(runtime: &Runtime) -> (FieldRef, ArrayRef) {
     let table =
-        Table::new(Arc::clone(&runtime.metadata), &runtime.schema.identity()).unwrap().unwrap();
+        Table::try_new(Arc::clone(&runtime.metadata), &runtime.schema.identity()).unwrap().unwrap();
     let DataType::Struct(members) = table.field().data_type() else { panic!("extrinsic fields") };
     let (position, field) = members.find("call").unwrap();
-    let variant = variant(&[runtime]);
-    let mut checked = 0;
-    for (index, extrinsic) in runtime.extrinsics.iter().enumerate() {
-        let at = format!("spec {} extrinsic {index}", runtime.spec);
-        #[expect(clippy::wildcard_enum_match_arm, reason = "the vectors hold V14 and V16")]
-        let decoded = match &runtime.metadata.1 {
-            RuntimeMetadata::V14(metadata) => {
-                decode_extrinsic(&mut &extrinsic[..], metadata, &metadata.types)
-            }
-            RuntimeMetadata::V16(metadata) => {
-                decode_extrinsic(&mut &extrinsic[..], metadata, &metadata.types)
-            }
-            _ => panic!("{at}: metadata version"),
-        }
-        .unwrap();
-        let row =
-            table.rows(&[Some(extrinsic)], &mut shukuzo_core::memory::Charge::default()).unwrap();
-        let call = row.as_struct().column(position).as_struct();
-        assert_eq!(text(call, 0, 0), decoded.pallet_name(), "{at}");
-        assert_eq!(text(call, 1, 0), decoded.call_name(), "{at}");
-        assert_eq!(bytes(call, 0), extrinsic[decoded.call_data_range()], "{at}");
-        let payload = invoke(
-            &variant,
-            field,
-            Arc::new(call.clone()),
-            decoded.pallet_name(),
-            decoded.call_name(),
-        )
-        .unwrap();
-        if decoded.call_data().len() == 0 {
-            assert!(payload.as_boolean().value(0), "{at}: unit call");
-        }
-        for (argument, member) in decoded.call_data().zip(
-            payload.as_struct_opt().map(|payload| payload.fields().iter()).into_iter().flatten(),
-        ) {
-            assert_eq!(argument.name(), member.name(), "{at}");
-            let column = payload.as_struct().column_by_name(argument.name()).unwrap();
-            assert_eq!(
-                encoded(&runtime.schema, *argument.ty(), column.as_ref(), 0),
-                extrinsic[argument.range()],
-                "{at}: {}.{}.{}",
-                decoded.pallet_name(),
-                decoded.call_name(),
-                argument.name()
-            );
-            checked += nested(&runtime.schema, &variant, member, column, &at);
-        }
-        checked += 1;
-    }
-    checked
-}
-
-#[test]
-fn conformance_v14_calls_match_frame_decode() {
-    let checked: usize = v14().iter().map(calls).sum();
-    println!("calls checked: {checked}");
-    assert!(checked > 0);
+    let encoded: Vec<_> = runtime.extrinsics.iter().map(|bytes| Some(bytes.as_slice())).collect();
+    let rows = table.rows(&encoded, &mut shukuzo_core::memory::Charge::default()).unwrap();
+    (Arc::clone(field), Arc::clone(rows.as_struct().column(position)))
 }
 
 #[test]
 fn conformance_finney_calls_and_events_match_their_registry() {
+    let calls = |runtime: &Runtime| {
+        let (field, values) = call_column(runtime);
+        let variant = variant(&[runtime]);
+        let mut checked = 0;
+        for (index, extrinsic) in runtime.extrinsics.iter().enumerate() {
+            let at = format!("spec {} extrinsic {index}", runtime.spec);
+            #[expect(clippy::wildcard_enum_match_arm, reason = "the vectors hold V14 and V16")]
+            let decoded = match &runtime.metadata.1 {
+                RuntimeMetadata::V14(metadata) => {
+                    decode_extrinsic(&mut &extrinsic[..], metadata, &metadata.types)
+                }
+                RuntimeMetadata::V16(metadata) => {
+                    decode_extrinsic(&mut &extrinsic[..], metadata, &metadata.types)
+                }
+                _ => panic!("{at}: metadata version"),
+            }
+            .unwrap();
+            let value = values.slice(index, 1);
+            let call = value.as_struct();
+            assert_eq!(text(call, 0, 0), decoded.pallet_name(), "{at}");
+            assert_eq!(text(call, 1, 0), decoded.call_name(), "{at}");
+            assert_eq!(bytes(call, 0), extrinsic[decoded.call_data_range()], "{at}");
+            let payload =
+                invoke(&variant, &field, value, decoded.pallet_name(), decoded.call_name())
+                    .unwrap();
+            if decoded.call_data().len() == 0 {
+                assert!(payload.as_boolean().value(0), "{at}: unit call");
+            }
+            for (argument, member) in decoded.call_data().zip(
+                payload
+                    .as_struct_opt()
+                    .map(|payload| payload.fields().iter())
+                    .into_iter()
+                    .flatten(),
+            ) {
+                assert_eq!(argument.name(), member.name(), "{at}");
+                let column = payload.as_struct().column_by_name(argument.name()).unwrap();
+                assert_eq!(
+                    encoded(&runtime.schema, *argument.ty(), column.as_ref(), 0),
+                    extrinsic[argument.range()],
+                    "{at}: {}.{}.{}",
+                    decoded.pallet_name(),
+                    decoded.call_name(),
+                    argument.name()
+                );
+                checked += nested(&runtime.schema, &variant, member, column, &at);
+            }
+            checked += 1;
+        }
+        checked
+    };
+    assert!(v14().iter().map(calls).sum::<usize>() > 0);
     let blob = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
     let metadata =
         shukuzo_store::runtime::Code::new(&blob, &shukuzo_test_support::runtime::executor())
@@ -344,7 +341,8 @@ fn conformance_finney_calls_and_events_match_their_registry() {
     let mut runtime = Runtime {
         spec: 0,
         metadata: Arc::clone(metadata.original()),
-        schema: Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[]).unwrap(),
+        schema: Schema::try_new(Arc::clone(metadata.original()), &metadata.identity(), &[])
+            .unwrap(),
         extrinsics: Vec::new(),
     };
     let events = portable
@@ -363,7 +361,8 @@ fn conformance_finney_calls_and_events_match_their_registry() {
     };
     let records = runtime.schema.select(&[("record", sequence.type_param.id)]).unwrap();
     let variant = variant(&[&runtime]);
-    let (mut events, mut calls_checked) = (0, 0);
+    let program = Program::try_new(&records, 0).unwrap();
+    let mut events = 0;
     for number in [8_870_129, 8_870_204, 8_874_603] {
         let at = format!("block {number}");
         let recorded: serde_json::Value = serde_json::from_slice(
@@ -373,12 +372,10 @@ fn conformance_finney_calls_and_events_match_their_registry() {
         let decode_hex = |value: &serde_json::Value| {
             hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
         };
-        runtime.extrinsics = recorded["body"].as_array().unwrap().iter().map(decode_hex).collect();
-        calls_checked += calls(&runtime);
+        runtime.extrinsics.extend(recorded["body"].as_array().unwrap().iter().map(decode_hex));
         let vector = decode_hex(&recorded["events"]);
         let mut cursor = &vector[..];
         let count = Compact::<u32>::decode(&mut cursor).unwrap().0;
-        let program = Program::new(&records, 0).unwrap();
         let mut builder = program
             .decoder(count as usize, vector.len(), &mut shukuzo_core::memory::Charge::default())
             .unwrap();
@@ -402,28 +399,23 @@ fn conformance_finney_calls_and_events_match_their_registry() {
             );
         }
     }
-    println!("calls checked: {calls_checked}, events checked: {events}");
-    assert!(calls_checked > 0 && events > 0);
+    assert!(calls(&runtime) > 0);
+    assert!(events > 0);
 }
 
 #[test]
 fn variant_is_null_for_null_values_other_variants_and_undeclared_pairs() {
     let runtimes = v14();
     let (oldest, newest) = (&runtimes[0], &runtimes[runtimes.len() - 1]);
-    let head =
-        Table::new(Arc::clone(&newest.metadata), &newest.schema.identity()).unwrap().unwrap();
-    let DataType::Struct(members) = head.field().data_type() else { panic!("extrinsic fields") };
-    let (position, field) = members.find("call").unwrap();
-    let encoded: Vec<_> = newest.extrinsics.iter().map(|bytes| Some(bytes.as_slice())).collect();
-    let rows = head.rows(&encoded, &mut shukuzo_core::memory::Charge::default()).unwrap();
-    let calls = rows.as_struct().column(position).as_struct();
+    let (field, column) = call_column(newest);
+    let calls = column.as_struct();
     let (pallet, name) = (text(calls, 0, 0), text(calls, 1, 0));
     let (fields, columns, _) = calls.clone().into_parts();
     // Row 0 is the pair; every other row is another variant or null.
     let validity: Vec<bool> = (0..calls.len()).map(|row| row % 2 == 0).collect();
     let values = StructArray::new(fields.clone(), columns.clone(), Some(validity.clone().into()));
     let variant = variant(&[oldest, newest]);
-    let payload = invoke(&variant, field, Arc::new(values), &pallet, &name).unwrap();
+    let payload = invoke(&variant, &field, Arc::new(values), &pallet, &name).unwrap();
     for (row, &valid) in validity.iter().enumerate() {
         let expected =
             valid && (text(calls, 0, row), text(calls, 1, row)) == (pallet.clone(), name.clone());
@@ -462,40 +454,31 @@ fn variant_is_null_for_null_values_other_variants_and_undeclared_pairs() {
     );
     let values = StructArray::new(fields, columns, None);
     let decodes = variant.decodes.load(Ordering::Relaxed);
-    let payload = invoke(&variant, field, Arc::new(values), &pallet, &name).unwrap();
+    let payload = invoke(&variant, &field, Arc::new(values), &pallet, &name).unwrap();
     assert_eq!(payload.null_count(), calls.len());
     assert_eq!(variant.decodes.load(Ordering::Relaxed), decodes);
-}
-
-/// The call field of `runtime`'s extrinsic table and `extrinsic`'s call value.
-fn call_value(runtime: &Runtime, extrinsic: &[u8]) -> (FieldRef, StructArray) {
-    let table =
-        Table::new(Arc::clone(&runtime.metadata), &runtime.schema.identity()).unwrap().unwrap();
-    let DataType::Struct(members) = table.field().data_type() else { panic!("extrinsic fields") };
-    let (position, field) = members.find("call").unwrap();
-    let row = table.rows(&[Some(extrinsic)], &mut shukuzo_core::memory::Charge::default()).unwrap();
-    (Arc::clone(field), row.as_struct().column(position).as_struct().clone())
 }
 
 #[test]
 fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
     let runtimes = v14();
-    let newest = &runtimes[runtimes.len() - 1];
-    let (head, value) = call_value(newest, &newest.extrinsics[0]);
-    let (pallet, name) = (text(&value, 0, 0), text(&value, 1, 0));
+    let columns: Vec<_> = runtimes.iter().map(call_column).collect();
+    let (head, newest) = columns.last().unwrap();
+    let calls = newest.as_struct();
+    let (pallet, name) = (text(calls, 0, 0), text(calls, 1, 0));
     // Every recorded call of that pair, each followed by a null value, in one batch; each row
     // must equal what its own metadata, as the head, gives it.
     let (mut parts, mut expected, mut identities) = (Vec::new(), Vec::new(), Vec::new());
-    for runtime in &runtimes {
-        for extrinsic in &runtime.extrinsics {
-            let (field, value) = call_value(runtime, extrinsic);
-            if (text(&value, 0, 0), text(&value, 1, 0)) != (pallet.clone(), name.clone()) {
+    for (runtime, (field, values)) in runtimes.iter().zip(&columns) {
+        let own = variant(&[runtime]);
+        for row in 0..values.len() {
+            let value = values.slice(row, 1);
+            let call = value.as_struct();
+            if text(call, 0, 0) != pallet || text(call, 1, 0) != name {
                 continue;
             }
-            let value: ArrayRef = Arc::new(value);
-            let own =
-                invoke(&variant(&[runtime]), &field, Arc::clone(&value), &pallet, &name).unwrap();
-            expected.push(Some(array_value_to_string(&own, 0).unwrap()));
+            let payload = invoke(&own, field, Arc::clone(&value), &pallet, &name).unwrap();
+            expected.push(Some(arrow::util::display::array_value_to_string(&payload, 0).unwrap()));
             parts.push(cast(&value, head.data_type()).unwrap());
             expected.push(None);
             parts.push(arrow::array::new_null_array(head.data_type(), 1));
@@ -509,11 +492,15 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
         arrow::compute::concat(&parts.iter().map(AsRef::as_ref).collect::<Vec<_>>()).unwrap();
     let all: Vec<_> = runtimes.iter().collect();
     let variant = variant(&all);
-    let payload = invoke(&variant, &head, batch, &pallet, &name).unwrap();
+    let payload = invoke(&variant, head, batch, &pallet, &name).unwrap();
     for (row, expected) in expected.iter().enumerate() {
         match expected {
             Some(expected) => {
-                assert_eq!(&array_value_to_string(&payload, row).unwrap(), expected, "row {row}")
+                assert_eq!(
+                    &arrow::util::display::array_value_to_string(&payload, row).unwrap(),
+                    expected,
+                    "row {row}"
+                )
             }
             None => assert!(payload.is_null(row), "row {row}"),
         }
@@ -549,7 +536,7 @@ fn variant_refuses_a_changed_payload_member_type() {
         ));
         let RuntimeMetadata::V16(declared) = &metadata.1 else { unreachable!("V16 metadata") };
         let event = declared.outer_enums.event_enum_ty.id;
-        Schema::new(Arc::clone(&metadata), &identity, &[("event", event)]).unwrap()
+        Schema::try_new(Arc::clone(&metadata), &identity, &[("event", event)]).unwrap()
     };
     let before = declaring(scale_info::meta_type::<old::RuntimeEvent>(), [1; 32]);
     let head = declaring(scale_info::meta_type::<new::RuntimeEvent>(), [2; 32]);
@@ -644,7 +631,7 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
 
     let (schema, encoded) = ledger_call();
     let field = Arc::clone(&schema.columns()[0].1);
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let (decoder, rest) = program
         .decoder(1, encoded.len(), &mut shukuzo_core::memory::Charge::default())
         .unwrap()
@@ -737,7 +724,7 @@ fn ledger_call() -> (Schema, Vec<u8>) {
         frame_metadata::v15::CustomMetadata { map: std::collections::BTreeMap::new() },
     );
     let call = declared.outer_enums.call_enum_ty.id;
-    let schema = Schema::new(
+    let schema = Schema::try_new(
         Arc::new(RuntimeMetadataPrefixed(
             frame_metadata::META_RESERVED,
             RuntimeMetadata::V16(declared),
@@ -754,7 +741,7 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
     let (schema, encoded) = ledger_call();
     let identity = schema.identity();
     let field = Arc::clone(&schema.columns()[0].1);
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let (decoder, rest) = program
         .decoder(1, encoded.len(), &mut shukuzo_core::memory::Charge::default())
         .unwrap()

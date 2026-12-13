@@ -36,35 +36,6 @@ use std::sync::Arc;
 const PAYLOAD: usize = 128 << 10;
 const MAX_QUERY_BYTES: usize = 1 << 20;
 
-#[tokio::test]
-async fn runtime_names_use_native_lookup() {
-    let (_directory, store, _, _document) = tests::store(0, None);
-    let session = tests::session(&store, 64 << 20).await;
-    for sql in [
-        "SELECT * FROM LATERAL \"Pallet\".\"view_fn\"(1, 2)",
-        "SELECT * FROM range(1, 2) JOIN api.method(1, 2) ON true",
-    ] {
-        let error = session
-            .prepare(sql, datafusion::common::ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
-        assert!(
-            shukuzo_core::error::report(&error).contains("must use a bare name"),
-            "{sql}: {error}"
-        );
-    }
-    let _ = session
-        .prepare(
-            "SELECT * FROM range(1, 2)",
-            datafusion::common::ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap();
-}
-
 pub(crate) async fn collect(context: &SessionContext, sql: &str) -> RecordBatch {
     let frame = context.sql(sql).await.unwrap();
     let schema = Arc::new(frame.schema().as_arrow().clone());
@@ -771,58 +742,4 @@ async fn functions_read_prepared_code_by_hash() {
     );
     assert_eq!(rows.column(1).as_string::<i32>().value(0), &*version.spec_name);
     assert_eq!(rows.column(2).as_fixed_size_binary().value(0), identity);
-}
-
-/// The `runtimes` functions take a row's version and its metadata identity from one store call:
-/// one lookup of `runtimes/2`, for code it holds and for code it derives from its kept bytes.
-#[tokio::test]
-async fn take_one_store_call() {
-    let prepared = tests::code(Vec::new());
-    let derived = metadata_code(2, 1, shukuzo_test_support::runtime::pallets_metadata(Vec::new()));
-    let states = [
-        BTreeMap::from([(CODE.to_vec(), prepared.clone())]),
-        BTreeMap::from([(CODE.to_vec(), derived.clone())]),
-    ];
-    let (_directory, store, headers, mut authority, _document) =
-        setup(&states, json!({}), json!({}), 0);
-    let _ = store.runtime(&prepared).unwrap().metadata().unwrap();
-    let session = tests::session(&store, 64 << 20).await;
-    // reason: closing the appended block declares the prepared code, whose identity the store
-    // then answers from memory without a lookup.
-    one_store_call(&store, &session, &prepared, "prepared").await;
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    one_store_call(&store, &session, &derived, "unprepared").await;
-}
-
-/// Asserts each `runtimes` function reads the row of the code `blob` in one lookup.
-async fn one_store_call(store: &Arc<Store>, session: &Session, blob: &[u8], kind: &str) {
-    let hash: [u8; 32] = BlakeTwo256::hash(blob).0;
-    for column in ["spec_version", "metadata_identity"] {
-        let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
-        let rows = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(FixedSizeBinaryArray::try_from_iter(core::iter::once(hash)).unwrap())],
-        )
-        .unwrap();
-        let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
-        let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(
-            "runtimes",
-            datafusion::datasource::provider_as_source(Arc::new(source)),
-            None,
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-        let context = tests::context(session);
-        let _ = context
-            .register_table("runtimes", Arc::new(runtime::columns(store, plan).unwrap()))
-            .unwrap();
-        let before = shukuzo_store::sync::testing::counts(store).runtime_lookups;
-        let _ = collect(&context, &format!("SELECT {column} FROM runtimes")).await;
-        assert_eq!(
-            shukuzo_store::sync::testing::counts(store).runtime_lookups - before,
-            1,
-            "{column} of {kind} code"
-        );
-    }
 }

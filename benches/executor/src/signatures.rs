@@ -62,7 +62,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure::<ed25519::Pair>(
         &Verifier { method: "ed25519", scheme: "Ed25519" },

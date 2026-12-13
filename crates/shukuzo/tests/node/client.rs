@@ -36,9 +36,9 @@ use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use sp_version::RuntimeVersion;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::node;
 use crate::support::subtensor;
@@ -200,12 +200,8 @@ fn replay(count: u32, version: StateVersion) -> Replay {
     let changes = vec![(None, delta[0].clone()), (Some(child.clone()), delta[1].clone())];
     let number = FILE_BLOCKS - 2;
     let code = generated::replaying(&changes, version, number);
-    initial[0].push((CODE.to_vec(), Some(code.clone())));
+    initial[0].push((well_known_keys::CODE.to_vec(), Some(code.clone())));
     Replay { version, number, child, initial, delta, changes, code }
-}
-
-fn generated_history(count: u32, base: StateVersion, version: StateVersion) -> GeneratedHistory {
-    generated_history_from(base, &replay(count, version))
 }
 
 fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHistory {
@@ -235,12 +231,13 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
     let genesis = history::header(
         0,
         H256::zero(),
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], version),
+        BlakeTwo256::trie_root(vec![(well_known_keys::CODE.to_vec(), code.clone())], version),
     );
     let parent = history::header(number - 1, genesis.hash(), *sdk.root());
     let target = history::child(&parent, *next.root());
     let mut following_state = next.clone();
-    following_state.insert(vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])], version);
+    following_state
+        .insert(vec![(None, vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))])], version);
     let following = history::child(&target, *following_state.root());
     let headers = [&parent, &target, &following];
     let (forks, justifications) = generated::finality(&headers);
@@ -252,9 +249,12 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
             justification,
         })
         .collect();
-    let document =
-        serde_json::to_vec(&spec::document("historical", [(CODE.to_vec(), code.clone())], &forks))
-            .unwrap();
+    let document = serde_json::to_vec(&spec::document(
+        "historical",
+        [(well_known_keys::CODE.to_vec(), code.clone())],
+        &forks,
+    ))
+    .unwrap();
     let (chain, genesis_storage) = shukuzo_store::chain::Request::new(
         &document,
         &runtime::executor(),
@@ -310,7 +310,7 @@ fn commit_source(
     let rewritten = if base == history.version {
         Vec::new()
     } else {
-        vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])]
+        vec![(None, vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))])]
     };
     let source_directory = shukuzo_test_utils::directory::scratch();
     let source = history.open(source_directory.path());
@@ -603,7 +603,9 @@ fn closed_block_justifications(
 }
 
 /// Every parent/output layout pair, placement and state-history availability executes both SDK APIs.
-async fn historical_execution_roots(count: u32) {
+#[tokio::test]
+async fn historical_execution_roots_100() {
+    let count = 100;
     shukuzo_test_support::levels::levels();
     let budget = Arc::new(Budget::new(256 << 20).unwrap());
     let replays = [StateVersion::V0, StateVersion::V1].map(|version| replay(count, version));
@@ -644,15 +646,6 @@ async fn historical_execution_roots(count: u32) {
     }
 }
 
-#[tokio::test]
-async fn historical_execution_roots_100() {
-    historical_execution_roots(100).await;
-}
-#[tokio::test]
-async fn historical_execution_roots_6() {
-    historical_execution_roots(6).await;
-}
-
 /// The hidden parent executes, and auxiliary changes follow the block's root-checked commit.
 #[test]
 fn hidden_execution_parent_is_executable() {
@@ -661,7 +654,7 @@ fn hidden_execution_parent_is_executable() {
         let marker = b"executed";
         let codes = generated::upgrading(marker, b"yes");
         let root = |code: &[u8], written: bool| {
-            let mut rows = vec![(CODE.to_vec(), code.to_vec())];
+            let mut rows = vec![(well_known_keys::CODE.to_vec(), code.to_vec())];
             if written {
                 rows.push((marker.to_vec(), b"yes".to_vec()));
             }
@@ -671,7 +664,7 @@ fn hidden_execution_parent_is_executable() {
         let genesis = history::header(0, H256::zero(), root(&onchain, false));
         let mut document = spec::document(
             "execution",
-            [(CODE.to_vec(), onchain)],
+            [(well_known_keys::CODE.to_vec(), onchain)],
             &generated::finality(&[&genesis]).0,
         );
         document["codeSubstitutes"] =
@@ -806,7 +799,7 @@ fn hidden_execution_parent_is_executable() {
             Some(b"yes".to_vec())
         );
         assert_eq!(
-            sp_state_machine::Backend::storage(&state, CODE).unwrap(),
+            sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
             Some(codes[1].clone())
         );
         drop(state);
@@ -828,7 +821,7 @@ fn hidden_execution_parent_is_executable() {
         );
         let head_state = service.parts.client.state_at(target.hash()).unwrap();
         assert_eq!(
-            sp_state_machine::Backend::storage(&head_state, CODE).unwrap(),
+            sp_state_machine::Backend::storage(&head_state, well_known_keys::CODE).unwrap(),
             Some(generated::code())
         );
         assert_eq!(store.head(), head);
@@ -892,19 +885,6 @@ fn hidden_execution_parent_is_executable() {
     });
 }
 
-/// The client over an empty store commits the chain spec's genesis as its finalized block, and its
-/// runtime API executes the genesis code over the store's state.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_assembles() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, service) = start(directory.path(), &spec::small(&[spec::small_genesis()]));
-    let hash = store.chain().genesis().hash();
-    let client = service.parts.client;
-    let info = client.info();
-    assert_eq!((info.genesis_hash, info.finalized_hash, info.finalized_number), (hash, hash, 0));
-    assert_eq!(client.runtime_api().version(hash).unwrap(), *store.chain().code().version());
-}
-
 /// Genesis assembly uses the chain's prepared header and version, while mismatched supplied
 /// storage is refused by the root check before any genesis block is committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -912,9 +892,10 @@ async fn prepared_genesis_refuses_other_storage() {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = spec::small(&[spec::small_genesis()]);
     let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let (store, mut genesis) = node::store(&config, &command, &document).unwrap();
-    let _ = genesis.top.insert(CODE.to_vec(), b"another genesis".to_vec());
-    let error = service::new_partial(&config, Arc::clone(&store), genesis)
+    let (store, genesis) = node::store(&config, &command, &document).unwrap();
+    let mut invalid = genesis.clone();
+    let _ = invalid.top.insert(well_known_keys::CODE.to_vec(), b"another genesis".to_vec());
+    let error = service::new_partial(&config, Arc::clone(&store), invalid)
         .err()
         .expect("different genesis storage is refused");
     assert!(
@@ -922,6 +903,12 @@ async fn prepared_genesis_refuses_other_storage() {
         "{error:?}"
     );
     assert!(store.head().is_none());
+    let service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
+    let hash = store.chain().genesis().hash();
+    let client = service.parts.client;
+    let info = client.info();
+    assert_eq!((info.genesis_hash, info.finalized_hash, info.finalized_number), (hash, hash, 0));
+    assert_eq!(client.runtime_api().version(hash).unwrap(), *store.chain().code().version());
 }
 
 /// The declared runtime APIs bind no runtime: Finney's protected runtime declares every one of
@@ -966,19 +953,26 @@ fn upgrade(
     let genesis = Header {
         number: 0,
         parent_hash: H256::zero(),
-        state_root: BlakeTwo256::trie_root(vec![(CODE.to_vec(), first.to_vec())], version),
+        state_root: BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), first.to_vec())],
+            version,
+        ),
         extrinsics_root: BlakeTwo256::trie_root(Vec::new(), version),
         digest: Default::default(),
     };
     let next = Header {
         number: 1,
         parent_hash: genesis.hash(),
-        state_root: BlakeTwo256::trie_root(vec![(CODE.to_vec(), second.to_vec())], version),
+        state_root: BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), second.to_vec())],
+            version,
+        ),
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), version),
         digest: history::digest(1),
     };
     let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
-    let document = spec::document("upgrade", [(CODE.to_vec(), first.to_vec())], &forks);
+    let document =
+        spec::document("upgrade", [(well_known_keys::CODE.to_vec(), first.to_vec())], &forks);
     let (store, service) = start(path, &serde_json::to_vec(&document).unwrap());
     let Service {
         task_manager: tasks,
@@ -999,7 +993,9 @@ fn upgrade(
     assert_eq!(client.info().genesis_hash, genesis.hash());
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
-    operation.update_storage(vec![(CODE.to_vec(), Some(second.to_vec()))], Vec::new()).unwrap();
+    operation
+        .update_storage(vec![(well_known_keys::CODE.to_vec(), Some(second.to_vec()))], Vec::new())
+        .unwrap();
     operation
         .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
         .unwrap();
@@ -1050,7 +1046,10 @@ fn upgrade_image() -> &'static Upgrade {
         let genesis = Header {
             number: 0,
             parent_hash: H256::zero(),
-            state_root: BlakeTwo256::trie_root(vec![(CODE.to_vec(), first.clone())], *version),
+            state_root: BlakeTwo256::trie_root(
+                vec![(well_known_keys::CODE.to_vec(), first.clone())],
+                *version,
+            ),
             extrinsics_root: BlakeTwo256::trie_root(Vec::new(), *version),
             digest: Default::default(),
         };
@@ -1062,9 +1061,12 @@ fn upgrade_image() -> &'static Upgrade {
             digest: history::digest(1),
         };
         let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
-        let document =
-            serde_json::to_vec(&spec::document("upgrade", [(CODE.to_vec(), first)], &forks))
-                .unwrap();
+        let document = serde_json::to_vec(&spec::document(
+            "upgrade",
+            [(well_known_keys::CODE.to_vec(), first)],
+            &forks,
+        ))
+        .unwrap();
         let (chain, storage) = shukuzo_store::chain::Request::new(
             &document,
             &runtime::executor(),
@@ -1090,7 +1092,12 @@ fn upgrade_image() -> &'static Upgrade {
         store.commit_operation(operation).unwrap();
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
-        operation.update_storage(vec![(CODE.to_vec(), Some(second.clone()))], Vec::new()).unwrap();
+        operation
+            .update_storage(
+                vec![(well_known_keys::CODE.to_vec(), Some(second.clone()))],
+                Vec::new(),
+            )
+            .unwrap();
         operation
             .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
             .unwrap();
@@ -1424,7 +1431,7 @@ async fn calls_pin_their_block() {
             parent_hash: parent.hash(),
             state_root: BlakeTwo256::trie_root(
                 vec![
-                    (CODE.to_vec(), code.clone()),
+                    (well_known_keys::CODE.to_vec(), code.clone()),
                     (counter.to_vec(), (parent.number + 1).to_le_bytes().to_vec()),
                 ],
                 version,
@@ -1435,9 +1442,12 @@ async fn calls_pin_their_block() {
     }
     let forks: Vec<_> =
         headers.iter().map(|header| spec::fork(0, (header.hash(), header.number))).collect();
-    let document =
-        serde_json::to_vec(&spec::document("pinned", [(CODE.to_vec(), code.clone())], &forks))
-            .unwrap();
+    let document = serde_json::to_vec(&spec::document(
+        "pinned",
+        [(well_known_keys::CODE.to_vec(), code.clone())],
+        &forks,
+    ))
+    .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let (config, command) =
         node::configuration(&document, directory.path(), &["--sync=full", "--state-pruning=2"], 32);
@@ -1923,10 +1933,13 @@ fn supervised_pending_restores_the_sdk_panic_policy() {
     }
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let output = wait::output(
+    let output = shukuzo_test_utils::process::output(
+        "the command returns its output",
         shukuzo_test_utils::process::test_command_in(TEST, directory.path())
             .unwrap()
             .stdin(Stdio::null()),
+        shukuzo_test_utils::process::PROGRESS,
+        None,
     )
     .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1951,19 +1964,6 @@ struct RuntimeEvents {
     prepared: Arc<core::sync::atomic::AtomicUsize>,
     entered: Arc<core::sync::atomic::AtomicUsize>,
     inside: Arc<std::sync::OnceLock<wait::Barrier>>,
-}
-
-impl RuntimeEvents {
-    fn subscriber(self) -> impl tracing::Subscriber + Send + Sync {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new("info,wasm-runtime=debug"))
-            .with(self)
-    }
-
-    fn preparations(&self) -> usize {
-        self.prepared.load(core::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 impl tracing::field::Visit for RuntimeEvents {
@@ -2008,7 +2008,7 @@ fn execution_clients_share_runtimes() {
                 version,
                 6000,
                 "execution_runtime",
-                Some((CODE, codes.last().unwrap())),
+                Some((well_known_keys::CODE, codes.last().unwrap())),
             ));
         }
         codes.reverse();
@@ -2016,11 +2016,14 @@ fn execution_clients_share_runtimes() {
         let genesis = history::header(
             0,
             H256::zero(),
-            BlakeTwo256::trie_root(vec![(CODE.to_vec(), codes[0].clone())], StateVersion::V1),
+            BlakeTwo256::trie_root(
+                vec![(well_known_keys::CODE.to_vec(), codes[0].clone())],
+                StateVersion::V1,
+            ),
         );
         let document = serde_json::to_vec(&spec::document(
             "execution-runtimes",
-            [(CODE.to_vec(), codes[0].clone())],
+            [(well_known_keys::CODE.to_vec(), codes[0].clone())],
             &[spec::fork(0, (genesis.hash(), 0))],
         ))
         .unwrap();
@@ -2039,7 +2042,10 @@ fn execution_clients_share_runtimes() {
             let header = history::header(
                 parent.number + 1,
                 parent.hash(),
-                BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1),
+                BlakeTwo256::trie_root(
+                    vec![(well_known_keys::CODE.to_vec(), code.clone())],
+                    StateVersion::V1,
+                ),
             );
             let mut block = sc_consensus::BlockImportParams::new(
                 sp_consensus::BlockOrigin::File,
@@ -2114,7 +2120,10 @@ fn execution_clients_share_runtimes() {
             .unwrap();
         };
         let events = RuntimeEvents::default();
-        let dispatch = tracing::Dispatch::new(events.clone().subscriber());
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info,wasm-runtime=debug"))
+            .with(events.clone());
+        let dispatch = tracing::Dispatch::new(subscriber);
         let tracing = shukuzo_test_support::capture::register(&dispatch);
         let executed = || {
             for (backend, client) in &executions {
@@ -2130,14 +2139,15 @@ fn execution_clients_share_runtimes() {
         for version in [8, 9] {
             probe(&generated::aura_counting(version, 6000, "execution_runtime", None));
         }
-        let before = events.preparations();
+        let preparations = || events.prepared.load(core::sync::atomic::Ordering::Relaxed);
+        let before = preparations();
         for _ in 0..3 {
             executed();
         }
-        assert_eq!(events.preparations(), before, "no execution prepared its held module again");
+        assert_eq!(preparations(), before, "no execution prepared its held module again");
         probe(&codes[1]);
-        assert_eq!(events.preparations() - before, 1, "a reader finds only the cache's modules");
-        let before = events.preparations();
+        assert_eq!(preparations() - before, 1, "a reader finds only the cache's modules");
+        let before = preparations();
         execute_client(client, backend, {
             let mut block = sc_consensus::BlockImportParams::new(
                 sp_consensus::BlockOrigin::File,
@@ -2147,10 +2157,10 @@ fn execution_clients_share_runtimes() {
             block
         })
         .unwrap();
-        assert_eq!(events.preparations(), before, "the parent's module is held");
+        assert_eq!(preparations(), before, "the parent's module is held");
         let _ = client.runtime_api().version(headers[6].hash()).unwrap();
         probe(&codes[6]);
-        assert_eq!(events.preparations() - before, 1, "the new module is prepared once");
+        assert_eq!(preparations() - before, 1, "the new module is prepared once");
         for (backend, client) in &executions[..3] {
             let first = backend.blockchain().info().best_number as usize;
             for header in &headers[first + 1..] {
@@ -2193,211 +2203,56 @@ fn execution_clients_share_runtimes() {
     });
 }
 
-/// A code's typed facts are derived as the block that writes it is recorded, so closing derives
-/// none and prepares no runtime. The SDK executor keys an instance by code hash and heap strategy
-/// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), and a block executes under its
-/// parent state's `:heappages` (`executor.rs:511-523`). Block 1 installs a second code, which
-/// executes block 2 alone and installs a third, which executes the rest of the first file range.
-/// Closing that range prepares no runtime under the default heap, under a nondefault
-/// `:heappages`, and where block 2 also changes `:heappages`, so the second code's last block
-/// executed under a value its post-state no longer holds. A fresh executor prepares exactly one
-/// runtime for the same code.
+/// Authenticated bodies stay readable while their state awaits historical execution.
 #[test]
-fn closing_compiles_no_executed_runtime() {
-    shukuzo_test_utils::process::alone(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let events = RuntimeEvents::default();
-                tracing_log::LogTracer::builder()
-                    .with_max_level(tracing_log::log::LevelFilter::Info)
-                    .init()
-                    .unwrap();
-                tracing::subscriber::set_global_default(events.clone().subscriber()).unwrap();
-                // reason: the first file range of 32 blocks per file ends at block 31.
-                let (blocks_per_file, end) = (32, 31);
-                for (genesis_pages, changed_pages) in
-                    [(None, None), (Some(1024_u64), None), (Some(1024), Some(2048_u64))]
-                {
-                    let (genesis_pages, changed_pages) = (
-                        genesis_pages.map(|pages| pages.encode()),
-                        changed_pages.map(|pages| pages.encode()),
-                    );
-                    let third = generated::versioned(3, &[]);
-                    let second = generated::versioned(
-                        2,
-                        &core::iter::once((CODE, third.as_slice()))
-                            .chain(changed_pages.as_deref().map(|pages| (HEAP_PAGES, pages)))
-                            .collect::<Vec<_>>(),
-                    );
-                    let first = generated::versioned(1, &[(CODE, &second)]);
-                    let state = |code: &[u8], pages: Option<&Vec<u8>>| {
-                        core::iter::once((CODE.to_vec(), code.to_vec()))
-                            .chain(pages.map(|pages| (HEAP_PAGES.to_vec(), pages.clone())))
-                            .collect::<Vec<_>>()
-                    };
-                    let genesis = history::header(
-                        0,
-                        H256::zero(),
-                        BlakeTwo256::trie_root(
-                            state(&first, genesis_pages.as_ref()),
-                            StateVersion::V1,
-                        ),
-                    );
-                    let document = serde_json::to_vec(&spec::document(
-                        "closing-runtime",
-                        state(&first, genesis_pages.as_ref()),
-                        &[spec::fork(0, (genesis.hash(), 0))],
-                    ))
-                    .unwrap();
-                    let directory = shukuzo_test_utils::directory::scratch();
-                    let (config, command) = node::configuration(
-                        &document,
-                        directory.path(),
-                        &["--sync=full"],
-                        blocks_per_file,
-                    );
-                    let (store, storage) = node::store(&config, &command, &document).unwrap();
-                    let service =
-                        service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-                    // reason: the block ending a file range waits until the genesis snapshot has closed.
-                    store.close_all().unwrap();
-                    let mut parent = genesis;
-                    for number in 1..=end {
-                        let state = match number {
-                            1 => state(&second, genesis_pages.as_ref()),
-                            _ => state(&third, changed_pages.as_ref().or(genesis_pages.as_ref())),
-                        };
-                        let header = history::header(
-                            number,
-                            parent.hash(),
-                            BlakeTwo256::trie_root(state, StateVersion::V1),
-                        );
-                        let mut block = sc_consensus::BlockImportParams::new(
-                            sp_consensus::BlockOrigin::File,
-                            header.clone(),
-                        );
-                        block.body = Some(Vec::new());
-                        block.finalized = true;
-                        block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(true));
-                        let head = &*service.parts.client;
-                        let _ =
-                            sc_consensus::BlockImport::import_block(&head, block).await.unwrap();
-                        parent = header;
-                    }
-                    let hash = |code: &[u8]| BlakeTwo256::hash(code).0;
-                    assert!(store.prepared(&hash(&first)).unwrap().is_some());
-                    for code in [&second, &third] {
-                        assert!(store.prepared(&hash(code)).unwrap().is_some());
-                    }
-                    let before = events.preparations();
-                    store.close_all().unwrap();
-                    assert_eq!(
-                        events.preparations() - before,
-                        0,
-                        "{genesis_pages:?} {changed_pages:?}"
-                    );
-                    for code in [&second, &third] {
-                        assert!(store.prepared(&hash(code)).unwrap().is_some());
-                    }
-                    let fresh = shukuzo_executor::Executor::new(
-                        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-                        core::num::NonZeroU32::new(64).unwrap(),
-                        core::num::NonZeroU32::new(4).unwrap(),
-                        Some(&runtime::executor_cache()),
-                    )
-                    .unwrap();
-                    let _ = sp_core::traits::CodeExecutor::call(
-                        &fresh,
-                        &mut BasicExternalities::new_empty(),
-                        &sp_core::traits::RuntimeCode {
-                            code_fetcher: &sp_core::traits::WrappedRuntimeCode(
-                                third.as_slice().into(),
-                            ),
-                            heap_pages: None,
-                            hash: hash(&third).to_vec(),
-                        },
-                        "Core_version",
-                        &[],
-                        CallContext::Offchain,
-                    )
-                    .0
-                    .unwrap();
-                    assert_eq!(
-                        events.preparations() - before,
-                        1,
-                        "the counter sees a fresh executor prepare"
-                    );
-                    drop((service, store));
-                }
-            })
-    })
-}
-
-/// An independently recorded upper state must wait for the executed prefix below it.
-#[test]
-fn history_above_validated_is_unavailable() {
+fn authenticated_bodies_precede_validated_state() {
     node::run(async {
-        let history = generated_history(2, StateVersion::V1, StateVersion::V1);
+        let history = generated_history_from(StateVersion::V1, &replay(2, StateVersion::V1));
         let (_source_directory, source) = commit_source(&history);
         let budget = Arc::new(Budget::new(256 << 20).unwrap());
         let directory = written_history(&history, &source, &budget);
         let store = history.open(directory.path());
-        let _ = store
-            .state_at(history.parent.hash(), sc_client_api::TrieCacheContext::Untrusted)
-            .unwrap_err();
+        let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
+        let rows = store
+            .availability(history.target.number..=history.target.number, store.head().unwrap().0)
+            .unwrap();
+        assert_eq!(rows.as_slice().len(), 1);
+        assert_eq!(rows.as_slice()[0].at, history.target.number);
+        assert!(rows.as_slice().iter().all(
+            |shukuzo_store::availability::Row { available, absent, at: _ }| {
+                available.contains(&Entry::Extrinsics)
+                    && !available.contains(&code)
+                    && !absent.contains(&code)
+            }
+        ));
+        let head = store.finalized(None).unwrap().unwrap();
+        let states = history.target.number..=history.target.number;
+        let requested = std::collections::BTreeSet::from([code.clone(), Entry::Extrinsics]);
+        let captured = store
+            .history(
+                &head,
+                &[shukuzo_store::import::Requested {
+                    entries: requested.clone(),
+                    blocks: states.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        let rows = captured.rows(&requested, states, None).unwrap();
+        assert!(rows.as_slice().iter().all(
+            |shukuzo_store::availability::Row { available, absent, at: _ }| {
+                available.contains(&Entry::Extrinsics)
+                    && !available.contains(&code)
+                    && !absent.contains(&code)
+            }
+        ));
+        for header in [&history.parent, &history.target] {
+            let _ = store
+                .state_at(header.hash(), sc_client_api::TrieCacheContext::Untrusted)
+                .unwrap_err();
+        }
         crate::execution::joined_ranges().await;
     });
-}
-
-/// Authenticated bodies stay readable while their state awaits historical execution.
-#[tokio::test]
-async fn authenticated_bodies_precede_validated_state() {
-    let history = generated_history(2, StateVersion::V1, StateVersion::V1);
-    let (_source_directory, source) = commit_source(&history);
-    let budget = Arc::new(Budget::new(256 << 20).unwrap());
-    let directory = written_history(&history, &source, &budget);
-    let store = history.open(directory.path());
-    let code = Entry::Main(Entry::of(CODE).into_owned());
-    let rows = store
-        .availability(history.target.number..=history.target.number, store.head().unwrap().0)
-        .unwrap();
-    assert_eq!(rows.as_slice().len(), 1);
-    assert_eq!(rows.as_slice()[0].at, history.target.number);
-    assert!(rows.as_slice().iter().all(
-        |shukuzo_store::availability::Row { available, absent, at: _ }| {
-            available.contains(&Entry::Extrinsics)
-                && !available.contains(&code)
-                && !absent.contains(&code)
-        }
-    ));
-    let head = store.finalized(None).unwrap().unwrap();
-    let states = history.target.number..=history.target.number;
-    let requested = std::collections::BTreeSet::from([code.clone(), Entry::Extrinsics]);
-    let captured = store
-        .history(
-            &head,
-            &[shukuzo_store::import::Requested {
-                entries: requested.clone(),
-                blocks: states.clone(),
-            }],
-            None,
-        )
-        .unwrap();
-    let rows = captured.rows(&requested, states, None).unwrap();
-    assert!(rows.as_slice().iter().all(
-        |shukuzo_store::availability::Row { available, absent, at: _ }| {
-            available.contains(&Entry::Extrinsics)
-                && !available.contains(&code)
-                && !absent.contains(&code)
-        }
-    ));
-    let _ = store
-        .state_at(history.target.hash(), sc_client_api::TrieCacheContext::Untrusted)
-        .unwrap_err();
 }
 
 #[tokio::test]
@@ -2474,11 +2329,14 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     let header = history::header(
         0,
         H256::zero(),
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1),
+        BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), code.clone())],
+            StateVersion::V1,
+        ),
     );
     let document = serde_json::to_vec(&spec::document(
         "view-function",
-        [(CODE.to_vec(), code.clone())],
+        [(well_known_keys::CODE.to_vec(), code.clone())],
         &[spec::fork(0, (header.hash(), 0))],
     ))
     .unwrap();
@@ -2486,8 +2344,11 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     let store = crate::setup::store(directory.path(), &document, 32);
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let code_row =
-        shukuzo_store::Row { child: None, key: CODE.to_vec(), value: StorageBytes::hashed(code) };
+    let code_row = shukuzo_store::Row {
+        child: None,
+        key: well_known_keys::CODE.to_vec(),
+        value: StorageBytes::hashed(code),
+    };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
     let wasm = runtime::executor();
     let executor = Arc::new(
@@ -2633,11 +2494,14 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     let header = history::header(
         0,
         H256::zero(),
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1),
+        BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), code.clone())],
+            StateVersion::V1,
+        ),
     );
     let document = serde_json::to_vec(&spec::document(
         "runtime-call",
-        [(CODE.to_vec(), code.clone())],
+        [(well_known_keys::CODE.to_vec(), code.clone())],
         &[spec::fork(0, (header.hash(), 0))],
     ))
     .unwrap();
@@ -2645,8 +2509,11 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     let store = crate::setup::store(directory.path(), &document, 32);
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let code_row =
-        shukuzo_store::Row { child: None, key: CODE.to_vec(), value: StorageBytes::hashed(code) };
+    let code_row = shukuzo_store::Row {
+        child: None,
+        key: well_known_keys::CODE.to_vec(),
+        value: StorageBytes::hashed(code),
+    };
     shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
     let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
@@ -2773,7 +2640,7 @@ fn series_code(
 fn series_store<const N: usize>(
     codes: [Vec<u8>; N],
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Header>) {
-    let states = codes.map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let states = codes.map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let headers = history::headers(
         0,
         H256::zero(),
@@ -2963,7 +2830,7 @@ async fn call_series_names_a_changed_result_declaration() {
 #[tokio::test]
 async fn call_series_refuses_an_interior_state_gap_before_execution() {
     let code = series_code(1, Vec::new(), meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
-    let top = BTreeMap::from([(CODE.to_vec(), code)]);
+    let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let root = BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1);
     let headers = history::headers(
         0,

@@ -17,7 +17,7 @@ pub(crate) fn run() {
         let code_bytes = recorded.bytes.len();
         let source = versions::Code::new(recorded.bytes);
         let code = source.runtime();
-        let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+        let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
         let sdk = versions::sdk(KEPT.get() as usize);
         let mut ext = BasicExternalities::new_empty();
         let version = sdk.runtime_version(&mut ext, &code).unwrap();

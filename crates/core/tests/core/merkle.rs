@@ -4,35 +4,31 @@ use hash_db::{HashDB as _, Hasher as _};
 use parity_scale_codec::{DecodeAll, Encode as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::error::ErrorKind;
-use shukuzo_core::merkle;
-use shukuzo_core::merkle::{
-    EMPTY_TRIE_ROOT, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes, closest_descendant,
-};
+use shukuzo_core::merkle::{self, Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
 use shukuzo_core::scale::ScaleError;
-use shukuzo_test_utils::vectors::protected;
 use sp_core::{Blake2Hasher, H256};
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
+use sp_storage::{ChildInfo, well_known_keys};
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, PrefixedMemoryDB, TrieDBBuilder, TrieDBMutBuilder};
 use trie_db::{
     MerkleValue, NodeCodec as _, Trie as _, TrieConfiguration as _, TrieDBNodeIterator,
     TrieMut as _,
 };
 
-use crate::merkle::recorded::{entry_key, merkle_from_trie};
-
 #[test]
 fn entry_orders_child_before_length() {
     assert_eq!(
-        Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
+        Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
         Key::<Box<[u8]>>::ChildRoots
     );
     for length in 0..=64 {
         let child = ChildInfo::new_default(&vec![0; length]).prefixed_storage_key().into_inner();
         assert_eq!(Entry::of(&child).into_owned(), Key::<Box<[u8]>>::ChildRoots);
     }
-    assert_eq!(Entry::of(CODE).into_owned(), Key::Short(Box::<[u8]>::from(CODE)));
+    assert_eq!(
+        Entry::of(well_known_keys::CODE).into_owned(),
+        Key::Short(Box::<[u8]>::from(well_known_keys::CODE))
+    );
     assert_eq!(Entry::of(&[]).into_owned(), Key::Short(Box::<[u8]>::from([].as_slice())));
     assert_eq!(Entry::of(&[7; 31]).into_owned(), Key::Short(Box::<[u8]>::from([7; 31].as_slice())));
     assert_eq!(Entry::of(&[7; 32]).into_owned(), Key::<Box<[u8]>>::Prefix([7; 32]));
@@ -142,11 +138,14 @@ fn merkle_values_laws() {
     }])
     .unwrap();
     assert_eq!(short.elements()[0].key(), b"key");
-    let merkle =
-        MerkleValues::new(leaf_rows(&[&[255; 32], b":code", DEFAULT_CHILD_STORAGE_KEY_PREFIX]))
-            .unwrap();
+    let merkle = MerkleValues::new(leaf_rows(&[
+        &[255; 32],
+        b":code",
+        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+    ]))
+    .unwrap();
     assert_eq!(merkle.elements().len(), 3);
-    assert_eq!(merkle.elements()[0].key(), DEFAULT_CHILD_STORAGE_KEY_PREFIX);
+    assert_eq!(merkle.elements()[0].key(), well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);
 }
 
 #[test]
@@ -159,7 +158,7 @@ fn merkle_scale_round_trip() {
         &[3; 16],
         &[3; 32],
         &[5; 32],
-        DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
     ]);
     for row in &mut rows {
         match row.entry.bytes() {
@@ -199,7 +198,8 @@ fn merkle_scale_round_trip() {
     );
     let empty = MerkleValues::new(vec![]).unwrap();
     assert_eq!(MerkleValues::decode(&empty.encode()).unwrap(), empty);
-    let child = MerkleValues::new(leaf_rows(&[DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
+    let child =
+        MerkleValues::new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
     assert_eq!(MerkleValues::decode(&child.encode()).unwrap(), child);
     let invalid = vec![(Entry::of(&[1; 32]).into_owned(), true, vec![0_u8; 32])].encode();
     assert!(matches!(MerkleValues::decode(&invalid), Err(MerkleError::MissingNode)));
@@ -223,7 +223,7 @@ fn merkle_scale_round_trip() {
     vec![0_u8; 32].encode_to(&mut invalid_short);
     let _ = Entry::decode_all(&mut invalid_short.as_slice()).unwrap_err();
     let mut invalid_prefix = vec![0];
-    invalid_prefix.extend_from_slice(DEFAULT_CHILD_STORAGE_KEY_PREFIX);
+    invalid_prefix.extend_from_slice(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);
     invalid_prefix.resize(33, 0);
     let _ = Entry::decode_all(&mut invalid_prefix.as_slice()).unwrap_err();
     let _ = Entry::decode_all(&mut [0_u8; 32].as_slice()).unwrap_err();
@@ -238,10 +238,10 @@ fn check_closest_descendant(state: &BTreeMap<Vec<u8>, Vec<u8>>, short_depths: bo
         let mut trie = TrieDBMutBuilder::<LayoutV1<Blake2Hasher>>::new(&mut db, &mut root).build();
         for (key, value) in state {
             let _ = trie.insert(key, value).unwrap();
-            let _ = entries.insert(entry_key(key));
+            let _ = entries.insert(recorded::entry_key(key));
         }
     }
-    let merkle = merkle_from_trie(&db, &root, &entries.into_iter().collect::<Vec<_>>());
+    let merkle = recorded::merkle_from_trie(&db, &root, &entries.into_iter().collect::<Vec<_>>());
     assert_eq!(merkle.root(), root);
     let trie = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(&db, &root).build();
     for (element, depth) in merkle
@@ -275,9 +275,12 @@ fn check_closest_descendant(state: &BTreeMap<Vec<u8>, Vec<u8>>, short_depths: bo
         }
         let bytes = suffixes.get(&suffix_root, hash_db::EMPTY_PREFIX).unwrap();
         let (encoded, value) =
-            closest_descendant(element.key(), element.key().len() * 2, depth, &bytes).unwrap();
+            merkle::closest_descendant(element.key(), element.key().len() * 2, depth, &bytes)
+                .unwrap();
         assert_eq!(
-            closest_descendant(element.key(), depth, element.key().len() * 2, &encoded).unwrap().0,
+            merkle::closest_descendant(element.key(), depth, element.key().len() * 2, &encoded)
+                .unwrap()
+                .0,
             bytes
         );
         assert_eq!(encoded, node.data(), "entry {:?} depth {depth}", element.key());
@@ -330,12 +333,12 @@ fn reencoding_reproduces_closest_descendant() {
         &BTreeMap::from([
             (Vec::new(), vec![1]),
             (b":cod".to_vec(), vec![2; 40]),
-            (CODE.to_vec(), vec![3; 40]),
+            (well_known_keys::CODE.to_vec(), vec![3; 40]),
             (b":code_old".to_vec(), vec![4]),
             (vec![7; 16], vec![5]),
             (vec![7; 32], vec![6]),
             (vec![7; 40], vec![7; 40]),
-            (DEFAULT_CHILD_STORAGE_KEY_PREFIX[..22].to_vec(), vec![8]),
+            (well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX[..22].to_vec(), vec![8]),
             (ChildInfo::new_default(b"x").prefixed_storage_key().into_inner(), vec![9; 32]),
         ]),
         false,
@@ -346,34 +349,42 @@ fn reencoding_reproduces_closest_descendant() {
         &BTreeMap::from([(vec![1; 32], vec![1]), (adjacent, vec![2])]),
         false,
     );
-    let (_, empty) = closest_descendant(&[], 0, 0, &[0]).unwrap();
-    assert_eq!(empty, MerkleValue::Hash(EMPTY_TRIE_ROOT));
-    assert!(matches!(closest_descendant(&[1], 2, 3, &[0]), Err(MerkleError::DepthTooLarge)));
-    assert!(matches!(closest_descendant(&[], 0, 0, &[]), Err(MerkleError::Decode(_))));
+    let (_, empty) = merkle::closest_descendant(&[], 0, 0, &[0]).unwrap();
+    assert_eq!(empty, MerkleValue::Hash(merkle::EMPTY_TRIE_ROOT));
+    assert!(matches!(
+        merkle::closest_descendant(&[1], 2, 3, &[0]),
+        Err(MerkleError::DepthTooLarge)
+    ));
+    assert!(matches!(merkle::closest_descendant(&[], 0, 0, &[]), Err(MerkleError::Decode(_))));
     let mut bad_child = vec![0x80, 1, 0, 0x84];
     bad_child.extend([0; 33]);
     assert!(matches!(
-        closest_descendant(&[], 0, 0, &bad_child),
+        merkle::closest_descendant(&[], 0, 0, &bad_child),
         Err(MerkleError::InvalidChildReference)
     ));
 }
+
+fn part<T: DecodeAll>(name: &str) -> T {
+    let bytes = zstd::decode_all(
+        shukuzo_test_utils::vectors::protected(format!("slice/{name}")).as_slice(),
+    )
+    .unwrap();
+    T::decode_all(&mut bytes.as_slice()).unwrap()
+}
+
+type Tries = BTreeMap<Option<Vec<u8>>, BTreeMap<Vec<u8>, Vec<u8>>>;
 
 /// The slice's first-block state, each child trie folded into its root under its prefixed key,
 /// re-encodes to the first header's state root with closest-descendant checks at every depth.
 #[test]
 fn bootstrap_trie_matches_sdk() {
-    fn part<T: DecodeAll>(name: &str) -> T {
-        let bytes = zstd::decode_all(protected(format!("slice/{name}")).as_slice()).unwrap();
-        T::decode_all(&mut bytes.as_slice()).unwrap()
-    }
-    type Tries = BTreeMap<Option<Vec<u8>>, BTreeMap<Vec<u8>, Vec<u8>>>;
     let mut states: Tries = part("state.scale.zst");
     let (header, _): (Header, Vec<u8>) = part("first.scale.zst");
     let mut top = states.remove(&None).unwrap();
     for (name, child) in states {
-        let key = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, &name.unwrap()].concat();
+        let key = [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, &name.unwrap()].concat();
         let child_root = LayoutV1::<Blake2Hasher>::trie_root(child);
-        assert_ne!(child_root, EMPTY_TRIE_ROOT);
+        assert_ne!(child_root, merkle::EMPTY_TRIE_ROOT);
         let _ = top.insert(key, child_root.as_bytes().to_vec());
     }
     assert_eq!(check_closest_descendant(&top, true), header.state_root);
@@ -381,8 +392,9 @@ fn bootstrap_trie_matches_sdk() {
 
 #[test]
 fn merkle_root_is_hashed() {
-    assert_eq!(MerkleValues::new(vec![]).unwrap().root(), EMPTY_TRIE_ROOT);
-    let merkle = MerkleValues::new(leaf_rows(&[DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
+    assert_eq!(MerkleValues::new(vec![]).unwrap().root(), merkle::EMPTY_TRIE_ROOT);
+    let merkle =
+        MerkleValues::new(leaf_rows(&[well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX])).unwrap();
     let StorageBytes { hashed, bytes } = merkle.elements()[0].value();
     assert!(!hashed);
     assert!(bytes.len() < 32);
@@ -410,7 +422,8 @@ fn neighbour_drop_preserves_root() {
             let _ = trie.insert(key, value).unwrap();
         }
     }
-    let honest = merkle_from_trie(&db, &root, &[first.clone(), second.clone(), third.clone()]);
+    let honest =
+        recorded::merkle_from_trie(&db, &root, &[first.clone(), second.clone(), third.clone()]);
     let trie = TrieDBBuilder::<LayoutV1<Blake2Hasher>>::new(&db, &root).build();
     let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();
     nodes.prefix(&first[..1]).unwrap();
@@ -493,7 +506,12 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
     let second = [0x11; 32];
     for keys in [
         vec![first.as_slice(), second.as_slice()],
-        vec![b":c".as_slice(), DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"a".as_slice(), first.as_slice()],
+        vec![
+            b":c".as_slice(),
+            well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+            b"a".as_slice(),
+            first.as_slice(),
+        ],
     ] {
         let expected_rows = leaf_rows(&keys);
         let expected = MerkleValues::new(expected_rows.clone()).unwrap();
@@ -504,7 +522,7 @@ fn incremental_merkle_names_successor_and_standalone_depths() {
                 let bytes = if matches!(key, Key::Short(_)) {
                     value
                 } else {
-                    closest_descendant(
+                    merkle::closest_descendant(
                         key.bytes(),
                         expected.depth(index),
                         key.bytes().len() * 2,
@@ -582,13 +600,13 @@ fn incremental_merkle_update_sequence_matches_sdk() {
         vec![0x10; 32],
         vec![0x11; 32],
         vec![0x20; 32],
-        DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec(),
+        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec(),
     ];
     let mut state = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     let mut db = MemoryDB::<Blake2Hasher>::default();
-    let mut root = EMPTY_TRIE_ROOT;
+    let mut root = merkle::EMPTY_TRIE_ROOT;
     let mut parent = MerkleValues::new(Vec::new()).unwrap();
-    let mut seed = 17u32;
+    let mut seed = 17_u32;
     for step in 0..128 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let key = &keys[(seed as usize / 16) % keys.len()];
@@ -623,7 +641,7 @@ fn incremental_merkle_update_sequence_matches_sdk() {
             let _ = state.remove(key);
         }
         let entries = state.keys().cloned().collect::<Vec<_>>();
-        let expected = merkle_from_trie(&db, &root, &entries);
+        let expected = recorded::merkle_from_trie(&db, &root, &entries);
         let changed = expected.position(key).map(|index| {
             let StorageBytes { hashed, bytes } = expected.elements()[index].value();
             StorageBytes { hashed, bytes: bytes.to_vec() }
@@ -688,13 +706,13 @@ fn changes_derive_the_later_values() {
         vec![0x11; 32],
         near,
         vec![0x20; 32],
-        DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec(),
+        well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec(),
     ];
     let mut state = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     let mut db = MemoryDB::<Blake2Hasher>::default();
-    let mut root = EMPTY_TRIE_ROOT;
+    let mut root = merkle::EMPTY_TRIE_ROOT;
     let mut parent = MerkleValues::new(Vec::new()).unwrap();
-    let mut seed = 29u32;
+    let mut seed = 29_u32;
     for step in 0..160_usize {
         {
             let mut trie =
@@ -713,7 +731,8 @@ fn changes_derive_the_later_values() {
                 }
             }
         }
-        let next = merkle_from_trie(&db, &root, &state.keys().cloned().collect::<Vec<_>>());
+        let next =
+            recorded::merkle_from_trie(&db, &root, &state.keys().cloned().collect::<Vec<_>>());
         assert_eq!(next.root(), root, "SDK root after step {step}");
         assert_eq!(next.changes(&next).unwrap(), Vec::new());
         let derived = parent.apply(parent.changes(&next).unwrap(), |key, _| key.len() * 2).unwrap();
@@ -721,7 +740,7 @@ fn changes_derive_the_later_values() {
         assert_eq!(derived.root(), root, "derived root after step {step}");
         parent = next;
     }
-    assert_ne!(root, EMPTY_TRIE_ROOT);
+    assert_ne!(root, merkle::EMPTY_TRIE_ROOT);
 }
 
 #[test]

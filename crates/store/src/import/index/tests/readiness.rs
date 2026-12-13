@@ -130,7 +130,7 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let account = [31_u8; 32];
     let index = Entry::Index(tests::path(AccountId32::type_info()));
     let (identity, metadata) = tests::identity_of(&tests::metadata(false)).unwrap();
-    let table = Arc::new(Table::new(metadata, &identity).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(metadata, &identity).unwrap().unwrap());
     let signed =
         tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
     let signer = tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();

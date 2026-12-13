@@ -1,8 +1,5 @@
-use crate::decode::fixed::{Column, Fixed, leaf_width};
-use crate::decode::program::{Leaf, Op, Outer, Program, Sequence, Variant, Width};
-use crate::decode::{DecodeError, Depth};
-use crate::error::ErrorKind;
-use crate::schema::{Schema, SchemaError};
+//! Encodes Arrow rows as canonical SCALE values.
+
 use arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Decimal256Array, FixedSizeBinaryArray,
     FixedSizeListArray, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, StringArray,
@@ -10,6 +7,12 @@ use arrow::array::{
 };
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field};
+
+use crate::decode::fixed::{Column, Fixed};
+use crate::decode::program::{Leaf, Op, Outer, Program, Sequence, Variant, Width};
+use crate::decode::{DecodeError, Depth};
+use crate::error::ErrorKind;
+use crate::schema::{Schema, SchemaError};
 #[expect(
     clippy::disallowed_types,
     reason = "`Rows::row` takes `&self` and reuses one recursion workspace across calls"
@@ -17,8 +20,8 @@ use arrow::datatypes::{DataType, Field};
 use core::cell::RefCell;
 use core::ops::Range;
 use core::{error, fmt};
+
 use parity_scale_codec::{Compact, CompactLen as _, Encode as _};
-use scale_bits::scale::encode_using_format_to;
 use scale_bits::scale::format::Format;
 use scale_type_resolver::BitsStoreFormat;
 
@@ -285,10 +288,6 @@ impl fmt::Debug for Rows<'_> {
 
 impl Rows<'_> {
     /// The SCALE bytes of row `index`, after the bound prefix.
-    ///
-    /// # Errors
-    ///
-    /// [`EncodeError`] when the row is missing or its value does not fit the schema.
     // plainstyle-allow(recursion-limit): the call is to the free function `row`, which encodes one bound value; this method does not call itself.
     pub fn row(&self, index: usize) -> Result<Vec<u8>, EncodeError> {
         let Self { root: _, root_ty, nulls, prefix } = *self;
@@ -381,6 +380,7 @@ fn bind<'root>(program: &'root Program, value: &'root dyn Array) -> Root<'root> 
         return Root::Bytes { array: Bytes::new(value), count, ty, len: value.len() };
     }
     let mut inner = op;
+    // Bound: each option points to an earlier op, ending at the payload.
     while let Op::Option { some, scratch: _ } = inner {
         inner = program.op(*some);
     }
@@ -415,7 +415,7 @@ fn list_root<'root>(
         && let [only] = fixed.columns()
         && only.path().is_empty()
         && let Op::Leaf { leaf, node: _, ty: _ } = program.op(only.op())
-        && let Some(integer) = Integer::new(*leaf, array.values())
+        && let Some(integer) = Integer::bind(*leaf, array.values())
         && let Ok(count) = usize::try_from(count)
     {
         Root::Integer { array: integer, count, len: array.len(), ty: sequence.ty }
@@ -486,7 +486,7 @@ enum Integer<'array> {
 }
 
 impl<'array> Integer<'array> {
-    fn new(leaf: Leaf, array: &'array dyn Array) -> Option<Self> {
+    fn bind(leaf: Leaf, array: &'array dyn Array) -> Option<Self> {
         Some(match leaf {
             Leaf::U8 => Self::U8(cast::<UInt8Array>(array).values()),
             Leaf::U16 => Self::U16(cast::<UInt16Array>(array).values()),
@@ -508,28 +508,30 @@ impl<'array> Integer<'array> {
     }
 
     fn row(&self, range: Range<usize>, prefix: usize) -> Vec<u8> {
-        macro_rules! scalar {
-            ($values:ident, $width:literal) => {{
-                let values = cut($values, range);
-                let mut bytes = Vec::with_capacity(prefix + values.len() * $width);
-                bytes.resize(prefix, 0);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                bytes
-            }};
-        }
         match self {
-            Self::U8(values) => scalar!(values, 1),
-            Self::U16(values) => scalar!(values, 2),
-            Self::U32(values) => scalar!(values, 4),
-            Self::U64(values) => scalar!(values, 8),
-            Self::I8(values) => scalar!(values, 1),
-            Self::I16(values) => scalar!(values, 2),
-            Self::I32(values) => scalar!(values, 4),
-            Self::I64(values) => scalar!(values, 8),
+            Self::U8(values) => integer_row(cut(values, range), prefix, u8::to_le_bytes),
+            Self::U16(values) => integer_row(cut(values, range), prefix, u16::to_le_bytes),
+            Self::U32(values) => integer_row(cut(values, range), prefix, u32::to_le_bytes),
+            Self::U64(values) => integer_row(cut(values, range), prefix, u64::to_le_bytes),
+            Self::I8(values) => integer_row(cut(values, range), prefix, i8::to_le_bytes),
+            Self::I16(values) => integer_row(cut(values, range), prefix, i16::to_le_bytes),
+            Self::I32(values) => integer_row(cut(values, range), prefix, i32::to_le_bytes),
+            Self::I64(values) => integer_row(cut(values, range), prefix, i64::to_le_bytes),
         }
     }
+}
+
+fn integer_row<T: Copy, const WIDTH: usize, F: FnMut(T) -> [u8; WIDTH]>(
+    values: &[T],
+    prefix: usize,
+    mut encode: F,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(prefix + values.len() * WIDTH);
+    bytes.resize(prefix, 0);
+    for &value in values {
+        bytes.extend_from_slice(&encode(value));
+    }
+    bytes
 }
 
 #[expect(
@@ -574,7 +576,8 @@ fn row(
                 return byte_row(text(array, index).as_bytes(), None, *ty, prefix);
             }
             let compact = size_of::<u128>() + 1;
-            let width = leaf_width(*leaf).map(|(width, _)| width).unwrap_or(compact);
+            let width =
+                crate::decode::fixed::leaf_width(*leaf).map(|(width, _)| width).unwrap_or(compact);
             let mut bytes = Vec::with_capacity(prefix + width);
             bytes.resize(prefix, 0);
             encode_leaf(*leaf, *ty, array, index, &mut bytes)?;
@@ -604,7 +607,7 @@ fn row(
             let width = program.width().unwrap_or(capacity);
             let mut bytes = Vec::with_capacity(prefix + width);
             bytes.resize(prefix, 0);
-            encode(program, at, 0, array, index, &mut bytes, depths, depth)?;
+            encode(program, at, 0, array, index, depth, depths, &mut bytes)?;
             Ok(bytes)
         }
         // reason: whole-root programs select every value.
@@ -660,7 +663,7 @@ fn list_row(
                 || valid(program, fixed, values, &range, Depth::ROOT))
     });
     let header = if sequence.length.is_none() { compact_len(range.len()) } else { 0 };
-    let body = bulk.map(|fixed| fixed.size() * range.len()).unwrap_or(0);
+    let body = bulk.map(|fixed| fixed.byte_len() * range.len()).unwrap_or(0);
     let mut bytes = Vec::with_capacity(prefix + header + body);
     bytes.resize(prefix, 0);
     if sequence.length.is_none() {
@@ -670,7 +673,7 @@ fn list_row(
         Some(fixed) => {
             let start = bytes.len();
             bytes.resize(start + body, 0);
-            write_fixed(program, fixed, values, range, tail(&mut bytes, start), Depth::ROOT);
+            write_fixed(program, fixed, values, range, Depth::ROOT, tail(&mut bytes, start));
         }
         None => {
             let node = item_node(program, 0);
@@ -681,9 +684,9 @@ fn list_row(
                     node,
                     values,
                     index,
-                    &mut bytes,
-                    depths,
                     Depth::ROOT,
+                    depths,
+                    &mut bytes,
                 )?;
             }
         }
@@ -747,9 +750,9 @@ fn encode(
     node: u32,
     array: &dyn Array,
     index: usize,
-    output: &mut Vec<u8>,
-    depths: &mut [usize],
     depth: Depth,
+    depths: &mut [usize],
+    output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     let op = program.op(at);
@@ -759,7 +762,7 @@ fn encode(
             return Ok(());
         }
         output.push(1);
-        return encode(program, *some, node, array, index, output, depths, below);
+        return encode(program, *some, node, array, index, below, depths, output);
     }
     if null(array, index) {
         return Err(EncodeError::UnexpectedNull { ty: id(program, op, node) });
@@ -779,22 +782,22 @@ fn encode(
             for ((&member, &child), column) in
                 members.iter().zip(program.node(node).children()).zip(columns)
             {
-                encode(program, member, child, column.as_ref(), index, output, depths, below)?;
+                encode(program, member, child, column.as_ref(), index, below, depths, output)?;
             }
             Ok(())
         }
         Op::List(sequence) => {
-            encode_list(program, sequence, node, array, index, output, depths, below)
+            encode_list(program, sequence, node, array, index, below, depths, output)
         }
         Op::Variant(variant) => {
-            encode_variant(program, variant, array, index, output, depths, below)
+            encode_variant(program, variant, array, index, below, depths, output)
         }
         Op::Bits { format, ty, node: _ } => {
             let list = cast::<ListArray>(array);
             let range = offsets(list, index);
             write_bits(list, range, *ty, *format, output)
         }
-        Op::Outer(op) => encode_outer(program, op, array, index, output, depths),
+        Op::Outer(op) => encode_outer(program, op, array, index, depths, output),
         // reason: a whole program has no unselected operations, and null roots returned above.
         Op::Skip(_) | Op::Null(_) | Op::Option { some: _, scratch: _ } => {
             unreachable!("selected encoding operation")
@@ -814,7 +817,7 @@ fn write_bits(
     if range.clone().any(|bit| values.is_null(bit)) {
         return Err(EncodeError::UnexpectedNull { ty });
     }
-    encode_using_format_to(range.map(|bit| values.value(bit)), format, output);
+    scale_bits::scale::encode_using_format_to(range.map(|bit| values.value(bit)), format, output);
     Ok(())
 }
 
@@ -828,9 +831,9 @@ fn encode_list(
     node: u32,
     array: &dyn Array,
     index: usize,
-    output: &mut Vec<u8>,
-    depths: &mut [usize],
     depth: Depth,
+    depths: &mut [usize],
+    output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     let (values, range) = list(array, index, sequence.length);
     match sequence.length {
@@ -843,13 +846,13 @@ fn encode_list(
     match &sequence.fixed {
         Some(fixed) if !fixed.validate() && valid(program, fixed, values, &range, depth) => {
             let start = output.len();
-            output.resize(start + fixed.size() * range.len(), 0);
-            write_fixed(program, fixed, values, range, tail(output, start), depth);
+            output.resize(start + fixed.byte_len() * range.len(), 0);
+            write_fixed(program, fixed, values, range, depth, tail(output, start));
         }
         Some(_) | None => {
             let child = item_node(program, node);
             for row in range {
-                encode(program, sequence.item, child, values, row, output, depths, depth)?;
+                encode(program, sequence.item, child, values, row, depth, depths, output)?;
             }
         }
     }
@@ -861,9 +864,9 @@ fn encode_variant(
     variant: &Variant,
     array: &dyn Array,
     index: usize,
-    output: &mut Vec<u8>,
-    depths: &mut [usize],
     depth: Depth,
+    depths: &mut [usize],
+    output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     let array = cast::<StructArray>(array);
     let tags = array.column(0).as_ref();
@@ -917,7 +920,7 @@ fn encode_variant(
     for ((&field_op, &field_node), column) in
         arm.fields().iter().zip(program.node(payload_node).children()).zip(payload.columns())
     {
-        encode(program, field_op, field_node, column.as_ref(), index, output, depths, depth)?;
+        encode(program, field_op, field_node, column.as_ref(), index, depth, depths, output)?;
     }
     Ok(())
 }
@@ -982,26 +985,16 @@ fn encode_leaf(
     index: usize,
     output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    macro_rules! scalar {
-        ($ty:ty) => {
-            cast::<$ty>(array).value(index).encode_to(output)
-        };
-    }
-    macro_rules! compact {
-        ($ty:ty) => {
-            Compact(cast::<$ty>(array).value(index)).encode_to(output)
-        };
-    }
     match leaf {
-        Leaf::Bool => scalar!(BooleanArray),
-        Leaf::U8 => scalar!(UInt8Array),
-        Leaf::U16 => scalar!(UInt16Array),
-        Leaf::U32 => scalar!(UInt32Array),
-        Leaf::U64 => scalar!(UInt64Array),
-        Leaf::I8 => scalar!(Int8Array),
-        Leaf::I16 => scalar!(Int16Array),
-        Leaf::I32 => scalar!(Int32Array),
-        Leaf::I64 => scalar!(Int64Array),
+        Leaf::Bool => cast::<BooleanArray>(array).value(index).encode_to(output),
+        Leaf::U8 => cast::<UInt8Array>(array).value(index).encode_to(output),
+        Leaf::U16 => cast::<UInt16Array>(array).value(index).encode_to(output),
+        Leaf::U32 => cast::<UInt32Array>(array).value(index).encode_to(output),
+        Leaf::U64 => cast::<UInt64Array>(array).value(index).encode_to(output),
+        Leaf::I8 => cast::<Int8Array>(array).value(index).encode_to(output),
+        Leaf::I16 => cast::<Int16Array>(array).value(index).encode_to(output),
+        Leaf::I32 => cast::<Int32Array>(array).value(index).encode_to(output),
+        Leaf::I64 => cast::<Int64Array>(array).value(index).encode_to(output),
         Leaf::U128 | Leaf::Compact(Width::U128) => {
             let (value, high) = cast::<Decimal256Array>(array).value(index).to_parts();
             if high != 0 {
@@ -1019,10 +1012,18 @@ fn encode_leaf(
             };
             value.encode_to(output);
         }
-        Leaf::Compact(Width::U8) => compact!(UInt8Array),
-        Leaf::Compact(Width::U16) => compact!(UInt16Array),
-        Leaf::Compact(Width::U32) => compact!(UInt32Array),
-        Leaf::Compact(Width::U64) => compact!(UInt64Array),
+        Leaf::Compact(Width::U8) => {
+            Compact(cast::<UInt8Array>(array).value(index)).encode_to(output)
+        }
+        Leaf::Compact(Width::U16) => {
+            Compact(cast::<UInt16Array>(array).value(index)).encode_to(output)
+        }
+        Leaf::Compact(Width::U32) => {
+            Compact(cast::<UInt32Array>(array).value(index)).encode_to(output)
+        }
+        Leaf::Compact(Width::U64) => {
+            Compact(cast::<UInt64Array>(array).value(index)).encode_to(output)
+        }
         Leaf::Char => {
             let mut chars = text(array, index).chars();
             let (Some(char), None) = (chars.next(), chars.next()) else {
@@ -1057,8 +1058,8 @@ fn encode_outer(
     op: &Outer,
     array: &dyn Array,
     index: usize,
-    output: &mut Vec<u8>,
     depths: &mut [usize],
+    output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
     let (names, encoded, identity) = outer_columns(op, array);
     let identity = cast::<FixedSizeBinaryArray>(identity);
@@ -1150,8 +1151,8 @@ fn write_fixed(
     fixed: &Fixed,
     root: &dyn Array,
     range: Range<usize>,
-    output: &mut [u8],
     depth: Depth,
+    output: &mut [u8],
 ) {
     let below = depth.descend().expect("a schema's column nests within the walk budget");
     if output.is_empty() {
@@ -1164,7 +1165,7 @@ fn write_fixed(
         }
         match program.op(column.op()) {
             Op::Leaf { leaf, node: _, ty: _ } => {
-                write_fixed_leaf(*leaf, column, array, range.clone(), output, fixed.size());
+                write_fixed_leaf(*leaf, column, array, range.clone(), fixed.byte_len(), output);
             }
             Op::List(sequence) => {
                 let Some(item) = &sequence.fixed else {
@@ -1172,9 +1173,9 @@ fn write_fixed(
                     unreachable!("fixed-width column")
                 };
                 // reason: the output holds one row for each index of the range.
-                for (index, row) in range.clone().zip(strides(output, fixed.size())) {
+                for (index, row) in range.clone().zip(strides(fixed.byte_len(), output)) {
                     let (values, inner) = list(array, index, sequence.length);
-                    write_fixed(program, item, values, inner, cell(row, column), below);
+                    write_fixed(program, item, values, inner, below, cell(row, column));
                 }
             }
             // reason: structs become paths, units are validated one value at a time, and the
@@ -1192,43 +1193,62 @@ fn write_fixed(
     }
 }
 
+fn write_integers<T: parity_scale_codec::Encode>(
+    values: &[T],
+    column: &Column,
+    stride: usize,
+    output: &mut [u8],
+) {
+    // reason: the output holds one row for each value of the range.
+    for (value, row) in values.iter().zip(strides(stride, output)) {
+        value.using_encoded(|value| store(row, column, value));
+    }
+}
+
 fn write_fixed_leaf(
     leaf: Leaf,
     column: &Column,
     array: &dyn Array,
     range: Range<usize>,
-    output: &mut [u8],
     stride: usize,
+    output: &mut [u8],
 ) {
-    macro_rules! scalar {
-        ($ty:ty) => {{
-            let values = cut(cast::<$ty>(array).values(), range);
-            // reason: the output holds one row for each value of the range.
-            for (value, row) in values.iter().zip(strides(output, stride)) {
-                value.using_encoded(|value| store(row, column, value));
-            }
-        }};
-    }
     match leaf {
-        Leaf::U8 => scalar!(UInt8Array),
-        Leaf::U16 => scalar!(UInt16Array),
-        Leaf::U32 => scalar!(UInt32Array),
-        Leaf::U64 => scalar!(UInt64Array),
-        Leaf::I8 => scalar!(Int8Array),
-        Leaf::I16 => scalar!(Int16Array),
-        Leaf::I32 => scalar!(Int32Array),
-        Leaf::I64 => scalar!(Int64Array),
+        Leaf::U8 => {
+            write_integers(cut(cast::<UInt8Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::U16 => {
+            write_integers(cut(cast::<UInt16Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::U32 => {
+            write_integers(cut(cast::<UInt32Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::U64 => {
+            write_integers(cut(cast::<UInt64Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::I8 => {
+            write_integers(cut(cast::<Int8Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::I16 => {
+            write_integers(cut(cast::<Int16Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::I32 => {
+            write_integers(cut(cast::<Int32Array>(array).values(), range), column, stride, output)
+        }
+        Leaf::I64 => {
+            write_integers(cut(cast::<Int64Array>(array).values(), range), column, stride, output)
+        }
         Leaf::Bool => {
             let values = cast::<BooleanArray>(array);
             // reason: the output holds one row for each index of the range.
-            for (index, row) in range.zip(strides(output, stride)) {
+            for (index, row) in range.zip(strides(stride, output)) {
                 values.value(index).using_encoded(|value| store(row, column, value));
             }
         }
         Leaf::Wide { codec: _ } => {
             let values = cast::<FixedSizeBinaryArray>(array);
             // reason: the output holds one row for each index of the range.
-            for (index, row) in range.zip(strides(output, stride)) {
+            for (index, row) in range.zip(strides(stride, output)) {
                 store(row, column, values.value(index));
                 cell(row, column).reverse();
             }
@@ -1236,7 +1256,7 @@ fn write_fixed_leaf(
         Leaf::Bytes(Some(1..)) => {
             let values = cast::<FixedSizeBinaryArray>(array);
             // reason: the output holds one row for each index of the range.
-            for (index, row) in range.zip(strides(output, stride)) {
+            for (index, row) in range.zip(strides(stride, output)) {
                 store(row, column, values.value(index));
             }
         }
@@ -1288,7 +1308,7 @@ impl<'array> List<'array> {
         let range = match self {
             Self::Variable(array) => offsets(array, index),
             Self::Fixed(array) => {
-                // reason: Arrow fixed-size lists have a non-negative value length.
+                // reason: a fixed-size Arrow list has a non-negative value length.
                 let width = usize::try_from(array.value_length())
                     .expect("fixed list length is not negative");
                 let from = index * width;
@@ -1338,7 +1358,7 @@ impl<'array> Bytes<'array> {
 }
 
 fn type_id(program: &Program, node: u32) -> u32 {
-    // reason: Schema annotates every value field with its portable type before compilation.
+    // reason: the schema annotates every value field with its portable type before compilation.
     program.node(node).field().metadata()["scale_type"]
         .parse()
         .expect("compiled field has portable type")
@@ -1353,10 +1373,11 @@ fn names_of<'outer>(
     else {
         return (None, None);
     };
-    // reason: the name exists only when the pallet has names and the call has a second byte; either missing leaves it out.
-    let name = names.as_ref().zip(encoded.get(1)).and_then(|(names, index)| {
+    let name = if let (Some(names), Some(index)) = (names, encoded.get(1)) {
         names.names().get(position(names.positions(), *index)).map(String::as_str)
-    });
+    } else {
+        None
+    };
     (Some(pallet), name)
 }
 
@@ -1381,7 +1402,7 @@ fn tail(bytes: &mut [u8], start: usize) -> &mut [u8] {
 }
 
 fn compact_len(len: usize) -> usize {
-    // reason: Arrow's list and byte offsets are 32-bit and its view lengths are `u32`, so every
+    // reason: list and byte offsets in Arrow are 32-bit and its view lengths are `u32`, so every
     // length an array holds fits a compact `u32`.
     Compact::<u32>::compact_len(&u32::try_from(len).expect("an Arrow length fits in 32 bits"))
 }
@@ -1401,9 +1422,9 @@ fn position(positions: &[u16; TAG_VALUES], tag: u8) -> usize {
 
 fn offsets(array: &ListArray, index: usize) -> Range<usize> {
     let pair = array.value_offsets().get(index..).and_then(<[i32]>::first_chunk::<2>);
-    // reason: Arrow stores one offset at each end of every row.
+    // reason: an Arrow list has one offset at each end of every row.
     let Some(&[from, to]) = pair else { unreachable!("list row has two offsets") };
-    // reason: Arrow offsets are never negative.
+    // reason: an Arrow list offset is never negative.
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
         unreachable!("list offsets are not negative")
     };
@@ -1432,13 +1453,14 @@ fn outer_columns<'array>(
     clippy::disallowed_methods,
     reason = "write_fixed returns on an empty output, so a non-empty output has a stride of at least one byte"
 )]
-fn strides(output: &mut [u8], size: usize) -> impl Iterator<Item = &mut [u8]> {
+fn strides(size: usize, output: &mut [u8]) -> impl Iterator<Item = &mut [u8]> {
     output.chunks_exact_mut(size)
 }
 
 fn cell<'row>(row: &'row mut [u8], column: &Column) -> &'row mut [u8] {
     // reason: every row spans each column's offset and size.
-    row.get_mut(column.offset()..column.offset() + column.size()).expect("row holds every column")
+    row.get_mut(column.offset()..column.offset() + column.byte_len())
+        .expect("row holds every column")
 }
 
 fn store(row: &mut [u8], column: &Column, value: &[u8]) {

@@ -1,24 +1,24 @@
-use crate::decode::program::{CompileError, Program};
-use crate::decode::{DecodeError, Depth};
-use crate::error::ErrorKind;
-use crate::memory::{Budget, Charge, MemoryError};
-use crate::scale::MAX_DEPTH;
-use arrow::datatypes::{DataType, Field, FieldRef, Fields};
+//! Maps portable types in runtime metadata to Arrow schemas.
+
 use core::{error, fmt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{self, Arc};
+
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use frame_decode::storage::{StorageHasher, StorageInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parking_lot::Mutex;
-use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use scale_bits::scale::format::Format;
 use scale_info::form::PortableForm;
 use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive, TypeInfo as _};
 use scale_type_resolver::portable_registry;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync;
-use std::sync::Arc;
 
-/// Aligned logical values and deterministic keys of portable declarations.
+use crate::decode::program::{CompileError, Program};
+use crate::decode::{DecodeError, Depth};
+use crate::error::ErrorKind;
+use crate::memory::{Budget, Charge, MemoryError};
+
 pub mod alignment;
 
 /// Arrow field metadata key for a portable type's path.
@@ -132,7 +132,8 @@ impl fmt::Display for SchemaError {
             Self::MissingRegistry => f.write_str("metadata has no portable registry"),
             Self::NestingTooDeep { ty } => write!(
                 f,
-                "Arrow field for portable type {ty} exceeds the accepted nesting depth of {MAX_DEPTH}"
+                "Arrow field for portable type {ty} exceeds the accepted nesting depth of {}",
+                crate::scale::MAX_DEPTH
             ),
             Self::UnknownColumn => f.write_str("column is outside the schema's roots"),
             Self::UnknownType { ty } => write!(f, "portable type {ty} is absent"),
@@ -183,7 +184,7 @@ type Members = Vec<(String, u32)>;
 const INDEX_COUNT: usize = 256;
 
 /// The length of the identity that names a metadata in every opaque value, in bytes.
-pub(crate) const IDENTITY_LEN: usize = 32;
+pub(crate) const IDENTITY_BYTES: usize = 32;
 
 /// Which of the two outer enums of the metadata a lookup reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +204,7 @@ enum Place {
     Root,
 }
 
-/// How `Schema::new` maps one accepted portable type to Arrow and back to SCALE.
+/// How `Schema::try_new` maps one accepted portable type to Arrow and back to SCALE.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mapping {
     Primitive(TypeDefPrimitive),
@@ -251,7 +252,7 @@ pub(crate) enum Mapping {
 #[derive(Debug, Clone)]
 pub struct Schema {
     metadata: Arc<RuntimeMetadataPrefixed>,
-    identity: [u8; IDENTITY_LEN],
+    identity: [u8; IDENTITY_BYTES],
     /// The call enum and the event enum, where the metadata declares them.
     outer: [Option<u32>; 2],
     mappings: Arc<[Slot<Mapping, SchemaError>]>,
@@ -277,9 +278,9 @@ impl Schema {
     /// metadata's bytes, which this schema never encodes again. A type that belongs to a
     /// recursive group is opaque wherever it is referenced, as the outer enums are, so no Arrow
     /// field recurs.
-    pub fn new(
+    pub fn try_new(
         metadata: Arc<RuntimeMetadataPrefixed>,
-        identity: &[u8; IDENTITY_LEN],
+        identity: &[u8; IDENTITY_BYTES],
         roots: &[(&str, u32)],
     ) -> Result<Self, SchemaError> {
         let Some(registry) = registry(&metadata.1) else {
@@ -305,7 +306,7 @@ impl Schema {
             }
         }
         let mut recursive = vec![false; registry.types.len()];
-        for component in kosaraju_scc(&graph) {
+        for component in petgraph::algo::kosaraju_scc(&graph) {
             if let [node] = component[..]
                 && !graph.contains_edge(node, node)
             {
@@ -374,7 +375,7 @@ impl Schema {
     /// The portable registry of the schema's metadata.
     // plainstyle-allow(recursion-limit): this calls the free function `registry`, not itself.
     pub fn registry(&self) -> &PortableRegistry {
-        // reason: Schema::new accepts only metadata containing a portable registry.
+        // reason: the schema requires metadata containing a portable registry.
         registry(&self.metadata.1).expect("accepted metadata has a portable registry")
     }
 
@@ -384,8 +385,8 @@ impl Schema {
     }
 
     pub(crate) fn mapping(&self, id: u32) -> &Mapping {
-        // reason: Schema::new maps every root and every type it reaches, and decoding and
-        // encoding visit no other.
+        // reason: the schema maps every root and every type it reaches. Decoding and encoding
+        // visit no other type.
         self.mapped(id).expect("every reached portable type is mapped")
     }
 
@@ -413,17 +414,6 @@ impl Schema {
         Ok(root)
     }
 
-    fn mapped(&self, id: u32) -> Option<&Mapping> {
-        let mut local = self.local.as_deref();
-        while let Some(layer) = local {
-            if let Some(mapping) = layer.entries.get(&id) {
-                return Some(mapping);
-            }
-            local = layer.parent.as_deref();
-        }
-        self.mappings.get(as_index(id)).and_then(Slot::get)
-    }
-
     /// Selects one root under the supplied budget. Its fields and cold programs belong to this
     /// selection. Mappings warmed in the source are shared. Missing mappings belong to the
     /// selection, leaving the source's shared memo alone.
@@ -433,8 +423,6 @@ impl Schema {
         id: u32,
         charge: &mut Charge,
     ) -> Result<Self, alignment::AlignmentError> {
-        use alignment::AlignmentError;
-
         let registry = self.registry();
         let mut workspace = charge.split(0);
         workspace.grow(reachability_bytes(registry)?)?;
@@ -454,7 +442,7 @@ impl Schema {
             local_charge.grow(if entries.is_empty() { node } else { node / 3 })?;
             let retained = mapping_owned_bytes(&mapped);
             if retained > build.bytes() {
-                return Err(AlignmentError::Memory(MemoryError::Overflow));
+                return Err(alignment::AlignmentError::Memory(MemoryError::Overflow));
             }
             local_charge.absorb(build.split(retained));
             let _ = entries.insert(reached_id, mapped);
@@ -467,7 +455,7 @@ impl Schema {
             Some(Arc::new(LocalMappings {
                 entries,
                 parent: self.local.clone(),
-                _allocation: local_charge,
+                allocation: local_charge,
             }))
         };
 
@@ -485,7 +473,7 @@ impl Schema {
             .and_then(|bytes| bytes.checked_add(size_of::<Charge>() + 2 * size_of::<usize>()))
             .ok_or(MemoryError::Overflow)?;
         if retained > build.bytes() {
-            return Err(AlignmentError::Memory(MemoryError::Overflow));
+            return Err(alignment::AlignmentError::Memory(MemoryError::Overflow));
         }
         schema.columns.push((id, field));
         let programs = Arc::get_mut(&mut schema.programs).expect("a new root owns its slots");
@@ -545,56 +533,12 @@ impl Schema {
         self.programs.projection.as_ref()
     }
 
-    /// One root whose mappings and Arrow field have already been accepted by this schema.
-    fn mapped_root(
-        &self,
-        id: u32,
-        field: Option<&FieldRef>,
-        charge: &mut Charge,
-        projection: Option<Arc<Charge>>,
-    ) -> Result<Self, MemoryError> {
-        let arc_header = 2 * size_of::<usize>();
-        charge.grow(
-            size_of::<(u32, FieldRef)>()
-                + size_of::<Programs>()
-                + 2 * arc_header
-                + size_of::<Slot<Program, CompileError>>(),
-        )?;
-        let mut columns = Vec::with_capacity(1);
-        if let Some(field) = field {
-            columns.push((id, Arc::clone(field)));
-        }
-        Ok(Self {
-            metadata: Arc::clone(&self.metadata),
-            identity: self.identity,
-            outer: self.outer,
-            mappings: Arc::clone(&self.mappings),
-            local: self.local.clone(),
-            recursive: Arc::clone(&self.recursive),
-            columns,
-            programs: Arc::new(Programs::new(1, projection)),
-        })
-    }
-
-    /// Selects one storage declaration with its ordered hashers and whole value.
-    pub fn storage(self, info: &StorageInfo<'_, u32>) -> Result<SelectedStorage, SchemaError> {
-        let names: Vec<String> = (0..info.keys.len()).map(|index| format!("key_{index}")).collect();
-        // reason: names hold one name for each key.
-        let mut roots: Vec<(&str, u32)> =
-            info.keys.iter().zip(&names).map(|(key, name)| (name.as_str(), key.key_id)).collect();
-        roots.push(("value", info.value_id));
-        Ok(SelectedStorage {
-            schema: self.select(&roots)?,
-            hashers: info.keys.iter().map(|key| key.hasher).collect(),
-        })
-    }
-
     pub(crate) fn metadata(&self) -> &RuntimeMetadataPrefixed {
         &self.metadata
     }
 
     /// The identity of the metadata every opaque value names.
-    pub fn identity(&self) -> [u8; IDENTITY_LEN] {
+    pub fn identity(&self) -> [u8; IDENTITY_BYTES] {
         self.identity
     }
 
@@ -630,24 +574,6 @@ impl Schema {
             }
         }
         found
-    }
-
-    /// The pallets of the enum `which`, each with the enum of its own variants.
-    fn pallet_enums(
-        &self,
-        which: OuterEnum,
-    ) -> impl Iterator<Item = (&scale_info::Variant<PortableForm>, u32)> {
-        let [call, event] = self.outer;
-        let root = match which {
-            OuterEnum::Call => call,
-            OuterEnum::Event => event,
-        };
-        root.and_then(|root| variants(self.registry(), root)).into_iter().flatten().filter_map(
-            |outer| match &outer.fields[..] {
-                [field] if !self.outer.contains(&Some(field.ty.id)) => Some((outer, field.ty.id)),
-                _ => None,
-            },
-        )
     }
 
     /// Whether `id` belongs to a recursive group, whose values are opaque wherever they occur.
@@ -700,6 +626,7 @@ impl Schema {
     ) -> bool {
         let mut seen = BTreeSet::new();
         let mut pending = vec![(id, other_id)];
+        // Bound: pop one pair until empty. Only unseen pairs enqueue their members.
         while let Some(pair) = pending.pop() {
             if same.contains(&pair) || !seen.insert(pair) {
                 continue;
@@ -739,10 +666,85 @@ impl Schema {
         Some(arm.fields.iter().all(|member| member.name.is_some()))
     }
 
+    /// Selects one storage declaration with its ordered hashers and whole value.
+    pub fn storage(self, info: &StorageInfo<'_, u32>) -> Result<SelectedStorage, SchemaError> {
+        let names: Vec<String> = (0..info.keys.len()).map(|index| format!("key_{index}")).collect();
+        // reason: names hold one name for each key.
+        let mut roots: Vec<(&str, u32)> =
+            info.keys.iter().zip(&names).map(|(key, name)| (name.as_str(), key.key_id)).collect();
+        roots.push(("value", info.value_id));
+        Ok(SelectedStorage {
+            schema: self.select(&roots)?,
+            hashers: info.keys.iter().map(|key| key.hasher).collect(),
+        })
+    }
+
+    fn mapped(&self, id: u32) -> Option<&Mapping> {
+        let mut local = self.local.as_deref();
+        // Bound: visit one parent per pass until a hit or the oldest layer.
+        while let Some(layer) = local {
+            if let Some(mapping) = layer.entries.get(&id) {
+                return Some(mapping);
+            }
+            local = layer.parent.as_deref();
+        }
+        self.mappings.get(as_index(id)).and_then(Slot::get)
+    }
+
+    /// One root whose mappings and Arrow field have already been accepted by this schema.
+    fn mapped_root(
+        &self,
+        id: u32,
+        field: Option<&FieldRef>,
+        charge: &mut Charge,
+        projection: Option<Arc<Charge>>,
+    ) -> Result<Self, MemoryError> {
+        let arc_header = 2 * size_of::<usize>();
+        charge.grow(
+            size_of::<(u32, FieldRef)>()
+                + size_of::<Programs>()
+                + 2 * arc_header
+                + size_of::<Slot<Program, CompileError>>(),
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        if let Some(field) = field {
+            columns.push((id, Arc::clone(field)));
+        }
+        Ok(Self {
+            metadata: Arc::clone(&self.metadata),
+            identity: self.identity,
+            outer: self.outer,
+            mappings: Arc::clone(&self.mappings),
+            local: self.local.clone(),
+            recursive: Arc::clone(&self.recursive),
+            columns,
+            programs: Arc::new(Programs::new(1, projection)),
+        })
+    }
+
+    /// The pallets of the enum `which`, each with the enum of its own variants.
+    fn pallet_enums(
+        &self,
+        which: OuterEnum,
+    ) -> impl Iterator<Item = (&scale_info::Variant<PortableForm>, u32)> {
+        let [call, event] = self.outer;
+        let root = match which {
+            OuterEnum::Call => call,
+            OuterEnum::Event => event,
+        };
+        root.and_then(|root| variants(self.registry(), root)).into_iter().flatten().filter_map(
+            |outer| match &outer.fields[..] {
+                [field] if !self.outer.contains(&Some(field.ty.id)) => Some((outer, field.ty.id)),
+                _ => None,
+            },
+        )
+    }
+
     /// Whether every pair in `pending`, this schema's type and `other`'s, maps and reconstructs
     /// alike, with the pairs their members reach.
     fn alike(&self, other: &Self, mut pending: Vec<(u32, u32)>) -> bool {
         let mut seen = BTreeSet::new();
+        // Bound: pop one pair until empty. Only unseen pairs enqueue their members.
         while let Some((own_id, other_id)) = pending.pop() {
             // reason: each row decodes under its own block's metadata and an opaque value's
             // Arrow type is fixed, so a recursive value is compatible with any other.
@@ -899,6 +901,7 @@ fn reachable<'registry>(
     }
     let mut next = 0;
     let mut children = Vec::new();
+    // Bound: visit one queued type until caught up. Each registry id enters once.
     while let Some(&(_, ty)) = found.get(next) {
         next += 1;
         targets(ty, &mut children);
@@ -917,7 +920,7 @@ fn reachability_bytes(registry: &PortableRegistry) -> Result<usize, MemoryError>
             TypeDef::Composite(record) => record.fields.len(),
             TypeDef::Tuple(tuple) => tuple.fields.len(),
             TypeDef::Variant(declaration) => {
-                let mut width = 0_usize;
+                let mut width: usize = 0;
                 for arm in &declaration.variants {
                     width = width.checked_add(arm.fields.len()).ok_or(MemoryError::Overflow)?;
                 }
@@ -947,7 +950,7 @@ fn mapping_members_bytes(
 ) -> Result<usize, MemoryError> {
     // Each member can allocate its name and entries in both the mapping and duplicate-name set.
     let entry = MAPPING_MEMBER_GROWTH;
-    let mut bytes = 0_usize;
+    let mut bytes: usize = 0;
     for member in members {
         let name = member.name.as_ref().map(String::len).unwrap_or(0).max(24);
         bytes = bytes.checked_add(entry + name).ok_or(MemoryError::Overflow)?;
@@ -956,7 +959,7 @@ fn mapping_members_bytes(
 }
 
 fn mapping_build_bytes(ty: &Type<PortableForm>) -> Result<usize, MemoryError> {
-    let mut bytes = 1024_usize;
+    let mut bytes: usize = 1024;
     match &ty.type_def {
         TypeDef::Composite(record) => {
             bytes = bytes
@@ -1087,7 +1090,7 @@ fn outer(metadata: &RuntimeMetadata, registry: &PortableRegistry) -> [Option<u32
             Some(metadata.outer_enums.call_enum_ty.id),
             Some(metadata.outer_enums.event_enum_ty.id),
         ],
-        // reason: Schema::new accepts only metadata with a portable registry, V14 to V16.
+        // reason: the schema requires a portable registry, present in V14 to V16.
         _ => unreachable!("portable metadata version"),
     }
 }
@@ -1286,12 +1289,16 @@ fn variant_mapping(
         let none = value.variants.iter().any(|variant| {
             variant.index == 0 && variant.name == "None" && variant.fields.is_empty()
         });
-        let some = value.variants.iter().find_map(|variant| match &variant.fields[..] {
-            [field] if variant.index == 1 && variant.name == "Some" && field.name.is_none() => {
-                Some(field.ty.id)
-            }
-            _ => None,
-        });
+        let some = value
+            .variants
+            .iter()
+            .filter_map(|variant| match &variant.fields[..] {
+                [field] if variant.index == 1 && variant.name == "Some" && field.name.is_none() => {
+                    Some(field.ty.id)
+                }
+                _ => None,
+            })
+            .next();
         match (value.variants.len(), none, some) {
             (2, true, Some(some)) => Some(some),
             _ => return Err(SchemaError::InvalidOption { ty: id }),
@@ -1311,6 +1318,7 @@ fn compact_unit(
     id: u32,
     mut target: u32,
 ) -> Result<bool, SchemaError> {
+    // Bound: follow one field or compact target until unit, an integer or a refusal.
     loop {
         // A recursive or opaque target is never a single-field integer as decoded.
         let known = recursive.get(as_index(target));
@@ -1375,8 +1383,8 @@ fn named(id: u32, fields: &[scale_info::Field<PortableForm>]) -> Result<Members,
     Ok(members)
 }
 
-/// The nesting a column may take below its level: at most [`MAX_DEPTH`] levels, counting itself.
-const COLUMN: Depth = Depth::new(MAX_DEPTH);
+/// The nesting a column may take below its level, counting itself.
+const COLUMN: Depth = Depth::new(crate::scale::MAX_DEPTH);
 
 /// `depth` one level deeper, where `id`'s field takes that level.
 fn deeper(id: u32, depth: Depth) -> Result<Depth, SchemaError> {
@@ -1411,7 +1419,8 @@ impl Programs {
 struct LocalMappings {
     entries: BTreeMap<u32, Mapping>,
     parent: Option<Arc<Self>>,
-    _allocation: Charge,
+    #[expect(dead_code, reason = "dropping the last mapping owner releases the budget")]
+    allocation: Charge,
 }
 
 /// A value computed on first use and kept, failure included, for as long as the slot lives: one
@@ -1432,7 +1441,7 @@ impl<T, E: Clone> Slot<T, E> {
     }
 
     /// The value, computed by `compute` when no caller has computed it yet.
-    fn filled(&self, compute: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+    fn filled<F: FnOnce() -> Result<T, E>>(&self, compute: F) -> Result<&T, E> {
         self.value.get_or_init(compute).as_ref().map_err(Clone::clone)
     }
 }
@@ -1463,7 +1472,7 @@ fn bytes_field(name: &str, length: Option<u32>) -> Field {
         },
         false,
     );
-    mark_empty_array(&mut output, length);
+    mark_empty_array(length, &mut output);
     output
 }
 
@@ -1479,10 +1488,11 @@ fn list_field(name: &str, item: FieldRef, length: Option<u32>) -> Field {
         },
         false,
     );
-    mark_empty_array(&mut output, length);
+    mark_empty_array(length, &mut output);
     output
 }
 
+const FIELD: usize = 1024 + 4 * size_of::<Field>();
 impl Types<'_> {
     /// An Arrow field, its member list and small metadata map, including transient growth.
     fn projected_bytes(
@@ -1492,7 +1502,6 @@ impl Types<'_> {
         place: Place,
         depth: Depth,
     ) -> Result<usize, alignment::AlignmentError> {
-        const FIELD: usize = 1024 + 4 * size_of::<Field>();
         let next = deeper(id, depth)?;
         let Some(ty) = self.registry.resolve(id) else {
             return Err(alignment::AlignmentError::Schema(absent(id)));
@@ -1539,7 +1548,7 @@ impl Types<'_> {
         members: &Members,
         depth: Depth,
     ) -> Result<usize, alignment::AlignmentError> {
-        let mut bytes = 0_usize;
+        let mut bytes: usize = 0;
         for (name, id) in members {
             let member = self.projected_bytes(*id, name, Place::Member, depth)?;
             bytes = bytes.checked_add(member).ok_or(MemoryError::Overflow)?;
@@ -1744,7 +1753,7 @@ fn primitive_field(name: &str, primitive: &TypeDefPrimitive) -> Field {
 }
 
 /// Notes on `output` that it stands for an array of length zero.
-fn mark_empty_array(output: &mut Field, length: Option<u32>) {
+fn mark_empty_array(length: Option<u32>, output: &mut Field) {
     if length == Some(0) {
         let _ = output.metadata_mut().insert(String::from("scale_array_length"), String::from("0"));
     }

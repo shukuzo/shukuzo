@@ -334,7 +334,7 @@ fn finney_events_name_the_raw_signers_account() {
     let RuntimeMetadata::V14(declared) = &metadata.1 else {
         panic!("Finney spec 490 serves metadata V14")
     };
-    let table = shukuzo_core::extrinsic::table::Table::new(Arc::clone(&metadata), &[0; 32])
+    let table = shukuzo_core::extrinsic::table::Table::try_new(Arc::clone(&metadata), &[0; 32])
         .unwrap()
         .unwrap();
     let encoded = &extrinsics[raw_signer::RAW];
@@ -351,10 +351,10 @@ fn finney_events_name_the_raw_signers_account() {
     assert_eq!(account, raw_signer::ACCOUNT);
 
     let schema =
-        shukuzo_core::schema::Schema::new(Arc::clone(&metadata), &[0; 32], &[("events", id)])
+        shukuzo_core::schema::Schema::try_new(Arc::clone(&metadata), &[0; 32], &[("events", id)])
             .unwrap();
     let mut charge = shukuzo_core::memory::Charge::default();
-    let program = shukuzo_core::decode::program::Program::new(&schema, 0).unwrap();
+    let program = shukuzo_core::decode::program::Program::try_new(&schema, 0).unwrap();
     let (builder, rest) = program
         .decoder(1, events.len(), &mut charge)
         .unwrap()
@@ -387,7 +387,7 @@ fn finney_events_name_the_raw_signers_account() {
                 .id;
             let selected = schema.select(&[("event", wrapped)]).unwrap();
             let bytes = &encoded.value(record)[1..];
-            let program = shukuzo_core::decode::program::Program::new(&selected, 0).unwrap();
+            let program = shukuzo_core::decode::program::Program::try_new(&selected, 0).unwrap();
             let (builder, rest) = program
                 .decoder(1, bytes.len(), &mut charge)
                 .unwrap()

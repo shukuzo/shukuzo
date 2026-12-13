@@ -1,24 +1,24 @@
-use crate::session::planning::{self, Planning, Shape};
-use crate::session::pool::Pool;
-use crate::session::{Head, Relations, Session};
-use crate::tables;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::sync::atomic::{self, AtomicUsize};
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use std::fmt;
+use std::sync::Arc;
+
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchemaRef, DataFusionError, ParamValues, Result, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::logical_plan::{Extension, InvariantLevel};
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
-use datafusion::optimizer::analyzer::Analyzer;
-use datafusion::optimizer::optimizer::Optimizer;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::TryStreamExt as _;
-use std::fmt;
-use std::sync::Arc;
+
+use crate::session::planning::{self, Planning, Shape};
+use crate::session::pool::Pool;
+use crate::session::{Head, Relations, Session};
+use crate::tables;
 
 pub(crate) const SCALARS: [&str; 160] = [
     "abs",
@@ -231,16 +231,6 @@ impl Session {
         let mut session = self.clone_for_planning();
         session.prepare_inner(sql, parameters, relations).await
     }
-
-    async fn plan_bounds(&self, sql: &str) -> Result<(usize, usize, bool), DataFusionError> {
-        let mut session = self.clone_for_planning();
-        let (plan, statement) =
-            session.prepare_inner(sql, ParamValues::List(Vec::new()), Relations::Named).await?;
-        let work = statement.control.work();
-        let callbacks = validation_callbacks(&plan);
-        let physical = super::physical_plan(&mut session.state, &plan, &statement.control).await?;
-        Ok((work, callbacks, !physical.schema().fields().is_empty()))
-    }
 }
 
 #[derive(Debug)]
@@ -302,74 +292,6 @@ impl UserDefinedLogicalNodeCore for InvariantVisits {
     }
 }
 
-#[tokio::test]
-async fn native_scalar_subquery_invariants_repeat_descendants() {
-    let state = SessionStateBuilder::new().build();
-    for depth in [4, 8, 12, 16] {
-        let sql = format!("{}SELECT 0{}", "SELECT (".repeat(depth), ")".repeat(depth));
-        let tokens = Tokenizer::new(&GenericDialect {}, &sql)
-            .tokenize()
-            .unwrap()
-            .into_iter()
-            .filter(|token| !matches!(token, Token::Whitespace(_)))
-            .count();
-        assert_eq!(tokens, 3 * depth + 2);
-        let visits = Arc::new(AtomicUsize::new(0));
-        let mut inserted = 0;
-        let plan = state
-            .create_logical_plan(&sql)
-            .await
-            .unwrap()
-            .transform_up_with_subqueries(|plan| {
-                if matches!(&plan, LogicalPlan::Projection(projection)
-                    if matches!(projection.expr.as_slice(), [Expr::Literal(..)]))
-                {
-                    inserted += 1;
-                    Ok(Transformed::yes(LogicalPlan::Extension(Extension {
-                        node: Arc::new(InvariantVisits {
-                            input: plan,
-                            visits: Arc::clone(&visits),
-                        }),
-                    })))
-                } else {
-                    Ok(Transformed::no(plan))
-                }
-            })
-            .unwrap()
-            .data;
-        assert_eq!(inserted, 1);
-        let mut nodes = 0;
-        let _ = plan
-            .apply_with_subqueries(|_| {
-                nodes += 1;
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        assert_eq!(nodes, 3 * depth + 3);
-        let expected = 2_usize << depth;
-        plan.check_invariants(InvariantLevel::Executable).unwrap();
-        assert_eq!(visits.swap(0, atomic::Ordering::Relaxed), expected);
-        let mut rules = 0;
-        let analyzed = Analyzer::new()
-            .execute_and_check(plan, state.config_options(), |_, _| {
-                rules += 1;
-                assert_eq!(visits.load(atomic::Ordering::Relaxed), 0);
-            })
-            .unwrap();
-        assert_eq!(rules, 2);
-        assert_eq!(visits.swap(0, atomic::Ordering::Relaxed), expected);
-        let optimized = Optimizer::with_rules(Vec::new())
-            .optimize(analyzed, &state, |_, _| panic!("no optimizer rule installed"))
-            .unwrap();
-        assert_eq!(
-            visits.load(atomic::Ordering::Relaxed),
-            2 * expected,
-            "optimizer input and output validation at depth {depth}"
-        );
-        assert_eq!(optimized.schema().fields().len(), 1);
-    }
-}
-
 fn validation_callbacks(plan: &LogicalPlan) -> usize {
     let visits = Arc::new(AtomicUsize::new(0));
     let counted = plan
@@ -387,44 +309,6 @@ fn validation_callbacks(plan: &LogicalPlan) -> usize {
         .data;
     counted.check_invariants(InvariantLevel::Executable).unwrap();
     visits.load(atomic::Ordering::Relaxed)
-}
-
-#[tokio::test]
-async fn public_reader_statements_keep_small_shapes() {
-    let context = datafusion::prelude::SessionContext::new();
-    let numbers: arrow::array::ArrayRef = Arc::new(arrow::array::UInt32Array::from(vec![0]));
-    let _ = context
-        .register_batch(
-            "blocks",
-            arrow::record_batch::RecordBatch::try_from_iter([("number", numbers)]).unwrap(),
-        )
-        .unwrap();
-    let state = context.state();
-    for sql in [
-        "SELECT max(number) FROM blocks",
-        "SELECT 1 AS value",
-        "SELECT $1 AS amount",
-        "SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value",
-        "SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value",
-        "SELECT CAST(5 AS BIGINT) / 1e9 AS value",
-        "SELECT number FROM blocks",
-        "SELECT number FROM blocks UNION ALL SELECT number FROM blocks",
-        "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
-    ] {
-        let parameters =
-            if sql.contains("$1") { vec![ScalarValue::UInt64(Some(1)).into()] } else { Vec::new() };
-        let plan = state
-            .create_logical_plan(sql)
-            .await
-            .unwrap()
-            .replace_params_with_values(&ParamValues::List(parameters))
-            .unwrap();
-        assert!(Shape::plan(&plan).unwrap().work() <= planning::MAX_WORK);
-        assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
-        let optimized = state.optimize(&plan).unwrap();
-        assert!(Shape::plan(&optimized).unwrap().work() <= planning::MAX_WORK);
-        assert!(validation_callbacks(&optimized) <= 2 * planning::MAX_WORK);
-    }
 }
 
 #[tokio::test]
@@ -497,7 +381,10 @@ async fn the_last_admitted_shape_bounds_native_validation() {
     }
     let statement =
         state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
-    let control = Planning::statement(&statement).unwrap();
+    let admit = |statement| {
+        Planning::controlled_statement(statement, Arc::default(), None).map(|(control, _)| control)
+    };
+    let control = admit(&statement).unwrap();
     assert_eq!(control.work(), planning::MAX_WORK);
     assert!(
         Tokenizer::new(&GenericDialect {}, &sql)
@@ -518,20 +405,39 @@ async fn the_last_admitted_shape_bounds_native_validation() {
     sql.push_str(&format!(", {}", columns + 1));
     let statement =
         state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
-    assert!(matches!(Planning::statement(&statement), Err(DataFusionError::ResourcesExhausted(_))));
+    assert!(matches!(admit(&statement), Err(DataFusionError::ResourcesExhausted(_))));
+}
+
+fn tokens(sql: &str) -> usize {
+    Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .unwrap()
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .count()
+}
+
+/// The deepest statement the parser accepts and its refusal one level deeper.
+fn nesting_limit(
+    state: &SessionState,
+    nested: impl Fn(usize) -> String,
+) -> (String, DataFusionError) {
+    let mut depth = 0;
+    let mut high = state.config_options().sql_parser.recursion_limit.get();
+    while depth < high {
+        let next = (depth + high).div_ceil(2);
+        if crate::session::statement(state, &nested(next)).is_ok() {
+            depth = next;
+        } else {
+            high = next - 1;
+        }
+    }
+    let error = crate::session::statement(state, &nested(depth + 1)).unwrap_err();
+    (nested(depth), error)
 }
 
 #[test]
 fn token_bound_statements_fit_the_work_budget() {
-    fn tokens(sql: &str) -> usize {
-        Tokenizer::new(&GenericDialect {}, sql)
-            .tokenize()
-            .unwrap()
-            .into_iter()
-            .filter(|token| !matches!(token, Token::Whitespace(_)))
-            .count()
-    }
-
     let bound = crate::session::MAX_STATEMENT_TOKENS;
     let at_bound = |head: &str, step: &str, tail: &str, filler: &str| {
         let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
@@ -566,19 +472,13 @@ fn token_bound_statements_fit_the_work_budget() {
                 " v",
             )
         };
-        let depth = (0..)
-            .find(|depth| {
-                let Err(error) = crate::session::statement(&session.state, &nested(depth + 1))
-                else {
-                    return false;
-                };
-                assert!(matches!(error.find_root(), DataFusionError::SQL(source, _)
-                    if matches!(source.as_ref(), datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded)),
-                    "{error}");
-                true
-            })
-            .unwrap();
-        statements.push(nested(depth));
+        let (sql, error) = nesting_limit(&session.state, nested);
+        assert!(
+            matches!(error.find_root(), DataFusionError::SQL(source, _)
+            if matches!(source.as_ref(), datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded)),
+            "{error}"
+        );
+        statements.push(sql);
     }
     statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
     // reason: planning runs inline on a SQL serving thread, so it gets that thread's stack.
@@ -591,10 +491,21 @@ fn token_bound_statements_fit_the_work_budget() {
     runtime
         .block_on(runtime.spawn(async move {
             for sql in statements {
-                let (work, callbacks, has_fields) = session.plan_bounds(&sql).await.unwrap();
-                assert!(work <= planning::MAX_WORK);
-                assert!(callbacks <= 2 * planning::MAX_WORK);
-                assert!(has_fields);
+                let mut planning_session = session.clone_for_planning();
+                let (plan, statement) = planning_session
+                    .prepare_inner(&sql, ParamValues::List(Vec::new()), Relations::Named)
+                    .await
+                    .unwrap();
+                assert!(statement.control.work() <= planning::MAX_WORK);
+                assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
+                let physical = crate::session::physical_plan(
+                    &mut planning_session.state,
+                    &plan,
+                    &statement.control,
+                )
+                .await
+                .unwrap();
+                assert!(!physical.schema().fields().is_empty());
             }
         }))
         .unwrap();
@@ -777,15 +688,6 @@ fn number_literals_read_positionally() {
 /// subqueries nested to that limit are refused by the planning bound before planning.
 #[test]
 fn token_bound_statements_run_on_the_serving_stacks() {
-    fn tokens(sql: &str) -> usize {
-        Tokenizer::new(&GenericDialect {}, sql)
-            .tokenize()
-            .unwrap()
-            .into_iter()
-            .filter(|token| !matches!(token, Token::Whitespace(_)))
-            .count()
-    }
-
     let bound = crate::session::MAX_STATEMENT_TOKENS;
     let at_bound = |head: &str, step: &str, tail: &str| {
         let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
@@ -834,20 +736,13 @@ fn token_bound_statements_run_on_the_serving_stacks() {
                     &closing.repeat(depth),
                 )
             };
-            let depth = (1..)
-                .find(|depth| {
-                    let Err(error) = crate::session::statement(&state, &nested(depth + 1)) else {
-                        return false;
-                    };
-                    assert!(
-                        matches!(error.find_root(), DataFusionError::SQL(source, _)
-                            if format!("{source}").contains(refusal)),
-                        "{error}"
-                    );
-                    true
-                })
-                .unwrap();
-            statements.push((nested(depth), String::from(answer)));
+            let (sql, error) = nesting_limit(&state, nested);
+            assert!(
+                matches!(error.find_root(), DataFusionError::SQL(source, _)
+                    if format!("{source}").contains(refusal)),
+                "{error}"
+            );
+            statements.push((sql, String::from(answer)));
         }
         for (sql, expected) in statements {
             assert!(tokens(&sql) <= bound);

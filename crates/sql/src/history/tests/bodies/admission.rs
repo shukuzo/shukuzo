@@ -231,17 +231,110 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
     }
 }
 
-/// A scan holds the charged decoder of a selected storage member until its plan is gone.
+/// A scan holds each selected decoder's charge until its plan is gone.
 #[tokio::test]
 async fn held_value_programs_are_charged_to_the_selection() {
-    check_held_programs(ProgramSource::Storage).await;
-}
-
-/// A scan's selection charges the extrinsic programs it holds to its reservation, which releases
-/// them with the plan.
-#[tokio::test]
-async fn held_extrinsic_value_programs_are_charged_to_the_selection() {
-    check_held_programs(ProgramSource::Bodies).await;
+    let (_directory, store) = store();
+    let head = Head::new(store);
+    for relation in [ProgramSource::Storage, ProgramSource::Bodies] {
+        let changes = format!("table_changes('Ledger.Record', {FIRST}, {})", FIRST + BLOCKS - 1);
+        let (projection, table): (&str, &str) = if relation == ProgramSource::Storage {
+            ("value.phase", &changes)
+        } else {
+            ("call.name", "extrinsics")
+        };
+        let tracked = Arc::new(TrackConsumersPool::new(
+            GreedyMemoryPool::new(64 << 20),
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        let pool: Arc<dyn MemoryPool> = tracked.clone();
+        let declared = head.declared(None).unwrap().unwrap();
+        let session = head.served(&declared, Arc::clone(&pool)).unwrap();
+        let before = pool.reserved();
+        let (logical, _) = session
+            .prepare(
+                &format!(
+                    "SELECT block, {projection} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
+                    FIRST + BLOCKS - 1
+                ),
+                datafusion::common::ParamValues::List(Vec::new()),
+                false,
+            )
+            .await
+            .unwrap();
+        let physical = session.state().create_physical_plan(&logical).await.unwrap();
+        let mut selections = Vec::new();
+        let _ = physical
+            .apply(|plan| {
+                if let Some(scan) = plan.downcast_ref::<Scan>() {
+                    selections.push(scan.source.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        let [source] = selections.as_slice() else {
+            panic!("one history scan, not {}", selections.len());
+        };
+        let Selection { _memory: memory, programs } = source.selection.as_ref().unwrap();
+        let typed = &source.inputs.first().unwrap().typed;
+        let typed = typed.as_ref().unwrap();
+        let full = if relation == ProgramSource::Storage {
+            typed.declared.storage.as_ref().unwrap().value().field()
+        } else {
+            typed.declared.extrinsics.as_ref().unwrap().field()
+        };
+        let narrowed = crate::history::compiled(programs, &typed.declared.identity).unwrap();
+        let mut paths = Vec::new();
+        selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
+        let held: usize = programs
+            .iter()
+            .map(|(_, selected)| match (&relation, selected.as_ref()) {
+                (ProgramSource::Storage, Selected::Storage { program, .. }) => {
+                    program.retained_bytes()
+                }
+                (ProgramSource::Bodies, Selected::Extrinsics { selection, .. }) => {
+                    selection.retained_bytes()
+                }
+                (ProgramSource::Storage, Selected::Extrinsics { selection: _ })
+                | (ProgramSource::Bodies, Selected::Storage { program: _ }) => {
+                    panic!("the selection must decode the requested program kind")
+                }
+            })
+            .sum();
+        assert!(held > 0);
+        if relation == ProgramSource::Storage {
+            let allocation =
+                Arc::new(MemoryConsumer::new("storage value programs").register(&pool));
+            assert_eq!(allocation.size(), 0);
+            let compiled = crate::history::programs(&source.inputs, &paths, &allocation).unwrap();
+            assert_eq!(allocation.size(), held);
+            drop((compiled, allocation));
+        }
+        let metrics: Vec<_> = tracked
+            .metrics()
+            .into_iter()
+            .filter(|metric| metric.name == memory.consumer().name())
+            .collect();
+        let [metric] = metrics.as_slice() else {
+            panic!("one selection consumer: {metrics:?}");
+        };
+        assert!(memory.size() >= held);
+        assert_eq!(metric.reserved, memory.size());
+        assert_eq!(
+            metric.peak, metric.reserved,
+            "the selection retains all charges made while compiling its programs"
+        );
+        let retained = Arc::clone(source);
+        let memory = Arc::downgrade(memory);
+        let programs = Arc::downgrade(programs);
+        drop((selections, physical, logical));
+        assert!(memory.strong_count() > 0);
+        assert!(programs.strong_count() > 0);
+        drop(retained);
+        assert_eq!(memory.strong_count(), 0);
+        assert_eq!(programs.strong_count(), 0);
+        assert_eq!(pool.reserved(), before, "the plan releases its programs");
+    }
 }
 
 /// The paths of `full` that `narrowed` keeps, as indices of the struct members from the root.
@@ -275,101 +368,4 @@ fn selected_paths(
 enum ProgramSource {
     Storage,
     Bodies,
-}
-
-async fn check_held_programs(relation: ProgramSource) {
-    let changes = format!("table_changes('Ledger.Record', {FIRST}, {})", FIRST + BLOCKS - 1);
-    let (projection, table): (&str, &str) = if relation == ProgramSource::Storage {
-        ("value.phase", &changes)
-    } else {
-        ("call.name", "extrinsics")
-    };
-    let (_directory, store) = store();
-    let tracked = Arc::new(TrackConsumersPool::new(
-        GreedyMemoryPool::new(64 << 20),
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let pool: Arc<dyn MemoryPool> = tracked.clone();
-    let head = Head::new(store);
-    let declared = head.declared(None).unwrap().unwrap();
-    let session = head.served(&declared, Arc::clone(&pool)).unwrap();
-    let before = pool.reserved();
-    let (logical, _) = session
-        .prepare(
-            &format!(
-                "SELECT block, {projection} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
-                FIRST + BLOCKS - 1
-            ),
-            datafusion::common::ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .unwrap();
-    let physical = session.state().create_physical_plan(&logical).await.unwrap();
-    let mut selections = Vec::new();
-    let _ = physical
-        .apply(|plan| {
-            if let Some(scan) = plan.downcast_ref::<Scan>() {
-                selections.push(scan.source.clone());
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-    let [source] = selections.as_slice() else {
-        panic!("one history scan, not {}", selections.len());
-    };
-    let Selection { _memory: memory, programs } = source.selection.as_ref().unwrap();
-    let typed = &source.inputs.first().unwrap().typed;
-    let typed = typed.as_ref().unwrap();
-    let full = if relation == ProgramSource::Storage {
-        typed.declared.storage.as_ref().unwrap().value().field()
-    } else {
-        typed.declared.extrinsics.as_ref().unwrap().field()
-    };
-    let narrowed = crate::history::compiled(programs, &typed.declared.identity).unwrap();
-    let mut paths = Vec::new();
-    selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
-    let held: usize = programs
-        .iter()
-        .map(|(_, selected)| match (&relation, selected.as_ref()) {
-            (ProgramSource::Storage, Selected::Storage { program, .. }) => program.size(),
-            (ProgramSource::Bodies, Selected::Extrinsics { selection, .. }) => selection.size(),
-            (ProgramSource::Storage, Selected::Extrinsics { selection: _ })
-            | (ProgramSource::Bodies, Selected::Storage { program: _ }) => {
-                panic!("the selection must decode the requested program kind")
-            }
-        })
-        .sum();
-    assert!(held > 0);
-    if relation == ProgramSource::Storage {
-        let allocation = Arc::new(MemoryConsumer::new("storage value programs").register(&pool));
-        assert_eq!(allocation.size(), 0);
-        let compiled = crate::history::programs(&source.inputs, &paths, &allocation).unwrap();
-        assert_eq!(allocation.size(), held);
-        drop((compiled, allocation));
-    }
-    let metrics: Vec<_> = tracked
-        .metrics()
-        .into_iter()
-        .filter(|metric| metric.name == memory.consumer().name())
-        .collect();
-    let [metric] = metrics.as_slice() else {
-        panic!("one selection consumer: {metrics:?}");
-    };
-    assert!(memory.size() >= held);
-    assert_eq!(metric.reserved, memory.size());
-    assert_eq!(
-        metric.peak, metric.reserved,
-        "the selection retains all charges made while compiling its programs"
-    );
-    let retained = Arc::clone(source);
-    let memory = Arc::downgrade(memory);
-    let programs = Arc::downgrade(programs);
-    drop((selections, physical, logical));
-    assert!(memory.strong_count() > 0);
-    assert!(programs.strong_count() > 0);
-    drop(retained);
-    assert_eq!(memory.strong_count(), 0);
-    assert_eq!(programs.strong_count(), 0);
-    assert_eq!(pool.reserved(), before, "the plan releases its programs");
 }

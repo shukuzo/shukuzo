@@ -555,7 +555,7 @@ fn body_row(
 fn index_membership_is_derived_from_signers() {
     let metadata = metadata(false);
     let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
     let row = body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
@@ -639,7 +639,7 @@ fn index_membership_is_derived_from_signers() {
 fn undecodable_signer_refuses_only_its_account_index() {
     let metadata = metadata(false);
     let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let other = Entry::Index(path(Alias::type_info()));
     let signed = body(Preamble::Signed(MultiAddress::Index(5), [37; 64], ()));
@@ -666,7 +666,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
     #[derive(Encode, TypeInfo)]
     struct Signer(Vec<Self>);
     let metadata = prefixed::<(), MultiAddress<Signer, u32>>(false, false, false);
-    let table = Arc::new(Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
     let index = Entry::Index(path(Signer::type_info()));
     let signer = Signer(vec![Signer(Vec::new())]);
     let expected = signer.encode();
@@ -700,7 +700,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
 fn signer_the_declaration_does_not_decode_refuses_its_region() {
     let metadata = metadata(false);
     let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     // A signed preamble of an extrinsic version the SDK does not know, a signed `Id` address
     // shorter than an account, a `Raw` address longer than the extrinsic and a variant
@@ -731,7 +731,7 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
 fn finalized_raw_address_signer_has_its_index_row() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
-    let table = Arc::new(Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
+    let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let mut rows = Vec::new();
     for (position, encoded) in extrinsics.iter().enumerate() {
@@ -1541,7 +1541,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
     let declarations = [(
         4091..=4095,
         Some(crate::schema::FileSchema::Extrinsics {
-            table: Arc::new(Table::new(decoded, &[0; 32]).unwrap().unwrap()),
+            table: Arc::new(Table::try_new(decoded, &[0; 32]).unwrap().unwrap()),
         }),
     )];
     let occurrences = [Occurrence::Keys, Occurrence::Events, Occurrence::Signers];

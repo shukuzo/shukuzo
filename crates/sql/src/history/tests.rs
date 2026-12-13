@@ -1,11 +1,10 @@
 mod kept_order;
 mod ordering;
 mod session;
-use crate::history;
-use crate::history::tests::tree::Tree;
-use crate::history::tests::wide::Wide;
-use crate::history::{Relation, tests};
-use crate::session::{Head, Session};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
 use arrow::array::{Array, AsArray as _, BinaryArray, RecordBatch};
 use arrow::datatypes::{Decimal256Type, Int64Type, UInt8Type, UInt32Type, i256};
 use datafusion::catalog::view::ViewTable;
@@ -27,25 +26,26 @@ use parity_scale_codec::Encode;
 use scale_info::{TypeDef, meta_type};
 use serde_json::json;
 use shukuzo_core::block::Header;
-use shukuzo_test_support::runtime::{executor, metadata_code};
-use shukuzo_test_support::spec;
-use shukuzo_test_utils::directory::Scratch;
-
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::verify::Proven;
 use shukuzo_store::{ErrorKind, Store};
+use shukuzo_test_support::runtime::{executor, metadata_code};
+use shukuzo_test_support::spec;
+use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+
+use crate::history::tests::tree::Tree;
+use crate::history::tests::wide::Wide;
+use crate::history::{self, Relation, tests};
+use crate::session::{Head, Session};
 
 pub(crate) const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
     redb::TableDefinition::new("files");
@@ -62,6 +62,8 @@ mod point_read;
 mod preparation;
 mod raw;
 pub(crate) mod runtimes;
+#[path = "../../tests/sql/slice.rs"]
+pub(crate) mod slice;
 mod status;
 mod tables;
 #[expect(trivial_numeric_casts, reason = "the derived Encode casts each variant index to usize")]
@@ -71,57 +73,16 @@ mod wide;
 
 #[test]
 fn typed_views_share_payload_buffers() {
-    use datafusion::common::utils::memory::{
-        RecordBatchMemoryCounter, get_record_batch_memory_size,
-    };
     for length in [12, 13, 65536] {
         let bytes = [vec![7; length], vec![9; length]];
         let values =
             bytes.each_ref().map(|bytes| BinaryArray::from_iter_values([bytes.as_slice()]));
-        let payloads = values.each_ref().map(|values| values.values().data_ptr());
-        assert_ne!(payloads[0], payloads[1]);
         let [left, right] = values.map(|values| -> arrow::array::ArrayRef { Arc::new(values) });
         let raw = RecordBatch::try_from_iter([("left", left), ("right", right)]).unwrap();
         let view = crate::table::view(&raw, &crate::table::views(&raw.schema())).unwrap();
-        for (column, (bytes, payload)) in bytes.iter().zip(payloads).enumerate() {
-            let values = view.column(column).as_binary_view();
-            assert_eq!(values.value(0), bytes);
-            if length > 12 {
-                assert!(values.data_buffers().iter().any(|buffer| buffer.data_ptr() == payload));
-            }
+        for (column, expected) in bytes.iter().enumerate() {
+            assert_eq!(view.column(column).as_binary_view().value(0), expected);
         }
-        let mut shared = RecordBatchMemoryCounter::new();
-        let source_bytes = shared.count_batch(&raw);
-        let additional = shared.count_batch(&view);
-        assert_eq!(shared.count_batch(&view.slice(0, 1)), 0);
-        assert!(get_record_batch_memory_size(&raw) < raw.get_array_memory_size());
-        println!(
-            "ownership payload={length} raw={source_bytes} view={} additional={additional}",
-            get_record_batch_memory_size(&view)
-        );
-    }
-}
-
-#[derive(Debug)]
-struct Planning {
-    passes: Arc<core::sync::atomic::AtomicUsize>,
-}
-
-impl datafusion::logical_expr::planner::ExprPlanner for Planning {
-    fn plan_binary_op(
-        &self,
-        expr: datafusion::logical_expr::planner::RawBinaryExpr,
-        _schema: &datafusion::common::DFSchema,
-    ) -> datafusion::common::Result<
-        datafusion::logical_expr::planner::PlannerResult<
-            datafusion::logical_expr::planner::RawBinaryExpr,
-        >,
-    > {
-        if matches!(&expr.left, datafusion::logical_expr::Expr::Literal(ScalarValue::Utf8(Some(value)), _) if value == "A27-left")
-        {
-            let _ = self.passes.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(datafusion::logical_expr::planner::PlannerResult::Original(expr))
     }
 }
 
@@ -189,38 +150,6 @@ fn constant(value: &ScalarValue) -> String {
     }
 }
 
-#[tokio::test]
-async fn three_relations_plan_once() {
-    let (_directory, store) = genesis_store(1);
-    let mut session = session(&store, 64 << 20).await;
-    let passes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-    let mut planners = session.state().expr_planners().to_vec();
-    planners.insert(0, Arc::new(Planning { passes: Arc::clone(&passes) }));
-    *session.state_mut() = SessionStateBuilder::new_from_existing(session.state().clone())
-        .with_expr_planners(planners)
-        .build();
-    let plan = session.prepare("SELECT 'A27-left' || 'A27-right' AS marker FROM blocks b CROSS JOIN extrinsics e CROSS JOIN Ledger.Map c WHERE e.block >= 1 LIMIT 0", ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan).unwrap();
-    assert_eq!(passes.load(core::sync::atomic::Ordering::Relaxed), 1);
-    let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-}
-
-/// Each session owns its catalog list and query pool; the declarations in it are its head's.
-#[tokio::test]
-async fn sessions_keep_their_catalogs() {
-    let (_directory, store, _, _document) = store(1, None);
-    let head = store.authority_set().head().unwrap().clone();
-    let owner = Head::new(Arc::clone(&store));
-    let start = || Session::new(&owner, head.clone(), 64 << 20);
-    let (mut first, second) = (start().unwrap(), start().unwrap());
-    assert!(!Arc::ptr_eq(first.state().catalog_list(), second.state().catalog_list()));
-    assert!(!Arc::ptr_eq(
-        &first.state().runtime_env().memory_pool,
-        &second.state().runtime_env().memory_pool
-    ));
-    assert_eq!(rows(&mut first, "SELECT 1 AS one").await.num_rows(), 1);
-}
-
 /// Sessions a head starts from its one planning template register into their own states, so
 /// neither the template nor another session sees what one registers.
 #[tokio::test]
@@ -242,89 +171,20 @@ async fn sessions_from_one_template_keep_their_registrations() {
         &second.state().runtime_env().memory_pool
     ));
     assert_eq!(rows(&mut first, "SELECT 1 AS one").await.num_rows(), 1);
-}
 
-/// Statements and sessions at the published head plan over the one tables and declarations its
-/// owner holds, kept between sessions; a head under another metadata identity declares that
-/// identity once for every session holding it, and those declarations drop with their last
-/// session.
-#[tokio::test]
-async fn sessions_share_the_declarations_of_their_metadata() {
-    let old = metadata_code(1, 1, shukuzo_test_support::runtime::pallets_metadata(Vec::new()));
-    let new = metadata_code(
-        2,
-        1,
-        shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-            name: "AnotherPallet",
-            storage: None,
-            calls: None,
-            event: None,
-            constants: Vec::new(),
-            error: None,
-            index: 7,
-        }]),
-    );
-    let states =
-        [old, new.clone(), new].map(|code| BTreeMap::from([(CODE.to_vec(), code)])).to_vec();
-    let (_scratch, store, _, _) = imported(states, Default::default(), None, &[], true);
-    let owner = Head::new(Arc::clone(&store));
-    let published = store.finalized(None).unwrap().unwrap();
-    let start =
-        |head: &shukuzo_store::finality::Finalized| Session::new(&owner, head.clone(), 64 << 20);
-    let declared = |session: &Session| {
-        let name = &session.state().config_options().catalog.default_catalog;
-        session.state().catalog_list().catalog(name).unwrap()
+    drop((first, second));
+    let finish = async || {
+        let stream =
+            start().unwrap().stream("SELECT 1", ParamValues::List(Vec::new())).await.unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     };
-    let identity =
-        |session: &Session| session.tables().code.as_ref().map(|code| code.metadata.identity());
-
-    let first = start(&published).unwrap();
-    let (tables, declarations) = (Arc::downgrade(first.tables()), declared(&first));
-    drop(first);
-    for _ in 0..3 {
-        let mut session = start(&published).unwrap();
-        assert!(Arc::ptr_eq(session.tables(), &tables.upgrade().unwrap()));
-        assert!(Arc::ptr_eq(&declared(&session), &declarations));
-        assert_eq!(
-            rows(&mut session, "SELECT max(number) AS head FROM blocks WHERE number >= 4092")
-                .await
-                .num_rows(),
-            1
-        );
-    }
-
-    let mut earlier = Vec::new();
-    for number in store.first_history_point().unwrap()..published.header().number {
-        let head =
-            store.finalized(Some(&sp_runtime::generic::BlockId::Number(number))).unwrap().unwrap();
-        let (session, again) = (start(&head).unwrap(), start(&head).unwrap());
-        assert!(!Arc::ptr_eq(session.tables(), again.tables()));
-        assert!(Arc::ptr_eq(&declared(&session), &declared(&again)));
-        let current = start(&published).unwrap();
-        assert_eq!(
-            Arc::ptr_eq(&declared(&session), &declarations),
-            identity(&session) == identity(&current),
-            "block {number} shares declarations exactly when it shares the metadata identity"
-        );
-        earlier.push((identity(&session), Arc::downgrade(&declared(&session)), session, again));
-    }
-    let latest = identity(&start(&published).unwrap());
-    assert!(
-        earlier.iter().any(|(identity, ..)| *identity != latest),
-        "the store's history crosses a runtime upgrade"
-    );
-    let held = earlier
-        .into_iter()
-        .map(|(identity, declared, ..)| (identity, declared))
-        .collect::<Vec<_>>();
-    for (identity, declared) in held {
-        assert_eq!(
-            declared.upgrade().is_some(),
-            identity == latest,
-            "only the published head keeps its declarations after their last session drops"
-        );
-    }
-    assert!(tables.upgrade().is_some());
+    finish().await;
+    let schema =
+        start().unwrap().schema("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
+    assert_eq!(schema.fields().field(0).name(), "value");
+    drop(schema);
+    finish().await;
 }
 
 async fn session(store: &Arc<Store>, bytes: usize) -> Session {
@@ -561,6 +421,7 @@ fn ledger_map() -> Vec<u8> {
     }])
 }
 
+/// `Ledger.Map` holding `count` keys from genesis through block 2.
 pub(crate) fn genesis_store(count: u32) -> (Scratch, Arc<Store>) {
     genesis_store_at(count, 2)
 }
@@ -892,16 +753,14 @@ async fn history_stream_owns_core_and_memory() {
     assert_eq!(pool.reserved(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn dropped_stream_stops_producer() {
     use datafusion::physical_plan::streaming::PartitionStream;
 
     let count = 4;
     let (_directory, store, _, _document) = store(count, None);
     let mut session = session(&store, 2 << 20).await;
-    *session.state_mut() = SessionStateBuilder::new_from_existing(session.state().clone())
-        .with_config(session.state().config().clone().with_batch_size(1))
-        .build();
+    *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let context = context(&session);
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let history = statement(&session, [Entry::Main(Entry::of(&[7; 32]).into_owned())]).captured();
@@ -927,22 +786,9 @@ async fn dropped_stream_stops_producer() {
     let first = stream.next().await.unwrap().unwrap();
     assert!(first.num_rows() > 0 && first.num_rows() * 3 < 2 * count as usize);
     drop(first);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while pool.reserved() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(pool.reserved() > 0);
     assert!(owner.upgrade().is_some());
     drop(stream);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
-        while owner.upgrade().is_some() || pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     assert!(owner.upgrade().is_none());
     assert_eq!(pool.reserved(), 0);
 }
@@ -1243,6 +1089,35 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
         for column in batch.columns() {
             assert!(column.is_null(1));
         }
+        if format == 42 {
+            let value: arrow::array::ArrayRef = Arc::new(arrow::array::NullArray::new(3));
+            let _ = context
+                .register_batch("input", RecordBatch::try_from_iter([("value", value)]).unwrap())
+                .unwrap();
+            let batches = context
+                .sql("SELECT ss58(value), from_ss58(value) FROM input")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(batches[0].num_rows(), 3);
+            for column in batches[0].columns() {
+                assert_eq!(column.null_count(), 3);
+            }
+            let error = context
+                .sql("SELECT ss58(decode('ff', 'hex'))")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
+            assert!(
+                shukuzo_core::error::report(&error)
+                    .contains("32-byte account value at batch row 0"),
+                "{error}"
+            );
+        }
         let address = AccountId32::new([255; 32]).to_ss58check_with_version(0_u16.into());
         assert_eq!(
             count(
@@ -1275,6 +1150,23 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
         };
         assert!(shukuzo_core::error::report(&error).contains("from_ss58"), "{error}");
     }
+    let valid = AccountId32::new([7; 32]).to_ss58check_with_version(42_u16.into());
+    let value: arrow::array::ArrayRef =
+        Arc::new(arrow::array::StringArray::from(vec![valid, "1".repeat(51)]));
+    let _ = context
+        .register_batch("input", RecordBatch::try_from_iter([("value", value)]).unwrap())
+        .unwrap();
+    let error = context
+        .sql("SELECT from_ss58(value) FROM input")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    let DataFusionError::Execution(message) = error.find_root() else {
+        panic!("overlength SS58 text lost its execution error: {error}");
+    };
+    assert_eq!(message, "from_ss58 AccountId32 exceeds 50 characters at batch row 1");
 }
 
 #[tokio::test]

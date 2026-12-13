@@ -1,14 +1,13 @@
 use shukuzo_core::merkle::{Entry, Key, Row, StorageBytes};
+use sp_trie::{LayoutV1, TrieDBBuilder};
+use trie_db::TrieDBNodeIterator;
+use trie_db::node::{Node, Value};
 
 pub(crate) fn merkle_from_trie(
     db: &sp_trie::MemoryDB<sp_core::Blake2Hasher>,
     root: &sp_core::H256,
     entries: &[Vec<u8>],
 ) -> shukuzo_core::merkle::MerkleValues {
-    use sp_trie::{LayoutV1, TrieDBBuilder};
-    use trie_db::TrieDBNodeIterator;
-    use trie_db::node::{Node, Value};
-
     let trie = TrieDBBuilder::<LayoutV1<sp_core::Blake2Hasher>>::new(db, root).build();
     let mut rows = Vec::new();
     for key in entries {

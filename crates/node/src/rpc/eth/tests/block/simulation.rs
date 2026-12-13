@@ -158,21 +158,6 @@ async fn call_admits_code_and_storage_overrides_at_the_remaining_input_budget() 
 }
 
 #[tokio::test]
-async fn a_full_replacement_at_the_tombstone_limit_releases_its_reservation() {
-    let (rpc, MeasuredInput { budget, peak }, _node) = ethereum_call(3);
-    let params = call(json!({(format!("{:#x}", H160::repeat_byte(1))): {"state": {}}}));
-    assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
-    let required = peak.load(Ordering::Relaxed);
-    let hold = budget.charge(budget.limit() - required).unwrap();
-
-    assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
-
-    assert_eq!(budget.remaining(), required);
-    drop(hold);
-    assert_eq!(budget.remaining(), budget.limit());
-}
-
-#[tokio::test]
 async fn a_refused_replacement_releases_every_tombstone_and_retries_identically() {
     let params = call(json!({(format!("{:#x}", H160::repeat_byte(1))): {"state": {}}}));
     let (smaller, MeasuredInput { budget: _, peak: smaller_peak }, _smaller_node) =
@@ -202,6 +187,11 @@ async fn a_refused_replacement_releases_every_tombstone_and_retries_identically(
             assert_eq!(value, vec![slot; H256::len_bytes()]);
         }
     }
+    drop(hold);
+    assert_eq!(budget.remaining(), budget.limit());
+    let hold = budget.charge(budget.limit() - three_and_eof).unwrap();
+    assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
+    assert_eq!(budget.remaining(), three_and_eof);
     drop(hold);
     assert_eq!(budget.remaining(), budget.limit());
 }
@@ -421,27 +411,6 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
 }
 
 #[tokio::test]
-async fn a_failed_pending_block_runtime_call_names_the_operation() {
-    let node = native(false);
-    let simulation = crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.pool),
-        Arc::new(Budget::new(1 << 20).unwrap()),
-    );
-    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
-    let code = runtime::module(&exports(11, 6));
-    let _ = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
-    let answer = response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
-    assert_eq!(answer["error"]["code"], -32603);
-    assert!(
-        answer["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("Fetch pending Ethereum block failed")
-    );
-}
-
-#[tokio::test]
 async fn a_pending_block_requires_serving_capacity_before_running() {
     let node = native(false);
     let simulation = crate::rpc::tests::simulation(
@@ -451,6 +420,16 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     );
     let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     let mut exports = exports(11, 6).to_vec();
+    let code = runtime::module(&exports);
+    let _ = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
+    let answer = response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    assert_eq!(answer["error"]["code"], -32603);
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Fetch pending Ethereum block failed")
+    );
     exports.extend([
         (
             "EthereumRuntimeRPCApi_pending_block",

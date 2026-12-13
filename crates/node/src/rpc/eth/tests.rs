@@ -24,7 +24,6 @@ use shukuzo_test_support::network::{Peer, peer, unbound_peer};
 const ANSWER: Duration = Duration::from_secs(3);
 
 mod block;
-mod occurrences;
 mod peers;
 mod read;
 pub(crate) use read::import_storage;
@@ -79,51 +78,6 @@ async fn raw_response(module: &RpcModule<()>, request: &str) -> Value {
     assert_eq!(response["jsonrpc"], "2.0");
     assert_eq!(response["id"], 1);
     response
-}
-
-async fn waiting_http(
-    address: core::net::SocketAddr,
-    request: &Value,
-    pool: &Arc<tokio::sync::Semaphore>,
-    registry: &substrate_prometheus_endpoint::Registry,
-) -> Value {
-    let held = Arc::clone(pool).try_acquire_owned().unwrap();
-    let started = || {
-        registry
-            .gather()
-            .iter()
-            .filter(|family| family.get_name() == "substrate_rpc_calls_started")
-            .flat_map(|family| family.get_metric())
-            .map(|metric| metric.get_counter().get_value())
-            .sum::<f64>()
-    };
-    let before = started();
-    let host = address.to_string();
-    let mut answer = Box::pin(crate::rpc::server::tests::http(
-        address,
-        http::Method::POST,
-        "/",
-        &host,
-        bytes::Bytes::from(request.to_string()),
-    ));
-    tokio::time::timeout(ANSWER, async {
-        loop {
-            assert!(
-                futures::poll!(answer.as_mut()).is_pending(),
-                "the read must wait while the serving permit is held"
-            );
-            if started() > before {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(held);
-    let answer = tokio::time::timeout(ANSWER, answer).await.unwrap();
-    assert_eq!(answer.status(), http::StatusCode::OK);
-    serde_json::from_slice(answer.body()).unwrap()
 }
 
 async fn result(module: &RpcModule<()>, method: &str, params: Value) -> Value {
@@ -301,6 +255,17 @@ async fn uncle_by_hash_and_index_is_null_after_parameter_decoding() {
     invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), -1])).await;
     invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!(["0x00", 0])).await;
     invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero()])).await;
+    let answer =
+        response(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), "bad"])).await;
+    assert!(answer.get("result").is_none());
+    assert_eq!(
+        answer["error"],
+        json!({
+            "code": -32602,
+            "message": "Invalid params",
+            "data": "Invalid index: invalid digit found in string at line 1 column 5"
+        })
+    );
 }
 
 #[tokio::test]
@@ -314,11 +279,6 @@ async fn uncle_by_number_and_index_is_null_after_parameter_decoding() {
     }
     invalid(&rpc, "eth_getUncleByBlockNumberAndIndex", json!(["latest", "0xg"])).await;
     invalid(&rpc, "eth_getUncleByBlockNumberAndIndex", json!([null, 0])).await;
-}
-
-#[tokio::test]
-async fn selector_and_index_objects_do_not_become_numbers() {
-    let rpc = stateless();
     for parameters in [
         r#"["latest",{"$serde_json::private::Number":"1"}]"#,
         r#"[{"$serde_json::private::Number":"1"},0]"#,
@@ -330,58 +290,6 @@ async fn selector_and_index_objects_do_not_become_numbers() {
         assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
         assert_eq!(answer["error"]["message"], "Invalid params");
     }
-}
-
-#[tokio::test]
-async fn selectors_validate_fields_before_a_duplicate_can_replace_them() {
-    let rpc = stateless();
-    for selector in [
-        r#"{"blockNumber":"invalid","blockNumber":"0x1"}"#,
-        r#"{"blockNumber":false,"blockNumber":"0x1"}"#,
-        r#"{"blockHash":"invalid","blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}"#,
-        r#"{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000","requireCanonical":"invalid","requireCanonical":true}"#,
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getUncleCountByBlockNumber","params":[{selector}]}}"#
-        );
-        let answer = raw_response(&rpc, &request).await;
-        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
-        assert_eq!(answer["error"]["message"], "Invalid params");
-    }
-}
-
-#[tokio::test]
-async fn selectors_reject_each_repeated_member() {
-    let rpc = stateless();
-    let mut observed = Vec::new();
-    for (name, selector) in [
-        ("blockNumber", r#"{"blockNumber":"0x1","blockNumber":"0x2"}"#),
-        (
-            "blockHash",
-            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockHash":"0x2222222222222222222222222222222222222222222222222222222222222222"}"#,
-        ),
-        (
-            "requireCanonical",
-            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","requireCanonical":false,"requireCanonical":true}"#,
-        ),
-    ] {
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getUncleCountByBlockNumber","params":[{selector}]}}"#
-        );
-        let answer = raw_response(&rpc, &request).await;
-        let prefix = format!("duplicate field `{name}`");
-        let duplicate =
-            answer["error"]["data"].as_str().is_some_and(|data| data.starts_with(&prefix));
-        observed.push((name, answer["error"]["code"].as_i64(), duplicate));
-    }
-    assert_eq!(
-        observed,
-        [
-            ("blockNumber", Some(-32602), true),
-            ("blockHash", Some(-32602), true),
-            ("requireCanonical", Some(-32602), true),
-        ]
-    );
 }
 
 #[tokio::test]
@@ -455,6 +363,10 @@ async fn send_transaction_reports_no_signer_after_request_decoding() {
     for request in [
         json!({}),
         json!({"from":H160::zero(),"to":H160::zero(),"value":"0x1","nonce":"0x0", "gas":"0x5208", "gasPrice":"0x1", "data":"0x00", "input":"0x00", "unknown":true}),
+        json!({"chainId":"0x1"}),
+        json!({"chainId":"0x0000000000000001"}),
+        json!({"chainId":"0xffffffffffffffff"}),
+        json!({"chainId":"0000000000000001"}),
         json!({"chainId":"0x1","type":"0x4", "accessList":[{"address":H160::zero(),"storageKeys":[H256::zero()]}],
             "authorizationList":[{"chainId":1,"address":H160::zero(),"nonce":"0x0","yParity":false,"r":H256::zero(),"s":H256::zero()}]}),
     ] {
@@ -470,15 +382,12 @@ async fn send_transaction_reports_no_signer_after_request_decoding() {
         json!({"accessList":[{}]}),
         json!({"authorizationList":[{"chainId":"0x1"}]}),
         json!({"chainId":"0x10000000000000000"}),
+        json!({"chainId":"0x00000000000000001"}),
+        json!({"chainId":"00000000000000001"}),
     ] {
         invalid(&rpc, "eth_sendTransaction", json!([request])).await;
     }
     invalid(&rpc, "eth_sendTransaction", json!([])).await;
-}
-
-#[tokio::test]
-async fn send_transaction_rejects_duplicate_fields_before_signing() {
-    let rpc = stateless();
     for request in [
         r#"{"gas":"0xg","gas":"0x1"}"#,
         r#"{"gas":"0x1","gas":"0x2"}"#,
@@ -496,18 +405,6 @@ async fn send_transaction_rejects_duplicate_fields_before_signing() {
         let answer = raw_response(&rpc, &request).await;
         assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
         assert_eq!(answer["error"]["message"], "Invalid params");
-    }
-}
-
-#[tokio::test]
-async fn send_transaction_preserves_chain_id_encoded_width() {
-    let rpc = stateless();
-    for chain_id in ["0x00000000000000001", "00000000000000001", "0x10000000000000000"] {
-        invalid(&rpc, "eth_sendTransaction", json!([{"chainId":chain_id}])).await;
-    }
-    for chain_id in ["0x1", "0x0000000000000001", "0xffffffffffffffff", "0000000000000001"] {
-        let answer = response(&rpc, "eth_sendTransaction", json!([{"chainId":chain_id}])).await;
-        assert_eq!(answer["error"], json!({"code":-32603,"message":"no signer available"}));
     }
 }
 
@@ -535,11 +432,14 @@ async fn sha3_is_keccak_of_the_supplied_bytes() {
     for input in [json!(""), json!("00"), json!("0x0"), json!("0xgg"), json!([0])] {
         invalid(&rpc, "web3_sha3", json!([input])).await;
     }
-}
-
-#[tokio::test]
-async fn sha3_accepts_reference_byte_whitespace() {
-    let rpc = stateless();
+    for (input, error) in [
+        ("0x0 ", "Invalid hex: Invalid input length"),
+        ("0x 0g ", "Invalid hex: Invalid character 'g' at position 2"),
+    ] {
+        invalid(&rpc, "web3_sha3", json!([input])).await;
+        let decoded = serde_json::from_value::<crate::rpc::eth::wire::Bytes>(json!(input));
+        assert_eq!(decoded.err().unwrap().to_string(), error);
+    }
     let expected = result(&rpc, "web3_sha3", json!(["0x0011"])).await;
     for input in ["0x00  11", "0x00\t\t11", "0x00\r\n11", "0x  0011", "0x0011  "] {
         assert_eq!(result(&rpc, "web3_sha3", json!([input])).await, expected);
@@ -551,6 +451,10 @@ async fn sha3_accepts_reference_byte_whitespace() {
     for input in ["0x00 11", "0x0  11", "0x00\u{000c}\u{000c}11", "0x00\u{00a0}11"] {
         invalid(&rpc, "web3_sha3", json!([input])).await;
     }
+    assert_eq!(
+        result(&rpc, "web3_sha3", json!(["0x0 1 "])).await,
+        result(&rpc, "web3_sha3", json!(["0x01"])).await
+    );
 }
 
 #[tokio::test]
@@ -596,6 +500,9 @@ async fn block_number_is_the_native_best_quantity() {
     use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 
     let native = native(false);
+    for params in [json!([]), json!({})] {
+        assert_eq!(result(&native.module, "web3_clientVersion", params).await, "Shukuzo/1");
+    }
     assert_eq!(result(&native.module, "eth_blockNumber", json!([])).await, "0x1");
     let parent = native.client.header(native.client.info().best_hash).unwrap().unwrap();
     let header = shukuzo_test_support::history::child(&parent, parent.state_root);
@@ -660,13 +567,6 @@ async fn listening_uses_the_networks_current_listening_addresses() {
 }
 
 #[tokio::test]
-async fn client_version_identifies_the_node_build() {
-    let native = native(false);
-    assert_eq!(result(&native.module, "web3_clientVersion", json!([])).await, "Shukuzo/1");
-    assert_eq!(result(&native.module, "web3_clientVersion", json!({})).await, "Shukuzo/1");
-}
-
-#[tokio::test]
 async fn block_selector_objects_use_the_documented_order_independent_grammar() {
     let rpc = stateless();
     let hash = H256::zero();
@@ -696,6 +596,40 @@ async fn block_selector_objects_use_the_documented_order_independent_grammar() {
         assert_eq!(answer["error"]["message"], "Invalid params");
         assert!(answer["error"]["data"].as_str().unwrap().starts_with(cause));
     }
+    for (name, selector) in [
+        (None, r#"{"blockNumber":"invalid","blockNumber":"0x1"}"#),
+        (None, r#"{"blockNumber":false,"blockNumber":"0x1"}"#),
+        (
+            None,
+            r#"{"blockHash":"invalid","blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        ),
+        (
+            None,
+            r#"{"blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000","requireCanonical":"invalid","requireCanonical":true}"#,
+        ),
+        (Some("blockNumber"), r#"{"blockNumber":"0x1","blockNumber":"0x2"}"#),
+        (
+            Some("blockHash"),
+            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","blockHash":"0x2222222222222222222222222222222222222222222222222222222222222222"}"#,
+        ),
+        (
+            Some("requireCanonical"),
+            r#"{"blockHash":"0x1111111111111111111111111111111111111111111111111111111111111111","requireCanonical":false,"requireCanonical":true}"#,
+        ),
+    ] {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getUncleCountByBlockNumber","params":[{selector}]}}"#
+        );
+        let answer = raw_response(&rpc, &request).await;
+        assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
+        assert_eq!(answer["error"]["message"], "Invalid params");
+        if let Some(name) = name {
+            let prefix = format!("duplicate field `{name}`");
+            assert!(answer["error"]["data"].as_str().unwrap().starts_with(&prefix));
+        } else {
+            assert!(!answer["error"]["data"].as_str().unwrap().starts_with("duplicate field"));
+        }
+    }
     let manifest: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../vectors/ethereum/manifest.json"
@@ -706,21 +640,5 @@ async fn block_selector_objects_use_the_documented_order_independent_grammar() {
             .as_str()
             .unwrap()
             .contains("Member order is immaterial")
-    );
-}
-
-#[tokio::test]
-async fn malformed_uncle_indices_have_the_stock_error_prefix() {
-    let answer =
-        response(&stateless(), "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), "bad"]))
-            .await;
-    assert!(answer.get("result").is_none());
-    assert_eq!(
-        answer["error"],
-        json!({
-            "code": -32602,
-            "message": "Invalid params",
-            "data": "Invalid index: invalid digit found in string at line 1 column 5"
-        })
     );
 }

@@ -1,10 +1,11 @@
 //! Field declarations with independent widths, depths and leaf types.
 
-use arrow::datatypes::{DataType, Field};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) fn cases(mut check: impl FnMut(usize, usize, &str, &Field, &Field)) {
+use arrow::datatypes::{DataType, Field};
+
+pub(crate) fn cases<F: FnMut(usize, usize, &str, &Field, &Field)>(mut check: F) {
     for count in [1, 16, 256] {
         for depth in [0, 1, 4] {
             for (shape, leaves, targets) in [

@@ -1132,14 +1132,26 @@ async fn a_local_submission_gets_the_answer_of_the_sdk_pool() {
 
 /// The node runtime's single worker waits for a local submission's answer while the pool's task,
 /// handed to another thread, gives it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn a_local_submission_answers_on_one_runtime_worker() {
-    let node = Node::new();
-    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
-    let own = node.pool();
-    assert_eq!(own.submit_local(base, development::extrinsic(37)).unwrap(), hash(37));
-    drop(own);
-    node.shutdown().await;
+#[test]
+fn a_local_submission_answers_on_one_runtime_worker() {
+    // The parent bounds the join even if the only worker cannot drive the timer.
+    shukuzo_test_utils::process::alone(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let node = Node::new();
+                let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+                let own = node.pool();
+                let submitted = tokio::spawn(async move {
+                    own.submit_local(base, development::extrinsic(37)).unwrap()
+                });
+                assert_eq!(submitted.await.unwrap(), hash(37));
+                node.shutdown().await;
+            });
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

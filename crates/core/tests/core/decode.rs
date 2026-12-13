@@ -11,17 +11,16 @@ use arrow::array::{Array as _, AsArray as _, BooleanArray, Decimal256Array, Stru
 use arrow::datatypes::{DataType, Field, UInt32Type};
 use frame_decode::storage::StorageHasher;
 use parity_scale_codec::{Compact, CompactAs, Decode, Encode, Input};
-use scale_bits::scale::encode_using_format;
 use scale_bits::scale::format::Format;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
+use shukuzo_core::encode;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::{Schema, SchemaError};
-use shukuzo_core::storage::{KeyBatch, StorageError};
-use shukuzo_core::{encode, storage};
+use shukuzo_core::storage::{self, KeyBatch, StorageError};
 
 use crate::support::decode;
 use crate::support::schema::schema;
@@ -53,7 +52,7 @@ fn reencoded(
 }
 
 fn decode(schema: &Schema, inputs: &[&[u8]]) -> Result<decode::Decoded, DecodeError> {
-    decode::rows(&Program::new(schema, 0)?, inputs)
+    decode::rows(&Program::try_new(schema, 0)?, inputs)
 }
 
 fn round_trip<T: Encode + TypeInfo + 'static>(value: &T) {
@@ -242,7 +241,7 @@ fn recursive_keys_and_values_are_their_bytes() {
         bytes
     );
     let programs = decode::programs(&schema);
-    let key = KeyBatch::new(
+    let key = KeyBatch::try_new(
         &programs,
         &[StorageHasher::Identity],
         &[&value.encode()],
@@ -410,24 +409,26 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     assert_eq!(seen, 1);
 }
 
+#[derive(Debug)]
+struct AllocationRequest;
+
+impl Decode for AllocationRequest {
+    fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
+        for bytes in <[u32; 2]>::decode(input)? {
+            input.on_before_alloc_mem(bytes as usize)?;
+        }
+        Ok(Self)
+    }
+}
+
+#[derive(parity_scale_codec::Decode, Encode)]
+struct NestedOption(Option<Box<Self>>);
+
 #[test]
 fn decode_all_is_exact_and_bounded() {
-    #[derive(Debug)]
-    struct Charge;
-
-    impl Decode for Charge {
-        fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-            for bytes in <[u32; 2]>::decode(input)? {
-                input.on_before_alloc_mem(bytes as usize)?;
-            }
-            Ok(Self)
-        }
-    }
-
-    #[derive(parity_scale_codec::Decode, Encode)]
-    struct Nested(Option<Box<Self>>);
-    let nested = |depth| (0..depth).fold(Nested(None), |inner, _| Nested(Some(Box::new(inner))));
-    let body = vec![vec![7u8; 3]; 2];
+    let nested =
+        |depth| (0..depth).fold(NestedOption(None), |inner, _| NestedOption(Some(Box::new(inner))));
+    let body = vec![vec![7_u8; 3]; 2];
     assert_eq!(shukuzo_core::scale::decode_all::<Vec<Vec<u8>>>(&body.encode()).unwrap(), body);
     assert_eq!(
         shukuzo_core::scale::decode_all::<Vec<Vec<u8>>>(&[body.encode(), vec![0]].concat()),
@@ -445,7 +446,7 @@ fn decode_all_is_exact_and_bounded() {
         ([memory, 1], false),
         ([memory / 2, memory / 2 + 1], false),
     ] {
-        let result = shukuzo_core::scale::decode_all::<Charge>(&charges.encode());
+        let result = shukuzo_core::scale::decode_all::<AllocationRequest>(&charges.encode());
         if accepted {
             let _ = result.unwrap();
         } else {
@@ -459,9 +460,9 @@ fn decode_all_is_exact_and_bounded() {
         }
     }
     let limit = shukuzo_core::scale::MAX_DEPTH;
-    let _ = shukuzo_core::scale::decode_all::<Nested>(&nested(limit).encode()).unwrap();
+    let _ = shukuzo_core::scale::decode_all::<NestedOption>(&nested(limit).encode()).unwrap();
     assert!(matches!(
-        shukuzo_core::scale::decode_all::<Nested>(&nested(limit + 1).encode()),
+        shukuzo_core::scale::decode_all::<NestedOption>(&nested(limit + 1).encode()),
         Err(shukuzo_core::scale::ScaleError::Decode(_))
     ));
 }
@@ -469,7 +470,7 @@ fn decode_all_is_exact_and_bounded() {
 #[test]
 fn decode_preserves_the_first_error() {
     let null = |schema: &Schema, root| -> Result<_, DecodeError> {
-        let program = Program::new(schema, root)?;
+        let program = Program::try_new(schema, root)?;
         let mut charge = Charge::default();
         let mut decoder = program.decoder(0, 0, &mut charge)?;
         decoder.append_null(&mut charge)?;
@@ -544,7 +545,7 @@ fn decode_nesting_is_bounded() {
 #[test]
 fn bit_rows_reject_noncanonical_padding() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<(u8, u16, u32, u64, ())>()).id;
+    let root = registry.register_type(&scale_info::meta_type::<(u8, u16, u32, u64, ())>()).id;
     let mut registry: PortableRegistry = registry.into();
     let TypeDef::Tuple(tuple) = &registry.types[root as usize].ty.type_def else { panic!("tuple") };
     let ids: Vec<_> = tuple.fields.iter().map(|field| field.id).collect();
@@ -564,7 +565,7 @@ fn bit_rows_reject_noncanonical_padding() {
                     bit_store_type: (*id).into(),
                     bit_order_type: ids[4].into(),
                 });
-            let schema = Schema::new(
+            let schema = Schema::try_new(
                 crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
                 &crate::support::schema::IDENTITY,
                 &[("value", root)],
@@ -573,7 +574,7 @@ fn bit_rows_reject_noncanonical_padding() {
             for length in
                 [0, 1, 3, width - 1, width, width + 1, 2 * width - 1, 2 * width, 2 * width + 1]
             {
-                let bytes = encode_using_format(
+                let bytes = scale_bits::scale::encode_using_format(
                     (0..length).map(|bit| bit.is_multiple_of(3)),
                     Format::new(store, order),
                 );
@@ -601,7 +602,7 @@ fn bit_rows_reject_noncanonical_padding() {
                     assert!(
                         matches!(
                             decode::column(&schema, 0, &mut tampered.as_slice()),
-                            Err(DecodeError::InvalidPadding { .. })
+                            Err(DecodeError::InvalidPadding { ty: _ })
                         ),
                         "{store:?} {order:?} length {length} padding bit {bit}"
                     );
@@ -617,7 +618,7 @@ fn a_storage_key_part_must_decode_its_text() {
     let programs = decode::programs(&schema);
     let hashers = [StorageHasher::Identity];
     let invalid = [4, 0xFF];
-    let typed = KeyBatch::new(&programs, &hashers, &[&invalid], &mut Charge::default());
+    let typed = KeyBatch::try_new(&programs, &hashers, &[&invalid], &mut Charge::default());
     assert!(matches!(typed, Err(StorageError::InvalidKey(_))));
     let projected = KeyBatch::selected(
         &programs,
@@ -637,8 +638,8 @@ fn a_storage_key_part_must_decode_its_text() {
 #[test]
 fn storage_key_reconstructs_hashers() {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<u32>()).id;
-    let schema = Schema::new(
+    let id = registry.register_type(&scale_info::meta_type::<u32>()).id;
+    let schema = Schema::try_new(
         crate::support::schema::metadata::metadata(Arc::new(registry.into())),
         &crate::support::schema::IDENTITY,
         &[
@@ -679,7 +680,7 @@ fn storage_key_reconstructs_hashers() {
     })
     .unwrap();
     assert_eq!(parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
-    let key = KeyBatch::new(&programs, &hashers, &[&suffix], &mut Charge::default()).unwrap();
+    let key = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut Charge::default()).unwrap();
     assert_eq!(reencoded(&key, &schema, &hashers, 0), suffix);
     for (index, (field, value)) in key.columns().enumerate() {
         let expected = if index < 3 {
@@ -694,7 +695,7 @@ fn storage_key_reconstructs_hashers() {
         let mut bad = suffix.clone();
         bad[offset] ^= 1;
         assert!(matches!(
-            KeyBatch::new(&decode::programs(&schema), &hashers, &[&bad], &mut Charge::default()),
+            KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&bad], &mut Charge::default()),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
         assert!(matches!(
@@ -728,11 +729,11 @@ fn storage_key_reconstructs_hashers() {
     let mut extra = suffix.clone();
     extra.push(0);
     assert!(matches!(
-        KeyBatch::new(&decode::programs(&schema), &hashers, &[&extra], &mut Charge::default()),
+        KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&extra], &mut Charge::default()),
         Err(StorageError::UnexpectedBytes { count: 1 })
     ));
     assert!(matches!(
-        KeyBatch::new(
+        KeyBatch::try_new(
             &decode::programs(&schema),
             &hashers,
             &[&suffix[..5]],
@@ -741,18 +742,21 @@ fn storage_key_reconstructs_hashers() {
         Err(StorageError::UnexpectedEnd { part: 1, available: 1 })
     ));
     assert!(matches!(
-        KeyBatch::new(&decode::programs(&schema), &hashers, &[&suffix[..2]], &mut Charge::default()),
+        KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&suffix[..2]], &mut Charge::default()),
         Err(error) if error.kind() == ErrorKind::Source
     ));
 
     let programs = decode::programs(&schema);
-    let refused = KeyBatch::new(&programs, &hashers, &[&suffix], &mut decode::limited(1));
+    let refused = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut decode::limited(1));
     assert!(
-        matches!(refused, Err(StorageError::InvalidKey(DecodeError::InsufficientMemory { .. }))),
+        matches!(
+            refused,
+            Err(StorageError::InvalidKey(DecodeError::InsufficientMemory { requested: _ }))
+        ),
         "{refused:?}"
     );
 
-    let empty = Schema::new(
+    let empty = Schema::try_new(
         crate::support::schema::metadata::metadata(Arc::new(PortableRegistry {
             types: Vec::new(),
         })),
@@ -761,7 +765,7 @@ fn storage_key_reconstructs_hashers() {
     )
     .unwrap();
     assert!(matches!(
-        KeyBatch::new(&decode::programs(&empty), &hashers, &[&suffix], &mut Charge::default()),
+        KeyBatch::try_new(&decode::programs(&empty), &hashers, &[&suffix], &mut Charge::default()),
         Err(StorageError::MissingProgram { part: 0 })
     ));
 
@@ -800,7 +804,8 @@ fn storage_key_reconstructs_hashers() {
             .collect();
         let borrowed: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
         let programs = decode::programs(&schema);
-        let key = KeyBatch::new(&programs, &[hasher], &borrowed, &mut Charge::default()).unwrap();
+        let key =
+            KeyBatch::try_new(&programs, &[hasher], &borrowed, &mut Charge::default()).unwrap();
         for (row, value) in encoded.iter().enumerate() {
             assert_eq!(reencoded(&key, &schema, &[hasher], row), *value);
         }
@@ -810,7 +815,7 @@ fn storage_key_reconstructs_hashers() {
 #[test]
 fn every_scale_tag_reconstructs() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<Choice>()).id;
+    let root = registry.register_type(&scale_info::meta_type::<Choice>()).id;
     let mut registry: PortableRegistry = registry.into();
     for length in [128, 129, 256] {
         let variants = (0..length)
@@ -824,14 +829,14 @@ fn every_scale_tag_reconstructs() {
             .collect();
         registry.types[root as usize].ty.type_def =
             TypeDef::Variant(scale_info::TypeDefVariant { variants });
-        let schema = Schema::new(
+        let schema = Schema::try_new(
             crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
             &crate::support::schema::IDENTITY,
             &[("value", root)],
         )
         .unwrap();
         let tags: Vec<_> = (0..length).map(|tag| [tag as u8]).collect();
-        let inputs: Vec<_> = tags.iter().map(|tag| tag.as_slice()).collect();
+        let inputs: Vec<_> = tags.iter().map(<[u8; 1]>::as_slice).collect();
         let column = decode(&schema, &inputs).unwrap();
         let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
         for (row, tag) in tags.iter().enumerate() {
@@ -863,7 +868,7 @@ fn typed_batches_preserve_rows() {
     ];
     let schema = schema::<Option<Node>>();
 
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let mut charge = Charge::default();
     let mut builder = program.decoder(0, 0, &mut charge).unwrap();
     for value in &values {
@@ -885,7 +890,7 @@ fn typed_batches_preserve_rows() {
 fn admission_refusal_names_the_refused_request() {
     let schema = schema::<u64>();
     let (mut charge, sizes) = decode::reservations(1);
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let Err(error) = program.decoder(0, 0, &mut charge) else {
         panic!("the initial decoder allocation must be admitted");
     };
@@ -899,7 +904,7 @@ fn admission_refusal_names_the_refused_request() {
 #[test]
 fn a_batch_whose_size_overflows_is_refused() {
     let schema = schema::<u64>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let encoded = 7_u64.encode();
     let mut charge = Charge::default();
     let appended =
@@ -926,7 +931,7 @@ fn nested_zero_sized_sequences_stop_after_any_failure() {
     ];
     for (schema, encoded, kind) in cases {
         let mut charge = decode::limited(10_000);
-        let program = Program::new(&schema, 0).unwrap();
+        let program = Program::try_new(&schema, 0).unwrap();
         let builder = program.decoder(1, 0, &mut charge).unwrap();
         let error = builder.append(&encoded, &mut charge).unwrap_err();
         assert_eq!(error.kind(), kind);
@@ -980,14 +985,15 @@ fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
     );
 }
 
+#[derive(Encode, scale_info::TypeInfo)]
+struct Nested(Vec<Self>);
+
 #[test]
 fn recursive_lists_reserve_each_declared_length_once() {
-    #[derive(Encode, scale_info::TypeInfo)]
-    struct Nested(Vec<Self>);
     let schema = schema::<Nested>();
     let (mut charge, sizes) = decode::reservations(1_000_000);
     let encoded = Nested(vec![Nested((0..5).map(|_| Nested(Vec::new())).collect())]).encode();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let (builder, rest) =
         program.decoder(0, 0, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
@@ -998,75 +1004,76 @@ fn recursive_lists_reserve_each_declared_length_once() {
 #[derive(CompactAs, Encode, TypeInfo)]
 struct Number(u64);
 
+fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
+    let schema = schema::<(T, u64, T)>();
+    let root = schema.columns()[0].0;
+    let integer = schema
+        .registry()
+        .types
+        .iter()
+        .find(|ty| matches!(ty.ty.type_def, TypeDef::Primitive(TypeDefPrimitive::U64)))
+        .unwrap()
+        .id;
+    let compact = schema
+        .registry()
+        .types
+        .iter()
+        .find(|ty| matches!(ty.ty.type_def, TypeDef::Compact(_)))
+        .unwrap()
+        .id;
+    let first_len = first.encode().len();
+    let encoded = (first, 99_u64, last).encode();
+    let middle = first_len..first_len + 8;
+    let expected = [
+        (root, 0..encoded.len()),
+        (compact, 0..first_len),
+        (integer, 0..first_len),
+        (integer, middle.clone()),
+        (compact, middle.end..encoded.len()),
+        (integer, middle.end..encoded.len()),
+    ];
+    for types in [
+        BTreeSet::from([compact]),
+        BTreeSet::from([integer]),
+        BTreeSet::from([root, compact, integer]),
+    ] {
+        let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
+        let mut cut = &encoded[..encoded.len() - 1];
+        let result = scanner.scan::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
+            panic!("a truncated record cannot be emitted")
+        });
+        assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
+        let input = [encoded.as_slice(), encoded.as_slice(), &[0xAA]].concat();
+        let mut cursor = input.as_slice();
+        let mut seen = 0;
+        let _ = scanner
+            .scan::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
+                assert_eq!(position as usize, seen);
+                assert_eq!(record, encoded);
+                assert_eq!(
+                    found,
+                    expected
+                        .iter()
+                        .filter(|(id, _)| types.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                );
+                seen += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(seen, 2);
+        assert_eq!(cursor, [0xAA]);
+    }
+}
+
 #[test]
 fn scans_report_compacts_and_their_inner_values_independently() {
-    fn check<T: Encode + TypeInfo + 'static>(first: T, last: T) {
-        let schema = schema::<(T, u64, T)>();
-        let root = schema.columns()[0].0;
-        let integer = schema
-            .registry()
-            .types
-            .iter()
-            .find(|ty| matches!(ty.ty.type_def, TypeDef::Primitive(TypeDefPrimitive::U64)))
-            .unwrap()
-            .id;
-        let compact = schema
-            .registry()
-            .types
-            .iter()
-            .find(|ty| matches!(ty.ty.type_def, TypeDef::Compact(_)))
-            .unwrap()
-            .id;
-        let first_len = first.encode().len();
-        let encoded = (first, 99_u64, last).encode();
-        let middle = first_len..first_len + 8;
-        let expected = [
-            (root, 0..encoded.len()),
-            (compact, 0..first_len),
-            (integer, 0..first_len),
-            (integer, middle.clone()),
-            (compact, middle.end..encoded.len()),
-            (integer, middle.end..encoded.len()),
-        ];
-        for types in [
-            BTreeSet::from([compact]),
-            BTreeSet::from([integer]),
-            BTreeSet::from([root, compact, integer]),
-        ] {
-            let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
-            let mut cut = &encoded[..encoded.len() - 1];
-            let result = scanner.scan::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
-                panic!("a truncated record cannot be emitted")
-            });
-            assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
-            let input = [encoded.as_slice(), encoded.as_slice(), &[0xAA]].concat();
-            let mut cursor = input.as_slice();
-            let mut seen = 0;
-            let _ = scanner
-                .scan::<(), _>(&mut cursor, 2, &mut Charge::default(), |position, record, found| {
-                    assert_eq!(position as usize, seen);
-                    assert_eq!(record, encoded);
-                    assert_eq!(
-                        found,
-                        expected
-                            .iter()
-                            .filter(|(id, _)| types.contains(id))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    );
-                    seen += 1;
-                    ControlFlow::Continue(())
-                })
-                .unwrap();
-            assert_eq!(seen, 2);
-            assert_eq!(cursor, [0xAA]);
-        }
-    }
     for number in [0, 63, 64, 16383, 16384, 1 << 30, u64::MAX] {
-        check(Compact(number), Compact(u64::MAX - number));
+        check_compacts(Compact(number), Compact(u64::MAX - number));
     }
-    check(Compact(Count { value: 63 }), Compact(Count { value: 16384 }));
-    check(Compact(Number(63)), Compact(Number(16384)));
+    check_compacts(Compact(Count { value: 63 }), Compact(Count { value: 16384 }));
+    check_compacts(Compact(Number(63)), Compact(Number(16384)));
 
     let schema = schema::<Compact<((),)>>();
     let root = schema.columns()[0].0;
@@ -1136,56 +1143,56 @@ fn selection_groups_unsorted_duplicates_and_dominating_paths() {
     ));
 }
 
-#[test]
-fn projected_fixed_lists_preserve_the_complete_item_stride() {
-    fn check<T: Encode + TypeInfo + 'static>(
-        value: T,
-        selections: &[&[usize]],
-        expected: &[&[u32]],
-    ) {
-        let schema = schema::<T>();
-        let encoded = value.encode();
-        let suffixed = [encoded.as_slice(), &[0xA7, 0x19]].concat();
-        for &selection in selections {
-            let paths: Vec<_> = selection.iter().map(|&field| vec![0, field]).collect();
-            let program = Program::selected(&schema, 0, &paths).unwrap();
-            for count in [1, 2] {
-                let mut inputs = vec![suffixed.as_slice(); count];
-                let mut charge = Charge::default();
-                let column = program
-                    .decoder(count, 0, &mut charge)
-                    .unwrap()
-                    .extend(&mut inputs, &mut charge)
-                    .unwrap()
-                    .finish(&mut charge)
-                    .unwrap();
-                let values = column.value().as_list::<i32>().values().as_struct();
-                assert_eq!(values.num_columns(), selection.len());
-                for (column, &field) in values.columns().iter().zip(selection) {
-                    assert_eq!(
-                        column.as_primitive::<UInt32Type>().values().as_ref(),
-                        expected[field].repeat(count),
-                        "selected fields {selection:?}",
-                    );
-                }
-                assert!(inputs.iter().all(|input| *input == [0xA7, 0x19]));
-            }
-            for end in 0..encoded.len() {
-                let mut charge = Charge::default();
-                assert!(
-                    program
-                        .decoder(1, 0, &mut charge)
-                        .unwrap()
-                        .append(&encoded[..end], &mut charge)
-                        .is_err(),
-                    "selected fields {selection:?}, short at {end}",
+fn check_list_stride<T: Encode + TypeInfo + 'static>(
+    value: T,
+    selections: &[&[usize]],
+    expected: &[&[u32]],
+) {
+    let schema = schema::<T>();
+    let encoded = value.encode();
+    let suffixed = [encoded.as_slice(), &[0xA7, 0x19]].concat();
+    for &selection in selections {
+        let paths: Vec<_> = selection.iter().map(|&field| vec![0, field]).collect();
+        let program = Program::selected(&schema, 0, &paths).unwrap();
+        for count in [1, 2] {
+            let mut inputs = vec![suffixed.as_slice(); count];
+            let mut charge = Charge::default();
+            let column = program
+                .decoder(count, 0, &mut charge)
+                .unwrap()
+                .extend(&mut inputs, &mut charge)
+                .unwrap()
+                .finish(&mut charge)
+                .unwrap();
+            let values = column.value().as_list::<i32>().values().as_struct();
+            assert_eq!(values.num_columns(), selection.len());
+            for (column, &field) in values.columns().iter().zip(selection) {
+                assert_eq!(
+                    column.as_primitive::<UInt32Type>().values().as_ref(),
+                    expected[field].repeat(count),
+                    "selected fields {selection:?}",
                 );
             }
+            assert!(inputs.iter().all(|input| *input == [0xA7, 0x19]));
+        }
+        for end in 0..encoded.len() {
+            let mut charge = Charge::default();
+            assert!(
+                program
+                    .decoder(1, 0, &mut charge)
+                    .unwrap()
+                    .append(&encoded[..end], &mut charge)
+                    .is_err(),
+                "selected fields {selection:?}, short at {end}",
+            );
         }
     }
+}
 
-    check(vec![(1_u32, 2_u32), (3, 4)], &[&[0], &[1], &[0, 1]], &[&[1, 3], &[2, 4]]);
-    check(
+#[test]
+fn projected_fixed_lists_preserve_the_complete_item_stride() {
+    check_list_stride(vec![(1_u32, 2_u32), (3, 4)], &[&[0], &[1], &[0, 1]], &[&[1, 3], &[2, 4]]);
+    check_list_stride(
         vec![(1_u32, 2_u32, 3_u32), (4, 5, 6)],
         &[&[0], &[1], &[2], &[0, 1], &[0, 2], &[1, 2], &[0, 1, 2]],
         &[&[1, 4], &[2, 5], &[3, 6]],
@@ -1222,13 +1229,13 @@ fn a_recursive_group_of_many_types_compiles_without_exhausting_the_stack() {
             },
         })
         .collect();
-    let schema = Schema::new(
+    let schema = Schema::try_new(
         crate::support::schema::metadata::metadata(Arc::new(PortableRegistry { types })),
         &crate::support::schema::IDENTITY,
         &[("value", 0)],
     )
     .unwrap();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     // A sequence of one struct whose own sequence is empty.
     let bytes = [4_u8, 0];
     let mut charge = Charge::default();

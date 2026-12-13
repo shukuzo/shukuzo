@@ -117,15 +117,16 @@ mod derived;
 
 use derived::{Entry, Leaves, Shape};
 
+fn shape<T: scale_info::TypeInfo + 'static>(
+    name: &'static str,
+    values: Vec<Vec<u8>>,
+) -> (&'static str, PortableRegistry, u32, Vec<Vec<u8>>) {
+    let (registry, id) = differential::registered::<T>();
+    (name, registry, id, values)
+}
+
 /// The type and explicit values of each batch shape.
 fn shapes() -> Vec<(&'static str, PortableRegistry, u32, Vec<Vec<u8>>)> {
-    fn shape<T: scale_info::TypeInfo + 'static>(
-        name: &'static str,
-        values: Vec<Vec<u8>>,
-    ) -> (&'static str, PortableRegistry, u32, Vec<Vec<u8>>) {
-        let (registry, id) = differential::registered::<T>();
-        (name, registry, id, values)
-    }
     // A compact length takes one byte below 64, two below 16,384 and four from there.
     let lengths = [0_usize, 1, 63, 64, 16_384];
     let leaves = || {
@@ -268,7 +269,7 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
         values.push(suffixed);
         let mut candidates = Vec::new();
         paths(&schema.columns()[0].1, 4, &mut Vec::new(), &mut candidates);
-        let mut programs = vec![(Program::new(&schema, 0).unwrap(), Vec::new())];
+        let mut programs = vec![(Program::try_new(&schema, 0).unwrap(), Vec::new())];
         programs.extend(candidates.into_iter().map(|path| {
             let selection = vec![path];
             (Program::selected(&schema, 0, &selection).unwrap(), selection)
@@ -311,7 +312,7 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
     }
 
     let (registry, id) = differential::registered::<Leaves>();
-    let program = Program::new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
     let good = Leaves::Finished.encode();
     let short = [0_u8, 1];
     let unknown = [9_u8];
@@ -331,7 +332,7 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
 #[test]
 fn a_refused_null_append_preserves_the_batch_for_retry() {
     let (registry, id) = differential::registered::<u32>();
-    let program = Program::new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
     let budget = Arc::new(Budget::new(1_000_000).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let mut decoder = program.decoder(1, 0, &mut charge).unwrap();
@@ -353,7 +354,7 @@ fn a_refused_null_append_preserves_the_batch_for_retry() {
 #[test]
 fn all_null_finalization_preserves_each_allocation_refusal() {
     let (registry, id) = differential::registered::<u32>();
-    let program = Program::new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
     for rows in [1, 17] {
         let filled = |charge: &mut Charge| {
             let mut decoder = program.decoder(rows, 0, charge).unwrap();

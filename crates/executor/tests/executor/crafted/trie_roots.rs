@@ -1,12 +1,12 @@
 //! Versioned trie-root hosts over keyed and ordered values.
 
-use super::Pair;
-use crate::wasm::{HEAP_BASE, MEMORY, runtime};
 use parity_scale_codec::Encode as _;
 use sp_core::storage::StateVersion;
 use sp_core::traits::CallContext;
 use sp_core::{Blake2Hasher, H256, Hasher, KeccakHasher};
 use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
+
+use crate::crafted::Pair;
 
 #[test]
 fn trie_root_hosts_answer_as_the_sdk() {
@@ -39,7 +39,8 @@ fn trie_root_hosts_answer_as_the_sdk() {
             }
         }
     }
-    let wasm = runtime(&[&imports, MEMORY, HEAP_BASE, &exports]);
+    let wasm =
+        crate::wasm::runtime(&[&imports, crate::wasm::MEMORY, crate::wasm::HEAP_BASE, &exports]);
     let pair = Pair::new();
     roots::<Blake2Hasher>(&pair, &wasm, "blake2_256");
     roots::<KeccakHasher>(&pair, &wasm, "keccak_256");

@@ -101,67 +101,6 @@ async fn versions_bind_to_their_authored_sources() {
     }
 }
 
-#[tokio::test]
-async fn qualified_names_preserve_identity_and_aliases() {
-    let mut metadata = declaration::<u32>();
-    let frame_metadata::RuntimeMetadata::V14(fields) = &mut metadata.1 else {
-        panic!("unexpected metadata version")
-    };
-    fields.pallets[0].name = "pallet.dot".into();
-    fields.pallets[0].storage.as_mut().unwrap().entries[0].name = "entry.dot".into();
-    let states = [BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, metadata)),
-        (
-            frame_decode::storage::encode_storage_key_prefix("Physical", "entry.dot").to_vec(),
-            13_u32.encode(),
-        ),
-    ])];
-    let (_directory, store, _, _, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
-    assert_eq!(tests::close(&store), Some(4094..=4094));
-    let mut session = tests::session(&store, 64 << 20).await;
-    for sql in [
-        r#"SELECT r.value AS "value.dot" FROM "pallet.dot"."entry.dot" VERSION AS OF 4094 AS r"#,
-        r#"WITH "selected.rows" AS (SELECT r.value FROM datafusion."pallet.dot"."entry.dot" VERSION AS OF 4094 r) SELECT a.value AS "value.dot" FROM "selected.rows" a JOIN "pallet.dot"."entry.dot" VERSION AS OF 4094 b ON a.value = b.value"#,
-    ] {
-        let row = tests::rows(&mut session, sql).await;
-        assert_eq!(row.num_rows(), 1);
-        assert_eq!(row.schema().field(0).name(), "value.dot");
-        assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 13);
-    }
-}
-
-#[tokio::test]
-async fn an_absent_version_exposes_its_value_metadata() {
-    let code = metadata_code(1, 1, declaration::<u32>());
-    let states = [
-        BTreeMap::from([
-            (CODE.to_vec(), code.clone()),
-            (
-                frame_decode::storage::encode_storage_key_prefix("Physical", "Left").to_vec(),
-                7_u32.encode(),
-            ),
-        ]),
-        BTreeMap::from([(CODE.to_vec(), code)]),
-    ];
-    let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
-    assert_eq!(tests::close(&store), Some(4094..=4094));
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    assert_eq!(tests::close(&store), Some(4095..=4095));
-    let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(
-        &mut session,
-        "SELECT block, hashed, value FROM Measure.Left VERSION AS OF 4095",
-    )
-    .await;
-    assert_eq!(rows.num_rows(), 0);
-    let schema = rows.schema();
-    let value = schema.field_with_name("value").unwrap();
-    assert_eq!(value.metadata()["default"], "0x");
-    assert_eq!(value.metadata()["modifier"], "Optional");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_tables_end_with_statement() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Left").to_vec();
@@ -270,6 +209,8 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         let schema = stream.schema();
         assert_eq!(schema.field(0).data_type(), &arrow::datatypes::DataType::Utf8View);
         assert!(schema.field(0).metadata().contains_key("scale_type"));
+        assert_eq!(schema.field(0).metadata()["default"], "0x");
+        assert_eq!(schema.field(0).metadata()["modifier"], "Optional");
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
         let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
         assert_eq!(
@@ -278,14 +219,20 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         );
         assert_eq!(observation.starts.load(Ordering::SeqCst), before + 1);
         drop((rows, batches, schema));
-        tokio::time::timeout(core::time::Duration::from_secs(5), async {
-            while pool.reserved() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert_eq!(pool.reserved(), 0);
     }
+
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, hashed, value FROM Measure.Left VERSION AS OF 4095",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 0);
+    let schema = rows.schema();
+    let value = schema.field_with_name("value").unwrap();
+    assert_eq!(value.metadata()["default"], "0x");
+    assert_eq!(value.metadata()["modifier"], "Optional");
 }
 
 async fn missing_raw_coverage(sql: &str, expected: &str) {

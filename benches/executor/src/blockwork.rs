@@ -23,7 +23,7 @@ pub(crate) fn run() {
             substitute.spec == recorded.spec && recorded.parent.number >= substitute.first
         })
     }));
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = versions::sdk(KEPT.get() as usize);
     for recorded in recorded {
         let nodes = recorded.proof.iter_nodes().count();

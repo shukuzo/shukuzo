@@ -1,6 +1,7 @@
 use core::time::Duration;
 use std::fs;
 
+use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
 use sc_rpc_api::DenyUnsafe;
 use sc_service::KeystoreContainer;
@@ -14,8 +15,7 @@ use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
 use crate::node;
-use crate::rpc::keystore::{answer, request};
-use crate::rpc::{Node, configured};
+use crate::rpc::{self, Node};
 
 const ANSWER: Duration = Duration::from_secs(3);
 
@@ -82,6 +82,15 @@ fn document(seed: Option<&str>, fail: bool) -> Vec<u8> {
         .unwrap()
 }
 
+fn request(method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string()
+}
+
+async fn answer(sdk: &RpcModule<()>, method: &str, params: Value) -> Value {
+    let (answer, _) = sdk.raw_json_request(&request(method, params), 1).await.unwrap();
+    serde_json::from_str(&answer).unwrap()
+}
+
 async fn local(node: &Node, method: &str, params: Value) -> Value {
     let (response, _) = tokio::time::timeout(ANSWER, node.rpc.rpc_query(&request(method, params)))
         .await
@@ -100,7 +109,7 @@ async fn rotate_keys_match_sdk_and_survive_restart() {
         let args = ["--sync=full", "--rpc-methods=unsafe"];
         let (config, command) = node::configuration(&document, directory.path(), &args, 32);
         let path = config.data_path.join("keystore");
-        let node = configured(config, command, &document);
+        let node = rpc::configured(config, command, &document);
         let expected = KeystoreContainer::new(&KeystoreConfig::Path {
             path: directory.path().join("expected-keystore"),
             password: None,
@@ -125,10 +134,48 @@ async fn rotate_keys_match_sdk_and_survive_restart() {
         for query in [json!([rotated["result"]]), json!({"session_keys": rotated["result"]})] {
             assert_eq!(node.call("author_hasSessionKeys", query).await["result"], json!(true));
         }
+        let cases = [
+            ("test", "not a secret URI", format!("0x{}", hex::encode([7; 32]))),
+            ("babe", "//Alice", format!("0x{}", hex::encode([8; 32]))),
+            ("test", "", "0x".to_owned()),
+            ("\u{e9}\u{e9}", "//Bob", "0x09".to_owned()),
+            ("test", "//Bob", format!("0x{}", hex::encode([7; 32]))),
+        ];
+        let membership = async |node: &Node, sdk: &RpcModule<()>, public: &str, kind: &str| {
+            let params = json!([public, kind]);
+            let reference = answer(sdk, "author_hasKey", params.clone()).await;
+            assert_eq!(node.call("author_hasKey", params.clone()).await, reference);
+            assert_eq!(local(node, "author_hasKey", params).await, reference);
+            reference["result"].clone()
+        };
+        if seed.is_none() {
+            for (kind, _, public) in &cases {
+                assert_eq!(membership(&node, &sdk, public, kind).await, false);
+            }
+            for (kind, suri, public) in &cases {
+                let params = json!([kind, suri, public]);
+                let inserted = answer(&sdk, "author_insertKey", params.clone()).await;
+                assert_eq!(inserted.get("result"), Some(&Value::Null), "{inserted}");
+                assert_eq!(node.call("author_insertKey", params.clone()).await, inserted);
+                assert_eq!(membership(&node, &sdk, public, kind).await, true);
+                assert_eq!(local(&node, "author_insertKey", params).await, inserted);
+                assert_eq!(membership(&node, &sdk, public, kind).await, true);
+            }
+            assert_eq!(membership(&node, &sdk, "0x", "babe").await, false);
+            assert_eq!(membership(&node, &sdk, "0x010203", "test").await, false);
+        }
         drop(sdk);
         node.shutdown().await;
         let (config, command) = node::configuration(&document, directory.path(), &args, 32);
-        let node = configured(config, command, &document);
+        let node = rpc::configured(config, command, &document);
+        if seed.is_none() {
+            let sdk = node.sdk_with_keystore(&args, DenyUnsafe::No, expected.keystore());
+            for (kind, _, public) in &cases {
+                assert_eq!(membership(&node, &sdk, public, kind).await, true);
+            }
+            assert_eq!(membership(&node, &sdk, "0x", "babe").await, false);
+            assert_eq!(membership(&node, &sdk, "0x010203", "test").await, false);
+        }
         let kept = json!(seed.is_none());
         for (public, key_type) in [(&keys[..32], "babe"), (&keys[32..], "gran")] {
             let params = json!([format!("0x{}", hex::encode(public)), key_type]);
@@ -144,21 +191,54 @@ async fn rotate_keys_match_sdk_and_survive_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
-    for (policy, flag) in
-        [(DenyUnsafe::Yes, "--rpc-methods=safe"), (DenyUnsafe::No, "--rpc-methods=unsafe")]
-    {
+    for (policy, flag, fail) in [
+        (DenyUnsafe::Yes, "--rpc-methods=safe", false),
+        (DenyUnsafe::No, "--rpc-methods=unsafe", false),
+        (DenyUnsafe::No, "--rpc-methods=unsafe", true),
+    ] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let document = document(Some("//Alice"), false);
+        let document = document(Some("//Alice"), fail);
         let args = ["--sync=full", flag];
+        let expected = KeystoreContainer::new(&KeystoreConfig::Path {
+            path: directory.path().join("expected-keystore"),
+            password: None,
+        })
+        .unwrap();
         let (config, command) = node::configuration(&document, directory.path(), &args, 32);
-        let node = configured(config, command, &document);
-        let mut sdk = node.sdk(&args, policy);
+        let node = rpc::configured(config, command, &document);
+        let mut sdk = node.sdk_with_keystore(&args, policy, expected.keystore());
+        if !fail {
+            for params in [
+                json!(["test", "//Alice", "0x01"]),
+                json!(["bad", "//Alice", "0x01"]),
+                json!(["", "//Alice", "0x01"]),
+                json!(["longer", "//Alice", "0x01"]),
+                json!(["test", "//Alice"]),
+                json!(["test", "//Alice", "0x0"]),
+                json!({"key_type": "test", "suri": "//Alice", "public": "0x01"}),
+                json!({"keyType": "test", "suri": "//Alice", "public": "0x01"}),
+            ] {
+                assert_eq!(
+                    node.call("author_insertKey", params.clone()).await,
+                    answer(&sdk, "author_insertKey", params.clone()).await,
+                    "{policy:?}: {params}",
+                );
+                let query = json!(["0x01", "test"]);
+                assert_eq!(
+                    node.call("author_hasKey", query.clone()).await,
+                    answer(&sdk, "author_hasKey", query).await
+                );
+            }
+        }
         for params in [json!([]), json!({}), json!([1]), json!({"seed": "//Bob"})] {
             let _ = sdk.extensions_mut().insert(policy);
             let expected =
                 tokio::time::timeout(ANSWER, answer(&sdk, "author_rotateKeys", params.clone()))
                     .await
                     .unwrap();
+            if fail && params == json!([]) {
+                assert!(expected.get("error").is_some(), "{expected}");
+            }
             assert_eq!(
                 node.call("author_rotateKeys", params.clone()).await,
                 expected,
@@ -178,20 +258,61 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
         drop(sdk);
         node.shutdown().await;
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rotate_keys_runtime_failure_answers_as_the_sdk() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = document(Some("//Alice"), true);
-    let args = ["--sync=full", "--rpc-methods=unsafe"];
-    let (config, command) = node::configuration(&document, directory.path(), &args, 32);
-    let node = configured(config, command, &document);
-    let sdk = node.sdk(&args, DenyUnsafe::No);
-    let expected =
-        tokio::time::timeout(ANSWER, answer(&sdk, "author_rotateKeys", json!([]))).await.unwrap();
-    assert!(expected.get("error").is_some(), "{expected}");
-    assert_eq!(node.call("author_rotateKeys", json!([])).await, expected);
-    drop(sdk);
-    node.shutdown().await;
+    for (decoded, expected) in [
+        (None, None),
+        (Some(Vec::new()), Some(true)),
+        (Some(vec![(vec![7_u8; 32], KeyTypeId(*b"test"))]), Some(true)),
+        (Some(vec![(vec![8_u8; 32], KeyTypeId(*b"test"))]), Some(false)),
+        (Some(vec![(vec![7_u8; 32], KeyTypeId(*b"babe"))]), Some(false)),
+    ] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let code = runtime::module(&[
+            (
+                "Core_version",
+                runtime::version(
+                    "session",
+                    1,
+                    1,
+                    &[("Core", 5), ("Metadata", 1), ("AuraApi", 1), ("SessionKeys", 1)],
+                )
+                .encode(),
+            ),
+            ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
+            ("Core_execute_block", Vec::new()),
+            ("AuraApi_slot_duration", sp_consensus_aura::SlotDuration::from_millis(6000).encode()),
+            ("SessionKeys_decode_session_keys", decoded.encode()),
+        ]);
+        let top = vec![(CODE.to_vec(), code)];
+        let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
+        let genesis = history::header(0, H256::zero(), root);
+        let document = serde_json::to_vec(&spec::document(
+            "session",
+            top,
+            &[spec::fork(0, (genesis.hash(), 0))],
+        ))
+        .unwrap();
+        let args = ["--sync=full", "--rpc-methods=unsafe"];
+        let (config, command) = node::configuration(&document, directory.path(), &args, 32);
+        let reference = KeystoreContainer::new(&KeystoreConfig::Path {
+            path: directory.path().join("expected-keystore"),
+            password: None,
+        })
+        .unwrap();
+        let node = rpc::configured(config, command, &document);
+        let sdk = node.sdk_with_keystore(&args, DenyUnsafe::No, reference.keystore());
+        let insert = json!(["test", "//Alice", format!("0x{}", hex::encode([7; 32]))]);
+        let inserted = answer(&sdk, "author_insertKey", insert.clone()).await;
+        assert!(inserted.get("error").is_none(), "{inserted}");
+        assert_eq!(node.call("author_insertKey", insert).await, inserted);
+        let params = json!(["0x010203"]);
+        let reference = answer(&sdk, "author_hasSessionKeys", params.clone()).await;
+        match expected {
+            Some(value) => assert_eq!(reference["result"], json!(value)),
+            None => assert!(reference.get("error").is_some(), "{reference}"),
+        }
+        assert_eq!(node.call("author_hasSessionKeys", params.clone()).await, reference);
+        assert_eq!(local(&node, "author_hasSessionKeys", params).await, reference);
+        drop(sdk);
+        node.shutdown().await;
+    }
 }

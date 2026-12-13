@@ -30,7 +30,7 @@ impl Column {
         self.offset
     }
 
-    pub(crate) const fn size(&self) -> usize {
+    pub(crate) const fn byte_len(&self) -> usize {
         self.size
     }
 }
@@ -47,7 +47,7 @@ impl Fixed {
         self.validate
     }
 
-    pub(crate) const fn size(&self) -> usize {
+    pub(crate) const fn byte_len(&self) -> usize {
         self.size
     }
 
@@ -143,7 +143,7 @@ fn members_of(
     }
     validity.push(node);
     let mut flat = true;
-    let mut size = 0_usize;
+    let mut size: usize = 0;
     let mut validate = false;
     // reason: the guard above returns unless members and children have one length.
     for (index, (&op, &child)) in members.iter().zip(item(nodes, node).children()).enumerate() {

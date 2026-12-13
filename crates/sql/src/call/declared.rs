@@ -242,7 +242,7 @@ fn result_program(schema: &Schema, paths: &[Vec<String>], charge: &mut Charge) -
 }
 
 fn whole_result_program(schema: &Schema) -> Result<Program> {
-    Program::new(schema, 0).map_err(external("runtime call result"))
+    Program::try_new(schema, 0).map_err(external("runtime call result"))
 }
 
 fn requested_member(field: &Field, paths: &[Vec<String>]) -> bool {
@@ -433,7 +433,7 @@ fn declaration_error(error: AlignmentError) -> DataFusionError {
         | AlignmentError::UnknownDeclaration
         | AlignmentError::Nesting
         | AlignmentError::Decode(_)
-        | AlignmentError::TrailingBytes
+        | AlignmentError::UnexpectedTrailingBytes
         | AlignmentError::Arrow(_)
         | AlignmentError::OutsideDomain => external("runtime call declarations")(error),
     }

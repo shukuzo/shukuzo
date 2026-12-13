@@ -120,7 +120,7 @@ shukuzo-test-utils.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 sp-crypto-hashing.workspace = true
 redb = { workspace = true }
-scale-info = { workspace = true, features = ["derive"] }
+scale-info.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 
 [lints]

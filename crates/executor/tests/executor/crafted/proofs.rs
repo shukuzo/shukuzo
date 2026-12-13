@@ -1,15 +1,12 @@
 //! Versioned trie-proof hosts accept valid proofs and refuse invalid ones.
 
-use super::Pair;
-use crate::wasm::{HEAP_BASE, MEMORY, runtime};
 use parity_scale_codec::Encode as _;
 use sp_core::storage::StateVersion;
 use sp_core::traits::CallContext;
 use sp_core::{Blake2Hasher, H256, Hasher, KeccakHasher};
-use sp_trie::{
-    LayoutV0, LayoutV1, MemoryDB, TrieConfiguration, TrieDBMutBuilder, TrieMut as _,
-    generate_trie_proof,
-};
+use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration, TrieDBMutBuilder, TrieMut as _};
+
+use crate::crafted::Pair;
 
 #[test]
 fn trie_proof_hosts_answer_as_the_sdk() {
@@ -44,10 +41,10 @@ fn trie_proof_hosts_answer_as_the_sdk() {
                 (i64.const 17179869184))"#));
         }
     }
-    let wasm = runtime(&[
+    let wasm = crate::wasm::runtime(&[
         &imports,
-        MEMORY,
-        HEAP_BASE,
+        crate::wasm::MEMORY,
+        crate::wasm::HEAP_BASE,
         "(func $span (param $pointer i32) (param $length i32) (result i64)
                 (i64.or (i64.extend_i32_u (local.get $pointer))
                     (i64.shl (i64.extend_i32_u (local.get $length)) (i64.const 32))))",
@@ -126,6 +123,6 @@ fn proof<H: Hasher<Out = H256>, L: TrieConfiguration<Hash = H>>(
             let _ = trie.insert(key, value).unwrap();
         }
     }
-    let nodes = generate_trie_proof::<L, _, _, _>(&db, root, &[key]).unwrap();
+    let nodes = sp_trie::generate_trie_proof::<L, _, _, _>(&db, root, &[key]).unwrap();
     (root, nodes)
 }

@@ -8,7 +8,6 @@ use sc_consensus_grandpa::{AuthoritySet, SharedAuthoritySet};
 use sc_network_sync::strategy::warp::WarpSyncProvider as _;
 use shukuzo_test_support::{generated, history, justification, spec};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_grandpa::SetId;
 use sp_core::{H256, Pair as _};
 
 use crate::service::proof::{Checkpoint, WARP_PROOF_BYTES, WarpProvider, checkpoint};
@@ -378,18 +377,6 @@ fn warp_proof_carries_the_change_its_warp_target_enacts() {
     proves(&store, "restarted");
 }
 
-/// The set changes a warp-synced store reads, recorded by its warp proof, equal those backfill
-/// derives over the kept chain.
-#[test]
-fn set_changes_equal_those_backfill_derives() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, headers) = warped(directory.path(), false);
-    assert_eq!(store.set_changes().unwrap(), vec![(0, 3), (1, 6)]);
-    ancestors(&store, &headers[1..10]);
-    assert_eq!(store.justification_floor().unwrap(), Some(1));
-    assert_eq!(store.set_changes().unwrap(), vec![(0, 3), (1, 6)]);
-}
-
 /// Right after its warp, before backfill, a warp-synced store keeps each block its warp proof
 /// finalized as an authenticated block with its justification, below the lowest block backfill
 /// continues from, and records the set changes the proof crossed; its proofs are served from those
@@ -413,6 +400,9 @@ fn warp_proof_is_served_from_kept_blocks_before_backfill() {
         .proof(&store.authority_set(), store.as_ref(), headers[0].hash(), usize::MAX)
         .unwrap();
     assert_eq!((numbers(&fragments), finished), (vec![3, 6, 10], true));
+    ancestors(&store, &headers[1..10]);
+    assert_eq!(store.justification_floor().unwrap(), Some(1));
+    assert_eq!(store.set_changes().unwrap(), vec![(0, 3), (1, 6)]);
 }
 
 /// Backfill over the blocks the warp proof kept finds them kept: their rows keep their
@@ -854,6 +844,14 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
     let (store, chain) = changed(directory.path(), &[3, 6]);
     let (counted, _reads) = Counted::new(&store);
     let serving = provider(&store);
+    let (fragments, finished) = serving
+        .proof(&store.authority_set(), &*counted, chain[0].hash(), WARP_PROOF_BYTES)
+        .expect("proof does not refold non-set headers");
+    assert_eq!(
+        (numbers(&fragments), finished, counted.take()),
+        (vec![3, 6, chain[10].number], true, 3),
+        "only the two set-change headers and the final header are read"
+    );
     let mut head = chain.last().unwrap().clone();
     let (mut id, mut followed) = (2_u64, Vec::new());
     for index in 0..100 {
@@ -873,23 +871,23 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
     assert_eq!(followed.len(), 4);
 }
 
-/// The store's descriptors of the SDK's `forks`, which `checkpoint` reads from the chain input.
-fn store_forks(
-    forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
-) -> Vec<shukuzo_store::chain::AuthoritySetHardFork> {
-    forks
-        .iter()
-        .map(|fork| shukuzo_store::chain::AuthoritySetHardFork {
-            set_id: fork.set_id,
-            block: fork.block,
-            authorities: fork.authorities.clone(),
-            last_finalized: fork.last_finalized,
-        })
-        .collect()
-}
-
 #[test]
 fn warp_checkpoint_context_follows_its_source() {
+    let store_forks =
+        |forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>]| {
+            forks
+                .iter()
+                .map(|fork| shukuzo_store::chain::AuthoritySetHardFork {
+                    set_id: fork.set_id,
+                    block: fork.block,
+                    authorities: fork.authorities.clone(),
+                    last_finalized: fork.last_finalized,
+                })
+                .collect::<Vec<_>>()
+        };
+    let parts = |checkpoint: Option<Checkpoint>| {
+        checkpoint.map(|found| (found.hash, found.number, found.set_id))
+    };
     let (_directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let forks = store.chain().extension().hard_forks();
@@ -915,16 +913,18 @@ fn warp_checkpoint_context_follows_its_source() {
         ),
         first
     );
-    let absent = [spec::fork(3, (H256::repeat_byte(7), 20))];
+    let absent = store_forks(&[spec::fork(3, (H256::repeat_byte(7), 20))]);
     assert_eq!(
-        parts(
-            checkpoint(&store, store.as_ref(), &store_forks(&absent), &[OnceLock::new()], 1, 0)
-                .unwrap()
-        ),
+        parts(checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], 1, 0).unwrap()),
         None
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = changed(directory.path(), &[3, 6]);
+    let height = headers[10].number;
+    assert_eq!(
+        parts(checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], height, 0).unwrap()),
+        None
+    );
     let fork = spec::fork(0, (headers[3].hash(), 3));
     let cached = [OnceLock::new()];
     assert_eq!(
@@ -964,42 +964,6 @@ fn warp_checkpoint_context_follows_its_source() {
     };
     assert!(missing(&*error));
     assert!(cached[0].get().is_none());
-}
-
-#[test]
-fn warp_checkpoint_absence_is_not_missing_data() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, headers) = changed(directory.path(), &[3, 6]);
-    let forks = [spec::fork(3, (H256::repeat_byte(7), 20))];
-    let selected = checkpoint(
-        &store,
-        store.as_ref(),
-        &store_forks(&forks),
-        &[OnceLock::new()],
-        headers[10].number,
-        0,
-    );
-    assert!(selected.is_ok(), "no eligible checkpoint leaves the recorded-change anchor");
-    assert_eq!(parts(selected.unwrap()), None);
-}
-
-fn parts(checkpoint: Option<Checkpoint>) -> Option<(H256, u32, SetId)> {
-    checkpoint.map(|found| (found.hash, found.number, found.set_id))
-}
-
-#[test]
-fn warp_proof_does_not_refold_non_set_headers() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, chain) = changed(directory.path(), &[3, 6]);
-    let (counted, _) = Counted::new(&store);
-    let (fragments, finished) = provider(&store)
-        .proof(&store.authority_set(), &*counted, chain[0].hash(), WARP_PROOF_BYTES)
-        .expect("proof does not refold non-set headers");
-    assert_eq!(
-        (numbers(&fragments), finished, counted.take()),
-        (vec![3, 6, chain[10].number], true, 3),
-        "only the two set-change headers and the final header are read"
-    );
 }
 
 #[test]

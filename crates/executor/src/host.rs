@@ -10,7 +10,7 @@ use sp_runtime_interface::pass_by::{
 use sp_storage::TrackedStorageKey;
 
 /// The length of `current_time`'s result: a `u128` in bytes.
-const TIME_LEN: usize = size_of::<u128>();
+const TIME_BYTES: usize = size_of::<u128>();
 
 #[expect(
     clippy::disallowed_methods,
@@ -28,7 +28,7 @@ const TIME_LEN: usize = size_of::<u128>();
 #[sp_runtime_interface::runtime_interface]
 pub(crate) trait Benchmarking {
     /// The nanoseconds since the UNIX epoch, as u128 little-endian bytes.
-    fn current_time() -> AllocateAndReturnPointer<[u8; TIME_LEN], TIME_LEN> {
+    fn current_time() -> AllocateAndReturnPointer<[u8; TIME_BYTES], TIME_BYTES> {
         std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .expect("Unix time doesn't go backwards; qed")

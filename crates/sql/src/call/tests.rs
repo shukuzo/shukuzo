@@ -49,19 +49,9 @@ fn refused_pins_are_unavailable() {
     let second = authority.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     store.record_first_kept_test(second.header().number).unwrap();
-    for hash in [genesis.hash(), H256::repeat_byte(0xAB)] {
-        let error = store.pin_block(hash).map_err(pinned).unwrap_err();
-        assert!(
-            matches!(&error, DataFusionError::External(source) if matches!(source.downcast_ref::<SqlError>(), Some(error @ SqlError::PinBlock(_)) if error.kind() == ErrorKind::Unavailable)),
-            "{error}"
-        );
-    }
-}
-
-#[test]
-fn pin_errors_preserve_unavailable_and_backend_causes() {
     for (source, kind) in [
-        (Error::UnknownBlock("discarded state".into()), ErrorKind::Unavailable),
+        (store.pin_block(genesis.hash()).unwrap_err(), ErrorKind::Unavailable),
+        (store.pin_block(H256::repeat_byte(0xAB)).unwrap_err(), ErrorKind::Unavailable),
         (Error::Backend("database read failed".into()), ErrorKind::Backend),
     ] {
         let variant = core::mem::discriminant(&source);

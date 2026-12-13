@@ -21,15 +21,16 @@ pub(crate) fn run() {
         .zip(&names)
         .map(|(ty, name)| (name.as_str(), ty.id))
         .collect::<Vec<_>>();
-    let schema = Schema::new(Arc::clone(&metadata), &identity, &roots).unwrap();
-    let programs =
-        (0..roots.len()).map(|column| Program::new(&schema, column).unwrap()).collect::<Vec<_>>();
+    let schema = Schema::try_new(Arc::clone(&metadata), &identity, &roots).unwrap();
+    let programs = (0..roots.len())
+        .map(|column| Program::try_new(&schema, column).unwrap())
+        .collect::<Vec<_>>();
     for ((_, id), program) in roots.iter().zip(&programs) {
-        println!("Finney program {id}: {} bytes", program.size());
+        println!("Finney program {id}: {} bytes", program.retained_bytes());
     }
-    let bytes: usize = programs.iter().map(Program::size).sum();
+    let bytes: usize = programs.iter().map(Program::retained_bytes).sum();
     println!("Finney programs: {} programs, {bytes} bytes", programs.len());
     bench("read compiled Finney program sizes", 256, || {
-        programs.iter().map(Program::size).sum::<usize>()
+        programs.iter().map(Program::retained_bytes).sum::<usize>()
     });
 }

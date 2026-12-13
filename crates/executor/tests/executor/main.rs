@@ -12,9 +12,10 @@ mod storage;
 mod wasm;
 
 use core::num::NonZeroU32;
+use std::path::PathBuf;
+
 use sc_executor::{HeapAllocStrategy, WasmExecutor};
 use shukuzo_executor::{Executor, HostFunctions};
-use std::path::PathBuf;
 
 type Header = sp_runtime::generic::Header<u32, sp_runtime::traits::BlakeTwo256>;
 type Block = sp_runtime::generic::Block<Header, sp_runtime::OpaqueExtrinsic>;
@@ -48,7 +49,7 @@ fn sdk() -> WasmExecutor<HostFunctions> {
 
 /// Shukuzo's executor as the node builds it, over the same cache.
 fn ours() -> Executor {
-    Executor::new(HEAP_PAGES, LIVE, KEPT, Some(&cache())).expect("executor")
+    Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(&cache())).expect("executor")
 }
 
 /// The build directory's executor cache, shared with every test binary of the workspace.

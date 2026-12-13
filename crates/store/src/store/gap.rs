@@ -1096,24 +1096,22 @@ impl Store {
         files: &redb::ReadOnlyTable<(Kind, u32), crate::file::Record>,
         kind: &Kind,
         first: u32,
-        mut end: u32,
+        end: u32,
         mut maximum: usize,
         ceiling: u32,
     ) -> Result<(u32, Pins, usize), StoreError> {
+        let genesis = self.chain().genesis_hash();
+        let mut covered = first..=end;
         let mut pins = Vec::new();
         let rows = files.range((kind.clone(), first)..=(kind.clone(), ceiling))?;
         for row in rows {
             let (key, record) = row?;
-            if *record.value().range.blocks().start() > end.saturating_add(1) {
+            let record = record.value();
+            if !crate::availability::merge_adjacent(&record.range.blocks(), &mut covered) {
                 break;
             }
-            let pin = crate::pin::open_row(
-                &self.core,
-                &self.chain().genesis_hash(),
-                kind,
-                key.value().1,
-                &record.value(),
-            )?;
+            let from = key.value().1;
+            let pin = crate::pin::open_row(&self.core, &genesis, kind, from, &record)?;
             let (bounds, bytes) = pin.row_bounds(None)?;
             let wide = usize::try_from(bounds.chronological);
             let Ok(wide) = wide else { return Err(StoreError::SizeOverflow) };
@@ -1124,10 +1122,9 @@ impl Store {
                 return Err(StoreError::SizeOverflow);
             };
             maximum = maximum.max(bytes).max(bounds.page).max(chronological);
-            end = end.max(*pin.range().end());
-            pins.push((key.value().1, pin));
+            pins.push((from, pin));
         }
-        Ok((end, pins, maximum))
+        Ok((*covered.end(), pins, maximum))
     }
 }
 

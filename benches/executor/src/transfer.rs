@@ -17,7 +17,7 @@ const PAGE: usize = 65536;
 const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let engine = compiled::engine(None);
     let mut ext = BasicExternalities::new_empty();

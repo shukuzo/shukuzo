@@ -41,7 +41,7 @@ fn schema_preparation_is_bounded() {
     let declaration =
         crate::tests::prepared::decoded(shukuzo_test_support::runtime::registry_metadata(registry));
     let (metadata, identity) = (declaration.original().clone(), declaration.identity());
-    let owner = shukuzo_core::schema::Schema::new(metadata, &identity, &[]).unwrap();
+    let owner = shukuzo_core::schema::Schema::try_new(metadata, &identity, &[]).unwrap();
     for root in [scalar, 63, 64] {
         let result = crate::schema::Storage::prepared(
             &owner,

@@ -78,7 +78,7 @@ pub(crate) fn run() {
                 let program = if scan {
                     Program::scanner(&owner, 0, &reported, &mut Charge::default()).unwrap()
                 } else if mode == "whole decode" {
-                    Program::new(&owner, 0).unwrap()
+                    Program::try_new(&owner, 0).unwrap()
                 } else {
                     Program::selected(&owner, 0, &paths).unwrap()
                 };
@@ -86,7 +86,7 @@ pub(crate) fn run() {
             };
             let (owner, program) = compile();
             assert_eq!(program.field(), &expected_field);
-            assert!(program.size() > 0);
+            assert!(program.retained_bytes() > 0);
             let mut rest = input.as_slice();
             program.pass(&mut rest, &mut Charge::default()).unwrap();
             assert_eq!(rest, [0_u8; 0]);

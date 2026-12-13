@@ -23,7 +23,7 @@ struct Node {
 
 pub(crate) fn run() {
     let schema = schema::<Node>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let id = schema.columns()[0].0;
     let DataType::Struct(fields) = program.field().data_type() else {
         panic!("recursive values hold encoded bytes and metadata identity")

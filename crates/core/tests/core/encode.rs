@@ -5,30 +5,28 @@
 
 mod counts;
 
-use crate::payload_cases::{self, BATCHES, BYTE_WIDTHS, MAP_WIDTHS};
-use crate::support::schema::schema;
-
-use crate::support::decode;
+use std::sync::Arc;
 
 use arrow::array::{
     Array as _, ArrayRef, BinaryArray, BooleanArray, Decimal256Array, FixedSizeBinaryArray,
     ListArray, NullArray, StringArray, StructArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow::compute::cast;
 use arrow::datatypes::{Field, i256};
 use frame_decode::storage::StorageHasher;
 use parity_scale_codec::Encode;
 use scale_info::TypeInfo;
-
-use shukuzo_core::decode::{DecodeError, program::Program};
-use shukuzo_core::encode::EncodeError;
+use shukuzo_core::decode::DecodeError;
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::encode::{self, EncodeError};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::{SchemaError, view};
-use shukuzo_core::storage::StorageError;
-use shukuzo_core::{encode, storage};
-use std::sync::Arc;
+use shukuzo_core::schema::SchemaError;
+use shukuzo_core::storage::{self, StorageError};
+
+use crate::payload_cases;
+use crate::support::decode;
+use crate::support::schema::schema;
 
 fn replace(array: &ArrayRef, index: usize, value: ArrayRef) -> ArrayRef {
     let array = array.as_any().downcast_ref::<StructArray>().unwrap();
@@ -53,8 +51,8 @@ struct Views {
 
 #[test]
 fn varying_map_payloads_match_arrow_and_scale() {
-    payloads(&BYTE_WIDTHS, payload_cases::bytes, payload_cases::binary_column);
-    payloads(&MAP_WIDTHS, payload_cases::map, payload_cases::map_column);
+    payloads(&payload_cases::BYTE_WIDTHS, payload_cases::bytes, payload_cases::binary_column);
+    payloads(&payload_cases::MAP_WIDTHS, payload_cases::map, payload_cases::map_column);
 }
 
 fn payloads<T: Encode + TypeInfo + 'static>(
@@ -63,10 +61,13 @@ fn payloads<T: Encode + TypeInfo + 'static>(
     column: impl Fn(&[T], &Field) -> ArrayRef,
 ) {
     let schema = schema::<T>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let field = &schema.columns()[0].1;
-    let values: Vec<_> =
-        widths.iter().zip(BATCHES).map(|(&width, count)| value(count - 1, width)).collect();
+    let values: Vec<_> = widths
+        .iter()
+        .zip(payload_cases::BATCHES)
+        .map(|(&width, count)| value(count - 1, width))
+        .collect();
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
     let mut inputs: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
     let mut charge = Charge::default();
@@ -101,33 +102,33 @@ enum Columns {
     Scalar(u32),
 }
 
-#[test]
-fn encoding_programs_preserve_sliced_columns() {
-    fn compare<T: Encode + TypeInfo + 'static>(values: Vec<T>) {
-        let schema = schema::<T>();
-        let encoded = values.iter().map(Encode::encode).collect::<Vec<_>>();
-        let mut inputs = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let program = Program::new(&schema, 0).unwrap();
-        let mut charge = Charge::default();
-        let column = program
-            .decoder(inputs.len(), encoded.iter().map(Vec::len).sum(), &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap()
-            .finish(&mut charge)
-            .unwrap();
-        assert!(inputs.iter().all(|input| input.is_empty()));
-        for start in 0..=encoded.len() {
-            for count in 0..=encoded.len() - start {
-                let values = column.value().slice(start, count);
-                let encode = encode::rows(&schema, 0, values.as_ref()).unwrap();
-                for (index, bytes) in encoded[start..start + count].iter().enumerate() {
-                    assert_eq!(encode.row(index).unwrap(), *bytes);
-                }
-                assert!(matches!(encode.row(count), Err(EncodeError::MissingRow { .. })));
+fn compare<T: Encode + TypeInfo + 'static>(values: Vec<T>) {
+    let schema = schema::<T>();
+    let encoded = values.iter().map(Encode::encode).collect::<Vec<_>>();
+    let mut inputs = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let program = Program::try_new(&schema, 0).unwrap();
+    let mut charge = Charge::default();
+    let column = program
+        .decoder(inputs.len(), encoded.iter().map(Vec::len).sum(), &mut charge)
+        .unwrap()
+        .extend(&mut inputs, &mut charge)
+        .unwrap()
+        .finish(&mut charge)
+        .unwrap();
+    assert!(inputs.iter().all(|input| input.is_empty()));
+    for start in 0..=encoded.len() {
+        for count in 0..=encoded.len() - start {
+            let values = column.value().slice(start, count);
+            let encode = encode::rows(&schema, 0, values.as_ref()).unwrap();
+            for (index, bytes) in encoded[start..start + count].iter().enumerate() {
+                assert_eq!(encode.row(index).unwrap(), *bytes);
             }
+            assert!(matches!(encode.row(count), Err(EncodeError::MissingRow { ty: _ })));
         }
     }
+}
+#[test]
+fn encoding_programs_preserve_sliced_columns() {
     compare(vec![
         vec![vec![[1_u16, 2], [3, 4]], vec![]],
         Vec::new(),
@@ -229,7 +230,7 @@ fn encoding_fixed_columns_checks_nulls_in_the_selected_rows() {
         vec![(7_u32, 11_u64)].encode(),
         vec![(13_u32, 17_u64)].encode(),
     ];
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let mut inputs = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let mut charge = Charge::default();
     let column = program
@@ -345,7 +346,7 @@ fn encoding_zero_length_arrays_refuses_nonempty_values() {
                 assert_eq!(encode.row(row).unwrap(), [0_u32; 0].encode());
             }
         }
-        assert!(matches!(encode.row(array.len()), Err(EncodeError::MissingRow { .. })));
+        assert!(matches!(encode.row(array.len()), Err(EncodeError::MissingRow { ty: _ })));
     }
 }
 
@@ -359,8 +360,8 @@ fn arrow_values_encode_without_traps() {
     }
     .encode();
     let original = decode::column(&views, 0, &mut bytes.as_slice()).unwrap();
-    let field = view(&views.columns()[0].1);
-    let value = cast(original.value(), field.data_type()).unwrap();
+    let field = shukuzo_core::schema::view(&views.columns()[0].1);
+    let value = arrow::compute::cast(original.value(), field.data_type()).unwrap();
     assert_eq!(encode::rows(&views, 0, value.as_ref()).unwrap().row(0).unwrap(), bytes);
     let value = value.as_any().downcast_ref::<StructArray>().unwrap();
     let text = value.fields()[0].as_ref();
@@ -410,7 +411,7 @@ fn arrow_values_encode_without_traps() {
         assert!(matches!(
             encode::rows(&character, 0, &StringArray::from(vec![text]))
                 .and_then(|encode| encode.row(0)),
-            Err(EncodeError::InvalidChar { .. })
+            Err(EncodeError::InvalidChar { ty: _ })
         ));
     }
     assert_eq!(
@@ -438,7 +439,7 @@ fn arrow_values_encode_without_traps() {
             };
         assert!(matches!(
             encode::rows(&schema, 0, value.as_ref()).and_then(|encode| encode.row(0)),
-            Err(EncodeError::InvalidUnit { .. } | EncodeError::LengthMismatch { .. })
+            Err(EncodeError::InvalidUnit { ty: _ } | EncodeError::LengthMismatch { ty: _ })
         ));
     }
 
@@ -448,14 +449,14 @@ fn arrow_values_encode_without_traps() {
     let value = replace(original.value(), 0, Arc::new(UInt8Array::from(vec![2])));
     assert!(matches!(
         encode::rows(&branch, 0, value.as_ref()).and_then(|encode| encode.row(0)),
-        Err(EncodeError::UnknownVariant { .. })
+        Err(EncodeError::UnknownVariant { ty: _ })
     ));
     let root = original.value().as_any().downcast_ref::<StructArray>().unwrap();
     let variants = replace(root.column(1), 0, Arc::new(BooleanArray::from(vec![Some(true)])));
     let value = replace(original.value(), 1, variants);
     assert!(matches!(
         encode::rows(&branch, 0, value.as_ref()).and_then(|encode| encode.row(0)),
-        Err(EncodeError::InvalidPayload { .. })
+        Err(EncodeError::InvalidPayload { ty: _ })
     ));
     let value = BooleanArray::from(vec![true]);
     for hasher in
@@ -479,7 +480,7 @@ fn arrow_values_encode_without_traps() {
     let other = UInt8Array::from(vec![1]);
     let refused = storage::key(StorageHasher::Identity, &boolean, 0, &other).map(drop);
     assert!(
-        matches!(refused, Err(StorageError::InvalidValue(EncodeError::ShapeMismatch { .. }))),
+        matches!(refused, Err(StorageError::InvalidValue(EncodeError::ShapeMismatch { ty: _ }))),
         "{refused:?}"
     );
     for hasher in [
@@ -538,7 +539,7 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
         for invalid in [&[1][..], &[1, 0], &[2]] {
             assert!(matches!(
                 decode::column(&schema, 0, &mut &*invalid),
-                Err(DecodeError::UnknownVariant { .. }
+                Err(DecodeError::UnknownVariant { index: _ }
                     | DecodeError::UnexpectedEnd
                     | DecodeError::Decode(_))
             ));

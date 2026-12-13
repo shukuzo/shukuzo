@@ -16,7 +16,7 @@ const CALLS: u32 = 1024;
 pub(crate) fn run() {
     for count in [0, 1, 16, 64] {
         for versions in [1, 4] {
-            let left = Table::new(metadata(count, versions), &[0xA5; 32]).unwrap().unwrap();
+            let left = Table::try_new(metadata(count, versions), &[0xA5; 32]).unwrap().unwrap();
             for difference in [
                 "the same table",
                 "separate metadata identities",
@@ -90,7 +90,7 @@ pub(crate) fn run() {
                 let separate = if difference == "the same table" {
                     None
                 } else {
-                    Some(Table::new(Arc::new(other), &[0x5A; 32]).unwrap().unwrap())
+                    Some(Table::try_new(Arc::new(other), &[0x5A; 32]).unwrap().unwrap())
                 };
                 let right = match &separate {
                     Some(table) => table,

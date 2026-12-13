@@ -36,8 +36,8 @@ fn series<T: Encode + DecodeAll + TypeInfo + 'static>(
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<T>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
-    let program = Program::new(&schema, 0).unwrap();
+    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let field = &schema.columns()[0].1;
     for &width in widths {
         let values: Vec<_> = (0..MAX_ROWS).map(|row| value(row, width)).collect();

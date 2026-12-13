@@ -992,15 +992,63 @@ impl Header {
 
 #[cfg(test)]
 mod tests {
-    use crate::rpc::server::call::{Reply, Shape, Subscriptions};
-    use crate::rpc::server::connection::{Chunk, Output};
-    use crate::rpc::server::metrics::Transport;
-    use jsonrpsee::RpcModule;
-    use jsonrpsee::core::server::{BoundedSubscriptions, MethodResponse};
-    use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Id, Params};
     use std::sync::Arc;
+
+    use jsonrpsee::RpcModule;
+    use jsonrpsee::core::server::{BoundedSubscriptions, ConnectionId, MethodResponse};
+    use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Id, Params};
+    use shukuzo_test_utils::wait;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpSocket, TcpStream};
+
+    use crate::rpc::server::call::{Reply, Shape, Subscriptions};
+    use crate::rpc::server::connection::{self, Chunk, Output};
+    use crate::rpc::server::metrics::Transport;
+
+    /// All pings are already in one read. The last arrives behind full output and the
+    /// client sends nothing more to wake the writer.
+    #[tokio::test]
+    async fn a_ping_behind_full_output_is_answered_without_further_input() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        socket.writable().await.unwrap();
+        let (mut connection, _stop) =
+            connection::tests::connection(socket, peer, crate::sockets::FIRST_REQUEST);
+        connection
+            .read
+            .admit(
+                &connection.shared.input,
+                crate::rpc::server::input::websocket_completion(connection.endpoint.max_body),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let input = connection.read.bytes_mut();
+        let mut expected = vec![0x89, 0];
+        while expected.len() < connection::WRITE_BYTES {
+            input.extend([0x89, 0xFD, 0, 0, 0, 0]);
+            input.extend([1; 125]);
+            expected.extend([0x8A, 125]);
+            expected.extend([1; 125]);
+        }
+        input.extend([0x89, 0x81, 0, 0, 0, 0, b'x']);
+        expected.extend([0x8A, 1, b'x']);
+        let mut received = vec![0; expected.len()];
+        let _ = wait::value(
+            "the held pong follows the drained output",
+            wait::ANSWER,
+            || "no further input".to_owned(),
+            async {
+                crate::rpc::server::websocket::serve(connection, ConnectionId(0), None).await;
+                "the WebSocket closed".to_owned()
+            },
+            client.read_exact(&mut received),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, expected);
+    }
 
     /// Pending output's deadline holds while the socket takes nothing and restarts at any byte
     /// it takes, however much is still pending.
@@ -1066,7 +1114,7 @@ mod tests {
             "method":"state_subscribeStorage", "params":[[]],
         })
         .to_string();
-        let reply = shukuzo_test_utils::wait::completed(
+        let reply = wait::completed(
             "the SDK accepts the subscription",
             calls.answer(Shape::Single, body.as_bytes(), None, None),
         )
@@ -1094,7 +1142,7 @@ mod tests {
             "unused SDK workspace stayed charged: {charged}"
         );
         let subscriptions = calls.subscriptions.as_ref().unwrap();
-        let message = shukuzo_test_utils::wait::completed(
+        let message = wait::completed(
             "the SDK reply leaves its channel",
             core::future::poll_fn(|context| {
                 subscriptions.poll_message(context, calls.max_response)
@@ -1117,12 +1165,9 @@ mod tests {
         let listener = listener.listen(1).unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (socket, _) = listener.accept().await.unwrap();
-        shukuzo_test_utils::wait::completed(
-            "the subscription output socket is writable",
-            socket.writable(),
-        )
-        .await
-        .unwrap();
+        wait::completed("the subscription output socket is writable", socket.writable())
+            .await
+            .unwrap();
         output.write(&socket).unwrap();
         assert!(!output.is_empty(), "the large reply must remain partly queued");
         assert!(root.limit() - root.remaining() >= expected.len());
@@ -1135,7 +1180,7 @@ mod tests {
             assert_eq!(bytes, framed);
             client.shutdown().await.unwrap();
         };
-        shukuzo_test_utils::wait::completed(
+        wait::completed(
             "the charged subscription reply finishes writing",
             futures::future::join(output.flush(&socket), received),
         )
@@ -1189,7 +1234,7 @@ mod tests {
                 let body = serde_json::json!({"jsonrpc":"2.0", "id":id,
                     "method":"state_subscribeStorage", "params":[accepted]})
                 .to_string();
-                let reply = shukuzo_test_utils::wait::completed(
+                let reply = wait::completed(
                     "the subscription callback finishes",
                     calls.answer(Shape::Single, body.as_bytes(), None, None),
                 )
@@ -1228,7 +1273,7 @@ mod tests {
         }
         let subscriptions = calls.subscriptions.as_ref().unwrap();
         for expected in &expected {
-            let message = shukuzo_test_utils::wait::completed(
+            let message = wait::completed(
                 "a charged acknowledgement leaves its channel",
                 core::future::poll_fn(|context| {
                     subscriptions.poll_message(context, calls.max_response)

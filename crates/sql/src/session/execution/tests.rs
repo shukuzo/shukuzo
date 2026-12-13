@@ -1,7 +1,8 @@
-use crate::session::Head;
 use arrow::array::{AsArray as _, RecordBatch};
 use datafusion::common::ParamValues;
 use futures::TryStreamExt as _;
+
+use crate::session::Head;
 
 #[tokio::test]
 async fn recursive_work_tables_preserve_native_answers() {

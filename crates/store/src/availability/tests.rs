@@ -815,7 +815,7 @@ fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
     let published = store.core().published.load();
     let states = published.published.states(head.header().number);
     assert_eq!(f64::from(first), f64::from(*states.first().unwrap().start()));
-    let missing_block = crate::store::unkept_in(&states, &(3..=3)).unwrap();
+    let missing_block = crate::availability::unkept_in(&states, &(3..=3)).unwrap();
     assert_eq!(missing_block, 3);
     let error = store.require_point(&head, &code, missing_block).err().unwrap();
     assert!(matches!(error, StoreError::MissingHistory { block: 3 }), "{error:?}");

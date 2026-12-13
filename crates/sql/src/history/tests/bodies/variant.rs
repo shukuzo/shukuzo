@@ -302,21 +302,6 @@ async fn refuses_a_change_of_positional_arity() {
 }
 
 #[tokio::test]
-async fn a_body_position_source_does_not_contribute_variant_declarations() {
-    let (_directory, store, _, _) = upgraded_ledger();
-    let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(
-        &mut session,
-        "SELECT get_field(variant(earlier.call, 'Ledger', 'Store'), '_0') \
-         FROM (SELECT call FROM extrinsics WHERE block = 4094) earlier \
-         CROSS JOIN (SELECT index FROM extrinsics WHERE block = 4095) later",
-    )
-    .await;
-    assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
-}
-
-#[tokio::test]
 async fn a_variant_uses_its_input_occurrence() {
     let (_directory, store, _, _) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
@@ -352,6 +337,15 @@ async fn a_variant_uses_its_input_occurrence() {
         assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
         assert!(second.column(1).as_boolean().value(0));
     }
+    let rows = tests::rows(
+        &mut session,
+        "SELECT get_field(variant(earlier.call, 'Ledger', 'Store'), '_0') \
+         FROM (SELECT call FROM extrinsics WHERE block = 4094) earlier \
+         CROSS JOIN (SELECT index FROM extrinsics WHERE block = 4095) later",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
 }
 
 #[tokio::test]
@@ -382,6 +376,14 @@ async fn a_shadowing_cte_binds_each_scope_to_its_own_ranges() {
     let (_directory, store, _, _) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
+        "WITH earlier AS (SELECT call FROM extrinsics WHERE block = 4094), \
+              wrapped AS ( \
+                  WITH calls AS (SELECT call FROM earlier) \
+                  SELECT variant(call, 'Ledger', 'Store') AS first_call FROM calls \
+              ), \
+              later AS (SELECT call FROM extrinsics WHERE block = 4095) \
+         SELECT wrapped.first_call, variant(later.call, 'Ledger', 'Store') AS second_call \
+         FROM wrapped CROSS JOIN later",
         "WITH extrinsics AS ( \
              SELECT variant(call, 'Ledger', 'Store') AS first_call, \
                     (SELECT call FROM extrinsics WHERE block = 4095) AS call \
@@ -406,32 +408,6 @@ async fn a_shadowing_cte_binds_each_scope_to_its_own_ranges() {
         assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
         assert!(second.column(1).as_boolean().value(0));
     }
-}
-
-#[tokio::test]
-async fn a_nested_cte_binds_the_ranges_of_an_earlier_sibling() {
-    let (_directory, store, _, _) = upgraded_ledger();
-    let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(
-        &mut session,
-        "WITH earlier AS (SELECT call FROM extrinsics WHERE block = 4094), \
-              wrapped AS ( \
-                  WITH calls AS (SELECT call FROM earlier) \
-                  SELECT variant(call, 'Ledger', 'Store') AS first_call FROM calls \
-              ), \
-              later AS (SELECT call FROM extrinsics WHERE block = 4095) \
-         SELECT wrapped.first_call, variant(later.call, 'Ledger', 'Store') AS second_call \
-         FROM wrapped CROSS JOIN later",
-    )
-    .await;
-    assert_eq!(rows.num_rows(), 1);
-    let first = rows.column(0).as_struct();
-    let second = rows.column(1).as_struct();
-    assert_eq!(first.num_columns(), 1);
-    assert_eq!(first.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
-    assert_eq!(second.num_columns(), 2);
-    assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
-    assert!(second.column(1).as_boolean().value(0));
 }
 
 #[tokio::test]

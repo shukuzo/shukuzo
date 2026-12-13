@@ -21,20 +21,21 @@ pub fn executor_cache() -> PathBuf {
     shukuzo_test_utils::directory::build().0.join("executor")
 }
 
+static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
+    shukuzo_executor::Executor::try_new(
+        sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES,
+        NonZeroU32::new(64).expect("64 is not zero"),
+        NonZeroU32::new(4).expect("4 is not zero"),
+        Some(&executor_cache()),
+    )
+    .expect("the test executor's engine")
+});
+
 /// The process's executor at `DEFAULT_HEAP_ALLOC_PAGES`, whose clones share its runtime cache and
 /// whose compiled runtimes persist in `executor_cache`. It runs the SDK's 64 calls at once and
 /// keeps the SDK builder's 4 runtimes (`sc-executor` `executor.rs:109-110`,
 /// `sc-executor-wasmtime` `MAX_INSTANCE_COUNT`).
 pub fn executor() -> shukuzo_executor::Executor {
-    static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
-        shukuzo_executor::Executor::new(
-            sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES,
-            NonZeroU32::new(64).expect("64 is not zero"),
-            NonZeroU32::new(4).expect("4 is not zero"),
-            Some(&executor_cache()),
-        )
-        .expect("the test executor's engine")
-    });
     EXECUTOR.clone()
 }
 

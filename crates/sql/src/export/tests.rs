@@ -1,11 +1,13 @@
-use crate::export::{Format, Kind, Writer};
+use std::io::{Seek as _, SeekFrom};
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Fields, Schema};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatchWriter as _;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use std::io::{Seek as _, SeekFrom};
-use std::sync::Arc;
+
+use crate::export::{Format, Kind, Writer};
 
 #[test]
 fn export_parquet_row_groups_bounded() {
@@ -83,21 +85,11 @@ fn exports_refuse_repeated_column_names_before_writing() {
         assert!(bytes.is_empty(), "{format:?}");
     }
     let mut bytes = Vec::new();
-    Writer::new(&mut bytes, schema, Format::Csv).unwrap().close().unwrap();
+    Writer::new(&mut bytes, Arc::clone(&schema), Format::Csv).unwrap().close().unwrap();
     assert_eq!(bytes, b"\"duplicate\",\"duplicate\"\n");
-}
-
-#[test]
-fn parquet_refuses_repeated_struct_members() {
-    let members = vec![
-        Field::new("duplicate", DataType::Int32, false),
-        Field::new("duplicate", DataType::Boolean, false),
-    ];
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "record",
-        DataType::Struct(Fields::from(members)),
-        false,
-    )]));
+    let members = schema.fields().clone();
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("record", DataType::Struct(members), false)]));
     let mut bytes = Vec::new();
     let error = format!("{}", Writer::new(&mut bytes, schema, Format::Parquet).unwrap_err());
     assert!(error.contains("duplicate export field \"duplicate\" at record"), "{error}");

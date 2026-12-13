@@ -1359,8 +1359,12 @@ fn programs(
             .map_err(external("history"))?;
             // reason: the plan holds the programs for as long as the selection's reservation.
             memory.try_grow(match &selected {
-                shukuzo_store::schema::Selected::Storage { program, .. } => program.size(),
-                shukuzo_store::schema::Selected::Extrinsics { selection, .. } => selection.size(),
+                shukuzo_store::schema::Selected::Storage { program, .. } => {
+                    program.retained_bytes()
+                }
+                shukuzo_store::schema::Selected::Extrinsics { selection, .. } => {
+                    selection.retained_bytes()
+                }
             })?;
             programs.push((*identity, Arc::new(selected)));
         }

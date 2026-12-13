@@ -812,15 +812,11 @@ fn started(
     if let Some(base) = base {
         let _ = program.arg("--base-path").arg(base);
     }
+    if !extra.contains(&"--listen-addr") {
+        let _ = program.arg("--listen-addr=/ip4/127.0.0.1/tcp/0");
+    }
     let mut child = program
-        .args([
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--reserved-only",
-            "--rpc-port",
-            "0",
-            "--flight-port",
-            "0",
-        ])
+        .args(["--reserved-only", "--rpc-port", "0", "--flight-port", "0"])
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -883,28 +879,18 @@ pub(crate) fn announcements<const N: usize>(
 }
 
 /// Every raw address of each of `prefixes`, in their order, after each listener is announced.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "announcement collection owns its one absolute deadline"
-)]
 pub(crate) fn every_address<const N: usize>(
     lines: &mpsc::Receiver<std::io::Result<String>>,
     prefixes: [&str; N],
 ) -> [Vec<String>; N] {
-    every_address_before(lines, prefixes, std::time::Instant::now() + wait::START)
+    every_address_before(lines, prefixes, wait::Deadline::new(wait::START))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "announcement collection measures the remaining time against its deadline"
-)]
 fn every_address_before<const N: usize>(
     lines: &mpsc::Receiver<std::io::Result<String>>,
     prefixes: [&str; N],
-    deadline: std::time::Instant,
+    deadline: wait::Deadline,
 ) -> [Vec<String>; N] {
-    let deadline =
-        wait::Deadline::new(deadline.saturating_duration_since(std::time::Instant::now()));
     let mut found = prefixes.map(|_| None);
     let mut seen = Vec::new();
     while found.iter().any(Option::is_none) {
@@ -1053,58 +1039,46 @@ fn bind_errors_name_the_listener() {
     }
 }
 
-/// A second node given the P2P port a running node listens on is refused before it opens a store,
-/// naming the listener and its address: litep2p listens with `SO_REUSEPORT`, so without the
-/// node's own bind the kernel would let both listen.
-#[test]
-fn a_second_node_on_a_listening_p2p_port_is_refused() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let p2p = format!("/ip4/127.0.0.1/tcp/{port}");
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = generated_chain(directory.path());
-    let (first, lines) = node_with(
-        &chain,
-        Some(&directory.path().join("first")),
-        &["--no-prometheus", "--listen-addr", &p2p],
-        32,
-    );
-    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
-    let second = directory.path().join("second");
-    let stderr = directory.path().join("stderr");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-        .args(["--chain", chain.to_str().unwrap(), "--base-path", second.to_str().unwrap()])
-        .args(["--listen-addr", &p2p, "--flight-port", "0", "--rpc-port", "0", "--no-prometheus"])
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
-    let status = wait::exit(&mut child, wait::START);
-    let stderr = fs::read_to_string(stderr).unwrap();
-    assert!(!status.success(), "{stderr}");
-    assert!(stderr.contains(&format!("bind the P2P listener at 127.0.0.1:{port}")), "{stderr}");
-    assert!(!second.exists(), "a refused start created {}", second.display());
-    assert!(first.stop("-INT", wait::STOP).success());
-}
-
-/// A node restarted within a second of stopping binds its P2P port again, while the connection it
-/// accepted there lingers in `TIME_WAIT`: the node binds the port with `SO_REUSEADDR`, as litep2p
-/// does.
+/// The running node owns its P2P port exclusively despite litep2p's SO_REUSEPORT.
+/// After it stops, TIME_WAIT must not prevent an immediate restart on that port.
 #[test]
 fn a_restart_within_a_second_binds_its_p2p_port() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let p2p = format!("/ip4/127.0.0.1/tcp/{port}");
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = generated_chain(directory.path());
     let base = directory.path().join("base");
-    let arguments = ["--no-prometheus", "--listen-addr", p2p.as_str()];
-    let (first, lines) = node_with(&chain, Some(&base), &arguments, 32);
-    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
+    let (first, lines) = node(&chain, &base);
+    let announcement = [" INFO shukuzo::network: P2P addresses=\""];
+    let [listening] = announcements(&lines, announcement);
+    let (p2p, _) = listening.split_once("/p2p/").unwrap();
+    let port: u16 = p2p.strip_prefix("/ip4/127.0.0.1/tcp/").unwrap().parse().unwrap();
+    assert_ne!(port, 0);
+    let second = directory.path().join("second");
+    let output = collected(
+        command(&["--chain", chain.to_str().unwrap(), "--base-path", second.to_str().unwrap()])
+            .args([
+                "--listen-addr",
+                p2p,
+                "--flight-port",
+                "0",
+                "--rpc-port",
+                "0",
+                "--no-prometheus",
+            ]),
+        None,
+        wait::START,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("bind the P2P listener at 127.0.0.1:{port}")), "{stderr}");
+    assert!(!second.exists(), "a refused start created {}", second.display());
     let accepted = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert!(first.stop("-INT", wait::STOP).success());
-    drop(accepted);
     let restart = wait::Deadline::new(Duration::from_secs(1));
-    let (second, lines) = node_with(&chain, Some(&base), &arguments, 32);
-    assert!(!restart.remaining().is_zero(), "the restart took over a second");
-    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
+    drop(accepted);
+    let (second, lines) =
+        started(command(&[]), &chain, Some(&base), &["--no-prometheus", "--listen-addr", p2p]);
+    let [addresses] = every_address_before(&lines, announcement, restart);
+    assert_eq!(addresses, [listening]);
     assert!(second.stop("-INT", wait::STOP).success());
 }
 
@@ -1120,51 +1094,6 @@ fn generated_chain(directory: &Path) -> PathBuf {
     )
     .unwrap();
     chain
-}
-
-/// A start refused after its chain input is typed writes nothing under its base path: the SDK's
-/// on-disk cache of compiled runtimes belongs to a store the node has accepted.
-#[test]
-fn refused_start_writes_nothing() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    fs::write(
-        &chain,
-        shukuzo_test_support::generated::document(&[(
-            shukuzo_test_support::generated::genesis().hash(),
-            0,
-        )]),
-    )
-    .unwrap();
-    let base = directory.path().join("base");
-    let output = collected(
-        Command::new(env!("CARGO_BIN_EXE_shukuzo")).args([
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--state-pruning",
-            "0",
-            "--no-prometheus",
-            "--port",
-            "0",
-            "--rpc-port",
-            "0",
-            "--flight-port",
-            "0",
-        ]),
-        None,
-        wait::START,
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains(
-            "error: invalid value '0' for --state-pruning: expected archive-canonical, archive or a positive number"
-        ),
-        "{stderr}"
-    );
-    assert!(!base.exists(), "a refused start wrote {}", base.display());
 }
 
 /// A refused option ends the command with its usage error before anything is made, and its value
@@ -1184,11 +1113,13 @@ fn a_refusal_precedes_effects_and_repeats_no_value() {
             } else {
                 format!("{option}=private-value")
             };
-            let output = command(&["--base-path", base.to_str().unwrap(), "--no-prometheus"])
-                .args(log)
-                .arg(&argument)
-                .output()
-                .unwrap();
+            let output = collected(
+                command(&["--base-path", base.to_str().unwrap(), "--no-prometheus"])
+                    .args(log)
+                    .arg(&argument),
+                None,
+                wait::START,
+            );
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(output.status.code(), Some(2), "{stderr}");
             let first = stderr.lines().next().unwrap();
@@ -1199,6 +1130,30 @@ fn a_refusal_precedes_effects_and_repeats_no_value() {
             assert!(!base.exists());
         }
     }
+    let chain = generated_chain(directory.path());
+    let output = collected(
+        &mut command(&[
+            "--chain",
+            chain.to_str().unwrap(),
+            "--base-path",
+            base.to_str().unwrap(),
+            "--state-pruning",
+            "0",
+            "--no-prometheus",
+            "--port",
+            "0",
+            "--rpc-port",
+            "0",
+            "--flight-port",
+            "0",
+        ]),
+        None,
+        wait::START,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("error: invalid value '0' for --state-pruning: expected archive-canonical, archive or a positive number"), "{stderr}");
+    assert!(!base.exists(), "a refused start wrote {}", base.display());
 }
 
 #[test]
@@ -1294,121 +1249,112 @@ fn data_image(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     image
 }
 
-fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = spec::small(&[spec::small_genesis()]);
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, &document).unwrap();
-    let base = directory.path().join("base");
-    let path = store_directory(&base, &document);
-    let store = setup::store(&path, &document, 32);
-    let closed = store.closed();
-    drop(store);
-    assert!(closed.wait(wait::START));
-
-    let executions = path.join("executions");
-    let disposable = executions.join("seed-unpublished");
-    fs::create_dir_all(&disposable).unwrap();
-    fs::write(disposable.join("state.redb"), b"unfinished seed").unwrap();
-    let pending = path.join("pending");
-    fs::create_dir_all(&pending).unwrap();
-    fs::write(pending.join("leftover"), b"pending file").unwrap();
-    let (database, name, opened) = match artifact {
-        ForeignExecution::Ledger => (executions.join("requests.redb"), "request ledger", 1),
-        ForeignExecution::Checkpoint => {
-            let accepted = executions.join("0-1");
-            fs::create_dir(&accepted).unwrap();
-            (accepted.join("state.redb"), "execution checkpoint", 2)
-        }
-    };
-    let newer = opened + 1;
-    let db = redb::Database::create(&database).unwrap();
-    let write = db.begin_write().unwrap();
-    match artifact {
-        ForeignExecution::Ledger => {
-            let version = redb::TableDefinition::<(), u32>::new("version");
-            let _ = write.open_table(version).unwrap().insert((), newer).unwrap();
-        }
-        ForeignExecution::Checkpoint => {
-            let metadata = redb::TableDefinition::<(), &[u8]>::new("metadata");
-            let _ = write
-                .open_table(metadata)
-                .unwrap()
-                .insert((), [newer.to_le_bytes().as_slice(), &[255]].concat().as_slice())
-                .unwrap();
-        }
-    }
-    write.commit().unwrap();
-    drop(db);
-    let mut dirty = fs::read(&database).unwrap();
-    dirty[9] = (dirty[9] | 2) & !4;
-    fs::write(&database, dirty).unwrap();
-    assert!(matches!(
-        redb::ReadOnlyDatabase::open(&database),
-        Err(redb::DatabaseError::RepairAborted)
-    ));
-
-    let before = data_image(&base);
-    let key = path.join("configured-key");
-    let expected = format!(
-        "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
-    );
-    let admitted = shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
-    let mut cli = if check { command(&["check-store"]) } else { command(&[]) };
-    let _ = cli.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
-    if !check {
-        let _ = cli.args([
-            "--no-prometheus",
-            "--reserved-only",
-            "--state-pruning=archive-canonical",
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--flight-port=0",
-            "--node-key-file",
-            key.to_str().unwrap(),
-        ]);
-    }
-    let admission_error = admitted.err();
-    let output = collected(&mut cli, None, wait::START);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains(&expected), "{stderr}");
-    assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
-    let admission_error = admission_error.expect("directory admission must refuse");
-    let report = shukuzo_core::error::report(&admission_error);
-    assert!(report.contains(database.to_str().unwrap()), "{report}");
-    let shukuzo_store::StoreError::ExecutionEntry { path, cause } = admission_error else {
-        panic!("{report}");
-    };
-    assert_eq!(path, database);
-    assert_eq!(cause.to_string(), expected);
-    let after = data_image(&base);
-    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-    for (path, bytes) in &before {
-        assert!(&after[path] == bytes, "{}", path.display());
-    }
-    assert!(!path.parent().unwrap().join("executor").exists());
-    assert!(!key.exists());
-}
-
-#[test]
-fn startup_refuses_a_dirty_foreign_request_ledger_without_writing() {
-    execution_format_refusal(ForeignExecution::Ledger, false);
-}
-
-#[test]
-fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
-    execution_format_refusal(ForeignExecution::Ledger, true);
-}
-
-#[test]
-fn startup_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
-    execution_format_refusal(ForeignExecution::Checkpoint, false);
-}
-
 #[test]
 fn check_store_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
-    execution_format_refusal(ForeignExecution::Checkpoint, true);
+    for artifact in [ForeignExecution::Ledger, ForeignExecution::Checkpoint] {
+        for check in [false, true] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let document = spec::small(&[spec::small_genesis()]);
+            let chain = directory.path().join("chain.json");
+            fs::write(&chain, &document).unwrap();
+            let base = directory.path().join("base");
+            let path = store_directory(&base, &document);
+            let store = setup::store(&path, &document, 32);
+            let closed = store.closed();
+            drop(store);
+            assert!(closed.wait(wait::START));
+
+            let executions = path.join("executions");
+            let disposable = executions.join("seed-unpublished");
+            fs::create_dir_all(&disposable).unwrap();
+            fs::write(disposable.join("state.redb"), b"unfinished seed").unwrap();
+            let pending = path.join("pending");
+            fs::create_dir_all(&pending).unwrap();
+            fs::write(pending.join("leftover"), b"pending file").unwrap();
+            let (database, name, opened) = match artifact {
+                ForeignExecution::Ledger => (executions.join("requests.redb"), "request ledger", 1),
+                ForeignExecution::Checkpoint => {
+                    let accepted = executions.join("0-1");
+                    fs::create_dir(&accepted).unwrap();
+                    (accepted.join("state.redb"), "execution checkpoint", 2)
+                }
+            };
+            let newer = opened + 1;
+            let db = redb::Database::create(&database).unwrap();
+            let write = db.begin_write().unwrap();
+            match artifact {
+                ForeignExecution::Ledger => {
+                    let version = redb::TableDefinition::<(), u32>::new("version");
+                    let _ = write.open_table(version).unwrap().insert((), newer).unwrap();
+                }
+                ForeignExecution::Checkpoint => {
+                    let metadata = redb::TableDefinition::<(), &[u8]>::new("metadata");
+                    let _ = write
+                        .open_table(metadata)
+                        .unwrap()
+                        .insert((), [newer.to_le_bytes().as_slice(), &[255]].concat().as_slice())
+                        .unwrap();
+                }
+            }
+            write.commit().unwrap();
+            drop(db);
+            let mut dirty = fs::read(&database).unwrap();
+            dirty[9] = (dirty[9] | 2) & !4;
+            fs::write(&database, dirty).unwrap();
+            assert!(matches!(
+                redb::ReadOnlyDatabase::open(&database),
+                Err(redb::DatabaseError::RepairAborted)
+            ));
+
+            let before = data_image(&base);
+            let key = path.join("configured-key");
+            let expected = format!(
+                "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+            );
+            let admitted =
+                shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
+            let mut cli = if check { command(&["check-store"]) } else { command(&[]) };
+            let _ = cli.args([
+                "--chain",
+                chain.to_str().unwrap(),
+                "--base-path",
+                base.to_str().unwrap(),
+            ]);
+            if !check {
+                let _ = cli.args([
+                    "--no-prometheus",
+                    "--reserved-only",
+                    "--state-pruning=archive-canonical",
+                    "--listen-addr=/ip4/127.0.0.1/tcp/0",
+                    "--rpc-port=0",
+                    "--flight-port=0",
+                    "--node-key-file",
+                    key.to_str().unwrap(),
+                ]);
+            }
+            let admission_error = admitted.err();
+            let output = collected(&mut cli, None, wait::START);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(&expected), "{stderr}");
+            assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
+            let admission_error = admission_error.expect("directory admission must refuse");
+            let report = shukuzo_core::error::report(&admission_error);
+            assert!(report.contains(database.to_str().unwrap()), "{report}");
+            let shukuzo_store::StoreError::ExecutionEntry { path, cause } = admission_error else {
+                panic!("{report}");
+            };
+            assert_eq!(path, database);
+            assert_eq!(cause.to_string(), expected);
+            let after = data_image(&base);
+            assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+            for (path, bytes) in &before {
+                assert!(&after[path] == bytes, "{}", path.display());
+            }
+            assert!(!path.parent().unwrap().join("executor").exists());
+            assert!(!key.exists());
+        }
+    }
 }
 
 /// A stopped store of a small chain with an empty execution checkpoint, which the next start
@@ -1629,12 +1575,24 @@ fn listed_telemetry_endpoint_sees_no_connection() {
         serde_json::json!([[format!("ws://{}/submit", endpoint.local_addr().unwrap()), 0]]);
     let chain = directory.path().join("chain.json");
     fs::write(&chain, serde_json::to_vec(&document).unwrap()).unwrap();
-    let (_node, lines) = node(&chain, &directory.path().join("base"));
+    let (mut node, lines) = node(&chain, &directory.path().join("base"));
     let [address, ..] = announced(&lines);
     let health = rpc(&address, "system_health", serde_json::json!([]), wait::ANSWER);
     assert!(health["peers"].is_u64(), "{health}");
     // reason: the SDK's telemetry worker dials as soon as the services register, before the
     // servers announce; a further wait covers a slow dial.
-    drop(lines.recv_timeout(Duration::from_secs(3)));
-    assert_eq!(endpoint.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let deadline = wait::Deadline::new(Duration::from_secs(3));
+    loop {
+        assert_eq!(endpoint.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(node.0.as_mut().unwrap().try_wait().unwrap(), None);
+        let left = deadline.remaining();
+        if left.is_zero() {
+            break;
+        }
+        match lines.recv_timeout(left.min(shukuzo_test_utils::process::INTERVAL)) {
+            Ok(line) => drop(line.unwrap()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the service log closed"),
+        }
+    }
 }

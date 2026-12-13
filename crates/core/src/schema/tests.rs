@@ -1,9 +1,11 @@
-use crate::error::ErrorKind;
-use crate::schema::{Schema, SchemaError, reachable};
-use core::assert_matches;
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use scale_info::{Registry, TypeDef, TypeInfo, meta_type};
 use std::sync::{Arc, Barrier};
+
+use frame_decode::storage::StorageTypeInfo as _;
+use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use scale_info::{Registry, TypeDef, TypeInfo};
+
+use crate::error::ErrorKind;
+use crate::schema::{Schema, SchemaError};
 
 /// The identity of metadata whose outer enum values no assertion reads.
 pub(crate) const IDENTITY: [u8; 32] = [0; 32];
@@ -24,24 +26,26 @@ pub(crate) fn metadata(registry: scale_info::PortableRegistry) -> Arc<RuntimeMet
     ))
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only these recursive metadata declarations are selected")]
+enum Left {
+    End,
+    Next(Box<Right>),
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only these recursive metadata declarations are selected")]
+enum Right {
+    End,
+    Next(Box<Left>),
+}
+
 #[test]
 fn concurrent_first_selections_share_one_mapping_of_each_type() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "only these recursive metadata declarations are selected")]
-    enum Left {
-        End,
-        Next(Box<Right>),
-    }
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "only these recursive metadata declarations are selected")]
-    enum Right {
-        End,
-        Next(Box<Left>),
-    }
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<Left>()).id;
-    let runtime = Schema::new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
-    let expected = reachable(runtime.registry(), &[("value", root)]).unwrap().len();
+    let root = registry.register_type(&scale_info::meta_type::<Left>()).id;
+    let runtime = Schema::try_new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
+    let expected = crate::schema::reachable(runtime.registry(), &[("value", root)]).unwrap().len();
     let barrier = Barrier::new(8);
     #[expect(
         clippy::disallowed_methods,
@@ -66,23 +70,24 @@ fn concurrent_first_selections_share_one_mapping_of_each_type() {
     assert_eq!(runtime.columns(), []);
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only this deliberately invalid metadata declaration is selected")]
+struct Invalid {
+    first: u32,
+    second: u32,
+}
+
 #[test]
 fn failed_mapping_initialization_retries_without_poisoning_other_roots() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "only this deliberately invalid metadata declaration is selected")]
-    struct Invalid {
-        first: u32,
-        second: u32,
-    }
     let mut registry = Registry::new();
-    let invalid = registry.register_type(&meta_type::<Invalid>()).id;
-    let scalar = registry.register_type(&meta_type::<u8>()).id;
+    let invalid = registry.register_type(&scale_info::meta_type::<Invalid>()).id;
+    let scalar = registry.register_type(&scale_info::meta_type::<u8>()).id;
     let mut registry: scale_info::PortableRegistry = registry.into();
     let TypeDef::Composite(declaration) = &mut registry.types[invalid as usize].ty.type_def else {
         panic!("composite")
     };
     declaration.fields[1].name = declaration.fields[0].name.clone();
-    let runtime = Schema::new(metadata(registry), &IDENTITY, &[]).unwrap();
+    let runtime = Schema::try_new(metadata(registry), &IDENTITY, &[]).unwrap();
     for attempt in 0..2 {
         let error = runtime.select(&[("bad", invalid)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source, "attempt {attempt}");
@@ -99,7 +104,6 @@ fn failed_mapping_initialization_retries_without_poisoning_other_roots() {
 
 #[test]
 fn finney_declarations_and_extrinsics_share_one_mapping_owner() {
-    use frame_decode::storage::StorageTypeInfo as _;
     let metadata = Arc::new(
         crate::scale::decode_all::<RuntimeMetadataPrefixed>(
             &shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale"),
@@ -118,21 +122,21 @@ fn finney_declarations_and_extrinsics_share_one_mapping_owner() {
             })
         })
         .collect::<Vec<_>>();
-    let owner = Schema::new(Arc::clone(&metadata), &IDENTITY, &[]).unwrap();
+    let owner = Schema::try_new(Arc::clone(&metadata), &IDENTITY, &[]).unwrap();
     for info in &declarations {
         let crate::schema::SelectedStorage { schema: selected, hashers } =
             owner.clone().storage(info).unwrap();
         assert!(Arc::ptr_eq(&owner.mappings, &selected.mappings));
         assert_eq!(hashers, info.keys.iter().map(|key| key.hasher).collect::<Vec<_>>());
     }
-    let table = crate::extrinsic::table::Table::from_schema(&owner).unwrap();
+    let table = crate::extrinsic::table::Table::try_from_schema(&owner).unwrap();
     assert!(Arc::ptr_eq(&owner.mappings, &table.types().mappings));
     let mapped = || owner.mappings.iter().filter(|slot| slot.get().is_some()).count();
     let first = mapped();
     for info in &declarations {
         let _ = owner.clone().storage(info).unwrap();
     }
-    let _ = crate::extrinsic::table::Table::from_schema(&owner).unwrap();
+    let _ = crate::extrinsic::table::Table::try_from_schema(&owner).unwrap();
     assert_eq!(mapped(), first);
     println!("Finney declarations={} mapped_types={first}", declarations.len());
 }
@@ -140,8 +144,8 @@ fn finney_declarations_and_extrinsics_share_one_mapping_owner() {
 #[test]
 fn mapping_owner_liveness_follows_clones_and_selections() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<u32>()).id;
-    let owner = Schema::new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
+    let root = registry.register_type(&scale_info::meta_type::<u32>()).id;
+    let owner = Schema::try_new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
     assert!(!owner.is_shared());
     let clone = owner.clone();
     assert!(owner.is_shared());
@@ -154,17 +158,15 @@ fn mapping_owner_liveness_follows_clones_and_selections() {
     assert!(!selected.is_shared());
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the test uses this transparent metadata declaration as a template")]
+struct Wrap(u32);
+
 #[test]
 fn storage_projection_preserves_original_nesting_boundary() {
-    #[derive(TypeInfo)]
-    #[expect(
-        dead_code,
-        reason = "the test uses this transparent metadata declaration as a template"
-    )]
-    struct Wrap(u32);
     let mut registry = Registry::new();
-    let wrapper = registry.register_type(&meta_type::<Wrap>()).id;
-    let list = registry.register_type(&meta_type::<Vec<Option<u32>>>()).id;
+    let wrapper = registry.register_type(&scale_info::meta_type::<Wrap>()).id;
+    let list = registry.register_type(&scale_info::meta_type::<Vec<Option<u32>>>()).id;
     let registry: scale_info::PortableRegistry = registry.into();
     let TypeDef::Sequence(sequence) = &registry.types[list as usize].ty.type_def else {
         panic!("sequence")
@@ -201,9 +203,9 @@ fn storage_projection_preserves_original_nesting_boundary() {
             root = wrap(&mut registry, root);
         }
         let metadata = metadata(registry);
-        let original = Schema::new(Arc::clone(&metadata), &IDENTITY, &[("value", root)]);
+        let original = Schema::try_new(Arc::clone(&metadata), &IDENTITY, &[("value", root)]);
         assert_eq!(original.is_ok(), accepted, "original outer={outer} inner={inner}");
-        let projected = Schema::new(metadata, &IDENTITY, &[]).unwrap().storage(
+        let projected = Schema::try_new(metadata, &IDENTITY, &[]).unwrap().storage(
             &frame_decode::storage::StorageInfo {
                 keys: Vec::new().into(),
                 value_id: root,
@@ -231,20 +233,22 @@ fn finney_fixed_point_fields_state_the_fractional_bits() {
         .unwrap(),
     );
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("protected Finney V16 metadata") };
-    let fixed = native
-        .types
-        .types
-        .iter()
-        .find(|entry| entry.ty.path.segments == ["substrate_fixed", "FixedI128"])
-        .unwrap();
-    let schema = Schema::new(Arc::clone(&metadata), &IDENTITY, &[("number", fixed.id)]).unwrap();
-    let field = &schema.columns()[0].1;
-    let arrow::datatypes::DataType::Struct(fields) = field.data_type() else { panic!("{field:?}") };
-    assert_eq!(fields.len(), 1);
-    let bits = &fields[0];
-    assert_eq!(bits.name(), "bits");
-    assert_eq!(bits.data_type(), &arrow::datatypes::DataType::Decimal256(39, 0));
-    assert_eq!(bits.metadata().get("width").map(String::as_str), Some("128"));
-    assert_eq!(bits.metadata().get("signed").map(String::as_str), Some("true"));
-    assert_matches!(bits.metadata().get("fractional_bits").unwrap().parse::<u8>(), Ok(_));
+    let schema =
+        Schema::try_new(Arc::clone(&metadata), &IDENTITY, &[("narrow", 322), ("wide", 325)])
+            .unwrap();
+    assert_eq!(schema.columns().len(), 2);
+    for ((id, field), fraction) in schema.columns().iter().zip(["32", "64"]) {
+        let ty = native.types.resolve(*id).unwrap();
+        assert_eq!(ty.path.segments, ["substrate_fixed", "FixedI128"]);
+        let arrow::datatypes::DataType::Struct(fields) = field.data_type() else {
+            panic!("{field:?}")
+        };
+        assert_eq!(fields.len(), 1);
+        let bits = &fields[0];
+        assert_eq!(bits.name(), "bits");
+        assert_eq!(bits.data_type(), &arrow::datatypes::DataType::Decimal256(39, 0));
+        assert_eq!(bits.metadata().get("width").map(String::as_str), Some("128"));
+        assert_eq!(bits.metadata().get("signed").map(String::as_str), Some("true"));
+        assert_eq!(bits.metadata()["fractional_bits"], fraction);
+    }
 }

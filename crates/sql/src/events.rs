@@ -104,7 +104,7 @@ fn relation(
             .map_err(external("event topics"))?;
         let declaration =
             Declaration::new_charged(&local, 0, &mut charge).map_err(external("event topics"))?;
-        let topics = Program::new(&local, 0).map_err(external("event topics"))?;
+        let topics = Program::try_new(&local, 0).map_err(external("event topics"))?;
         programs.push(topics);
         declarations.push(declaration);
     }

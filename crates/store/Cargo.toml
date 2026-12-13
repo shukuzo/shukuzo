@@ -41,6 +41,7 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 blake2b_simd = { workspace = true }
 shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
+shukuzo-kernel.workspace = true
 redb = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process"] }
 either = { workspace = true }

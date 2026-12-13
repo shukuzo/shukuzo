@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_kernel::blocks;
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::StoreError;
@@ -220,8 +221,8 @@ pub(crate) fn filed_covers(
         return Ok(false);
     }
     let changes = Storage::Changes(entry.clone());
-    for range in super::filed_ranges(&facts.catalogue, changes, &(through..=last)) {
-        if *range.start() > through.saturating_add(1)
+    for range in availability::filed_ranges(&facts.catalogue, changes, &(through..=last)) {
+        if blocks::advance(u64::from(through) + 1, *range.start(), *range.end()).is_none()
             && !crate::inventory::unwritten(
                 chain,
                 &facts.catalogue,
@@ -257,8 +258,8 @@ fn infer_windows(
     for range in super::filed_ranges(&facts.catalogue, Storage::Changes(entry.clone()), span) {
         append(&mut transitions, range, working)?;
     }
-    held = connected(held, transitions.iter().cloned());
-    if covers(&held, blocks) {
+    connect(&mut held, &transitions);
+    if availability::unkept_in(&held, blocks).is_none() {
         return Ok(held);
     }
     for next in crate::inventory::entry_constant(chain, facts, entry, span.clone(), &|| false) {
@@ -266,8 +267,8 @@ fn infer_windows(
         append(&mut transitions, range, working)?;
     }
     transitions.sort_unstable_by_key(|range| *range.start());
-    held = connected(held, transitions.iter().cloned());
-    if covers(&held, blocks) {
+    connect(&mut held, &transitions);
+    if availability::unkept_in(&held, blocks).is_none() {
         return Ok(held);
     }
     for next in crate::inventory::regained(chain, &facts.catalogue, entry, span.clone()) {
@@ -275,8 +276,8 @@ fn infer_windows(
         if contains(&held, *gap.start()) && untouched(facts, entry, &gap) {
             let at = *gap.end();
             append(&mut held, at..=at, working)?;
-            held = connected(held, transitions.iter().cloned());
-            if covers(&held, blocks) {
+            connect(&mut held, &transitions);
+            if availability::unkept_in(&held, blocks).is_none() {
                 break;
             }
         }
@@ -353,7 +354,9 @@ fn child_roots_cover(
             continue;
         }
         // A partial source beginning before the snapshot was read before that anchor.
-        if *range.start() <= first || *range.start() > through.saturating_add(1) {
+        if *range.start() <= first
+            || blocks::advance(u64::from(through) + 1, *range.start(), *range.end()).is_none()
+        {
             return false;
         }
         through = *range.end();
@@ -461,21 +464,15 @@ fn untouched(facts: &Published, entry: &Entry, gap: &RangeInclusive<u32>) -> boo
 
 /// A snapshot or proved empty state starts a history. A written or unchanged interval can
 /// extend it when its predecessor is known.
-fn connected(
-    mut held: Ranges,
-    transitions: impl IntoIterator<Item = RangeInclusive<u32>>,
-) -> Ranges {
+fn connect(held: &mut [RangeInclusive<u32>], transitions: &[RangeInclusive<u32>]) {
     held.sort_unstable_by_key(|range| *range.start());
     for range in transitions {
-        let before = range.start().saturating_sub(1);
-        let Some(anchor) =
-            held.iter_mut().find(|held| held.start() <= range.end() && *held.end() >= before)
-        else {
-            continue;
-        };
-        *anchor = *anchor.start()..=(*anchor.end()).max(*range.end());
+        for anchor in held.iter_mut() {
+            if anchor.start() <= range.end() && availability::merge_adjacent(range, anchor) {
+                break;
+            }
+        }
     }
-    held
 }
 
 fn append(
@@ -486,21 +483,6 @@ fn append(
     charge.reserve(ranges, 1)?;
     ranges.push(range);
     Ok(())
-}
-
-/// Whether sorted, authenticated windows already cover every requested block.
-fn covers(windows: &[RangeInclusive<u32>], blocks: &RangeInclusive<u32>) -> bool {
-    let mut next = *blocks.start();
-    for window in windows {
-        if *window.start() > next {
-            break;
-        }
-        if *window.end() >= *blocks.end() {
-            return true;
-        }
-        next = next.max(window.end().saturating_add(1));
-    }
-    false
 }
 
 fn contains(ranges: &[RangeInclusive<u32>], at: u32) -> bool {

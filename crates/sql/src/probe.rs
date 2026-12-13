@@ -12,8 +12,6 @@ pub(crate) enum Site<'at> {
         /// The session that plans the statement.
         state: &'at SessionState,
     },
-    /// A capture of the store's code history for a statement.
-    Captured,
     /// A forward pass over a block's events value.
     EventsPassed {
         /// The value the pass decodes.
@@ -28,7 +26,6 @@ impl core::fmt::Debug for Site<'_> {
                 .debug_struct("BeforeHistory")
                 .field("state", &core::ptr::from_ref(*state))
                 .finish(),
-            Self::Captured => f.write_str("Captured"),
             Self::EventsPassed { value } => {
                 f.debug_struct("EventsPassed").field("bytes", &value.len()).finish()
             }

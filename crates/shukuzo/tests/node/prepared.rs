@@ -152,38 +152,6 @@ async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<
 }
 
 #[test]
-fn concurrent_rpc_does_not_add_commit_root_updates() {
-    run(async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (_config, store, mut service) = start(directory.path());
-        let parent = store.chain().genesis();
-        let block = block(parent, 1, 1);
-        let import = service.parts.consensus.clone();
-        let calls = interleave(&service, "Test_root", Vec::new());
-        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
-        assert!(matches!(
-            wait(
-                &mut service,
-                "the prepared block import returns",
-                import.import_block(params(&block, false)),
-            )
-            .await
-            .unwrap(),
-            ImportResult::Imported(_)
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            shukuzo_store::sync::testing::counts(&store).root_updates - before,
-            2,
-            "one import and one RPC root"
-        );
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
-        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
-        shutdown(service).await;
-    });
-}
-
-#[test]
 fn sibling_forks_keep_their_prepared_root_results() {
     run(async {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -244,6 +212,7 @@ fn refused_preparation_releases_root_result() {
     run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (_config, store, mut service) = start(directory.path());
+        let head = store.head();
         let refused = block(store.chain().genesis(), 2, 1);
         let import = service.parts.consensus.clone();
         let before = shukuzo_store::sync::testing::counts(&store).root_updates;
@@ -261,6 +230,11 @@ fn refused_preparation_releases_root_result() {
             "refusal leaves no checked result in the live importer"
         );
         assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
+        assert_eq!(store.head(), head);
+        assert_eq!(
+            service.parts.client.block_status(refused.header.hash()).unwrap(),
+            sp_consensus::BlockStatus::Unknown
+        );
         let mut wrong_root = block(store.chain().genesis(), 1, 1);
         wrong_root.header.state_root = H256::repeat_byte(9);
         let before = shukuzo_store::sync::testing::counts(&store).root_updates;

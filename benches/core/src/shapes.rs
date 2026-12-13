@@ -99,7 +99,7 @@ fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<T>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
+    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
     let field = Arc::clone(&schema.columns()[0].1);
     let values: Vec<T> = (0..VALUES).map(value).collect();
     let encoded: Vec<Vec<u8>> = values.iter().map(Encode::encode).collect();
@@ -124,7 +124,7 @@ fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value
 /// The lines of the product's own operations over `inputs`, values of `schema`'s first column,
 /// and of scale-decode skipping them; the column they decode to.
 fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
-    let program = Program::new(schema, 0).unwrap();
+    let program = Program::try_new(schema, 0).unwrap();
     let iterations = iterations(inputs.len());
     let bytes = inputs.iter().map(|input| input.len()).sum();
     let mut rest = inputs.to_vec();
@@ -155,8 +155,11 @@ fn finney() {
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
     let info = native.storage_info("System", "Events").unwrap();
-    let records =
-        Schema::new(Arc::clone(&metadata), &identity, &[]).unwrap().storage(&info).unwrap().schema;
+    let records = Schema::try_new(Arc::clone(&metadata), &identity, &[])
+        .unwrap()
+        .storage(&info)
+        .unwrap()
+        .schema;
     let changes = zstd::decode_all(protected("slice/changes.scale.zst").as_slice()).unwrap();
     let changes = Vec::<Changes>::decode_all(&mut changes.as_slice()).unwrap();
     let key = encode_storage_key_prefix("System", "Events");
@@ -176,7 +179,7 @@ fn finney() {
         let _ = ours(&records, &items(size, "System.Events record"), &inputs);
     }
 
-    let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
     let blocks = zstd::decode_all(protected("slice/blocks.scale.zst").as_slice()).unwrap();
     let blocks = Vec::<Block>::decode_all(&mut blocks.as_slice()).unwrap();
     let extrinsics: Vec<Vec<u8>> = blocks[0].1.iter().map(Encode::encode).collect();

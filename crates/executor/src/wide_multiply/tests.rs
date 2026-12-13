@@ -4,8 +4,6 @@ use wasm_encoder::{
 };
 use wasmtime::{Config, Engine, Instance, Module, OptLevel, Store, Trap, WasmBacktrace};
 
-use super::{MULTIPLY_BODIES, lower};
-
 const MEMORY_LEN: usize = 65_536;
 const RANDOM_PAIRS: usize = 250_000;
 type Operands = (i32, i64, i64, i64, i64);
@@ -87,10 +85,10 @@ fn rewritten_products_equal_native_products() {
         edges.extend([power - 1, power, power + 1, !power]);
     }
     let mut seed = 0x2843_90DB_4C56_20C1;
-    for body in MULTIPLY_BODIES {
+    for body in crate::wide_multiply::MULTIPLY_BODIES {
         let original = module(body);
         let mut rewritten = original.clone();
-        lower(&mut rewritten);
+        crate::wide_multiply::lower(&mut rewritten);
         assert_ne!(rewritten, original);
         assert_eq!(rewritten.len(), original.len());
         let mut instances = [store(&engine, &original), store(&engine, &rewritten)];
@@ -124,10 +122,10 @@ fn rewritten_stores_keep_trap_frames_and_partial_writes() {
     let right = 0x1000_0000_FFFF_FFFF_8888_8888_1234_5678;
     let low = left.wrapping_mul(right).to_le_bytes();
     let offset = MEMORY_LEN - 17;
-    for body in MULTIPLY_BODIES {
+    for body in crate::wide_multiply::MULTIPLY_BODIES {
         let original = module(body);
         let mut rewritten = original.clone();
-        lower(&mut rewritten);
+        crate::wide_multiply::lower(&mut rewritten);
         let mut instances = [store(&engine, &original), store(&engine, &rewritten)];
         for ptr in
             (MEMORY_LEN - 15..=MEMORY_LEN + 1).chain([usize::try_from(u32::MAX).expect("pointer")])
@@ -165,13 +163,13 @@ fn rewritten_stores_keep_trap_frames_and_partial_writes() {
 
 #[test]
 fn a_different_body_is_left_unchanged() {
-    for body in MULTIPLY_BODIES {
+    for body in crate::wide_multiply::MULTIPLY_BODIES {
         for index in 0..body.len() {
             let mut changed = *body;
             *changed.get_mut(index).expect("body byte") ^= 1;
             let original = module(&changed);
             let mut actual = original.clone();
-            lower(&mut actual);
+            crate::wide_multiply::lower(&mut actual);
             assert_eq!(actual, original);
         }
     }

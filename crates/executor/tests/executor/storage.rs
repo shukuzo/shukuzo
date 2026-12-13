@@ -1,18 +1,19 @@
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use sc_executor::error::Error;
 use sp_core::storage::Storage;
 use sp_core::traits::{CallContext, CodeExecutor, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 
-use crate::wasm::{MEMORY, code, runtime};
+use crate::wasm::code;
 
 fn module(heap_base: u32, body: &str) -> Vec<u8> {
-    runtime(&[
+    crate::wasm::runtime(&[
         r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#,
         r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
         r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
-        MEMORY,
+        crate::wasm::MEMORY,
         &format!(r#"(global (export "__heap_base") i32 (i32.const {heap_base}))"#),
         r#"(data (i32.const 0) "abcdef")"#,
         &format!(r#"(func (export "run") (param i32 i32) (result i64) {body})"#),

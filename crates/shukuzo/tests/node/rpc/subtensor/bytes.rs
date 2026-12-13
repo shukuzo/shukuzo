@@ -1,8 +1,4 @@
-use crate::rpc::subtensor::{Case, assert_answer, parameters};
-use crate::rpc::system::start_code;
-use crate::rpc::{Node, writes};
-use parity_scale_codec::{Compact, Decode as _, DecodeAll, Encode};
-use sc_client_api::backend::NewBlockState;
+use parity_scale_codec::{Compact, DecodeAll, Encode};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_test_support::generated;
@@ -10,20 +6,10 @@ use sp_core::H256;
 use sp_core::crypto::AccountId32;
 use sp_core::traits::CallContext;
 use sp_runtime::PerU16;
-use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::InMemoryBackend;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
 
-const APIS: [(&str, u32); 6] = [
-    ("SubnetInfoRuntimeApi", 3),
-    ("DelegateInfoRuntimeApi", 1),
-    ("SwapRuntimeApi", 1),
-    ("StakeInfoRuntimeApi", 1),
-    ("BetaBasketRuntimeApi", 1),
-    ("NeuronInfoRuntimeApi", 1),
-];
+use crate::rpc::subtensor::{self, Case};
+use crate::rpc::{Node, system};
+
 const ACCOUNT: &str = "SubnetInfoRuntimeApi_get_subnet_account_id";
 const AUTO_STAKE: &str = "SubnetInfoRuntimeApi_get_coldkey_auto_stake_hotkey";
 const TAO: &str = "SwapRuntimeApi_sim_swap_tao_for_alpha";
@@ -130,7 +116,7 @@ fn passed(
     (Case { method, api, names, values, input, error }, opaque)
 }
 
-fn cases() -> [(Case, Decoder); CASES] {
+pub(crate) fn cases() -> [(Case, Decoder); CASES] {
     let coldkey = AccountId32::new([9; 32]);
     let hotkey = AccountId32::new([7; 32]);
     [
@@ -443,7 +429,7 @@ pub(crate) fn method_names() -> impl Iterator<Item = &'static str> {
     cases().into_iter().map(|(case, _)| case.method)
 }
 
-fn returns(account: Option<AccountId32>, balance: u64) -> [Vec<u8>; CASES] {
+pub(crate) fn returns(account: Option<AccountId32>, balance: u64) -> [Vec<u8>; CASES] {
     let holdings = account.iter().map(|_| (u16::MAX, balance, 0_u64, u64::MAX)).collect::<Vec<_>>();
     let summary = (AccountId32::new([7; 32]), balance, 0_u64, 1_u64, 2_u64, 3_u64, holdings);
     let baskets = account.iter().map(|_| summary.clone()).collect::<Vec<_>>();
@@ -554,16 +540,18 @@ fn returns(account: Option<AccountId32>, balance: u64) -> [Vec<u8>; CASES] {
     ]
 }
 
-fn code(cases: &[(Case, Decoder); CASES], returns: [Vec<u8>; CASES]) -> Vec<u8> {
-    let calls = cases
+pub(crate) fn calls(
+    cases: &[(Case, Decoder); CASES],
+    returns: [Vec<u8>; CASES],
+) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    cases
         .iter()
         .zip(returns)
         .map(|((case, _), value)| (case.api, case.input.clone(), value))
-        .collect::<Vec<_>>();
-    generated::runtime_calls(&APIS, &calls)
+        .collect()
 }
 
-fn answer(node: &Node, case: &Case, decode: Decoder, at: H256) -> Value {
+pub(crate) fn answer(node: &Node, case: &Case, decode: Decoder, at: H256) -> Value {
     let bytes =
         node.client.executor().call(at, case.api, &case.input, CallContext::Offchain).unwrap();
     let encoded = decode(&bytes);
@@ -580,13 +568,22 @@ async fn match_runtime_answers() {
         (Some(AccountId32::new([255; 32])), u64::MAX),
     ] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let node = start_code(directory.path(), code(&cases, returns(account, balance)));
+        let node = system::start_code(
+            directory.path(),
+            generated::runtime_calls(&subtensor::APIS, &calls(&cases, returns(account, balance))),
+        );
         let best = node.client.info().best_hash;
         for (case, decode) in &cases {
             let expected = answer(&node, case, *decode, best);
             for named in [false, true] {
                 for at in [None, Some(Value::Null), Some(json!(best))] {
-                    assert_answer(&node, case.method, parameters(case, at, named), &expected).await;
+                    subtensor::assert_answer(
+                        &node,
+                        case.method,
+                        subtensor::parameters(case, at, named),
+                        &expected,
+                    )
+                    .await;
                 }
             }
         }
@@ -597,96 +594,6 @@ async fn match_runtime_answers() {
         }
         node.shutdown().await;
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn use_the_named_historical_state() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let original = code(&cases, returns(None, 0));
-    let node = start_code(directory.path(), original.clone());
-    let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
-    let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), original)]),
-        StateVersion::V1,
-    ));
-    let next = code(&cases, returns(Some(AccountId32::new([255; 32])), u64::MAX));
-    let head = node.import(
-        &genesis,
-        &mut state,
-        writes(None, &[(CODE, Some(&next))]),
-        NewBlockState::Best,
-    );
-    for (case, decode) in &cases {
-        let earlier = answer(&node, case, *decode, genesis.hash());
-        let later = answer(&node, case, *decode, head.hash());
-        assert_ne!(earlier, later);
-        for named in [false, true] {
-            assert_answer(
-                &node,
-                case.method,
-                parameters(case, Some(json!(genesis.hash())), named),
-                &earlier,
-            )
-            .await;
-            assert_answer(
-                &node,
-                case.method,
-                parameters(case, Some(json!(head.hash())), named),
-                &later,
-            )
-            .await;
-            assert_answer(&node, case.method, parameters(case, None, named), &later).await;
-        }
-    }
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preserve_execution_errors() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let mut wrong_inputs = cases();
-    for (case, _) in &mut wrong_inputs {
-        case.input.push(255);
-    }
-    let cases = cases();
-    let node = start_code(directory.path(), code(&cases, returns(None, 0)));
-    for (case, _) in &cases {
-        let unknown = H256::repeat_byte(99);
-        let error = node
-            .client
-            .executor()
-            .call(unknown, case.api, &case.input, CallContext::Offchain)
-            .unwrap_err();
-        let error = sp_api::ApiError::from(error);
-        let refused = node.call(case.method, parameters(case, Some(json!(unknown)), false)).await;
-        assert_eq!(
-            refused["error"],
-            json!({"code":1, "message":format!("{}: {error:?}", case.error)})
-        );
-    }
-    node.shutdown().await;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start_code(directory.path(), code(&wrong_inputs, returns(None, 0)));
-    for (case, _) in &cases {
-        let error = node
-            .client
-            .executor()
-            .call(node.client.info().best_hash, case.api, &case.input, CallContext::Offchain)
-            .unwrap_err();
-        let error = sp_api::ApiError::from(error);
-        let failed = node.call(case.method, parameters(case, None, false)).await;
-        assert_eq!(
-            failed["error"],
-            json!({"code":1, "message":format!("{}: {error:?}", case.error)})
-        );
-    }
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preserve_the_complete_runtime_answer() {
-    let cases = cases();
     let valid = returns(Some(AccountId32::new([255; 32])), u64::MAX);
     for returns in [
         core::array::from_fn(|_| vec![]),
@@ -697,29 +604,19 @@ async fn preserve_the_complete_runtime_answer() {
         }),
     ] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let node = start_code(directory.path(), code(&cases, returns.clone()));
+        let node = system::start_code(
+            directory.path(),
+            generated::runtime_calls(&subtensor::APIS, &calls(&cases, returns.clone())),
+        );
         for ((case, _), bytes) in cases.iter().zip(returns) {
-            assert_answer(&node, case.method, parameters(case, None, false), &json!(bytes)).await;
+            subtensor::assert_answer(
+                &node,
+                case.method,
+                subtensor::parameters(case, None, false),
+                &json!(bytes),
+            )
+            .await;
         }
         node.shutdown().await;
     }
-}
-
-/// An account given as bytes that does not decode refuses the call with Subtensor's message and
-/// the decoder's error, as Subtensor's method decodes it after reading its parameters.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refuse_account_bytes_that_do_not_decode() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let node = start_code(directory.path(), code(&cases, returns(None, 0)));
-    let error = AccountId32::decode(&mut &[1_u8, 2, 3][..]).unwrap_err();
-    for method in ["delegateInfo_getDelegate", "delegateInfo_getDelegated"] {
-        let refused = node.call(method, json!([[1, 2, 3]])).await;
-        assert_eq!(
-            refused["error"],
-            json!({"code": 1, "message": format!("Unable to get delegates info: {error:?}")}),
-            "{method}"
-        );
-    }
-    node.shutdown().await;
 }

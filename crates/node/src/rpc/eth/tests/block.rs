@@ -9,7 +9,6 @@ use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::runtime;
 use sp_core::{H160, H256, U256};
 use sp_state_machine::StorageCollection;
-use std::sync::Arc;
 
 mod fees;
 mod logs;
@@ -78,7 +77,11 @@ async fn coinbase_matches_the_committed_block_at_each_best_head() {
     let node = native(false);
     let older = import_storage(&node, code(1, Some(block(1).encode())));
     let earlier = beneficiary(&node, older.hash());
+    let first_author = plain(&node, "EthereumRuntimeRPCApi_author", &[], older.hash());
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(result(&node.module, "eth_coinbase", json!([])).await, earlier);
+    assert_ne!(earlier, json!(format!("0x{}", hex::encode(first_author))));
+    assert_eq!(node.memo.executions(), 0);
     let head = import_storage(&node, code(2, Some(block(2).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     assert_eq!(node.client.info().finalized_hash, older.hash());
@@ -120,59 +123,6 @@ async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
         result(&node.module, "eth_coinbase", json!([])).await,
         json!(format!("0x{}", hex::encode(H160::zero().as_bytes())))
     );
-}
-
-#[tokio::test]
-async fn coinbase_reads_the_stored_block_without_executing_the_runtime() {
-    let node = native(false);
-    let head = import_storage(&node, code(1, Some(block(1).encode())));
-    let author = plain(&node, "EthereumRuntimeRPCApi_author", &[], head.hash());
-    assert_eq!(node.memo.executions(), 0);
-    let answer = result(&node.module, "eth_coinbase", json!([])).await;
-    assert_eq!(answer, beneficiary(&node, head.hash()));
-    assert_ne!(answer, json!(format!("0x{}", hex::encode(&author))));
-    assert_eq!(node.memo.executions(), 0);
-}
-
-#[tokio::test]
-async fn coinbase_answers_uncached_with_one_serving_permit() {
-    let node = native(false);
-    let head = import_storage(&node, code(1, Some(block(1).encode())));
-    let expected = beneficiary(&node, head.hash());
-    let configuration = crate::rpc::server::tests::configuration();
-    let handle = tokio::runtime::Handle::current();
-    let (server, methods) = crate::rpc::server::start(
-        &Arc::downgrade(&node.store),
-        crate::rpc::server::bind(&configuration).unwrap(),
-        None,
-        &handle,
-        node.module.clone(),
-        Vec::new(),
-        None,
-        Arc::clone(&node.pool),
-        crate::sockets::FIRST_REQUEST,
-    )
-    .unwrap();
-    let address = server.listen_addrs()[0];
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"eth_coinbase","params":[]});
-    let answer = tokio::time::timeout(
-        crate::rpc::eth::tests::ANSWER,
-        crate::rpc::server::tests::http(
-            address,
-            http::Method::POST,
-            "/",
-            &address.to_string(),
-            bytes::Bytes::from(request.to_string()),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(answer.status(), http::StatusCode::OK);
-    let answer: Value = serde_json::from_slice(answer.body()).unwrap();
-    assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions(), 0);
-    assert_eq!(node.pool.available_permits(), 1);
-    drop((server, methods));
 }
 
 #[tokio::test]

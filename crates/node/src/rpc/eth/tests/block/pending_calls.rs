@@ -343,43 +343,43 @@ fn execution_runtime(
 }
 
 #[tokio::test]
-async fn pending_estimation_prechecks_balance_and_probes_at_best() {
+async fn pending_estimation_uses_the_best_block_gas_limit() {
     let (_node, rpc) = pending_runtime(6, 60_000, 40_000).await;
-    let request = json!({
+    let mut request = json!({
         "from": H160::repeat_byte(2), "to": H160::repeat_byte(1), "input": "0x01",
         "gasPrice": "0x1", "value": "0x1",
     });
     assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "pending"])).await, "0x7148");
-}
-
-#[tokio::test]
-async fn pending_estimation_uses_the_best_block_gas_limit() {
-    let (_node, rpc) = pending_runtime(6, 60_000, 40_000).await;
-    let request = json!({
-        "from": H160::repeat_byte(2), "to": H160::repeat_byte(1), "input": "0x01",
-        "gasPrice": "0x1", "value": "0x1", "gas": "0x7a120",
-    });
+    request["gas"] = json!("0x7a120");
     assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "pending"])).await, "0x7148");
 }
 
 #[tokio::test]
 async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
-    let node = native(false);
-    let simulation = node.simulation();
-    let best = import_storage(&node, execution_runtime(6, 60_000, 40_000, true, &[])).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
-    let provider = extrinsic(37);
-    let dependent = extrinsic(38);
-    assert_eq!(provider.encode()[2], 37);
-    let expected = [simulation.pool.hash_of(&provider), simulation.pool.hash_of(&dependent)];
-    submit(&simulation, best, provider).await;
-    submit(&simulation, best, dependent).await;
-    let ready: Vec<_> = simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
-    assert_eq!(ready, expected);
-    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
-    let sender = H160::repeat_byte(1);
-    assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
-    assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");
+    for inherent in [false, true] {
+        let node = native(false);
+        let simulation = node.simulation();
+        let extrinsics = [extrinsic(37), extrinsic(38)];
+        let inherents = if inherent { &extrinsics[..] } else { &[] };
+        let best =
+            import_storage(&node, execution_runtime(6, 60_000, 40_000, true, inherents)).hash();
+        simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+        if !inherent {
+            let [provider, dependent] = extrinsics;
+            assert_eq!(provider.encode()[2], 37);
+            let expected =
+                [simulation.pool.hash_of(&provider), simulation.pool.hash_of(&dependent)];
+            submit(&simulation, best, provider).await;
+            submit(&simulation, best, dependent).await;
+            let ready: Vec<_> =
+                simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
+            assert_eq!(ready, expected);
+        }
+        let rpc = crate::rpc::eth::read::module(simulation).unwrap();
+        let sender = H160::repeat_byte(1);
+        assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
+        assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");
+    }
 }
 
 fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
@@ -478,21 +478,6 @@ async fn a_legacy_price_and_two_field_mixtures_use_stock_call_fees() {
         request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         assert_eq!(result(&rpc, "eth_call", json!([request, "latest"])).await, "0x");
     }
-}
-
-#[tokio::test]
-async fn a_maximum_fee_alone_does_not_cap_the_estimate() {
-    let (_node, rpc) = parity_runtime(true);
-    let request = json!({
-        "from": H160::repeat_byte(2), "to": H160::repeat_byte(1),
-        "gas": "0x5208", "value": "0x1", "maxFeePerGas": "0xa411",
-    });
-    assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "latest"])).await, "0x5208");
-}
-
-#[tokio::test]
-async fn call_reports_the_fee_error_first_and_estimate_reports_the_gas_error_first() {
-    let (_node, rpc) = parity_runtime(true);
     let request = json!({
         "to": H160::repeat_byte(1), "gas": "0x100000000",
         "maxFeePerGas": "0x1", "maxPriorityFeePerGas": "0x2",
@@ -513,6 +498,16 @@ async fn call_reports_the_fee_error_first_and_estimate_reports_the_gas_error_fir
 }
 
 #[tokio::test]
+async fn a_maximum_fee_alone_does_not_cap_the_estimate() {
+    let (_node, rpc) = parity_runtime(true);
+    let request = json!({
+        "from": H160::repeat_byte(2), "to": H160::repeat_byte(1),
+        "gas": "0x5208", "value": "0x1", "maxFeePerGas": "0xa411",
+    });
+    assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "latest"])).await, "0x5208");
+}
+
+#[tokio::test]
 async fn estimates_omit_the_nonce_in_both_modes_for_calls_and_creation() {
     let (_node, rpc) = parity_runtime(true);
     for (to, call_result) in [(Some(H160::repeat_byte(1)), "0x"), (None, "0x2a")] {
@@ -526,14 +521,40 @@ async fn estimates_omit_the_nonce_in_both_modes_for_calls_and_creation() {
     }
 }
 
-#[tokio::test]
-async fn ordinary_upper_probe_keeps_its_verified_gas_when_used_gas_is_insufficient() {
-    let (_node, rpc) = parity_runtime(true);
-    let request = json!({
-        "from": H160::repeat_byte(2), "to": H160::repeat_byte(1), "value": "0x1",
-        "gas": "0x5dc0", "input": "0x01",
+#[test]
+fn ordinary_upper_probe_keeps_its_verified_gas_when_used_gas_is_insufficient() {
+    // The blocking worker's log subscriber is process-wide.
+    alone(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let passed = "estimate::ordinary-probe-passed";
+            let failed = "estimate::ordinary-probe-failed";
+            let sufficient = 27_000;
+            assert_eq!([logged_calls(passed), logged_calls(failed)], [0, 0]);
+            {
+                let (_node, rpc) = parity_runtime(true);
+                let request = json!({
+                    "from": H160::repeat_byte(2), "to": H160::repeat_byte(1), "value": "0x1",
+                    "gas": "0x5dc0", "input": "0x01",
+                });
+                assert_eq!(
+                    result(&rpc, "eth_estimateGas", json!([request, "latest"])).await,
+                    "0x5dc0"
+                );
+            }
+            let node = native(false);
+            let code = midpoint_runtime([passed, failed], sufficient);
+            let _ = import_storage(&node, stored_block(code));
+            let rpc = node.simulation().module().unwrap();
+            let request = json!({"to": H160::repeat_byte(1), "gas": "0x6d60"});
+            assert_eq!(
+                result(&rpc, "eth_estimateGas", json!([request, "latest"])).await,
+                format!("{sufficient:#x}"),
+            );
+            // 28,000 and 27,000 pass. 26,000, 26,500, and 26,750 fail. Five probes fit the bound.
+            assert_eq!([logged_calls(passed), logged_calls(failed)], [2, 3]);
+        });
     });
-    assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "latest"])).await, "0x5dc0");
 }
 
 /// `code` over a state whose stored Ethereum block is the common empty block.
@@ -576,31 +597,6 @@ fn midpoint_runtime(targets: [&str; 2], sufficient: u32) -> Vec<u8> {
     )
 }
 
-#[test]
-fn a_failed_final_midpoint_keeps_the_last_successful_midpoint() {
-    // The blocking worker's log subscriber is process-wide.
-    alone(|| {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let passed = "estimate::ordinary-probe-passed";
-            let failed = "estimate::ordinary-probe-failed";
-            let sufficient = 27_000;
-            assert_eq!([logged_calls(passed), logged_calls(failed)], [0, 0]);
-            let node = native(false);
-            let code = midpoint_runtime([passed, failed], sufficient);
-            let _ = import_storage(&node, stored_block(code));
-            let rpc = node.simulation().module().unwrap();
-            let request = json!({"to": H160::repeat_byte(1), "gas": "0x6d60"});
-            assert_eq!(
-                result(&rpc, "eth_estimateGas", json!([request, "latest"])).await,
-                format!("{sufficient:#x}"),
-            );
-            // 28,000 and 27,000 pass. 26,000, 26,500, and 26,750 fail. Five probes fit the bound.
-            assert_eq!([logged_calls(passed), logged_calls(failed)], [2, 3]);
-        });
-    });
-}
-
 #[tokio::test]
 async fn the_capped_revert_checks_the_requested_gas_allowance_once_more() {
     let (_node, rpc) = parity_runtime(true);
@@ -628,19 +624,6 @@ async fn creation_estimate_verifies_gas_without_reading_the_created_code() {
         "maxFeePerGas": "0x1", "maxPriorityFeePerGas": "0x0", "nonce": "0x7",
     });
     assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "latest"])).await, "0x5208");
-}
-
-#[tokio::test]
-async fn pending_rolls_back_the_invalid_inherent_and_applies_the_next_one() {
-    let node = native(false);
-    let simulation = node.simulation();
-    let inherents = [extrinsic(37), extrinsic(38)];
-    let best = import_storage(&node, execution_runtime(6, 60_000, 40_000, true, &inherents)).hash();
-    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
-    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
-    let sender = H160::repeat_byte(1);
-    assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
-    assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");
 }
 
 #[tokio::test]

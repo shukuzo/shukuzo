@@ -62,7 +62,10 @@ const METHODS: [&str; 41] = [
     "swap_simSwapTaoForAlpha",
     "swap_simSwapAlphaForTao",
 ];
-const APIS: [(&str, u32); 4] = [
+const APIS: [(&str, u32); 7] = [
+    ("DelegateInfoRuntimeApi", 1),
+    ("StakeInfoRuntimeApi", 1),
+    ("NeuronInfoRuntimeApi", 1),
     ("SubnetInfoRuntimeApi", 3),
     ("SubnetRegistrationRuntimeApi", 1),
     ("BetaBasketRuntimeApi", 1),
@@ -149,13 +152,12 @@ fn cases() -> [Case; 7] {
     ]
 }
 
-fn code(cases: &[Case], base: u64) -> Vec<u8> {
-    let calls = cases
+fn calls(cases: &[Case], base: u64) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    cases
         .iter()
         .enumerate()
         .map(|(index, case)| (case.api, case.input.clone(), (base - index as u64).encode()))
-        .collect::<Vec<_>>();
-    generated::runtime_calls(&APIS, &calls)
+        .collect()
 }
 
 fn parameters(case: &Case, at: Option<Value>, named: bool) -> Value {
@@ -199,7 +201,8 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
             .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let cases = cases();
-    let node = start_code(directory.path(), code(&cases, u64::MAX));
+    let node =
+        start_code(directory.path(), generated::runtime_calls(&APIS, &calls(&cases, u64::MAX)));
     let best = node.client.info().best_hash;
     assert_eq!(request["params"][0], "BLOCK_HASH");
     request["params"][0] = json!(best);
@@ -232,15 +235,26 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subtensor_numbers_use_the_named_historical_state() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let original = code(&cases, 100);
+    let numbers = cases();
+    let encoded = bytes::cases();
+    let optional = results::cases();
+    let mut initial = calls(&numbers, 100);
+    initial.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
+    initial.extend(results::calls(None, &[]));
+    let original = generated::runtime_calls(&APIS, &initial);
     let node = start_code(directory.path(), original.clone());
     let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
         BTreeMap::from([(CODE.to_vec(), original)]),
         StateVersion::V1,
     ));
-    let next = code(&cases, 200);
+    let mut updated = calls(&numbers, 200);
+    updated.extend(bytes::calls(
+        &encoded,
+        bytes::returns(Some(AccountId32::new([255; 32])), u64::MAX),
+    ));
+    updated.extend(results::calls(Some(u16::MAX), &[(7, u64::MAX), (0, 0)]));
+    let next = generated::runtime_calls(&APIS, &updated);
     let head = node.import(
         &genesis,
         &mut state,
@@ -248,55 +262,36 @@ async fn subtensor_numbers_use_the_named_historical_state() {
         NewBlockState::Best,
     );
     assert_eq!(node.client.info().best_hash, head.hash());
-    for case in &cases {
-        let earlier = answer(&node, case, genesis.hash());
-        let later = answer(&node, case, head.hash());
+    let check = async |case: &Case, earlier: Value, later: Value| {
         assert_ne!(earlier, later);
-        assert_answer(
-            &node,
-            case.method,
-            parameters(case, Some(json!(genesis.hash())), false),
-            &earlier,
-        )
-        .await;
-        assert_answer(
-            &node,
-            case.method,
-            parameters(case, Some(json!(head.hash())), false),
-            &later,
-        )
-        .await;
-        assert_answer(&node, case.method, parameters(case, None, false), &later).await;
+        for named in [false, true] {
+            for (at, expected) in [
+                (Some(json!(genesis.hash())), &earlier),
+                (Some(json!(head.hash())), &later),
+                (None, &later),
+            ] {
+                assert_answer(&node, case.method, parameters(case, at, named), expected).await;
+            }
+        }
+    };
+    for case in &numbers {
+        check(case, answer(&node, case, genesis.hash()), answer(&node, case, head.hash())).await;
     }
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subtensor_numbers_preserve_execution_errors() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let calls = cases
-        .iter()
-        .map(|case| {
-            let mut input = case.input.clone();
-            input.push(0);
-            (case.api, input, 100_u64.encode())
-        })
-        .collect::<Vec<_>>();
-    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &calls));
-    let best = node.client.info().best_hash;
-    for case in &cases {
-        let error = node
-            .client
-            .executor()
-            .call(best, case.api, &case.input, CallContext::Offchain)
-            .unwrap_err();
-        let error = sp_api::ApiError::from(error);
-        let refused = node.call(case.method, parameters(case, None, false)).await;
-        assert_eq!(
-            refused["error"],
-            json!({"code":1, "message":format!("{}: {error:?}", case.error)}),
-        );
+    for case in &optional {
+        check(
+            case,
+            results::answer(&node, case, genesis.hash()),
+            results::answer(&node, case, head.hash()),
+        )
+        .await;
+    }
+    for (case, decode) in &encoded {
+        check(
+            case,
+            bytes::answer(&node, case, *decode, genesis.hash()),
+            bytes::answer(&node, case, *decode, head.hash()),
+        )
+        .await;
     }
     node.shutdown().await;
 }
@@ -304,10 +299,24 @@ async fn subtensor_numbers_preserve_execution_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let cases = cases();
-    let node = start_code(directory.path(), code(&cases, 100));
-    let unknown = H256::repeat_byte(99);
-    for case in &cases {
+    let numbers = cases();
+    let optional = results::cases();
+    let encoded = bytes::cases();
+    let mut valid = calls(&numbers, 100);
+    valid.extend(results::calls(None, &[]));
+    valid.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
+    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &valid));
+    let error = AccountId32::decode(&mut &[1_u8, 2, 3][..]).unwrap_err();
+    for method in ["delegateInfo_getDelegate", "delegateInfo_getDelegated"] {
+        let refused = node.call(method, json!([[1, 2, 3]])).await;
+        assert_eq!(
+            refused["error"],
+            json!({"code": 1, "message": format!("Unable to get delegates info: {error:?}")}),
+            "{method}"
+        );
+    }
+
+    for case in numbers.iter().chain(&optional) {
         let mut invalid = case.values.clone();
         if invalid.is_empty() {
             invalid.push(Value::Bool(false));
@@ -316,32 +325,61 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         }
         let refused = node.call(case.method, json!(invalid)).await;
         assert_eq!(refused["error"]["code"], -32602);
+    }
+    let check = async |node: &Node, case: &Case, at: H256, selector: Option<Value>| {
         let error = node
             .client
             .executor()
-            .call(unknown, case.api, &case.input, CallContext::Offchain)
+            .call(at, case.api, &case.input, CallContext::Offchain)
             .unwrap_err();
         let error = sp_api::ApiError::from(error);
-        let refused = node.call(case.method, parameters(case, Some(json!(unknown)), false)).await;
+        let refused = node.call(case.method, parameters(case, selector, false)).await;
         assert_eq!(
             refused["error"],
             json!({"code":1, "message":format!("{}: {error:?}", case.error)})
         );
+    };
+    let unknown = H256::repeat_byte(99);
+    for case in numbers.iter().chain(&optional).chain(encoded.iter().map(|(case, _)| case)) {
+        check(&node, case, unknown, Some(json!(unknown))).await;
     }
     node.shutdown().await;
     let directory = shukuzo_test_utils::directory::scratch();
-    let calls = cases.iter().map(|case| (case.api, case.input.clone(), vec![])).collect::<Vec<_>>();
-    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &calls));
-    for case in &cases {
-        let error = sp_api::ApiError::FailedToDecodeReturnValue {
-            function: case.api,
-            error: u64::decode(&mut &[][..]).unwrap_err(),
-            raw: vec![],
+    let mut wrong = Vec::new();
+    for case in &numbers {
+        let mut input = case.input.clone();
+        input.push(0);
+        wrong.push((case.api, input, 100_u64.encode()));
+    }
+    for (api, mut input, value) in bytes::calls(&encoded, bytes::returns(None, 0)) {
+        input.push(255);
+        wrong.push((api, input, value));
+    }
+    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &wrong));
+    let best = node.client.info().best_hash;
+    for case in numbers.iter().chain(encoded.iter().map(|(case, _)| case)) {
+        check(&node, case, best, None).await;
+    }
+    node.shutdown().await;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let mut malformed =
+        numbers.iter().map(|case| (case.api, case.input.clone(), vec![])).collect::<Vec<_>>();
+    malformed
+        .extend([(optional[0].api, ().encode(), vec![2]), (optional[1].api, ().encode(), vec![3])]);
+    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &malformed));
+    for (case, (_, _, raw)) in numbers.iter().chain(&optional).zip(malformed) {
+        let error = if case.api == optional[0].api {
+            Option::<u16>::decode(&mut &raw[..]).unwrap_err()
+        } else if case.api == optional[1].api {
+            Vec::<(u16, u64)>::decode(&mut &raw[..]).unwrap_err()
+        } else {
+            u64::decode(&mut &raw[..]).unwrap_err()
         };
+        let error = sp_api::ApiError::FailedToDecodeReturnValue { function: case.api, error, raw };
         let refused = node.call(case.method, parameters(case, None, false)).await;
         assert_eq!(
             refused["error"],
-            json!({"code":1, "message":format!("{}: {error:?}", case.error)})
+            json!({"code":1,"message":format!("{}: {error:?}",case.error)})
         );
     }
     node.shutdown().await;

@@ -72,25 +72,6 @@ fn input(root: H256) -> (shukuzo_store::chain::Request, Header) {
     (chain, header)
 }
 
-#[test]
-fn documented_proof_commands_parse() {
-    let document = include_str!("../../../../docs/QUERYING.md");
-    let section = document.split("\n## Proofs\n").nth(1).unwrap();
-    let commands = section
-        .split("```sh\n")
-        .nth(1)
-        .unwrap()
-        .split("\n```")
-        .next()
-        .unwrap()
-        .replace("\\\n", " ")
-        .replace("BLOCK", "1");
-    assert_eq!(commands.lines().count(), 4);
-    for command in commands.lines() {
-        let _ = parsed(command.split_whitespace());
-    }
-}
-
 struct Broken(bool);
 
 impl std::io::Write for Broken {

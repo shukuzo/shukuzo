@@ -70,7 +70,7 @@ impl Events {
         let mut reported = types.clone();
         let _ = reported.insert(outer);
         let program = Program::scanner_item(storage.types(), 0, &reported, &mut work)?;
-        admit.absorb(work.split(program.size()));
+        admit.absorb(work.split(program.retained_bytes()));
         Ok(Self { program, outer, keyed })
     }
 

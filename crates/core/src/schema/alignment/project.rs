@@ -1,12 +1,13 @@
-use super::{AlignmentError, Input, Kind, Member, Node, Place, arm, descend};
-use crate::decode::{Depth, admission};
-use crate::memory::Charge;
+use std::sync::Arc;
+
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, FixedSizeListArray, ListArray, StringArray, StructArray,
-    new_null_array,
 };
 use arrow::datatypes::{DataType, Field, FieldRef};
-use std::sync::Arc;
+
+use crate::decode::{Depth, admission};
+use crate::memory::Charge;
+use crate::schema::alignment::{AlignmentError, Input, Kind, Member, Node, Place, arm};
 
 pub(crate) struct Projection<'budget> {
     charge: Option<&'budget mut Charge>,
@@ -34,7 +35,7 @@ impl<'budget> Projection<'budget> {
             admission::builder(charge, datatype, depth)?;
             admission::growth(charge, datatype, rows, depth)?;
         }
-        Ok(new_null_array(datatype, rows))
+        Ok(arrow::array::new_null_array(datatype, rows))
     }
 
     fn tags(&mut self, input: &StructArray, depth: Depth) -> Result<(), AlignmentError> {
@@ -62,7 +63,7 @@ pub(crate) fn array(
     depth: Depth,
     projection: &mut Projection<'_>,
 ) -> Result<ArrayRef, AlignmentError> {
-    let below = descend(depth)?;
+    let below = crate::schema::alignment::descend(depth)?;
     let datatype = field.data_type();
     if input.data_type() == datatype {
         return Ok(Arc::clone(input));
@@ -194,13 +195,13 @@ fn named_arms(
         };
         columns.push(array);
     }
-    let out = StructArray::try_new_with_length(
+    let projected = StructArray::try_new_with_length(
         fields.clone(),
         columns,
         input.nulls().cloned(),
         input.len(),
     )?;
-    Ok(Arc::new(out))
+    Ok(Arc::new(projected))
 }
 
 fn arm_values(

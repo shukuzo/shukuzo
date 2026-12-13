@@ -106,7 +106,7 @@ fn blob_without_version_section_falls_back() {
 
 #[test]
 fn runtime_heap_refuses_oversized_allocation() {
-    let executor = Executor::new(
+    let executor = Executor::try_new(
         0,
         core::num::NonZeroU32::new(64).unwrap(),
         core::num::NonZeroU32::new(4).unwrap(),

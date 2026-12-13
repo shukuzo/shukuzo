@@ -576,6 +576,45 @@ pub(crate) fn states(
     Ok(())
 }
 
+/// Joins `range` to `previous` without moving its start, returning false on a gap.
+pub(crate) fn merge_adjacent(
+    range: &RangeInclusive<u32>,
+    previous: &mut RangeInclusive<u32>,
+) -> bool {
+    let next = u64::from(*previous.end()) + 1;
+    if shukuzo_kernel::blocks::advance(next, *range.start(), *range.end()).is_none() {
+        return false;
+    }
+    *previous = *previous.start()..=(*previous.end()).max(*range.end());
+    true
+}
+
+/// The first requested block missing from the ascending windows of `kept`.
+pub(crate) fn unkept_in(kept: &[RangeInclusive<u32>], blocks: &RangeInclusive<u32>) -> Option<u32> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut next = u64::from(*blocks.start());
+    for range in kept.iter().filter(|range| !range.is_empty()) {
+        let Some(end) = shukuzo_kernel::blocks::advance(next, *range.start(), *range.end()) else {
+            break;
+        };
+        if end > u64::from(*blocks.end()) {
+            return None;
+        }
+        next = end;
+    }
+    Some(u32::try_from(next).expect("the first missing block lies within the requested range"))
+}
+
+/// Refuses `blocks` at the first block the ascending windows of `kept` do not cover.
+pub fn require_kept(
+    kept: &[RangeInclusive<u32>],
+    blocks: &RangeInclusive<u32>,
+) -> Result<(), StoreError> {
+    refuse(unkept_in(kept, blocks))
+}
+
 /// Refuses `blocks` unless `published` keeps `entry` at each of them: a storage entry or an
 /// Index where it keeps state ([`crate::store::Published::states`]), bodies from its first kept
 /// block, since headers and bodies are authenticated apart from historical execution.
@@ -601,7 +640,7 @@ pub(crate) fn held(
             }
         }
         Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => {
-            crate::store::require_kept(&published.states(head), blocks)
+            require_kept(&published.states(head), blocks)
         }
     }
 }
@@ -706,43 +745,17 @@ fn filed(
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
 ) -> Option<u32> {
-    let (start, end) = (*blocks.start(), *blocks.end());
-    let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-    let mut snapshots = BTreeSet::new();
-    for (key, row) in catalogue.candidates().overlapping(&snapshot, blocks) {
-        if catalogue.permits(key, row) {
-            let _ = snapshots.insert(*row.record().range.blocks().start());
+    let mut kept = Vec::new();
+    for storage in [file::Storage::Snapshot(entry.clone()), file::Storage::Changes(entry.clone())] {
+        let kind = Kind::Storage(storage);
+        for (key, row) in catalogue.candidates().overlapping(&kind, blocks) {
+            if catalogue.permits(key, row) {
+                kept.push(row.record().range.blocks());
+            }
         }
     }
-    let delta = Kind::Storage(file::Storage::Changes(entry.clone()));
-    let mut changes = Vec::new();
-    for (key, row) in catalogue.candidates().overlapping(&delta, blocks) {
-        if catalogue.permits(key, row) {
-            changes.push(row.record().range.blocks());
-        }
-    }
-    let mut points = BTreeSet::from([0]);
-    for point in &snapshots {
-        let _ = points.insert(*point);
-        points.extend(point.checked_add(1));
-    }
-    for range in &changes {
-        let _ = points.insert(*range.start());
-        points.extend(range.end().checked_add(1));
-    }
-    let (mut points, mut sweep, mut reach) =
-        (points.into_iter().peekable(), changes.iter().peekable(), None);
-    while let Some(from) = points.next() {
-        while let Some(range) = sweep.next_if(|range| *range.start() <= from) {
-            reach = reach.max(Some(*range.end()));
-        }
-        let available = snapshots.contains(&from) || reach >= Some(from);
-        let through = points.peek().map(|next| next - 1);
-        if !available && through.is_none_or(|through| through >= start) && from <= end {
-            return Some(from.max(start));
-        }
-    }
-    None
+    kept.sort_unstable_by_key(|range| *range.start());
+    unkept_in(&kept, blocks)
 }
 
 /// The block ranges of the `storage` files overlapping `blocks`, in file order.
@@ -861,15 +874,10 @@ pub(crate) fn code(
     held.sort_unstable_by_key(|range| *range.start());
     for range in held {
         let range = (*range.start()).max(*states.start())..=(*range.end()).min(last);
-        if range.is_empty() {
+        if range.is_empty() || kept.last_mut().is_some_and(|tail| merge_adjacent(&range, tail)) {
             continue;
         }
-        match kept.last_mut() {
-            Some(tail) if range.start().saturating_sub(1) <= *tail.end() => {
-                *tail = *tail.start()..=(*tail.end()).max(*range.end());
-            }
-            _ => kept.push(range),
-        }
+        kept.push(range);
     }
     if let Some(hidden) = &published.published.unvalidated {
         let mut pieces = Vec::new();

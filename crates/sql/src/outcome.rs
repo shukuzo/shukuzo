@@ -76,7 +76,7 @@ fn declared_error(store: &Store, metadata: &Metadata) -> Result<Option<FieldRef>
     let shape = types.select(&[("value", id)]).map_err(external("dispatch error"))?;
     let source = Declaration::new_charged(&shape, 0, &mut Charge::default())
         .map_err(external("dispatch error"))?;
-    let domain = Domain::new(&[source]).map_err(external("dispatch error"))?;
+    let domain = Domain::try_new(&[source]).map_err(external("dispatch error"))?;
     Ok(Some(Arc::clone(domain.field())))
 }
 

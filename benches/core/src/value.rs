@@ -26,14 +26,14 @@ pub(crate) fn run() {
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
     let info = native.storage_info("System", "Events").unwrap();
     let id = info.value_id;
-    let schema = Schema::new(Arc::clone(&metadata), &identity, &[("value", id)]).unwrap();
+    let schema = Schema::try_new(Arc::clone(&metadata), &identity, &[("value", id)]).unwrap();
     let changes = zstd::decode_all(protected("slice/changes.scale.zst").as_slice()).unwrap();
     let changes = Vec::<Changes>::decode_all(&mut changes.as_slice()).unwrap();
     let key = encode_storage_key_prefix("System", "Events");
     let (_, events) = changes[0][&None].iter().find(|(changed, _)| *changed == key).unwrap();
     let events = events.as_deref().unwrap();
 
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let decode = || {
         let mut charge = Charge::default();
         let (decoder, rest) =
@@ -47,8 +47,11 @@ pub(crate) fn run() {
         encode::rows(&schema, 0, column.value().as_ref()).unwrap().row(0).unwrap()
     });
 
-    let records =
-        Schema::new(Arc::clone(&metadata), &identity, &[]).unwrap().storage(&info).unwrap().schema;
+    let records = Schema::try_new(Arc::clone(&metadata), &identity, &[])
+        .unwrap()
+        .storage(&info)
+        .unwrap()
+        .schema;
     let accounts: BTreeSet<u32> = records
         .registry()
         .types

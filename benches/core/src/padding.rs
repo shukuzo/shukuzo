@@ -21,7 +21,7 @@ pub(crate) fn run() {
 
 fn measure<T: TypeInfo + 'static>(shape: &str) {
     let schema = columns::schema::<T>();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let field = &schema.columns()[0].1;
     for count in [1, 16, 256] {
         let filled = || {

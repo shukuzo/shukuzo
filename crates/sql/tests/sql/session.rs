@@ -99,112 +99,70 @@ async fn session_planning_is_read_only() {
     bootstrap(&store, &finalized);
     let session =
         async || Session::new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap();
-    for sql in [
-        "CREATE TABLE example AS SELECT 1",
-        "SET datafusion.execution.target_partitions = 200",
-        "COPY (SELECT 1) TO '/not-opened-by-planning' STORED AS CSV",
-        "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/not-opened-by-planning' STORED AS CSV",
-        "CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/not-opened-by-planning'",
-        "RESET datafusion.execution.target_partitions",
+    let copy = "DML not supported: COPY";
+    let external = "DDL not supported: CreateExternalTable";
+    let column = "column 'nope' not found";
+    for (sql, message) in [
+        ("COPY (SELECT 1) TO '/x' STORED AS CSV", copy),
+        ("COPY (SELECT 1) TO '/x.parquet'", "There is no registered file format with ext parquet"),
+        (
+            "COPY (SELECT 1) TO '/x' STORED AS NOSUCHFORMAT",
+            "Format not explicitly set and unable to get file extension! Use STORED AS to define file format.",
+        ),
+        ("COPY (SELECT nope) TO '/x' STORED AS CSV", column),
+        (
+            "COPY (SELECT * FROM missing_table) TO '/x' STORED AS CSV",
+            "table 'missing_table' not found",
+        ),
+        (
+            "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/x' STORED AS CSV",
+            "table function 'table_changes' not found",
+        ),
+        (
+            "COPY missing_table TO '/x' STORED AS CSV",
+            "table 'datafusion.public.missing_table' not found",
+        ),
+        ("COPY blocks TO '/x' STORED AS CSV", copy),
+        ("EXPLAIN COPY (SELECT 1) TO '/x' STORED AS CSV", copy),
+        ("EXPLAIN COPY (SELECT nope) TO '/x' STORED AS CSV", column),
+        ("CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/x'", external),
+        ("CREATE EXTERNAL TABLE example STORED AS PARQUET LOCATION '/x.parquet'", external),
+        ("CREATE EXTERNAL TABLE example STORED AS NOSUCHFORMAT LOCATION '/x'", external),
+        ("CREATE EXTERNAL TABLE example (a INT) STORED AS CSV LOCATION '/x'", external),
+        ("EXPLAIN CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/x'", external),
+        ("SELECT * FROM '/x.parquet'", "table '/x.parquet' not found"),
+        ("SELECT * FROM 'file:///x.csv'", "table 'file:///x.csv' not found"),
+        ("SELECT * FROM read_csv('/x')", "table function 'read_csv' not found"),
+        ("SELECT * FROM read_parquet('/x')", "table function 'read_parquet' not found"),
+        ("CREATE TABLE example AS SELECT 1", "DDL not supported: CreateMemoryTable"),
+        (
+            "INSERT INTO blocks VALUES (1)",
+            "Inconsistent data length across values list: got 1 values in row 0 but expected 14",
+        ),
+        ("CREATE VIEW v AS SELECT 1", "DDL not supported: CreateView"),
+        (
+            "SET datafusion.execution.target_partitions = 200",
+            "Statement not supported: SetVariable",
+        ),
     ] {
-        let refused = session().await.execute(sql, ParamValues::List(Vec::new())).await;
-        assert!(matches!(refused, Err(DataFusionError::Plan(_))), "{sql}");
+        let error = session()
+            .await
+            .execute(sql, ParamValues::List(Vec::new()))
+            .await
+            .err()
+            .expect("statement is refused");
+        let status = tonic::Status::from(shukuzo_sql::wording(&error));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{sql}");
+        assert_eq!(status.message(), message, "{sql}");
     }
+    let reset = session()
+        .await
+        .execute("RESET datafusion.execution.target_partitions", ParamValues::List(Vec::new()))
+        .await;
+    assert!(matches!(reset, Err(DataFusionError::Plan(_))));
     assert!(session().await.execute("SELECT FROM", ParamValues::List(Vec::new())).await.is_err());
     let _ =
         session().await.execute("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
-}
-
-const STATEMENT_ANSWERS: [(&str, &str); 24] = [
-    ("COPY (SELECT 1) TO '/x' STORED AS CSV", r#"Plan("DML not supported: COPY")"#),
-    (
-        "COPY (SELECT 1) TO '/x.parquet'",
-        r#"Plan("There is no registered file format with ext parquet")"#,
-    ),
-    (
-        "COPY (SELECT 1) TO '/x' STORED AS NOSUCHFORMAT",
-        r#"Configuration("Format not explicitly set and unable to get file extension! Use STORED AS to define file format.")"#,
-    ),
-    (
-        "COPY (SELECT nope) TO '/x' STORED AS CSV",
-        r#"Diagnostic(Diagnostic { kind: Error, message: "column 'nope' not found", span: None, notes: [], helps: [] }, SchemaError(FieldNotFound { field: Column { relation: None, name: "nope" }, valid_fields: [] }, Some("")))"#,
-    ),
-    (
-        "COPY (SELECT * FROM missing_table) TO '/x' STORED AS CSV",
-        r#"Diagnostic(Diagnostic { kind: Error, message: "table 'missing_table' not found", span: Some(Span(Location(1,21)..Location(1,34))), notes: [], helps: [] }, Plan("table 'datafusion.public.missing_table' not found"))"#,
-    ),
-    (
-        "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/x' STORED AS CSV",
-        r#"Plan("table function 'table_changes' not found")"#,
-    ),
-    (
-        "COPY missing_table TO '/x' STORED AS CSV",
-        r#"Plan("table 'datafusion.public.missing_table' not found")"#,
-    ),
-    ("COPY blocks TO '/x' STORED AS CSV", r#"Plan("DML not supported: COPY")"#),
-    ("EXPLAIN COPY (SELECT 1) TO '/x' STORED AS CSV", r#"Plan("DML not supported: COPY")"#),
-    (
-        "EXPLAIN COPY (SELECT nope) TO '/x' STORED AS CSV",
-        r#"Diagnostic(Diagnostic { kind: Error, message: "column 'nope' not found", span: None, notes: [], helps: [] }, SchemaError(FieldNotFound { field: Column { relation: None, name: "nope" }, valid_fields: [] }, Some("")))"#,
-    ),
-    (
-        "CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/x'",
-        r#"Plan("DDL not supported: CreateExternalTable")"#,
-    ),
-    (
-        "CREATE EXTERNAL TABLE example STORED AS PARQUET LOCATION '/x.parquet'",
-        r#"Plan("DDL not supported: CreateExternalTable")"#,
-    ),
-    (
-        "CREATE EXTERNAL TABLE example STORED AS NOSUCHFORMAT LOCATION '/x'",
-        r#"Plan("DDL not supported: CreateExternalTable")"#,
-    ),
-    (
-        "CREATE EXTERNAL TABLE example (a INT) STORED AS CSV LOCATION '/x'",
-        r#"Plan("DDL not supported: CreateExternalTable")"#,
-    ),
-    (
-        "EXPLAIN CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/x'",
-        r#"Plan("DDL not supported: CreateExternalTable")"#,
-    ),
-    (
-        "SELECT * FROM '/x.parquet'",
-        r#"Diagnostic(Diagnostic { kind: Error, message: "table '/x.parquet' not found", span: None, notes: [], helps: [] }, Plan("table 'datafusion.public./x.parquet' not found"))"#,
-    ),
-    (
-        "SELECT * FROM 'file:///x.csv'",
-        r#"Diagnostic(Diagnostic { kind: Error, message: "table 'file:///x.csv' not found", span: None, notes: [], helps: [] }, Plan("table 'datafusion.public.file:///x.csv' not found"))"#,
-    ),
-    ("SELECT * FROM read_csv('/x')", r#"Plan("table function 'read_csv' not found")"#),
-    ("SELECT * FROM read_parquet('/x')", r#"Plan("table function 'read_parquet' not found")"#),
-    ("CREATE TABLE example AS SELECT 1", r#"Plan("DDL not supported: CreateMemoryTable")"#),
-    (
-        "INSERT INTO blocks VALUES (1)",
-        r#"Plan("Inconsistent data length across values list: got 1 values in row 0 but expected 14")"#,
-    ),
-    ("CREATE VIEW v AS SELECT 1", r#"Plan("DDL not supported: CreateView")"#),
-    (
-        "SET datafusion.execution.target_partitions = 200",
-        r#"Plan("Statement not supported: SetVariable")"#,
-    ),
-    ("SELECT 1 AS value", "OK"),
-];
-
-#[tokio::test]
-async fn session_statement_refusals_pin_exact_answers() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, [first, _]) = store(directory.path());
-    let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
-    bootstrap(&store, &finalized);
-    let head = Head::new(store);
-    for (sql, expected) in STATEMENT_ANSWERS {
-        let session = Session::new(&head, finalized.clone(), 64 << 20).unwrap();
-        let actual = match session.execute(sql, ParamValues::List(Vec::new())).await {
-            Ok(_) => String::from("OK"),
-            Err(error) => format!("{error:?}"),
-        };
-        assert_eq!(actual, expected, "{sql}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

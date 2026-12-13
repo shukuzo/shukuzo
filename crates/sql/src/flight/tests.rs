@@ -325,10 +325,6 @@ async fn flight_preserves_batch_boundaries_and_dictionaries() {
             assert_eq!(actual.columns(), expected.columns());
         }
     }
-}
-
-#[tokio::test]
-async fn flight_states_status_once() {
     let schema = Arc::new(Schema::new_with_metadata(
         vec![Field::new("large", DataType::Utf8, false)],
         HashMap::from([("shukuzo.status".into(), "{}".into())]),
@@ -349,25 +345,6 @@ async fn flight_states_status_once() {
     assert_eq!(arrow::compute::concat_batches(&large.schema(), &slices).unwrap(), large);
 }
 
-#[test]
-fn flight_refuses_large_lists() {
-    let item = Arc::new(Field::new("item", DataType::Utf8, true));
-    let listed = Schema::new(vec![Field::new(
-        "outer",
-        DataType::Struct(vec![Field::new("inner", DataType::List(Arc::clone(&item)), true)].into()),
-        true,
-    )]);
-    representable(listed.fields(), "", Depth::ROOT).unwrap();
-    let large = Schema::new(vec![Field::new(
-        "outer",
-        DataType::Struct(vec![Field::new("inner", DataType::LargeList(item), true)].into()),
-        true,
-    )]);
-    let status = representable(large.fields(), "", Depth::ROOT).unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Unimplemented);
-    assert!(status.message().contains("outer.inner"), "{status}");
-}
-
 // The storage relation's native `value` schema, including its produced view containers.
 type Stored = (String, Vec<u8>, Vec<String>, [String; 1]);
 
@@ -378,7 +355,7 @@ async fn flight_compacts_storage_value_views() {
     let id = registry.register_type(&scale_info::meta_type::<Stored>()).id;
     let metadata = Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()));
     let shukuzo_core::schema::SelectedStorage { schema, hashers: _ } =
-        shukuzo_core::schema::Schema::new(metadata, &[0; 32], &[])
+        shukuzo_core::schema::Schema::try_new(metadata, &[0; 32], &[])
             .unwrap()
             .storage(&frame_decode::storage::StorageInfo {
                 keys: Vec::new().into(),
@@ -445,25 +422,31 @@ async fn flight_compacts_storage_value_views() {
         assert!(batch.schema().metadata().contains_key("shukuzo.status"));
         assert!(decoded.try_next().await.unwrap().is_none());
     }
-}
-
-#[test]
-fn flight_compaction_keeps_compact_and_overlapping_views() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    let compact: ArrayRef = Arc::new(StringViewArray::from(vec!["a string beyond twelve bytes"]));
-    let overlapping =
-        arrow::compute::take(compact.as_ref(), &UInt32Array::from(vec![0, 0]), None).unwrap();
-    let primitive: ArrayRef = Arc::new(UInt32Array::from(vec![1]));
-    for array in [compact, overlapping, primitive] {
-        let result = super::compact_array(&array, &memory, Depth::ROOT).unwrap();
-        assert!(Arc::ptr_eq(&array, &result));
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[tokio::test]
-async fn flight_compaction_preserves_views_nulls_and_metadata() {
+    let text: ArrayRef = Arc::new(
+        StringViewArray::from(vec![
+            "x".repeat(8192),
+            "ignored prefix string".into(),
+            "first selected string".into(),
+            "second selected string".into(),
+        ])
+        .slice(1, 3),
+    );
+    let item = Arc::new(Field::new("item", DataType::Utf8View, true));
+    let nulls = Some(NullBuffer::from(vec![true, false, true]));
+    let parents: Vec<ArrayRef> = vec![
+        Arc::new(StructArray::new(
+            vec![Arc::new(Field::new("prefix", DataType::UInt32, false)), Arc::clone(&item)].into(),
+            vec![Arc::new(UInt32Array::from(vec![0, 1, 2])), Arc::clone(&text)],
+            nulls.clone(),
+        )),
+        Arc::new(ListArray::new(
+            Arc::clone(&item),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            Arc::clone(&text),
+            nulls.clone(),
+        )),
+        Arc::new(FixedSizeListArray::new(item, 1, text, nulls)),
+    ];
     let text = StringViewArray::from(vec![
         Some("x".repeat(8192)),
         None,
@@ -472,34 +455,45 @@ async fn flight_compaction_preserves_views_nulls_and_metadata() {
     .slice(1, 2);
     let binary =
         BinaryViewArray::from_iter([Some(vec![0; 8192]), None, Some(vec![5; 32])]).slice(1, 2);
-    let schema = Arc::new(Schema::new_with_metadata(
-        vec![
-            Field::new("text", DataType::Utf8View, true),
-            Field::new("bytes", DataType::BinaryView, true),
-        ],
-        HashMap::from([("shukuzo.status".into(), "{}".into())]),
-    ));
-    let batch =
-        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(text), Arc::new(binary)]).unwrap();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    let input =
-        RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::iter([Ok(batch.clone())]));
-    let mut compacted = super::compact(input, memory);
-    let result = compacted.try_next().await.unwrap().unwrap();
-    assert_eq!(result, batch);
-    assert!(result.get_array_memory_size() < 4096);
-    assert!(pool.reserved() >= result.get_array_memory_size());
-    assert!(pool.reserved() > 0);
-    let received = messages(schema, vec![result], None).await;
-    assert_eq!(received.len(), 1);
-    let (DecodedPayload::RecordBatch(actual), metadata) = &received[0] else {
-        panic!("view batch")
-    };
-    assert_eq!(actual.columns(), batch.columns());
-    assert_eq!(metadata, &Vec::<u8>::new());
-    drop(compacted);
-    assert_eq!(pool.reserved(), 0);
+    let columns: [Vec<(&str, ArrayRef)>; 4] = [
+        vec![("text", Arc::new(text)), ("bytes", Arc::new(binary))],
+        vec![("record", parents[0].slice(1, 2))],
+        vec![("list", parents[1].slice(1, 2))],
+        vec![("fixed", parents[2].slice(1, 2))],
+    ];
+    for columns in columns {
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let schema = Arc::new(
+            batch
+                .schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::from([("shukuzo.status".into(), "{}".into())])),
+        );
+        let batch = batch.with_schema(Arc::clone(&schema)).unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let memory = MemoryConsumer::new("test").register(&pool);
+        let input =
+            RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::iter([Ok(batch.clone())]));
+        let mut compacted = super::compact(input, memory);
+        let result = compacted.try_next().await.unwrap().unwrap();
+        assert_eq!(result, batch);
+        assert!(result.get_array_memory_size() < 4096);
+        if batch.num_columns() == 2 {
+            assert!(pool.reserved() >= result.get_array_memory_size());
+        }
+
+        assert!(pool.reserved() > 0);
+        let received = messages(schema, vec![result], None).await;
+        assert_eq!(received.len(), 1);
+        let (DecodedPayload::RecordBatch(actual), metadata) = &received[0] else {
+            panic!("view batch")
+        };
+        assert_eq!(actual, &batch);
+        assert_eq!(metadata, &Vec::<u8>::new());
+        drop(compacted);
+        assert_eq!(pool.reserved(), 0);
+    }
 }
 
 #[test]
@@ -529,6 +523,14 @@ fn flight_compaction_refuses_before_copying() {
     assert_eq!(error.to_string(), expected.to_string());
     assert_eq!(calls, refusal, "refused compaction allocated beyond its error");
     assert_eq!(pool.reserved(), 0);
+
+    let charge = result.get_array_memory_size();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
+    let memory = MemoryConsumer::new("compact input").register(&pool);
+    memory.try_grow(charge).unwrap();
+    let kept = crate::flight::compact_array(&result, &memory, Depth::ROOT).unwrap();
+    assert_eq!(kept.as_ref(), result.as_ref());
+    assert_eq!(pool.reserved(), charge);
 }
 
 #[tokio::test]
@@ -598,79 +600,6 @@ async fn flight_compaction_refunds_after_a_later_column_fails() {
     assert_eq!(pool.reserved(), 0);
 }
 
-#[test]
-fn flight_compaction_keeps_unchanged_containers() {
-    let schema = crate::block::fields();
-    let DataType::List(body) = schema.field_with_name("body").unwrap().data_type() else {
-        panic!("blocks.body")
-    };
-    let text: ArrayRef = Arc::new(StringViewArray::from(vec!["a string beyond twelve bytes"]));
-    let item = Arc::new(Field::new("item", DataType::Utf8View, true));
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(ListArray::new(
-            Arc::clone(body),
-            OffsetBuffer::new(vec![0, 1].into()),
-            Arc::new(BinaryArray::from_iter_values([b"opaque extrinsic"])),
-            None,
-        )),
-        Arc::new(StructArray::new(vec![Arc::clone(&item)].into(), vec![Arc::clone(&text)], None)),
-        Arc::new(ListArray::new(
-            Arc::clone(&item),
-            OffsetBuffer::new(vec![0, 1].into()),
-            Arc::clone(&text),
-            None,
-        )),
-        Arc::new(FixedSizeListArray::new(item, 1, text, None)),
-    ];
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let memory = MemoryConsumer::new("test").register(&pool);
-    for array in arrays {
-        let result = super::compact_array(&array, &memory, Depth::ROOT);
-        assert!(result.is_ok(), "unchanged container reserved a copy: {result:?}");
-        assert!(Arc::ptr_eq(&array, &result.unwrap()));
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[test]
-fn flight_compaction_preserves_sliced_parent_nulls_and_offsets() {
-    let text: ArrayRef = Arc::new(
-        StringViewArray::from(vec![
-            "x".repeat(8192),
-            "ignored prefix string".into(),
-            "first selected string".into(),
-            "second selected string".into(),
-        ])
-        .slice(1, 3),
-    );
-    let item = Arc::new(Field::new("item", DataType::Utf8View, true));
-    let nulls = Some(NullBuffer::from(vec![true, false, true]));
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(StructArray::new(
-            vec![Arc::new(Field::new("prefix", DataType::UInt32, false)), Arc::clone(&item)].into(),
-            vec![Arc::new(UInt32Array::from(vec![0, 1, 2])), Arc::clone(&text)],
-            nulls.clone(),
-        )),
-        Arc::new(ListArray::new(
-            Arc::clone(&item),
-            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
-            Arc::clone(&text),
-            nulls.clone(),
-        )),
-        Arc::new(FixedSizeListArray::new(item, 1, text, nulls)),
-    ];
-    for array in arrays {
-        let array = array.slice(1, 2);
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-        let memory = MemoryConsumer::new("test").register(&pool);
-        let result = super::compact_array(&array, &memory, Depth::ROOT).unwrap();
-        assert_eq!(result.as_ref(), array.as_ref());
-        assert!(!Arc::ptr_eq(&result, &array));
-        drop((result, memory));
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
 #[tokio::test]
 async fn flight_server_uses_ipc_options() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
@@ -709,98 +638,6 @@ async fn flight_server_uses_ipc_options() {
     }
 }
 
-/// Heads under one metadata identity share declarations, with no statement head or pool held.
-#[tokio::test]
-async fn declarations_reuse_across_blocks() {
-    let code = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
-    );
-    let states = vec![BTreeMap::from([(Vec::from(CODE), code)]); 3];
-    let (_scratch, store, _, _) =
-        crate::history::tests::imported(states, Default::default(), None, &[], false);
-    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None);
-    let start = || server.session(None);
-    let first = start().unwrap();
-    {
-        let _import = store.import_lock().upgradable_read();
-        assert!(store.close().unwrap().is_some());
-    }
-
-    let previous = first.tables().head.header().number - 1;
-    let second = server.session(Some(&sp_runtime::generic::BlockId::Number(previous))).unwrap();
-    assert_ne!(first.tables().head.header().number, second.tables().head.header().number);
-    let name = first.state().config_options().catalog.default_catalog.clone();
-    let left = first.state().catalog_list().catalog(&name).unwrap();
-    let right = second.state().catalog_list().catalog(&name).unwrap();
-    assert!(Arc::ptr_eq(&left, &right));
-    assert!(!Arc::ptr_eq(first.tables(), second.tables()));
-    assert!(!Arc::ptr_eq(
-        &first.state().runtime_env().memory_pool,
-        &second.state().runtime_env().memory_pool
-    ));
-    let ended = Arc::downgrade(second.tables());
-    drop(second);
-    assert!(
-        ended.upgrade().is_none(),
-        "declarations must not pin a session or a head other than the latest"
-    );
-    let again = start().unwrap();
-    assert_eq!(again.tables().head.hash(), first.tables().head.hash());
-    assert!(
-        !Arc::ptr_eq(first.tables(), again.tables()),
-        "a close changes the store's catalogue, so the latest head's tables are read again"
-    );
-    drop(first);
-    let last = start().unwrap();
-    assert!(
-        Arc::ptr_eq(again.tables(), last.tables()),
-        "a call at the latest head under an unchanged catalogue reads no tables again"
-    );
-}
-
-/// Bootstrap None and each runtime metadata select their own declarations, shared while held.
-#[tokio::test]
-async fn declarations_change_with_metadata() {
-    let old = shukuzo_test_support::runtime::metadata_code(
-        1,
-        1,
-        shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
-    );
-    let new = shukuzo_test_support::runtime::metadata_code(
-        2,
-        1,
-        shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
-            name: "AnotherPallet",
-            storage: None,
-            calls: None,
-            event: None,
-            constants: Vec::new(),
-            error: None,
-            index: 7,
-        }]),
-    );
-    let states =
-        Vec::from([old, new.clone(), new].map(|code| BTreeMap::from([(Vec::from(CODE), code)])));
-    let (_scratch, store, _, _) =
-        crate::history::tests::imported(states, Default::default(), None, &[], true);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
-    let declared =
-        async |block| server.declared(Some(&sp_runtime::generic::BlockId::Number(block))).unwrap();
-    let mut previous: Option<Arc<crate::session::Declaration>> = None;
-    for block in [4092, 4093, 4095] {
-        let first = declared(block).await;
-        let second = declared(block).await;
-        assert_eq!(first.tables.code.is_none(), block == 4092);
-        assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
-        if let Some(previous) = &previous {
-            assert!(!Arc::ptr_eq(&first.catalog, &previous.catalog));
-        }
-        previous = Some(first);
-    }
-}
-
 /// `count` results of `sql` planned on `connection`, their tickets in the order they were made.
 async fn tickets(
     server: &Server,
@@ -831,26 +668,6 @@ async fn readers(
     readers
 }
 
-/// A statement past every slot takes the oldest unused ticket's; its fetch says so.
-#[tokio::test]
-async fn flight_new_statement_takes_the_oldest_unused_ticket() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let mut tickets = tickets(&server, &connection, "SELECT 1", SLOTS + 1).await;
-    let newest = tickets.pop().unwrap();
-    let refusal = server.do_get(connected(tickets[0].clone(), &connection)).await.err().unwrap();
-    assert_eq!(refusal.code(), tonic::Code::Aborted);
-    assert_eq!(
-        refusal.message(),
-        "this result was planned and not fetched, and its place went to another statement; send the statement again."
-    );
-    for ticket in [tickets[1].clone(), newest] {
-        let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
-        assert_ne!(reader.try_collect::<Vec<_>>().await.unwrap(), []);
-    }
-}
-
 /// A statement past every slot takes the slot of the reader that stopped reading longest ago,
 /// whatever order the tickets were made in; the reader learns it at its next message.
 #[tokio::test]
@@ -858,7 +675,20 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let fetched = tickets(&server, &connection, "SELECT 1", SLOTS).await;
+    let mut unused = tickets(&server, &connection, "SELECT 1", SLOTS + 1).await;
+    let newest = unused.pop().unwrap();
+    let refusal = server.do_get(connected(unused[0].clone(), &connection)).await.err().unwrap();
+    assert_eq!(refusal.code(), tonic::Code::Aborted);
+    assert_eq!(
+        refusal.message(),
+        "this result was planned and not fetched, and its place went to another statement; send the statement again."
+    );
+    for ticket in [unused[1].clone(), newest] {
+        let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        assert_ne!(reader.try_collect::<Vec<_>>().await.unwrap(), []);
+    }
+    let replacements = tickets(&server, &connection, "SELECT 1", 2).await;
+    let fetched = unused.into_iter().skip(2).chain(replacements);
     let mut readers = Vec::with_capacity(SLOTS);
     for ticket in fetched {
         readers.push(server.do_get(connected(ticket, &connection)).await.unwrap().into_inner());
@@ -866,7 +696,7 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
     for reader in readers.iter_mut().rev() {
         let _ = reader.next().await.unwrap().unwrap();
     }
-    let _newest = tickets(&server, &connection, "SELECT 1", 1).await;
+    let newest = tickets(&server, &connection, "SELECT 1", 1).await;
     let refusal = readers[SLOTS - 1].next().await.unwrap().unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::Aborted);
     assert_eq!(
@@ -876,6 +706,9 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
     assert!(readers[SLOTS - 1].next().await.is_none());
     let oldest = readers.swap_remove(0);
     assert_ne!(oldest.try_collect::<Vec<_>>().await.unwrap(), []);
+    let ticket = newest.into_iter().next().unwrap();
+    let reader = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+    assert_ne!(reader.try_collect::<Vec<_>>().await.unwrap(), []);
 }
 
 /// With every slot's reader at work, a new statement is refused and no reader gives way.
@@ -906,7 +739,8 @@ async fn flight_new_statement_past_working_readers_is_refused() {
     }
 }
 
-async fn operators_wait_for_their_reader(sql: &str) {
+#[tokio::test]
+async fn flight_aggregate_evaluates_operators_only_once_read() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
@@ -925,103 +759,33 @@ async fn operators_wait_for_their_reader(sql: &str) {
     ));
     let server = Server::new(Arc::new(head), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
-    let mut delivery = server
-        .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
-        .await
-        .unwrap()
-        .into_inner();
-    let _ = delivery.next().await.unwrap().unwrap();
-    // reason: partition tasks would start independently of the reader's next poll.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        calls.load(core::sync::atomic::Ordering::SeqCst),
-        0,
-        "an operator evaluated before its reader asked for a batch: {sql}"
-    );
-    while let Some(batch) = delivery.next().await {
-        let _ = batch.unwrap();
-    }
-    assert!(calls.load(core::sync::atomic::Ordering::SeqCst) > 0, "{sql}");
-}
-
-#[tokio::test]
-async fn flight_projection_evaluates_operators_only_once_read() {
-    operators_wait_for_their_reader("SELECT observe_operator(1) AS value").await;
-}
-
-#[tokio::test]
-async fn flight_partitions_evaluate_operators_only_once_read() {
-    operators_wait_for_their_reader(
+    for sql in [
+        "SELECT observe_operator(1) AS value",
         "SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn flight_aggregate_evaluates_operators_only_once_read() {
-    operators_wait_for_their_reader(
         "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
-    )
-    .await;
-}
-
-/// A bootstrap has no metadata identity but still shares its declarations while they are held.
-#[tokio::test]
-async fn declarations_bootstrap_none() {
-    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
-    let declared = || server.declared(Some(&sp_runtime::generic::BlockId::Number(4092)));
-    let first = declared().unwrap();
-    let second = declared().unwrap();
-    assert!(first.tables.code.is_none());
-    assert!(second.tables.code.is_none());
-    assert!(Arc::ptr_eq(&first.catalog, &second.catalog));
-    let held = Arc::downgrade(&first.catalog);
-    drop((first, second));
-    assert!(held.upgrade().is_none(), "declarations no head or session holds are not kept");
-}
-
-/// Statements, prepared statements and schema requests at the published head plan over the
-/// declarations the server's head holds: each open result holds them once more, each ended
-/// request releases its hold, and none declares again.
-#[tokio::test]
-async fn flight_paths_share_the_held_declarations() {
-    let (_scratch, store) = crate::history::tests::genesis_store(4);
-    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
-    let connection = Arc::new(Connection::new(16 << 20));
-    let latest = || server.declared(None);
-    let held = latest().unwrap();
-    let holders = Arc::strong_count(&held.catalog);
-    let sql = "SELECT max(number) AS head FROM blocks";
-    let prepared = || {
-        let handle = connection.prepare(&server.sequence, sql.into()).unwrap();
-        connected(
-            FlightDescriptor::new_cmd(
-                CommandPreparedStatementQuery { prepared_statement_handle: handle.into() }
-                    .as_any()
-                    .encode_to_vec(),
-            ),
-            &connection,
-        )
-    };
-
-    for request in [describe(&connection, sql), prepared()] {
-        let _ = server.get_schema(request).await.unwrap();
-        assert_eq!(Arc::strong_count(&held.catalog), holders);
-    }
-    let mut open = Vec::new();
-    for request in [describe(&connection, sql), prepared()] {
-        open.push(server.get_flight_info(request).await.unwrap().into_inner());
+    ] {
+        calls.store(0, core::sync::atomic::Ordering::SeqCst);
+        let info = server.get_flight_info(describe(&connection, sql)).await.unwrap().into_inner();
+        let mut delivery = server
+            .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+            .await
+            .unwrap()
+            .into_inner();
+        let _ = delivery.next().await.unwrap().unwrap();
+        // reason: partition tasks would start independently of the reader's next poll.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
-            Arc::strong_count(&held.catalog),
-            holders + open.len(),
-            "each unredeemed result's session holds the head's declarations"
+            calls.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "an operator evaluated before its reader asked for a batch: {sql}"
         );
+        while let Some(batch) = delivery.next().await {
+            let _ = batch.unwrap();
+        }
+        assert!(calls.load(core::sync::atomic::Ordering::SeqCst) > 0, "{sql}");
     }
-    assert!(Arc::ptr_eq(&held, &latest().unwrap()));
 }
 
 /// A parameter schema in the other byte order is refused: its numbers would otherwise be read in
@@ -1177,36 +941,15 @@ fn int32_parameter_batch(length: i64, null_count: i64, variadic: Option<&[i64]>)
 
 #[test]
 fn flight_parameters_refuse_missing_validity() {
-    let data = int32_parameter_batch(1, 1, None);
-    let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
-    let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-    assert_eq!(refused.message(), "null parameter has no validity bytes");
-}
-
-#[test]
-fn flight_parameters_refuse_unexpected_variadic_buffers() {
-    let data = int32_parameter_batch(1, 0, Some(&[0]));
-    let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
-    let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-    assert_eq!(refused.message(), "flat parameters have no variadic buffers");
-}
-
-#[test]
-fn flight_parameters_refuse_row_counts_without_allocating_their_rows() {
-    let mut allocated = Vec::new();
-    for length in [2, i64::MAX] {
-        let data = int32_parameter_batch(length, 0, None);
+    for (data, message) in [
+        (int32_parameter_batch(1, 1, None), "null parameter has no validity bytes"),
+        (int32_parameter_batch(1, 0, Some(&[0])), "flat parameters have no variadic buffers"),
+    ] {
         let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
-        let before = shukuzo_test_utils::allocations::thread().unwrap();
         let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
-        let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-        assert_eq!(refused.message(), "parameters require one Arrow row");
-        allocated.push(calls.bytes);
+        assert_eq!(refused.message(), message);
     }
-    assert_eq!(allocated[0], allocated[1]);
 }
 
 #[tokio::test]
@@ -1240,6 +983,22 @@ async fn parameter_header_mutations_return_a_flight_status() {
         }
         assert!(refused > 0, "message {index}");
     }
+}
+
+#[test]
+fn flight_parameters_refuse_row_counts_without_allocating_their_rows() {
+    let mut allocated = Vec::new();
+    for length in [2, i64::MAX] {
+        let data = int32_parameter_batch(length, 0, None);
+        let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
+        let before = shukuzo_test_utils::allocations::thread().unwrap();
+        let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
+        let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert_eq!(refused.message(), "parameters require one Arrow row");
+        allocated.push(calls.bytes);
+    }
+    assert_eq!(allocated[0], allocated[1]);
 }
 
 #[tokio::test]

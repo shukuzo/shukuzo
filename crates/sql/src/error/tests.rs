@@ -1,17 +1,20 @@
-use crate::error::{SqlError, external, wording};
+use std::io;
+use std::sync::Arc;
+
 use arrow::error::ArrowError;
 use datafusion::common::{self, Column, DataFusionError, Diagnostic, TableReference};
 use datafusion::sql::sqlparser::parser::ParserError;
 use shukuzo_store::StoreError;
-use std::io;
-use std::sync::Arc;
+
+use crate::error::{self, SqlError};
 
 #[test]
 fn a_store_refusal_reads_in_the_stores_words() {
-    let refused =
-        external("blocks timestamp")(SqlError::from(StoreError::MissingHistory { block: 1 }));
+    let refused = error::external("blocks timestamp")(SqlError::from(StoreError::MissingHistory {
+        block: 1,
+    }));
     assert_eq!(
-        wording(&refused).to_string(),
+        error::wording(&refused).to_string(),
         "blocks timestamp: no history is kept at block 1; `shukuzo status` names the history this store keeps"
     );
 }
@@ -32,13 +35,18 @@ fn a_missing_column_names_the_columns_there_are() {
             }),
             Box::new(None),
         );
-        assert_eq!(wording(&failure).to_string(), expected);
+        assert_eq!(error::wording(&failure).to_string(), expected);
     }
 }
 
-/// One failure of each Arrow class, each reason written as a kernel words it.
-fn arrow_failures() -> Vec<ArrowError> {
-    vec![
+#[tokio::test]
+async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
+    let task = tokio::spawn(core::future::pending::<()>());
+    task.abort();
+    let cancelled = task.await.unwrap_err();
+    let column = || Box::new(Column::new(Some("blocks"), "number"));
+    let plan = || DataFusionError::Plan(String::from("table 'missing_table' not found"));
+    let mut failures: Vec<_> = [
         ArrowError::NotYetImplemented(String::from("the kernel for this type")),
         ArrowError::ExternalError(Box::new(SqlError::SizeOverflow)),
         ArrowError::CastError(String::from("Cannot cast string 'a' to value of Int64 type")),
@@ -60,23 +68,9 @@ fn arrow_failures() -> Vec<ArrowError> {
         ArrowError::RunEndIndexOverflowError,
         ArrowError::OffsetOverflowError(7),
     ]
-}
-
-/// The engine's text of a failure in its own class.
-fn plan() -> DataFusionError {
-    DataFusionError::Plan(String::from("table 'missing_table' not found"))
-}
-
-#[tokio::test]
-async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
-    let task = tokio::spawn(core::future::pending::<()>());
-    task.abort();
-    let cancelled = task.await.unwrap_err();
-    let column = || Box::new(Column::new(Some("blocks"), "number"));
-    let mut failures: Vec<_> = arrow_failures()
-        .into_iter()
-        .map(|failure| DataFusionError::ArrowError(Box::new(failure), None))
-        .collect();
+    .into_iter()
+    .map(|failure| DataFusionError::ArrowError(Box::new(failure), None))
+    .collect();
     failures.extend([
         DataFusionError::ObjectStore(Box::new(datafusion::object_store::Error::Generic {
             store: "memory",
@@ -130,7 +124,7 @@ async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
         .map(|failure| DataFusionError::SchemaError(Box::new(failure), Box::new(None))),
     );
     for failure in &failures {
-        let text = wording(failure).to_string();
+        let text = error::wording(failure).to_string();
         for spelling in ["DataFusion", "Arrow", "Error during", "internal error:", "::"] {
             assert!(!text.contains(spelling), "{failure:?} reads {text}");
         }

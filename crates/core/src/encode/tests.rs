@@ -1,17 +1,17 @@
+use std::sync::Arc;
+
+use arrow::array::{
+    Array as _, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, StructArray,
+};
+use parity_scale_codec::{Decode as _, Encode as _};
+use scale_info::{PortableRegistry, Registry, TypeInfo};
+
 use crate::decode::DecodeError;
 use crate::decode::program::Program;
 use crate::encode::{self, EncodeError};
 use crate::error::ErrorKind;
 use crate::memory::Charge;
-use crate::schema::Schema;
-use crate::schema::tests::{IDENTITY, metadata};
-use arrow::array::{
-    Array as _, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, StructArray,
-};
-use parity_scale_codec::{Decode as _, Encode as _};
-use scale_info::{PortableRegistry, Registry, TypeInfo, meta_type};
-use shukuzo_test_utils::allocations::counted;
-use std::sync::Arc;
+use crate::schema::{Schema, tests};
 
 #[derive(parity_scale_codec::Encode, TypeInfo)]
 struct Tree {
@@ -22,16 +22,16 @@ struct Tree {
 #[test]
 fn byte_rows_encode_from_each_byte_array() {
     let mut registry = Registry::new();
-    let variable = registry.register_type(&meta_type::<Vec<u8>>()).id;
-    let fixed_id = registry.register_type(&meta_type::<[u8; 32]>()).id;
-    let empty = registry.register_type(&meta_type::<[u32; 0]>()).id;
-    let schema = Schema::new(
-        metadata(PortableRegistry::from(registry)),
-        &IDENTITY,
+    let variable = registry.register_type(&scale_info::meta_type::<Vec<u8>>()).id;
+    let fixed_id = registry.register_type(&scale_info::meta_type::<[u8; 32]>()).id;
+    let empty = registry.register_type(&scale_info::meta_type::<[u32; 0]>()).id;
+    let schema = Schema::try_new(
+        tests::metadata(PortableRegistry::from(registry)),
+        &tests::IDENTITY,
         &[("bytes", variable), ("fixed", fixed_id), ("empty", empty)],
     )
     .unwrap();
-    let program = Program::new(&schema, 2).unwrap();
+    let program = Program::try_new(&schema, 2).unwrap();
     let mut charge = Charge::default();
     let decoder = program.decoder(2, 0, &mut charge).unwrap();
     let column =
@@ -56,31 +56,33 @@ fn byte_rows_encode_from_each_byte_array() {
     }
 }
 
+fn check<T: parity_scale_codec::Encode + TypeInfo + 'static>(value: T) {
+    let mut registry = Registry::new();
+    let root = registry.register_type(&scale_info::meta_type::<T>()).id;
+    let schema = Schema::try_new(
+        tests::metadata(PortableRegistry::from(registry)),
+        &tests::IDENTITY,
+        &[("value", root)],
+    )
+    .unwrap();
+    let expected = value.encode();
+    let program = Program::try_new(&schema, 0).unwrap();
+    let mut charge = Charge::default();
+    let decoder = program.decoder(1, expected.len(), &mut charge).unwrap();
+    let (decoder, rest) = decoder.append(&expected, &mut charge).unwrap();
+    assert_eq!(rest, [0_u8; 0]);
+    let column = decoder.finish(&mut charge).unwrap();
+    for prefix in [0, 8, 16] {
+        let rows = encode::prefixed(&schema, 0, column.value().as_ref(), prefix).unwrap();
+        let (encoded, calls) = shukuzo_test_utils::allocations::counted(|| rows.row(0).unwrap());
+        assert_eq!(encoded[..prefix], vec![0; prefix], "prefix {prefix}");
+        assert_eq!(encoded[prefix..], expected, "prefix {prefix}");
+        assert_eq!(calls.allocations, 1, "prefix {prefix}");
+        assert_eq!(usize::try_from(calls.bytes).unwrap(), encoded.len(), "prefix {prefix}");
+    }
+}
 #[test]
 fn text_and_optional_integer_rows_allocate_each_output_once() {
-    fn check<T: parity_scale_codec::Encode + TypeInfo + 'static>(value: T) {
-        let mut registry = Registry::new();
-        let root = registry.register_type(&meta_type::<T>()).id;
-        let schema =
-            Schema::new(metadata(PortableRegistry::from(registry)), &IDENTITY, &[("value", root)])
-                .unwrap();
-        let expected = value.encode();
-        let program = Program::new(&schema, 0).unwrap();
-        let mut charge = Charge::default();
-        let decoder = program.decoder(1, expected.len(), &mut charge).unwrap();
-        let (decoder, rest) = decoder.append(&expected, &mut charge).unwrap();
-        assert_eq!(rest, [0_u8; 0]);
-        let column = decoder.finish(&mut charge).unwrap();
-        for prefix in [0, 8, 16] {
-            let rows = encode::prefixed(&schema, 0, column.value().as_ref(), prefix).unwrap();
-            let (encoded, calls) = counted(|| rows.row(0).unwrap());
-            assert_eq!(encoded[..prefix], vec![0; prefix], "prefix {prefix}");
-            assert_eq!(encoded[prefix..], expected, "prefix {prefix}");
-            assert_eq!(calls.allocations, 1, "prefix {prefix}");
-            assert_eq!(usize::try_from(calls.bytes).unwrap(), encoded.len(), "prefix {prefix}");
-        }
-    }
-
     check(String::new());
     check("test".repeat(1024));
     check(Some(u32::MAX));
@@ -95,12 +97,15 @@ const _: () = assert!(
 #[test]
 fn encoding_refused_recursive_row_does_not_change_the_next_row() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<Tree>()).id;
-    let schema =
-        Schema::new(metadata(PortableRegistry::from(registry)), &IDENTITY, &[("value", root)])
-            .unwrap();
+    let root = registry.register_type(&scale_info::meta_type::<Tree>()).id;
+    let schema = Schema::try_new(
+        tests::metadata(PortableRegistry::from(registry)),
+        &tests::IDENTITY,
+        &[("value", root)],
+    )
+    .unwrap();
     let bytes = Tree { value: 7, children: Vec::new() }.encode();
-    let program = Program::new(&schema, 0).unwrap();
+    let program = Program::try_new(&schema, 0).unwrap();
     let mut inputs = [bytes.as_slice(); 2];
     let mut charge = Charge::default();
     let decoder = program.decoder(2, 2 * bytes.len(), &mut charge).unwrap();

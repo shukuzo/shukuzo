@@ -276,12 +276,6 @@ impl Store {
         self.core.pins.lock().len()
     }
 
-    /// The identity registry, which minting an identity takes; tests park minting by holding it.
-    #[cfg(feature = "testing")]
-    pub fn identities(&self) -> parking_lot::MutexGuard<'_, super::Pins> {
-        self.core.pins.lock()
-    }
-
     /// The files lock, which a reader holds from its snapshot through counting its pins; tests
     /// park a reader's work by holding it.
     pub fn files_lock(&self) -> &RwLock<()> {

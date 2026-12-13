@@ -56,7 +56,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let mut ext = BasicExternalities::new_empty();
     for bytes in [0, 32, 4096] {

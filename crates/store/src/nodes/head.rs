@@ -1319,7 +1319,7 @@ impl Trie {
                             value.node(),
                         ))
                     };
-                    elements.push(Element::new(entry, value)?);
+                    elements.push(Element::try_new(entry, value)?);
                     continue;
                 }
                 NodeRef::Branch(branch) => branch,
@@ -1333,11 +1333,11 @@ impl Trie {
             };
             if whole {
                 let encoded = StorageBytes::inline(branch.encode());
-                elements.push(Element::new(entry.into_owned(), encoded)?);
+                elements.push(Element::try_new(entry.into_owned(), encoded)?);
                 continue;
             }
             if let Some(value) = branch.value.as_deref() {
-                elements.push(Element::new(entry.into_owned(), short(value))?);
+                elements.push(Element::try_new(entry.into_owned(), short(value))?);
             }
             for next in (0_u8..).take(CHILDREN) {
                 if let Some(child) = branch.child(next) {
@@ -1346,7 +1346,7 @@ impl Trie {
                 }
             }
         }
-        Ok(MerkleValues::from_elements(elements)?)
+        Ok(MerkleValues::try_from_elements(elements)?)
     }
 }
 

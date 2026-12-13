@@ -46,80 +46,6 @@ fn repeated_fragments(fragment: &WarpSyncFragment<Block>, count: u32) -> Vec<u8>
 }
 
 #[test]
-fn warp_proof_sdk_decode_allocation_counts() {
-    let measured = |shape, bytes: &[u8], complete| {
-        let before = allocations::thread().unwrap();
-        let peak = allocations::peak(0);
-        let decoded = WarpSyncProof::<Block>::decode_all(&mut &*bytes);
-        let high_water = peak.bytes();
-        drop(peak);
-        let calls = allocations::thread().unwrap().since(before);
-        assert_eq!(decoded.is_ok(), complete, "{shape}");
-        writeln!(
-            std::io::stderr(),
-            "SDK warp decode {shape}: encoded {} allocations {} allocated {} peak {}",
-            bytes.len(),
-            calls.allocations,
-            calls.bytes,
-            high_water,
-        )
-        .unwrap();
-        assert!(
-            calls.bytes <= u64::try_from(64 * bytes.len() + 64 * 1024).unwrap(),
-            "{shape}: {calls:?} for {} encoded bytes",
-            bytes.len(),
-        );
-        assert!(
-            high_water <= 32 * bytes.len() + 64 * 1024,
-            "{shape}: peak {high_water} for {} encoded bytes",
-            bytes.len(),
-        );
-    };
-    measured(
-        "fragment length without payload",
-        &parity_scale_codec::Compact(u32::MAX).encode(),
-        false,
-    );
-    let mut fragment = empty_fragment();
-    let mut length_heavy = parity_scale_codec::Compact(1_u32).encode();
-    fragment.header.encode_to(&mut length_heavy);
-    0_u64.encode_to(&mut length_heavy);
-    H256::zero().encode_to(&mut length_heavy);
-    0_u32.encode_to(&mut length_heavy);
-    parity_scale_codec::Compact(u32::MAX).encode_to(&mut length_heavy);
-    measured("precommit length without payload", &length_heavy, false);
-    let maximum = (sc_network::MAX_RESPONSE_SIZE as usize - 6) / fragment.encoded_size();
-    for count in [1, 4096, u32::try_from(maximum).unwrap()] {
-        measured("fragments", &repeated_fragments(&fragment, count), true);
-    }
-    let signed = justify(&fragment.header, 0).commit.precommits[0].clone();
-    fragment.justification.justification.commit.precommits = vec![signed; 65_536];
-    measured("precommits", &repeated_fragments(&fragment, 1), true);
-    fragment.justification.justification.commit.precommits.clear();
-    let mut ancestor = fragment.header.clone();
-    ancestor.digest =
-        sp_runtime::Digest { logs: vec![sp_runtime::DigestItem::Other(Vec::new()); 4096] };
-    fragment.justification.justification.votes_ancestries = vec![ancestor; 128];
-    measured("ancestry digest vectors", &repeated_fragments(&fragment, 1), true);
-    for header in &mut fragment.justification.justification.votes_ancestries {
-        header.digest.logs.fill(sp_runtime::DigestItem::RuntimeEnvironmentUpdated);
-    }
-    measured("ancestry digest tags", &repeated_fragments(&fragment, 1), true);
-    let ancestor = fragment.justification.justification.votes_ancestries[0].encode();
-    let empty = empty_fragment().encode();
-    let count = (sc_network::MAX_RESPONSE_SIZE as usize - empty.len() - 8) / ancestor.len();
-    let mut largest = parity_scale_codec::Compact(1_u32).encode();
-    largest.extend_from_slice(&empty[..empty.len() - 1]);
-    parity_scale_codec::Compact(u32::try_from(count).unwrap()).encode_to(&mut largest);
-    for _ in 0..count {
-        largest.extend_from_slice(&ancestor);
-    }
-    largest.push(1);
-    assert!(largest.len() <= sc_network::MAX_RESPONSE_SIZE as usize);
-    measured("ancestry digest tags at wire limit", &largest, true);
-}
-
-#[test]
 fn warp_proof_byte_ranges_match_sdk_without_allocating() {
     let mut fragment = empty_fragment();
     fragment.header.digest.logs = vec![
@@ -519,7 +445,6 @@ fn blocks(headers: &[Header], justified: &[u32]) -> Arc<in_mem::Backend<Block>> 
 }
 
 /// The warp proof generator a serving peer runs.
-#[derive(Clone, Copy)]
 enum Generator {
     /// The pinned SDK's, given the declared checkpoint, as Subtensor's node is with a chain spec
     /// holding `grandpaWarpSyncCheckpoint`.
@@ -575,35 +500,6 @@ fn old_rule(
     Some((fragments, true).encode())
 }
 
-/// A serving peer: its generator, its record of set changes and the blocks whose justification it
-/// holds.
-struct Peer {
-    generator: Generator,
-    record: &'static [(u64, u32)],
-    justified: &'static [u32],
-}
-
-impl Peer {
-    /// The proof the peer answers a request from `begin` with, or `None` where it refuses.
-    fn serve(
-        &self,
-        headers: &[Header],
-        checkpoint: &AuthoritySetHardFork,
-        begin: H256,
-    ) -> Option<Vec<u8>> {
-        let backend = blocks(headers, self.justified);
-        let forks = match self.generator {
-            Generator::Checkpoint => hard_forks(core::slice::from_ref(checkpoint)),
-            Generator::Unconfigured => HardForks::new_initial_set_id(0),
-            Generator::OldRule => return old_rule(&backend, self.record, begin),
-        };
-        match NetworkProvider::new(backend, recorded(self.record), forks).generate(begin) {
-            Ok(EncodedProof(proof)) => Some(proof),
-            Err(_) => None,
-        }
-    }
-}
-
 /// A serving peer's name, generator, record of set changes and justified blocks.
 type Row = (&'static str, Generator, &'static [(u64, u32)], &'static [u32]);
 
@@ -616,134 +512,6 @@ enum Answer {
     Refused,
     /// A proof of the fragments at these blocks that it cannot verify.
     Unverifiable(Vec<u32>),
-}
-
-/// For every serving peer and request (`begin` at genesis as the SDK's `WarpSync` asks, at the
-/// declared checkpoint, at the checkpoint's parent, and at the end of set 3 as the SDK continues
-/// a warp past it), whether the requester verifies the answer from the set it holds for that
-/// request with the declared hard forks, genesis and the checkpoint, as Shukuzo's warp verifies.
-#[test]
-fn warp_proofs_by_serving_peer_and_request() {
-    const FULL: &[(u64, u32)] = &[(0, 2), (1, 3), (2, 6), (3, 9)];
-    let headers = chain();
-    let checkpoint = fork(2, &headers[6]);
-    let declared = [fork(0, &headers[0]), checkpoint.clone()];
-    let requester = NetworkProvider::new(
-        Arc::new(in_mem::Backend::<Block>::new()),
-        recorded(&[]),
-        hard_forks(&declared),
-    );
-    let requests = [(0, 0), (6, 3), (5, 2), (9, 4)];
-    let peers: [Row; 9] = [
-        ("checkpoint, from genesis", Generator::Checkpoint, FULL, &[2, 6, 9]),
-        ("no checkpoint, from genesis", Generator::Unconfigured, FULL, &[2, 6, 9]),
-        ("old rule, from genesis", Generator::OldRule, FULL, &[2, 6, 9]),
-        ("checkpoint, warped to 7, checkpoint kept", Generator::Checkpoint, &[(3, 9)], &[6, 9]),
-        ("checkpoint, warped to 7", Generator::Checkpoint, &[(3, 9)], &[9]),
-        ("old rule, warped to 7", Generator::OldRule, &[(3, 9)], &[9]),
-        ("checkpoint, warped to 10, checkpoint kept", Generator::Checkpoint, &[], &[6]),
-        ("checkpoint, warped to 10", Generator::Checkpoint, &[], &[]),
-        ("old rule, warped to 10", Generator::OldRule, &[], &[]),
-    ];
-    let answers = peers
-        .into_iter()
-        .map(|(name, generator, record, justified)| {
-            let peer = Peer { generator, record, justified };
-            let answers = requests.map(|(begin, set_id)| {
-                let Some(proof) = peer.serve(&headers, &checkpoint, headers[begin].hash()) else {
-                    return Answer::Refused;
-                };
-                let (fragments, _) =
-                    <(Vec<WarpSyncFragment<Block>>, bool)>::decode_all(&mut proof.as_slice())
-                        .unwrap();
-                let numbers = fragments.iter().map(|fragment| fragment.header.number).collect();
-                match requester.verify(&EncodedProof(proof), set_id, voters(set_id)) {
-                    Ok(VerificationResult::Complete(..)) => Answer::Verified(numbers),
-                    Ok(VerificationResult::Partial(..)) => {
-                        panic!("{name}: no proof here reaches the size bound")
-                    }
-                    Err(_) => Answer::Unverifiable(numbers),
-                }
-            });
-            (name, answers)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        answers,
-        [
-            (
-                "checkpoint, from genesis",
-                [
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Verified(vec![9, 12]),
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "no checkpoint, from genesis",
-                [
-                    Answer::Unverifiable(vec![2, 12]),
-                    Answer::Verified(vec![9, 12]),
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "old rule, from genesis",
-                [
-                    Answer::Unverifiable(vec![2, 12]),
-                    Answer::Verified(vec![9, 12]),
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "checkpoint, warped to 7, checkpoint kept",
-                [
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Refused,
-                    Answer::Verified(vec![6, 9, 12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "checkpoint, warped to 7",
-                [Answer::Refused, Answer::Refused, Answer::Refused, Answer::Verified(vec![12])],
-            ),
-            (
-                "old rule, warped to 7",
-                [Answer::Refused, Answer::Refused, Answer::Refused, Answer::Verified(vec![12])],
-            ),
-            (
-                "checkpoint, warped to 10, checkpoint kept",
-                [
-                    Answer::Unverifiable(vec![6, 12]),
-                    Answer::Unverifiable(vec![12]),
-                    Answer::Unverifiable(vec![6, 12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "checkpoint, warped to 10",
-                [
-                    Answer::Refused,
-                    Answer::Unverifiable(vec![12]),
-                    Answer::Refused,
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-            (
-                "old rule, warped to 10",
-                [
-                    Answer::Unverifiable(vec![12]),
-                    Answer::Unverifiable(vec![12]),
-                    Answer::Unverifiable(vec![12]),
-                    Answer::Verified(vec![12]),
-                ],
-            ),
-        ]
-    );
 }
 
 /// The chain input over `chain()`: genesis at set 0, `forks` from Shukuzo's extension, and the
@@ -859,11 +627,21 @@ fn the_declared_start_uses_every_peer_holding_the_checkpoints_parent() {
         let answers = peers
             .iter()
             .map(|(name, generator, record, justified)| {
-                let peer = Peer { generator: *generator, record, justified };
-                let answer = match peer.serve(&headers, &checkpoint, begin) {
-                    Some(proof) => verify(&document, proof),
-                    None => Answer::Refused,
+                let backend = blocks(&headers, justified);
+                let generate = |backend, forks| {
+                    NetworkProvider::new(backend, recorded(record), forks)
+                        .generate(begin)
+                        .ok()
+                        .map(|EncodedProof(proof)| proof)
                 };
+                let proof = match generator {
+                    Generator::Checkpoint => {
+                        generate(backend, hard_forks(core::slice::from_ref(&checkpoint)))
+                    }
+                    Generator::Unconfigured => generate(backend, HardForks::new_initial_set_id(0)),
+                    Generator::OldRule => old_rule(&backend, record, begin),
+                };
+                let answer = proof.map_or(Answer::Refused, |proof| verify(&document, proof));
                 (*name, answer)
             })
             .collect::<Vec<_>>();

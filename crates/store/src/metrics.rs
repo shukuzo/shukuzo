@@ -85,7 +85,10 @@ impl Status {
                 |kept| History {
                     from: *kept.start(),
                     to: *kept.end(),
-                    gap: crate::store::unkept_in(&published.published.states(*kept.end()), &kept),
+                    gap: crate::availability::unkept_in(
+                        &published.published.states(*kept.end()),
+                        &kept,
+                    ),
                 },
             ),
         }

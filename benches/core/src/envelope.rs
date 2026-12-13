@@ -31,7 +31,7 @@ use calls::{Call, SystemCall};
 pub(crate) fn run() {
     let metadata = metadata();
     let identity = sp_crypto_hashing::blake2_256(&metadata.encode());
-    let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("portable V16 metadata") };
     let DataType::Struct(fields) = table.field().data_type() else {
         panic!("extrinsics form a struct")

@@ -114,6 +114,14 @@ async fn mined_prices_and_fee_history_follow_the_parent_across_the_tip_boundary(
             assert_eq!(transaction["gasPrice"], json!(U256::from(bids[index])));
             assert_eq!(answer["transactions"][index], transaction);
         }
+        let omitted = result(&node.module, "eth_feeHistory", json!([1, height])).await;
+        assert!(omitted.as_object().unwrap()["reward"].is_null());
+        assert_eq!(omitted["baseFeePerGas"], json!([U256::from(base), U256::from(base + 1)]));
+        for percentiles in [Value::Null, json!([])] {
+            let fee_history =
+                result(&node.module, "eth_feeHistory", json!([1, height, percentiles])).await;
+            assert_eq!(fee_history, omitted);
+        }
     }
     let history =
         result(&node.module, "eth_feeHistory", json!([2, after.number, [0, 50, 100]])).await;
@@ -122,8 +130,6 @@ async fn mined_prices_and_fee_history_follow_the_parent_across_the_tip_boundary(
     assert_eq!(history["reward"], json!([["0x2", "0x3", "0x3"], ["0x0", "0x0", "0x0"]]));
     assert_eq!(result(&node.module, "eth_maxPriorityFeePerGas", json!([])).await, "0x0");
     assert_eq!(result(&node.module, "eth_gasPrice", json!([])).await, "0x9");
-    let absent = result(&node.module, "eth_feeHistory", json!([1, after.number])).await;
-    assert_eq!(absent["reward"], Value::Null);
 }
 
 #[tokio::test]
@@ -166,21 +172,4 @@ async fn max_priority_fee_uses_the_lowest_paid_percentile_in_twenty_blocks() {
     assert_eq!(result(&node.module, "eth_maxPriorityFeePerGas", json!([])).await, "0x2");
     let _ = import_storage(&node, common);
     assert_eq!(result(&node.module, "eth_maxPriorityFeePerGas", json!([])).await, "0x3");
-}
-
-#[tokio::test]
-async fn fee_history_omits_rewards_for_absent_null_and_empty_percentiles() {
-    let node = native(false);
-    let mut block = raw::typed(1);
-    block.header.gas_used = U256::from(84_000);
-    let _ = import_storage(&node, code(373, 7, &block, 1));
-    let selected = import_storage(&node, code(373, 8, &block, 1));
-    let omitted = result(&node.module, "eth_feeHistory", json!([1, selected.number])).await;
-    assert!(omitted.as_object().unwrap()["reward"].is_null());
-    assert_eq!(omitted["baseFeePerGas"], json!(["0x7", "0x8"]));
-    for percentiles in [Value::Null, json!([])] {
-        let fee_history =
-            result(&node.module, "eth_feeHistory", json!([1, selected.number, percentiles])).await;
-        assert_eq!(fee_history, omitted);
-    }
 }

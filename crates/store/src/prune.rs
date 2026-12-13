@@ -137,16 +137,7 @@ pub(crate) fn prune(store: &Store) -> Result<Option<u32>, StoreError> {
 /// Sorts `ranges` and joins each overlapping or adjacent pair in place.
 pub(crate) fn coalesce(ranges: &mut Vec<RangeInclusive<u32>>) {
     ranges.sort_unstable_by_key(|range| *range.start());
-    ranges.dedup_by(join);
-}
-
-/// Joins `next` into `last` when they overlap or touch, and tells whether it did.
-fn join(next: &mut RangeInclusive<u32>, last: &mut RangeInclusive<u32>) -> bool {
-    let joins = next.start().saturating_sub(1) <= *last.end();
-    if joins {
-        *last = *last.start()..=(*last.end()).max(*next.end());
-    }
-    joins
+    ranges.dedup_by(|next, previous| crate::availability::merge_adjacent(next, previous));
 }
 
 /// The post-states one run of source states types.

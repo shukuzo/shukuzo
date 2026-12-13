@@ -914,7 +914,7 @@ impl Cache {
             .filter(|metadata| shukuzo_core::schema::registry(&metadata.original().1).is_some())
         {
             Some(metadata) => {
-                let types = shukuzo_core::schema::Schema::new(
+                let types = shukuzo_core::schema::Schema::try_new(
                     Arc::clone(metadata.original()),
                     &metadata.identity(),
                     &[],
@@ -991,7 +991,7 @@ impl Cache {
     ) -> Result<Option<Arc<Table>>, StoreError> {
         shared(&self.tables, *identity, || {
             let Some(facts) = facts()? else { return Ok(None) };
-            Ok(Some(Arc::new(Table::from_schema(facts.types())?)))
+            Ok(Some(Arc::new(Table::try_from_schema(facts.types())?)))
         })
     }
 

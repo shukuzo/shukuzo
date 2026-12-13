@@ -36,7 +36,7 @@ pub(crate) fn run() {
         let expected = warm_sdk.runtime_version(&mut ext, &code).unwrap();
         assert_eq!(expected.spec_version, recorded.spec);
         historical::check(&warm_sdk, &code, &expected);
-        let warm = Executor::new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap();
+        let warm = Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap();
         assert_eq!(warm.runtime_version(&mut ext, &code).unwrap(), expected);
         historical::check(&warm, &code, &expected);
         let engine = compiled::engine(Some(cache));
@@ -49,7 +49,7 @@ pub(crate) fn run() {
             "the recorded module and memory-restoration module are cached"
         );
         if recorded.spec == 101 {
-            let uncached = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+            let uncached = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
             let (version, activity) = observe(&directory, &populated, || {
                 uncached.runtime_version(&mut ext, &code).unwrap()
             });
@@ -86,7 +86,7 @@ pub(crate) fn run() {
 
         let before = source.fetches();
         let mut owners: Vec<_> = (0..CALLS + 2)
-            .map(|_| Executor::new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap())
+            .map(|_| Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap())
             .collect();
         let mut prepare = || {
             let executor = owners.pop().unwrap();

@@ -63,7 +63,7 @@ pub(crate) fn prefix(
 pub(crate) fn program(types: &Schema, id: u32, charge: &mut Charge) -> Result<Program> {
     let selected =
         types.select_charged("value", id, charge).map_err(external("extrinsic payload"))?;
-    Program::new(&selected, 0).map_err(external("extrinsic payload"))
+    Program::try_new(&selected, 0).map_err(external("extrinsic payload"))
 }
 
 pub(crate) fn pass(prefix: &[Program], input: &mut &[u8], charge: &mut Charge) -> Result<()> {

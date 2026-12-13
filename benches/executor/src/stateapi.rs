@@ -32,7 +32,7 @@ pub(crate) fn run() {
     assert_eq!(recorded.len(), 25);
     let answers: serde_json::Value =
         serde_json::from_slice(&protected("runtime-calls/calls.json")).unwrap();
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = versions::sdk(KEPT.get() as usize);
     for (number, method, params, proof) in recorded {
         let header = headers.iter().find(|header| header.number == number).unwrap();

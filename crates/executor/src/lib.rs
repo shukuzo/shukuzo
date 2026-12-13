@@ -14,21 +14,27 @@ mod allocator;
 mod host;
 mod wide_multiply;
 
-use allocator::HeapAllocator;
 use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::DefaultHasher;
+use std::path::Path;
+use std::sync::Arc;
+
+use allocator::HeapAllocator;
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
 use sc_executor::RuntimeVersionOf;
 use sc_executor::error::{Backtrace, Error, MessageWithBacktrace, WasmError};
 use sc_executor_common::runtime_blob::RuntimeBlob;
-use sc_executor_common::util::checked_range;
+use sc_executor_common::util;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
-use shukuzo_wasm_memory::{Bound, FixedStore, InstantiateError, memory_and_data_mut};
+use shukuzo_wasm_memory::{Bound, FixedStore, InstantiateError};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, ExternalitiesExt as _, FetchRuntimeCode as _,
     ReadRuntimeVersion, RuntimeCode,
@@ -37,11 +43,6 @@ use sp_version::RuntimeVersion;
 use sp_wasm_interface::{
     Function, FunctionContext, HostFunctions as _, Pointer, Value, ValueType, WordSize,
 };
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::DefaultHasher;
-use std::path::Path;
-use std::sync::Arc;
 use wasmtime::{
     Cache, CacheConfig, Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy,
     InstancePre, Linker, Module, OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val,
@@ -75,14 +76,14 @@ impl sp_externalities::Extension for OutputAdmission {
 }
 
 /// The wasm page, in bytes.
-const PAGE_SIZE: usize = 65536;
+const PAGE_BYTES: usize = 65536;
 
 /// sc-executor-wasmtime's engine values for a static heap (`runtime.rs:232-330`): the native stack
 /// it restores, and the pooling allocator's warm slots, table elements and memory pages.
 const NATIVE_STACK: usize = 1024 * 1024;
 const WARM_SLOTS: u32 = 4;
 const TABLE_ELEMENTS: usize = 8192;
-const MEMORY_BYTES: usize = 0x10000 * PAGE_SIZE;
+const MEMORY_BYTES: usize = 0x10000 * PAGE_BYTES;
 
 /// Wasmtime 50's limit on an instance's bytes. It only checks, and must not refuse what the SDK's
 /// 128 KiB admits: Wasmtime 50 lays out an entity in at most four times the bytes Wasmtime 8 counts
@@ -377,10 +378,10 @@ enum CallError {
     Panic(Box<MessageWithBacktrace>),
     /// The runtime was not prepared.
     Prepare(WasmError),
-    /// The code needs host functions this binary lacks.
-    Unpreparable(Arc<Unpreparable>),
     /// The runtime trapped; the trap's message is attached.
     Trap(Box<MessageWithBacktrace>),
+    /// The code needs host functions this binary lacks.
+    Unpreparable(Arc<Unpreparable>),
     /// The call unwound out of its externalities scope.
     Unwind(Box<Error>),
 }
@@ -417,6 +418,16 @@ impl fmt::Display for HostError {
             Self::InvalidReadRange => f.write_str("Other: memory read is out of bounds"),
             Self::InvalidWriteRange => f.write_str("Other: memory write is out of bounds"),
             Self::MissingHeap => f.write_str(NO_HEAP),
+        }
+    }
+}
+
+impl core::error::Error for HostError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Allocate(source) | Self::Deallocate(source) => Some(source),
+            Self::InvalidArgument(argument) => Some(&argument.source),
+            Self::InvalidReadRange | Self::InvalidWriteRange | Self::MissingHeap => None,
         }
     }
 }
@@ -475,7 +486,7 @@ struct HostCall<'caller> {
 impl Executor {
     /// An executor whose runtimes have `heap_pages` beyond their own, `instances` running at once and
     /// `runtimes` kept compiled, compiled code cached under `cache_path`.
-    pub fn new(
+    pub fn try_new(
         heap_pages: u32,
         instances: NonZeroU32,
         runtimes: NonZeroU32,
@@ -488,7 +499,7 @@ impl Executor {
         let _ = config.cranelift_nan_canonicalization(false);
         #[expect(
             clippy::disallowed_methods,
-            reason = "the SDK reads this variable in the same builder, and every caller of `Executor::new` expects that"
+            reason = "the SDK reads this variable in the same builder, and every caller of `Executor::try_new` expects that"
         )]
         let _ = config.profiler(match std::env::var_os("WASMTIME_PROFILING_STRATEGY") {
             None => ProfilingStrategy::None,
@@ -634,6 +645,23 @@ impl Executor {
         Ok(runtime.instance_pre.module().get_export(method).is_some())
     }
 
+    /// `WasmExecutor::uncached_call` (`executor.rs:378-449`): `export_name` of `runtime_blob`,
+    /// compiled for this one call with the executor's heap in an engine of its own, whose instance
+    /// takes no shared slot, and with stubs for the imports the host lacks where
+    /// `missing` is `Stub`. No version is read and nothing is cached. It fails with the SDK's
+    /// error, as `WasmExecutor::uncached_call` does, boxed, since that error is over 48 bytes.
+    pub fn uncached_call(
+        &self,
+        runtime_blob: RuntimeBlob,
+        ext: &mut dyn Externalities,
+        missing: MissingImports,
+        export_name: &str,
+        call_data: &[u8],
+    ) -> Result<Vec<u8>, Box<Error>> {
+        self.uncached(runtime_blob, ext, missing, export_name, call_data)
+            .map_err(|failure| Box::new(sdk(failure, export_name)))
+    }
+
     fn context_heap_pages(&self, runtime_code: &RuntimeCode<'_>, context: CallContext) -> u32 {
         match context {
             CallContext::Offchain => self.shared.heap_pages,
@@ -657,23 +685,6 @@ impl Executor {
             method,
             data,
         )
-    }
-
-    /// `WasmExecutor::uncached_call` (`executor.rs:378-449`): `export_name` of `runtime_blob`,
-    /// compiled for this one call with the executor's heap in an engine of its own, whose instance
-    /// takes no shared slot, and with stubs for the imports the host lacks where
-    /// `missing` is `Stub`. No version is read and nothing is cached. It fails with the SDK's
-    /// error, as `WasmExecutor::uncached_call` does, boxed, since that error is over 48 bytes.
-    pub fn uncached_call(
-        &self,
-        runtime_blob: RuntimeBlob,
-        ext: &mut dyn Externalities,
-        missing: MissingImports,
-        export_name: &str,
-        call_data: &[u8],
-    ) -> Result<Vec<u8>, Box<Error>> {
-        self.uncached(runtime_blob, ext, missing, export_name, call_data)
-            .map_err(|failure| Box::new(sdk(failure, export_name)))
     }
 
     /// `uncached_call`, failing with this crate's error.
@@ -881,6 +892,7 @@ impl Runtime {
 impl Instances {
     fn take(&self) -> Slot<'_> {
         let mut taken = self.taken.lock();
+        // Bound: consume one slot release notification per pass until a slot is free.
         while *taken >= self.count {
             self.released.wait(&mut taken);
         }
@@ -937,7 +949,7 @@ fn invoke(
     // bump panics there as Rust's own overflow (`freeing_bump.rs:561`, `runtime.rs:686`).
     assert!(!allocator.overflowed(), "attempt to add with overflow");
     let pointer = allocated.map_err(CallError::Allocate)?;
-    let Some(slot) = checked_range(usize::from(pointer), data.len(), bytes.len())
+    let Some(slot) = util::checked_range(usize::from(pointer), data.len(), bytes.len())
         .and_then(|range| bytes.get_mut(range))
     else {
         return Err(CallError::InvalidInputRange);
@@ -953,7 +965,7 @@ fn invoke(
     let output_bytes = store.memory();
     let output = usize::try_from(output).expect("a usize holds every u32 pointer");
     let output_length = usize::try_from(output_length).expect("a usize holds every u32 length");
-    let Some(slice) = checked_range(output, output_length, output_bytes.len())
+    let Some(slice) = util::checked_range(output, output_length, output_bytes.len())
         .and_then(|range| output_bytes.get(range))
     else {
         return Err(CallError::InvalidOutputRange);
@@ -1147,11 +1159,11 @@ fn instance_pre(
         .map_err(|error| WasmError::Other(format!("cannot preinstantiate module: {error:#}")))?)
 }
 
+const MARKER: &str = "failed to parse WebAssembly module: ";
+const SUFFIX: &str = " (at offset 0x";
 /// Formats a `Module::new` error, mapping Wasmtime 50's `wasmparser` offset suffix back to
 /// `sc-executor-wasmtime`'s prefix wording so module-construction refusals stay byte-identical.
 fn format_module_error(error: &wasmtime::Error) -> WasmError {
-    const MARKER: &str = "failed to parse WebAssembly module: ";
-    const SUFFIX: &str = " (at offset 0x";
     let rendered = format!("{error:#}");
     if let Some((before, after)) = rendered.split_once(MARKER)
         && let Some((message, offset_hex)) = after.rsplit_once(SUFFIX)
@@ -1335,15 +1347,14 @@ fn dynamic_host_call(
 fn borrow_heap<'caller>(
     caller: &'caller mut Caller<'_, Bound<Guest>>,
 ) -> Option<(&'caller mut [u8], &'caller mut HeapAllocator)> {
-    let (bytes, state) = memory_and_data_mut(caller);
+    let (bytes, state) = shukuzo_wasm_memory::memory_and_data_mut(caller);
     Some((bytes?, state.heap.as_mut()?))
 }
 
-/// Out-of-line refusal path for [`malloc`], preserving sp-io's panic hook and trap text.
-// reason: allocator refusal ends execution; keeping panic formatting out of line removes the
-// `Result<_, String>` stack frame and `format!` cold path from every hot `malloc` call.
+/// Preserves sp-io's panic hook and trap text when [`malloc`] fails.
+// reason: the poison check in `malloc`'s `array_call_trampoline` falls through to the size load.
+// Without this hint it falls through to 4 instructions that prepare the refusal.
 #[cold]
-#[inline(never)]
 fn refused_malloc(result: Result<Pointer<u8>, HostError>) -> wasmtime::Result<u32> {
     catch_host_call(|| {
         // reason: sp-io's `malloc` panics on a refusal with this message (`io/src/lib.rs:1775`).
@@ -1353,11 +1364,10 @@ fn refused_malloc(result: Result<Pointer<u8>, HostError>) -> wasmtime::Result<u3
     })
 }
 
-/// Out-of-line refusal path for [`free`], as [`refused_malloc`] is for [`malloc`].
-// reason: allocator refusal ends execution; keeping panic formatting out of line removes the
-// `Result<_, String>` stack frame and `format!` cold path from every hot `free` call.
+/// Preserves sp-io's panic hook and trap text when [`free`] fails.
+// reason: the poison check in `free`'s `array_call_trampoline` falls through to the pointer load.
+// Without this hint it falls through to 3 instructions that prepare the refusal.
 #[cold]
-#[inline(never)]
 fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
     catch_host_call(|| {
         // reason: sp-io's `free` panics on a refusal with this message (`io/src/lib.rs:1780`).
@@ -1613,7 +1623,7 @@ fn storage_set(mut caller: Caller<'_, Bound<Guest>>, key: u64, value: u64) -> wa
 /// where some target enables the trace level: below it the SDK's disabled span reaches no
 /// subscriber, and `tracing` hands it to `log` only while no subscriber has been set, which the node
 /// always sets.
-fn within<R>(span: impl Fn() -> tracing::Span, call: impl FnOnce() -> R) -> R {
+fn within<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> R>(span: S, call: F) -> R {
     if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
         && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
     {
@@ -1623,21 +1633,16 @@ fn within<R>(span: impl Fn() -> tracing::Span, call: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Out of line, so a host call's frame holds no span where the trace level is off.
-// reason: the trace level is off in a node's runs, so this branch is never taken and the host
-// call's frame stays free of the span's storage.
-#[cold]
-#[inline(never)]
-fn traced<R>(span: impl FnOnce() -> tracing::Span, call: impl FnOnce() -> R) -> R {
+fn traced<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> R>(span: S, call: F) -> R {
     span().in_scope(call)
 }
 
 /// `call` within the span sp-runtime-interface's generated host function enters, catching panics
 /// on the cold traced path so allocator calls without an outer `catch_unwind` still turn tracing
 /// subscriber panics into the SDK's host-panic trap.
-fn within_host_call<R>(
-    span: impl Fn() -> tracing::Span,
-    call: impl FnOnce() -> wasmtime::Result<R>,
+fn within_host_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
+    span: S,
+    call: F,
 ) -> wasmtime::Result<R> {
     if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
         && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
@@ -1648,14 +1653,9 @@ fn within_host_call<R>(
     }
 }
 
-/// Out of line, so an allocator host call's hot path holds neither span storage nor `catch_unwind`.
-// reason: the trace level is off in a node's runs, so this branch is never taken and the
-// allocator host call's frame stays free of both the span's storage and `catch_unwind`.
-#[cold]
-#[inline(never)]
-fn traced_host_call<R>(
-    span: impl FnOnce() -> tracing::Span,
-    call: impl FnOnce() -> wasmtime::Result<R>,
+fn traced_host_call<R, S: FnOnce() -> tracing::Span, F: FnOnce() -> wasmtime::Result<R>>(
+    span: S,
+    call: F,
 ) -> wasmtime::Result<R> {
     catch_wasmtime_call(|| span().in_scope(call))
 }
@@ -1663,16 +1663,16 @@ fn traced_host_call<R>(
 /// The generated host function's wrapper (`host_function_interface.rs:403-432` of
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
-fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
+fn host_call<R, F: FnOnce() -> Result<R, HostError>>(call: F) -> wasmtime::Result<R> {
     count(Site::HostCall, 1);
     catch_host_call(call)
 }
 
-fn catch_host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
+fn catch_host_call<R, F: FnOnce() -> Result<R, HostError>>(call: F) -> wasmtime::Result<R> {
     catch_host_panic(call)?.map_err(wasmtime::Error::msg)
 }
 
-fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtime::Result<R> {
+fn catch_wasmtime_call<R, F: FnOnce() -> wasmtime::Result<R>>(call: F) -> wasmtime::Result<R> {
     catch_host_panic(call)?
 }
 
@@ -1680,7 +1680,7 @@ fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtim
     clippy::disallowed_methods,
     reason = "a host panic becomes the runtime's trap, as the SDK's generated host function does"
 )]
-fn catch_host_panic<R>(call: impl FnOnce() -> R) -> wasmtime::Result<R> {
+fn catch_host_panic<R, F: FnOnce() -> R>(call: F) -> wasmtime::Result<R> {
     std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
         host_panic(
             panic
@@ -1704,7 +1704,7 @@ fn host_panic(message: Option<&str>) -> wasmtime::Error {
 impl<'caller> HostCall<'caller> {
     #[inline]
     fn of(caller: &'caller mut Caller<'_, Bound<Guest>>) -> Self {
-        let (bytes, state) = memory_and_data_mut(caller);
+        let (bytes, state) = shukuzo_wasm_memory::memory_and_data_mut(caller);
         let heap = match (bytes, state.heap.as_mut()) {
             (Some(bytes), Some(heap)) => Some((bytes, heap)),
             _ => None,
@@ -1722,7 +1722,7 @@ impl HostCall<'_> {
     #[inline]
     fn read(&self, address: Pointer<u8>, length: usize) -> Result<&[u8], HostError> {
         let bytes: &[u8] = self.heap.as_ref().ok_or(HostError::MissingHeap)?.0;
-        let slice = checked_range(usize::from(address), length, bytes.len())
+        let slice = util::checked_range(usize::from(address), length, bytes.len())
             .and_then(|range| bytes.get(range))
             .ok_or(HostError::InvalidReadRange)?;
         Ok(slice)
@@ -1737,7 +1737,7 @@ impl HostCall<'_> {
     #[inline]
     fn write(&mut self, address: Pointer<u8>, length: usize) -> Result<&mut [u8], HostError> {
         let (bytes, _) = self.heap()?;
-        let slice = checked_range(usize::from(address), length, bytes.len())
+        let slice = util::checked_range(usize::from(address), length, bytes.len())
             .and_then(move |range| bytes.get_mut(range))
             .ok_or(HostError::InvalidWriteRange)?;
         Ok(slice)
@@ -1905,7 +1905,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
         let memory = instantiate(&module, &mut store)?;
         let (low, high) = memory
             .data_mut(&mut store)
-            .split_at_mut_checked(PAGE_SIZE)
+            .split_at_mut_checked(PAGE_BYTES)
             .expect("the probe memory has two pages");
         let ([first, ..], [second, ..]) = (low, high) else {
             unreachable!("each page of the probe memory has bytes")
@@ -1916,7 +1916,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let mut store = Store::new(&engine, ());
     let memory = instantiate(&module, &mut store)?;
     let (low, high) =
-        memory.data(&store).split_at_checked(PAGE_SIZE).expect("the probe memory has two pages");
+        memory.data(&store).split_at_checked(PAGE_BYTES).expect("the probe memory has two pages");
     let ([first, ..], [second, ..]) = (low, high) else {
         unreachable!("each page of the probe memory has bytes")
     };

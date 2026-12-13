@@ -46,7 +46,7 @@ impl TypeDomain {
         charge.grow(position_bytes)?;
         for candidate in candidates {
             let _ = positions.insert(candidate.id, declarations.len());
-            declarations.push(Declaration::from_type_charged(
+            declarations.push(Declaration::try_from_type_charged(
                 schema,
                 "member",
                 candidate.id,

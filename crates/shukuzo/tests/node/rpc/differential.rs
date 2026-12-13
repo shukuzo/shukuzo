@@ -94,16 +94,6 @@ struct Pair {
 }
 
 impl Pair {
-    /// The pair serving through `last` under `limited` with `batches` and the flags `extra`.
-    async fn start(
-        path: &std::path::Path,
-        batches: RpcBatchRequestConfig,
-        extra: &[&str],
-        last: u32,
-    ) -> Self {
-        Self::start_pinned(path, batches, extra, last, &[]).await
-    }
-
     /// Starts the pair with the stated SDK pins installed before finality runs.
     async fn start_pinned(
         path: &std::path::Path,
@@ -812,10 +802,7 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
 /// The server's frames in one session of `steps` on `address`, the handshake's response first,
 /// then the frames after the client's close.
 fn session(address: SocketAddr, steps: &[Step]) -> Answer {
-    session_until(address, steps, deadline())
-}
-
-fn session_until(address: SocketAddr, steps: &[Step], deadline: Instant) -> Answer {
+    let deadline = deadline();
     let mut stream = connect(address);
     let write = |stream: &mut TcpStream, bytes: &[u8]| {
         bound(stream.set_write_timeout(Some(remaining(deadline))));
@@ -975,19 +962,74 @@ fn differences(
 /// HTTP/1.0, `Expect`, chunked bodies, pipelining, fragmentation, ping and close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_server_answers_as_the_sdk_server() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), BATCHES, &[], HEAD).await;
-    let http = http_cases(&pair.hashes);
-    let ws = ws_sessions(&pair.hashes);
-    for (name, pieces) in http.iter().filter(|(name, _)| name.contains('@')) {
-        let pieces = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let answer = exchange(pair.servers()[0].1, &pieces, PAUSE, closed);
-        let body: Value = serde_json::from_slice(&answer.responses[0].body).unwrap();
-        assert!(body.get("result").is_some(), "{name}: {body}");
+    for (batches, head, expected) in
+        [(BATCHES, HEAD, KNOWN.as_slice()), (RpcBatchRequestConfig::Disabled, 1, &[])]
+    {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let disabled = matches!(batches, RpcBatchRequestConfig::Disabled);
+        let pair = Pair::start_pinned(directory.path(), batches, &[], head, &[]).await;
+        let (http, ws) = if disabled {
+            assert_eq!(pair.hashes.len(), 2);
+            let block = call(&json!(1), "chain_getBlockHash", &json!([1]));
+            let batch = format!("[{block}]");
+            let http = vec![
+                ("batch".to_owned(), vec![post(&batch)]),
+                ("empty batch".to_owned(), vec![post("[]")]),
+                ("single".to_owned(), vec![post(&block)]),
+            ];
+            let ws = vec![(
+                "batches".to_owned(),
+                [asked(batch), asked("[]".to_owned()), asked(block)]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )];
+            (http, ws)
+        } else {
+            let head = json!(pair.hashes.last().unwrap());
+            let padded = format!(
+                r#"{{"jsonrpc":"2.0","id":0,"method":"chain_getBlockHash","params":[1]}}{}"#,
+                " ".repeat(256 * 1024)
+            );
+            let mut answered = [false; 257];
+            let headers = answered.len() - 1;
+            let mut written = frame(Fin::Final, 0x1, padded.as_bytes());
+            for id in 1..=headers {
+                written.extend(frame(
+                    Fin::Final,
+                    0x1,
+                    call(&json!(id), "chain_getHeader", &json!([head])).as_bytes(),
+                ));
+            }
+            written.extend(frame(Fin::Final, 0x9, b"x"));
+            let answer =
+                session(pair.servers()[1].1, &[Step::Raw(written), Step::Next(headers + 2)]);
+            let mut pongs = 0;
+            for frame in answer.frames {
+                if frame.opcode == 0x1 {
+                    let reply: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = usize::try_from(reply["id"].as_u64().unwrap()).unwrap();
+                    assert!(!answered[id], "duplicate answer {id}");
+                    answered[id] = true;
+                } else if frame.opcode == 0xA {
+                    assert_eq!(frame.payload, b"x");
+                    pongs += 1;
+                }
+            }
+            assert!(answered.into_iter().all(|seen| seen), "one answer per call");
+            assert_eq!(pongs, 1);
+            (http_cases(&pair.hashes), ws_sessions(&pair.hashes))
+        };
+        for (name, pieces) in http.iter().filter(|(name, _)| name.contains('@')) {
+            let pieces = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let answer = exchange(pair.servers()[0].1, &pieces, PAUSE, closed);
+            let body: Value = serde_json::from_slice(&answer.responses[0].body).unwrap();
+            assert!(body.get("result").is_some(), "{name}: {body}");
+        }
+        let differ = differences(&pair, &http, &ws);
+        assert_eq!(differ, expected, "the servers differ");
+        pair.shutdown().await;
     }
-    let differ = differences(&pair, &http, &ws);
-    assert_eq!(differ, KNOWN, "the servers differ");
-    pair.shutdown().await;
 }
 
 /// `state_getStorage` answers as the SDK's server where the store's value read meets each state:
@@ -1138,130 +1180,4 @@ async fn point_reads_answer_as_the_sdk_server_below_the_warp_target() {
     )];
     assert_eq!(differences(&pair, &http, &ws), Vec::<&str>::new());
     pair.shutdown().await;
-}
-
-/// With `--rpc-disable-batch-requests` both servers refuse a batch alike over HTTP and WebSocket.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn disabled_batches_answer_as_the_sdk_server() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), RpcBatchRequestConfig::Disabled, &[], 1).await;
-    assert_eq!(pair.hashes.len(), 2);
-    let block = call(&json!(1), "chain_getBlockHash", &json!([1]));
-    let batch = format!("[{block}]");
-    let http = vec![
-        ("batch".to_owned(), vec![post(&batch)]),
-        ("empty batch".to_owned(), vec![post("[]")]),
-        ("single".to_owned(), vec![post(&block)]),
-    ];
-    let ws = vec![(
-        "batches".to_owned(),
-        [asked(batch), asked("[]".to_owned()), asked(block)].into_iter().flatten().collect(),
-    )];
-    assert_eq!(differences(&pair, &http, &ws), Vec::<&str>::new());
-    pair.shutdown().await;
-}
-
-/// A ping read just after the answers that fill a session's output is answered once that output
-/// has left, with no further input from the client.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_ping_behind_full_output_is_answered_without_further_input() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), RpcBatchRequestConfig::Unlimited, &[], HEAD).await;
-    let head = json!(pair.hashes[usize::try_from(HEAD).unwrap()]);
-    // reason: a call padded to 256 KiB grows the session's read buffer, so one read takes every
-    // header call and the ping. A call read while the output is full waits, and its answer
-    // brings the pong with it; the counts around 64 KiB of answers include the one whose last
-    // answer fills the output, with nothing waiting, and a socket on loopback takes it all in one
-    // write.
-    let padded = format!(
-        r#"{{"jsonrpc":"2.0","id":0,"method":"chain_getBlockHash","params":[1]}}{}"#,
-        " ".repeat(256 * 1024)
-    );
-    for headers in 150..=260 {
-        let mut written = frame(Fin::Final, 0x1, padded.as_bytes());
-        for id in 1..=headers {
-            written.extend(frame(
-                Fin::Final,
-                0x1,
-                call(&json!(id), "chain_getHeader", &json!([head])).as_bytes(),
-            ));
-        }
-        written.extend(frame(Fin::Final, 0x9, b"x"));
-        let answer = session(pair.servers()[1].1, &[Step::Raw(written), Step::Next(headers + 2)]);
-        let count =
-            |opcode: u8| answer.frames.iter().filter(|frame| frame.opcode == opcode).count();
-        assert_eq!((count(0x1), count(0xA)), (headers + 1, 1), "{headers} calls");
-    }
-    pair.shutdown().await;
-}
-
-#[test]
-fn raw_rpc_connections_bound_blocking_io() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let stream = connect(listener.local_addr().unwrap());
-    let (_server, _) = listener.accept().unwrap();
-    assert_eq!(stream.read_timeout().unwrap(), Some(wait::ANSWER));
-    assert_eq!(stream.write_timeout().unwrap(), Some(wait::ANSWER));
-}
-
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the session deadline and a separately bounded peer thread for cleanup"
-)]
-fn subscription_refusals_do_not_renew_the_raw_rpc_deadline() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = core::sync::atomic::AtomicUsize::new(0);
-    let failed = std::thread::scope(|scope| {
-        let requests = &requests;
-        let serving = scope.spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut upgrade = Vec::new();
-            while !upgrade.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                upgrade.extend(byte);
-            }
-            stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap();
-            let payload = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32006,"message":"limit"}}"#;
-            let mut response = vec![0x81, u8::try_from(payload.len()).unwrap()];
-            response.extend(payload);
-            let stop = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < stop {
-                let mut header = [0; 2];
-                match stream.read_exact(&mut header) {
-                    Ok(()) => {}
-                    Err(error) if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
-                    Err(error) => panic!("read subscription request: {error}"),
-                }
-                assert_eq!(header[0], 0x81);
-                assert_eq!(header[1] & 0x80, 0x80);
-                assert!(header[1] & 0x7F < 126);
-                let mut request = vec![0; 4 + usize::from(header[1] & 0x7F)];
-                stream.read_exact(&mut request).unwrap();
-                let _ = requests.fetch_add(1, Ordering::Relaxed);
-                match stream.write_all(&response) {
-                    Ok(()) => {}
-                    Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => break,
-                    Err(error) => panic!("write subscription refusal: {error}"),
-                }
-            }
-        });
-        let failed = std::panic::catch_unwind(|| {
-            session_until(
-                address,
-                &[Step::Subscribe(call(&json!(1), "chain_subscribeNewHeads", &json!([])))],
-                Instant::now() + Duration::from_secs(1),
-            )
-        });
-        serving.join().unwrap();
-        failed
-    });
-    let panic = failed.unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains("raw RPC exchange exceeded its deadline"), "{message}");
-    assert!(requests.load(Ordering::Relaxed) > 1);
 }

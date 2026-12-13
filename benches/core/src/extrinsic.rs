@@ -18,7 +18,7 @@ pub(crate) fn run() {
     let encoded = protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap();
-    let table = Table::new(Arc::new(metadata), &identity).unwrap().unwrap();
+    let table = Table::try_new(Arc::new(metadata), &identity).unwrap().unwrap();
     let blocks = zstd::decode_all(protected("slice/blocks.scale.zst").as_slice()).unwrap();
     let blocks = Vec::<Block>::decode_all(&mut blocks.as_slice()).unwrap();
     let extrinsic = blocks[0]

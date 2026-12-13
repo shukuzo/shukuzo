@@ -34,7 +34,7 @@ pub(crate) fn run() {
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<Record>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
+    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
     let sizes = [0, 32, 4096].map(|bytes| {
         let values: Vec<_> = (0..COUNT)
             .map(|row| Record {

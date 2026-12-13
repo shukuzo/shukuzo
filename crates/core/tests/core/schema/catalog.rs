@@ -1,14 +1,16 @@
-use crate::catalog_cases::{self, IDENTITY};
-use crate::support::schema::metadata;
+use std::sync::Arc;
+
 use arrow::datatypes::DataType;
 use shukuzo_core::schema::Schema;
-use std::sync::Arc;
+
+use crate::catalog_cases;
+use crate::support::schema::metadata;
 
 #[test]
 fn schema_roots_preserve_the_portable_graph_declarations() {
     catalog_cases::cases(|count, shape, registry| {
         let metadata = metadata::metadata(Arc::new(registry));
-        let source = Schema::new(Arc::clone(&metadata), &IDENTITY, &[]).unwrap();
+        let source = Schema::try_new(Arc::clone(&metadata), &catalog_cases::IDENTITY, &[]).unwrap();
         let recursive = catalog_cases::graph(source.registry());
         assert_eq!(recursive.len(), count, "{count} {shape}");
         for (index, &recursive) in recursive.iter().enumerate() {
@@ -48,9 +50,10 @@ fn schema_roots_preserve_the_portable_graph_declarations() {
                     }
                 }
             }
-            let actual = Schema::new(Arc::clone(&metadata), &IDENTITY, roots).unwrap();
+            let actual =
+                Schema::try_new(Arc::clone(&metadata), &catalog_cases::IDENTITY, roots).unwrap();
             assert_eq!(actual.columns(), catalog_cases::fields(&expected), "{case}");
-            assert_eq!(actual.identity(), IDENTITY, "{case}");
+            assert_eq!(actual.identity(), catalog_cases::IDENTITY, "{case}");
             assert!(core::ptr::eq(actual.registry(), source.registry()), "{case}");
         });
     });

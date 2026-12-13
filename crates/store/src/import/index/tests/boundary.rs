@@ -23,8 +23,8 @@ fn declaration_with_registry<T: TypeInfo + 'static>(extra: bool) -> (Program, De
     let RuntimeMetadata::V15(version) = &metadata.1 else { unreachable!() };
     let id = version.extrinsic.address_ty.id;
     let identity = sp_crypto_hashing::blake2_256(&metadata.encode());
-    let schema = Arc::new(Schema::new(Arc::new(metadata), &identity, &[("key", id)]).unwrap());
-    (Program::new(&schema, 0).unwrap(), Declaration::new(schema, 0).unwrap())
+    let schema = Schema::try_new(Arc::new(metadata), &identity, &[("key", id)]).unwrap();
+    (Program::try_new(&schema, 0).unwrap(), Declaration::try_new(&schema, 0).unwrap())
 }
 
 fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<Member<'key>> {

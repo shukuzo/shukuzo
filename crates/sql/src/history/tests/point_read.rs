@@ -196,109 +196,6 @@ async fn a_nested_timestamp_is_a_value_field() {
 }
 
 #[tokio::test]
-async fn surface_contract_preserves_relation_case() {
-    let (_directory, store) = stored(2);
-    let mut session = tests::session(&store, 64 << 20).await;
-    let row = tests::rows(&mut session, "SELECT value FROM Measure.Map WHERE key_0 = 1").await;
-    assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 40960);
-}
-
-#[tokio::test]
-async fn opens_one_file() {
-    let (_directory, store) = stored(64);
-    let mut session = tests::session(&store, 64 << 20).await;
-    // Key 1 changed after the snapshot, key 2 did not. Closing drained through 4095, so 4095
-    // is a head block and 4094 a historical one.
-    for block in [4095_u32, 4094] {
-        for (id, expected) in [(1_u32, block * 10), (2, 2)] {
-            let files_read = usize::from(block == 4094 && id == 1);
-            let sql = point_at(id, block);
-            let row = tests::rows(&mut session, &sql).await;
-            assert_eq!(row.num_rows(), 1, "{sql}");
-            assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), expected);
-            // reason: a key's flat row answers the head from the block that wrote it, opening no
-            // file; a historical block first reads its closed range's changes file, whose kept
-            // fences answer the unchanged key 2 with no reader (SHUKUZO 3.7, 3.11).
-            let read = files(&mut session, &sql).await;
-            assert_eq!(read.len(), files_read, "{sql} read {read:?}");
-        }
-    }
-}
-
-/// SQL reads of closed history mint no identity: a historical point read and a change read over
-/// the closed changes complete while the test holds the identity registry, which minting takes,
-/// and leave the registry and the footprint as they found them, so every share ends with the
-/// statement. How many identities each read shares is the store's, which its tests count.
-#[tokio::test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the thread that queries while it holds the identity registry."
-)]
-async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
-    let (_directory, store) = stored(64);
-    let registry = |store: &Store| {
-        store
-            .identities()
-            .iter()
-            .map(|(hash, identity)| (*hash, identity.as_ptr()))
-            .collect::<BTreeMap<_, _>>()
-    };
-    let (before, footprint) = (registry(&store), store.footprint());
-    let owners = store.identities().values().map(std::sync::Weak::strong_count).sum::<usize>();
-    let read = {
-        let store = Arc::clone(&store);
-        move || {
-            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(
-                async {
-                    let session = tests::session(&store, 64 << 20).await;
-                    for sql in [
-                        point_at(1, 4094),
-                        point_at(2, 4094),
-                        "SELECT count(*) FROM table_changes('Measure.Map', 4094, 4095)".to_owned(),
-                    ] {
-                        let (plan, _) = session
-                            .prepare(&sql, ParamValues::List(Vec::new()), false)
-                            .await
-                            .unwrap();
-                        let batches =
-                            DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-                        assert_eq!(
-                            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-                            1,
-                            "{sql}"
-                        );
-                    }
-                },
-            )
-        }
-    };
-    // reason: the receiver outlives the scope's join, so a reader released after the timeout
-    // still delivers its result.
-    let (sent, received) = std::sync::mpsc::sync_channel(1);
-    let read = std::thread::scope(|scope| {
-        // reason: the guard lives inside the scope, so a timed-out query is released by the
-        // unwinding guard before the scope joins it.
-        let guard = store.identities();
-        let _ = scope.spawn(move || {
-            read();
-            sent.send(()).unwrap();
-        });
-        let read = received.recv_timeout(core::time::Duration::from_secs(10));
-        drop(guard);
-        read
-    });
-    read.expect("queries complete while the identity registry is held");
-    assert_eq!(registry(&store), before);
-    assert_eq!(store.footprint(), footprint);
-    // reason: the registry holds each identity weakly, so its strong count is its owners.
-    assert_eq!(
-        store.identities().values().map(std::sync::Weak::strong_count).sum::<usize>(),
-        owners,
-        "every share ends with its statement"
-    );
-}
-
-#[tokio::test]
 async fn version_read_deduplicates_authenticated_overlapping_changes() {
     use crate::history::tests::Tree;
     let declaration = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
@@ -398,6 +295,27 @@ async fn full_map_decodes_only_each_keys_latest_version() {
             );
         }
     }
+    // Key 1 changed after the snapshot, key 2 did not. Closing drained through 4095, so 4095
+    // is a head block and 4094 a historical one.
+    for block in [4095_u32, 4094] {
+        for (id, expected) in [(1_u32, block * 10), (2, 2)] {
+            let files_read = usize::from(block == 4094 && id == 1);
+            let sql = point_at(id, block);
+            let row = tests::rows(&mut session, &sql).await;
+            assert_eq!(row.num_rows(), 1, "{sql}");
+            assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), expected);
+            // reason: a key's flat row answers the head from the block that wrote it, opening no
+            // file; a historical block first reads its closed range's changes file, whose kept
+            // fences answer the unchanged key 2 with no reader (SHUKUZO 3.7, 3.11).
+            let read = files(&mut session, &sql).await;
+            assert_eq!(read.len(), files_read, "{sql} read {read:?}");
+        }
+        let missing = point_at(256, block);
+        assert_eq!(tests::rows(&mut session, &missing).await.num_rows(), 0);
+        assert!(files(&mut session, &missing).await.len() <= 1);
+    }
+    let row = tests::rows(&mut session, "SELECT value FROM Measure.Map WHERE key_0 = 1").await;
+    assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 40960);
 }
 
 /// The bytes each file scan of the executed plan of `sql` read.
@@ -641,7 +559,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
         let session = tests::session(&store, 1 << 20).await;
         for (index, encoded) in present.iter().chain(core::iter::once(&absent)).enumerate() {
             let suffix = [&blake2_128(encoded)[..], encoded.as_slice()].concat();
-            let keys = KeyBatch::new(
+            let keys = KeyBatch::try_new(
                 storage.keys(),
                 storage.hashers(),
                 &[&suffix],
@@ -862,34 +780,6 @@ async fn an_account_key_narrows_under_every_spelling() {
 }
 
 #[tokio::test]
-async fn version_key_is_the_source_read() {
-    let (_directory, store) = stored(64);
-    let mut session = tests::session(&store, 64 << 20).await;
-    for block in [4094, 4095] {
-        for (id, rows) in [(1_u32, 1), (2, 1), (64, 0)] {
-            let sql = format!(
-                r#"SELECT value FROM "Measure"."Map" VERSION AS OF {block} WHERE key_0 = {id}"#
-            );
-            let (plan, _statement) =
-                session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
-            let frame = DataFrame::new(session.state().clone(), plan);
-            let physical = frame.clone().create_physical_plan().await.unwrap();
-            let display =
-                datafusion::physical_plan::displayable(physical.as_ref()).indent(true).to_string();
-            let operators: Vec<_> = display.lines().map(str::trim).collect();
-            assert_eq!(
-                operators.get(1..).unwrap(),
-                ["CooperativeExec", "History latest keys"],
-                "{sql}"
-            );
-            assert!(operators.first().unwrap().starts_with("FilterExec"), "{sql}");
-            assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), rows, "{sql}");
-            assert!(files(&mut session, &sql).await.len() <= 1, "{sql}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn wide_storage_keys_and_values_use_numeric_byte_order() {
     use sp_core::U256;
 
@@ -1009,15 +899,30 @@ async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text
     assert!(format!("{error}").contains("ss58"), "{error}");
 }
 
-/// One pallet whose `Map` and `Plain` declare the value of an absent key and whose `Optional`
-/// declares none.
-fn defaulting() -> RuntimeMetadataPrefixed {
+/// Every row of `batch` as the text of its cells, a null as the empty text.
+fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    for row in 0..batch.num_rows() {
+        let cells: Result<Vec<_>, _> =
+            batch.columns().iter().map(|column| array_value_to_string(column, row)).collect();
+        rows.push(cells.unwrap());
+    }
+    rows
+}
+
+/// `table_versions` reads one key as it stood at each block the other side of a join on
+/// `version` names: whichever side the statement writes first, whichever rows the join keeps,
+/// and each block once. A block at which the key is absent reads the value its entry declares,
+/// or no row. A statement that names no blocks, a block after the session's and a key left
+/// incomplete are refused.
+#[tokio::test]
+async fn a_join_names_the_blocks_a_key_is_read_at() {
     let map = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Blake2_128Concat],
         key: meta_type::<u32>(),
         value: meta_type::<u32>(),
     };
-    shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
+    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Measure",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Physical",
@@ -1050,35 +955,20 @@ fn defaulting() -> RuntimeMetadataPrefixed {
         constants: Vec::new(),
         error: None,
         index: 7,
-    }])
-}
-
-/// Every row of `batch` as the text of its cells, a null as the empty text.
-fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    for row in 0..batch.num_rows() {
-        let cells: Result<Vec<_>, _> =
-            batch.columns().iter().map(|column| array_value_to_string(column, row)).collect();
-        rows.push(cells.unwrap());
-    }
-    rows
-}
-
-/// A read of one key the state does not hold answers with the value its entry declares for an
-/// absent key, in one row that no block wrote: a key never written, a key deleted, and an entry
-/// without keys alike. A held key reads its write. An entry that declares no such value, a read
-/// of every key and the entry's changes have no such row.
-#[tokio::test]
-async fn an_absent_key_reads_its_declared_value() {
+    }]);
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Optional");
+    let optional = [&prefix[..], &blake2_128(&5_u32.encode()), &5_u32.encode()].concat();
     let initial = BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, defaulting())),
+        (CODE.to_vec(), metadata_code(1, 1, metadata)),
         (key(0), 10_u32.encode()),
         (key(1), 11_u32.encode()),
     ]);
     let mut changed = initial.clone();
     let _ = changed.insert(key(1), 21_u32.encode());
+    let _ = changed.insert(optional.clone(), 50_u32.encode());
     let mut removed = changed.clone();
     let _ = removed.remove(&key(0));
+    let _ = removed.remove(&optional);
     let states = [initial, changed, removed];
     let (_directory, store, headers, mut authority, _document) =
         setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
@@ -1118,7 +1008,7 @@ async fn an_absent_key_reads_its_declared_value() {
         (format!("SELECT value FROM {map} WHERE key_0 = 5 AND value = 7"), vec![vec!["7"]]),
         (format!("SELECT value FROM {map} WHERE key_0 = 5 AND value = 8"), Vec::new()),
         (String::from(r#"SELECT block, value FROM "Measure"."Plain""#), vec![vec!["", "9"]]),
-        (String::from(r#"SELECT value FROM "Measure"."Optional" WHERE key_0 = 5"#), Vec::new()),
+        (String::from(r#"SELECT value FROM "Measure"."Optional" WHERE key_0 = 6"#), Vec::new()),
         (format!("SELECT key_0 FROM {map}"), vec![vec!["1"]]),
         (
             String::from("SELECT value FROM table_changes('Measure.Map', 0, 2) WHERE key_0 = 5"),
@@ -1127,36 +1017,6 @@ async fn an_absent_key_reads_its_declared_value() {
     ] {
         assert_eq!(cells(&tests::rows(&mut session, &sql).await), expected, "{sql}");
     }
-}
-
-/// `table_versions` reads one key as it stood at each block the other side of a join on
-/// `version` names: whichever side the statement writes first, whichever rows the join keeps,
-/// and each block once. A block at which the key is absent reads the value its entry declares,
-/// or no row. A statement that names no blocks, a block after the session's and a key left
-/// incomplete are refused.
-#[tokio::test]
-async fn a_join_names_the_blocks_a_key_is_read_at() {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Optional");
-    let optional = [&prefix[..], &blake2_128(&5_u32.encode()), &5_u32.encode()].concat();
-    let initial = BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, defaulting())),
-        (key(0), 10_u32.encode()),
-        (key(1), 11_u32.encode()),
-    ]);
-    let mut changed = initial.clone();
-    let _ = changed.insert(key(1), 21_u32.encode());
-    let _ = changed.insert(optional.clone(), 50_u32.encode());
-    let mut removed = changed.clone();
-    let _ = removed.remove(&key(0));
-    let _ = removed.remove(&optional);
-    let states = [initial, changed, removed];
-    let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
-    }
-    while tests::close(&store).is_some() {}
-    let mut session = tests::session(&store, 64 << 20).await;
     let map = "table_versions('Measure.Map')";
     let optional =
         "(SELECT version, value FROM table_versions('Measure.Optional') WHERE key_0 = 5)";

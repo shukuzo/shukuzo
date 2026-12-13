@@ -1,12 +1,15 @@
-use crate::decode::DecodeError;
-use crate::error::ErrorKind;
-use crate::schema::SchemaError;
+//! Decodes extrinsics and presents a block's extrinsics as an Arrow table.
+
 use core::{error, fmt};
+
 use frame_decode::extrinsics::ExtrinsicInfoError;
 use parity_scale_codec::{Compact, Decode as _};
 
+use crate::decode::DecodeError;
+use crate::error::ErrorKind;
+use crate::schema::SchemaError;
+
 mod account;
-/// The Arrow table of a block's extrinsics and the selection of its columns.
 pub mod table;
 
 /// Reasons extrinsics or their metadata are refused.
@@ -31,8 +34,6 @@ pub enum ExtrinsicError {
     ReadSignature(Box<ExtrinsicInfoError<'static>>),
     /// The input ends inside a signed account.
     UnexpectedEnd,
-    /// A signed address does not name an account under this declaration.
-    UnsupportedSignedAddress,
     /// An extension version refers to a declaration the metadata does not hold.
     UnknownExtension {
         /// The extension version.
@@ -45,6 +46,8 @@ pub enum ExtrinsicError {
         /// The undeclared version.
         version: u8,
     },
+    /// A signed address does not name an account under this declaration.
+    UnsupportedSignedAddress,
 }
 
 impl ExtrinsicError {

@@ -1,10 +1,11 @@
+use std::sync::Arc;
+
 use arrow::array::ArrayRef;
 use arrow::datatypes::FieldRef;
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::schema::Schema;
-use std::sync::Arc;
 
 /// One root's rows, decoded by the root's program.
 pub struct Decoded {
@@ -28,7 +29,7 @@ pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<Decoded, DecodeError>
     let mut decoder = program.decoder(0, 0, &mut charge)?;
     for input in inputs {
         let (next, rest) = decoder.append(input, &mut charge)?;
-        assert_eq!(rest, [0u8; 0]);
+        assert_eq!(rest, [0_u8; 0]);
         decoder = next;
     }
     let column = decoder.finish(&mut charge)?;
@@ -37,7 +38,7 @@ pub fn rows(program: &Program, inputs: &[&[u8]]) -> Result<Decoded, DecodeError>
 
 /// The first value of `input` at `schema`'s `root`; `input` keeps the bytes after it.
 pub fn column(schema: &Schema, root: usize, input: &mut &[u8]) -> Result<Decoded, DecodeError> {
-    let program = Program::new(schema, root)?;
+    let program = Program::try_new(schema, root)?;
     let mut charge = Charge::default();
     let (decoder, rest) = program.decoder(0, 0, &mut charge)?.append(input, &mut charge)?;
     let column = decoder.finish(&mut charge)?;
@@ -47,7 +48,7 @@ pub fn column(schema: &Schema, root: usize, input: &mut &[u8]) -> Result<Decoded
 
 /// A whole program for every root of `schema`, as a storage entry holds them.
 pub fn programs(schema: &Schema) -> Vec<Program> {
-    (0..schema.columns().len()).map(|column| Program::new(schema, column).unwrap()).collect()
+    (0..schema.columns().len()).map(|column| Program::try_new(schema, column).unwrap()).collect()
 }
 
 /// A fresh account for a decoder with an explicit byte limit.

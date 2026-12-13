@@ -4,21 +4,20 @@ use std::borrow::Cow;
 
 use parity_scale_codec::Encode as _;
 use sc_executor::error::Error;
-use sp_core::H256;
 use sp_core::storage::StateVersion;
 use sp_core::traits::{CallContext, CodeExecutor, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{Backend as _, Ext, OverlayedChanges, TrieBackendBuilder, new_in_mem};
+use sp_state_machine::{Backend as _, Ext, OverlayedChanges, TrieBackendBuilder};
 
-use crate::wasm::{HEAP_BASE, MEMORY, code, runtime};
+use crate::wasm;
 
 #[track_caller]
 pub(crate) fn check<E: CodeExecutor<Error = Error>>(executor: &E) -> String {
-    let wasm = runtime(&[
+    let wasm = wasm::runtime(&[
         r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#,
         r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(data (i32.const 0) "abcdefstaged")
         (func (export "run") (param i32 i32) (result i64)
             (call $get (i64.const 0x600000000)))
@@ -28,13 +27,14 @@ pub(crate) fn check<E: CodeExecutor<Error = Error>>(executor: &E) -> String {
             (call $get (i64.const 0x600000000)))"#,
     ]);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    let code = code(&fetcher, Some(0));
+    let code = wasm::code(&fetcher, Some(0));
 
-    let mut healthy = new_in_mem::<BlakeTwo256>();
+    let mut healthy = sp_state_machine::new_in_mem::<BlakeTwo256>();
     let value = b"value".to_vec();
     healthy.insert([(None, vec![(b"abcdef".to_vec(), Some(value.clone()))])], StateVersion::V1);
     let root = *healthy.root();
-    let missing = TrieBackendBuilder::new(healthy.backend_storage(), H256::repeat_byte(1)).build();
+    let missing =
+        TrieBackendBuilder::new(healthy.backend_storage(), sp_core::H256::repeat_byte(1)).build();
     let refusal = {
         let mut overlay = OverlayedChanges::default();
         let mut ext = Ext::new(&mut overlay, &missing, None);

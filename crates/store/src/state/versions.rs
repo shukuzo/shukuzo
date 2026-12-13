@@ -2,6 +2,7 @@ use core::fmt;
 use core::ops::{ControlFlow, RangeInclusive};
 
 use shukuzo_core::merkle::Entry;
+use shukuzo_kernel::blocks;
 
 use crate::file::{self, Kind, Storage};
 use crate::state::held::{Place, Trie};
@@ -74,10 +75,8 @@ fn covered(
             None => None,
         };
         let Some(range) = range else { break };
-        if u64::from(*range.start()) > next {
-            break;
-        }
-        next = next.max(u64::from(*range.end()) + 1);
+        let Some(end) = blocks::advance(next, *range.start(), *range.end()) else { break };
+        next = end;
     }
     ControlFlow::Continue(next)
 }
@@ -146,12 +145,12 @@ fn gap(
             Some(_) => generations.next(),
             None => None,
         };
-        let uncovered = u32::try_from(next).expect("a block below the persisted end is a number");
-        let Some(range) = range else { return Ok(ControlFlow::Break(Some(uncovered))) };
-        if u64::from(*range.start()) > next {
-            return Ok(ControlFlow::Break(Some(uncovered)));
-        }
-        next = next.max(u64::from(*range.end()) + 1);
+        let Some(end) = range.and_then(|range| blocks::advance(next, *range.start(), *range.end()))
+        else {
+            let block = u32::try_from(next).expect("a block below the persisted end is a number");
+            return Ok(ControlFlow::Break(Some(block)));
+        };
+        next = end;
     }
     Ok(ControlFlow::Continue(()))
 }

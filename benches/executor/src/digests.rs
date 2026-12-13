@@ -85,7 +85,7 @@ pub(crate) fn run() {
     let checked = &host::Counted { engine: &engine, pre: &counted };
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure("keccak_256", sp_crypto_hashing::keccak_256, &code, &executor, &sdk, checked);
     measure("keccak_512", sp_crypto_hashing::keccak_512, &code, &executor, &sdk, checked);

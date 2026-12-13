@@ -317,7 +317,7 @@ impl Run {
         let mut work = charge.split(0);
         work.grow(12 * (size_of::<u32>() + 2 * size_of::<usize>()))?;
         let scan = Program::scanner_item(types, 0, &BTreeSet::from([outer, topics]), &mut work)?;
-        charge.absorb(work.split(scan.size()));
+        charge.absorb(work.split(scan.retained_bytes()));
         let wrappers = wrappers(types.registry(), outer);
         Ok(Self {
             blocks,

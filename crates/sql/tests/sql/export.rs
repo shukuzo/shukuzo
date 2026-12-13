@@ -86,67 +86,6 @@ fn roundtrip(batch: &RecordBatch) {
 }
 
 #[test]
-fn exports_lossless() {
-    let cases = [
-        encoded(
-            meta_type::<Option<Option<()>>>(),
-            vec![None::<Option<()>>.encode(), Some(None::<()>).encode(), Some(Some(())).encode()],
-        ),
-        encoded(
-            meta_type::<Choice>(),
-            vec![
-                Choice::Empty.encode(),
-                Choice::Optional(None).encode(),
-                Choice::Optional(Some(None)).encode(),
-                Choice::Optional(Some(Some(()))).encode(),
-                Choice::Flag(false).encode(),
-                Choice::Flag(true).encode(),
-            ],
-        ),
-        encoded(
-            meta_type::<Tree>(),
-            vec![
-                Tree::End(7).encode(),
-                Tree::Next(Box::new(Tree::End(9))).encode(),
-                Tree::Next(Box::new(Tree::Next(Box::new(Tree::End(u16::MAX))))).encode(),
-            ],
-        ),
-    ];
-    for batch in cases {
-        roundtrip(&batch);
-        let json: serde_json::Value =
-            serde_json::from_slice(&bytes(write(&batch, Format::Json))).unwrap();
-        assert_eq!(json.as_array().unwrap().len(), batch.num_rows(), "{json}");
-        let csv = String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap();
-        assert_eq!(csv.lines().count(), batch.num_rows() + 1, "{csv}");
-    }
-    let amount: ArrayRef = Arc::new(
-        Decimal256Array::from(vec![
-            Some(u128::MAX.to_string().parse::<i256>().unwrap()),
-            Some(i256::from_i128(i128::MIN)),
-            None,
-        ])
-        .with_precision_and_scale(39, 0)
-        .unwrap(),
-    );
-    let binary: ArrayRef =
-        Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), Some(&b""[..]), None]));
-    let batch = RecordBatch::try_from_iter([("amount", amount), ("bytes", binary)]).unwrap();
-    roundtrip(&batch);
-    let (max, min) = (u128::MAX, i128::MIN);
-    assert_eq!(
-        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
-        format!(
-            r#"[{{"amount":{max},"bytes":"0x00ff"}},{{"amount":{min},"bytes":"0x"}},{{"amount":null,"bytes":null}}]"#
-        )
-    );
-    assert_eq!(
-        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
-        format!("\"amount\",\"bytes\"\n{max},\"0x00ff\"\n{min},\"0x\"\n,\n")
-    );
-}
-
-#[test]
 fn export_refuses_unsupported_fields_before_writing() {
     let union = DataType::Union(
         UnionFields::try_new([0], [Field::new("unit", DataType::Boolean, true)]).unwrap(),
@@ -370,6 +309,30 @@ fn text_forms_print_one_text_for_each_value() {
         format!(
             r#"[{{"flag":true,"text":"","view":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","view_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{raw}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
         )
+    );
+    let amount: ArrayRef = Arc::new(
+        Decimal256Array::from(vec![
+            Some(u128::MAX.to_string().parse::<i256>().unwrap()),
+            Some(i256::from_i128(i128::MIN)),
+            None,
+        ])
+        .with_precision_and_scale(39, 0)
+        .unwrap(),
+    );
+    let binary: ArrayRef =
+        Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), Some(&b""[..]), None]));
+    let batch = RecordBatch::try_from_iter([("amount", amount), ("bytes", binary)]).unwrap();
+    roundtrip(&batch);
+    let (max, min) = (u128::MAX, i128::MIN);
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
+        format!(
+            r#"[{{"amount":{max},"bytes":"0x00ff"}},{{"amount":{min},"bytes":"0x"}},{{"amount":null,"bytes":null}}]"#
+        )
+    );
+    assert_eq!(
+        String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
+        format!("\"amount\",\"bytes\"\n{max},\"0x00ff\"\n{min},\"0x\"\n,\n")
     );
 }
 
@@ -630,6 +593,22 @@ fn export_parquet_preserves_accepted_types() {
     maps.append(false).unwrap();
     maps.append(true).unwrap();
     arrays.push(Arc::new(maps.finish()));
+    let item = Arc::new(Field::new("item", DataType::UInt64, true));
+    let fee = FixedSizeListArray::try_new(
+        item,
+        4,
+        Arc::new(UInt64Array::from_iter_values(0..12)),
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .unwrap();
+    let fields = vec![Field::new("fee", fee.data_type().clone(), true)];
+    let variant = StructArray::try_new(
+        fields.into(),
+        vec![Arc::new(fee)],
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .unwrap();
+    arrays.push(Arc::new(variant));
     for (index, array) in arrays.into_iter().enumerate() {
         let field = Field::new("value", array.data_type().clone(), true).with_metadata(
             std::collections::HashMap::from([("generated".into(), index.to_string())]),
@@ -681,6 +660,39 @@ fn export_parquet_preserves_accepted_types() {
     let json: serde_json::Value =
         serde_json::from_slice(&bytes(write(&zero, Format::Json))).unwrap();
     assert_eq!(json, serde_json::json!([{}, {}, {}]));
+    let cases = [
+        encoded(
+            meta_type::<Option<Option<()>>>(),
+            vec![None::<Option<()>>.encode(), Some(None::<()>).encode(), Some(Some(())).encode()],
+        ),
+        encoded(
+            meta_type::<Choice>(),
+            vec![
+                Choice::Empty.encode(),
+                Choice::Optional(None).encode(),
+                Choice::Optional(Some(None)).encode(),
+                Choice::Optional(Some(Some(()))).encode(),
+                Choice::Flag(false).encode(),
+                Choice::Flag(true).encode(),
+            ],
+        ),
+        encoded(
+            meta_type::<Tree>(),
+            vec![
+                Tree::End(7).encode(),
+                Tree::Next(Box::new(Tree::End(9))).encode(),
+                Tree::Next(Box::new(Tree::Next(Box::new(Tree::End(u16::MAX))))).encode(),
+            ],
+        ),
+    ];
+    for batch in cases {
+        roundtrip(&batch);
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes(write(&batch, Format::Json))).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), batch.num_rows(), "{json}");
+        let csv = String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap();
+        assert_eq!(csv.lines().count(), batch.num_rows() + 1, "{csv}");
+    }
 }
 
 /// An exported Parquet result carries zstd-compressed columns.
@@ -704,40 +716,4 @@ fn export_parquet_is_compressed() {
     // reason: a Parquet file names its codec, not the level it was written at.
     assert!(matches!(column.compression(), parquet::basic::Compression::ZSTD(_)));
     assert!(column.compressed_size() < column.uncompressed_size());
-}
-
-#[test]
-fn export_nested_fixed_arrays_round_trip() {
-    // reason: a U256 field under a nullable variant struct, the shape pyarrow 25 cannot read.
-    let item = Arc::new(Field::new("item", DataType::UInt64, true));
-    let fee = FixedSizeListArray::try_new(
-        Arc::clone(&item),
-        4,
-        Arc::new(UInt64Array::from_iter_values(0..12)),
-        Some(NullBuffer::from(vec![true, false, true])),
-    )
-    .unwrap();
-    let fields = vec![Field::new("fee", fee.data_type().clone(), true)];
-    let variant = StructArray::try_new(
-        fields.into(),
-        vec![Arc::new(fee)],
-        Some(NullBuffer::from(vec![true, false, true])),
-    )
-    .unwrap();
-    let schema =
-        Arc::new(Schema::new(vec![Field::new("value", variant.data_type().clone(), true)]));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(variant)]).unwrap();
-    let mut file = tempfile::tempfile().unwrap();
-    let mut writer =
-        Writer::new(file.try_clone().unwrap(), Arc::clone(&schema), Format::Parquet).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let _ = file.seek(SeekFrom::Start(0)).unwrap();
-    let read = ParquetRecordBatchReaderBuilder::try_new(file)
-        .unwrap()
-        .build()
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(concat_batches(&schema, &read).unwrap(), batch);
 }

@@ -1,13 +1,14 @@
 //! Portable type graphs and root selections shared by schema tests and measurements.
 
-use crate::view_cases;
+use std::sync::Arc;
+
 use arrow::datatypes::FieldRef;
 use parity_scale_codec::Encode;
-use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo, meta_type};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo};
 use shukuzo_core::schema::Schema;
-use std::sync::Arc;
+
+use crate::view_cases;
 
 pub(crate) const IDENTITY: [u8; 32] = [0xA5; 32];
 
@@ -16,10 +17,10 @@ struct Record {
     value: u32,
 }
 
-pub(crate) fn cases(mut check: impl FnMut(usize, &str, PortableRegistry)) {
+pub(crate) fn cases<F: FnMut(usize, &str, PortableRegistry)>(mut check: F) {
     let mut registry = Registry::new();
-    let record = registry.register_type(&meta_type::<Record>()).id;
-    let integer = registry.register_type(&meta_type::<u32>()).id;
+    let record = registry.register_type(&scale_info::meta_type::<Record>()).id;
+    let integer = registry.register_type(&scale_info::meta_type::<u32>()).id;
     let original: PortableRegistry = registry.into();
     for count in [1, 16, 256] {
         for shape in ["integers", "integer records", "recursive records"] {
@@ -45,7 +46,7 @@ pub(crate) fn cases(mut check: impl FnMut(usize, &str, PortableRegistry)) {
     }
 }
 
-pub(crate) fn roots(count: usize, mut check: impl FnMut(&[(&str, u32)])) {
+pub(crate) fn roots<F: FnMut(&[(&str, u32)])>(count: usize, mut check: F) {
     for roots in [0, 1, 16, 256] {
         let names: Vec<_> = (0..roots).map(|index| format!("root_{index}")).collect();
         let roots: Vec<_> = names
@@ -82,7 +83,7 @@ pub(crate) fn graph(registry: &PortableRegistry) -> Vec<bool> {
         }
     }
     let mut recursive = vec![false; registry.types.len()];
-    for component in kosaraju_scc(&graph) {
+    for component in petgraph::algo::kosaraju_scc(&graph) {
         let cyclic = component.len() > 1 || graph.contains_edge(component[0], component[0]);
         for node in component {
             recursive[graph[node] as usize] = cyclic;

@@ -19,7 +19,7 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<T>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let source = Schema::new(Arc::new(metadata), &IDENTITY, &[("value", id)]).unwrap();
+    let source = Schema::try_new(Arc::new(metadata), &IDENTITY, &[("value", id)]).unwrap();
     let names: Vec<_> =
         source.registry().types.iter().map(|ty| format!("type_{}", ty.id)).collect();
     let roots: Vec<_> = names

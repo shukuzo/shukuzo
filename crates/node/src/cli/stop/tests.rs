@@ -765,86 +765,8 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
 /// once the database closes.
 #[test]
 fn failed_start_reports_its_cause_before_the_teardown() {
-    const CAUSE: &str = "the client did not build";
-    const WAITING: &str = "WARN shukuzo::node: Waiting held=\"\"\n";
-    let (_directory, store, finalized) = crate::tests::closing_store();
-    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
-    let runtime = runtime();
-    let signals = runtime.block_on(async { Signals::capture() }).unwrap();
-    let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-    let prepared = {
-        let capture = store
-            .history(
-                &finalized,
-                &[shukuzo_store::import::Requested { entries: BTreeSet::new(), blocks: 0..=0 }],
-                None,
-            )
-            .unwrap();
-        let _blocking = runtime.spawn_blocking(move || {
-            let _capture = capture;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a dropped sender also releases the capture"
-            )]
-            shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
-                .unwrap_or_default();
-        });
-        Err::<(), _>(std::io::Error::other(CAUSE))
-    };
-    let closed = store.closed();
-    let error = prepared.err().unwrap();
-    let (dispatch, written, _signals) = filtered("sc_service::task_manager", "closing-task");
-    let _guard = shukuzo_test_support::capture::register(&dispatch);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test releases the capture from its own thread while the teardown waits"
-    )]
-    let releaser = std::thread::spawn({
-        let written = written.clone();
-        move || {
-            let waiting = written.wait(WAITING, STEP);
-            release.send(()).unwrap();
-            waiting
-        }
-    });
-    let status = crate::cli::stop::failed(
-        runtime,
-        Arc::new(error),
-        None,
-        crate::cli::stop::Held { closed: Some(closed.clone()), store: Some(store) },
-        &signals,
-        now() + Duration::from_millis(300),
-    )
-    .unwrap();
-    let waiting =
-        shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
-    let written = written.text();
-    assert!(waiting, "the teardown waits for the close: {written:?}");
-    assert_eq!(status, ExitCode::FAILURE);
-    assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
-    assert_eq!(written.matches(CAUSE).count(), 1, "{written:?}");
-    assert!(
-        precedes(
-            &written,
-            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
-            WAITING
-        ),
-        "the failure is reported before its teardown: {written:?}"
-    );
-}
-
-/// Whether `written` holds both lines, `first` before `second`.
-fn precedes(written: &str, first: &str, second: &str) -> bool {
-    let position =
-        |line: &str| written.find(line).ok_or_else(|| format!("{line:?} in {written:?}")).unwrap();
-    position(first) < position(second)
-}
-
-/// A start that fails after its store opened carries the store out of the failed step:
-/// a capture that step left running holds the database, and the failed start's teardown names it
-/// at the deadline and waits for its close. The acknowledged commit survives without repair.
-#[test]
-fn failed_start_after_the_open_waits_for_a_surviving_capture() {
+    let cause = "the client did not build";
+    let message = "WARN shukuzo::node: Waiting held=\"\"\n";
     let (directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
@@ -867,32 +789,56 @@ fn failed_start_after_the_open_waits_for_a_surviving_capture() {
             shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
                 .unwrap_or_default();
         });
-        Err::<(), _>(std::io::Error::other("the client did not build"))
+        Err::<(), _>(std::io::Error::other(cause))
     };
     let closed = store.closed();
-    assert_eq!(prepared.err().unwrap().to_string(), "the client did not build");
-    let (_guard, written) = collecting();
+    let error = prepared.err().unwrap();
+    let (dispatch, written, _signals) = filtered("sc_service::task_manager", "closing-task");
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
     #[expect(
         clippy::disallowed_methods,
-        reason = "the test releases the capture from its own thread while teardown waits"
+        reason = "the test releases the capture from its own thread while the teardown waits"
     )]
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
-        release.send(()).unwrap();
+    let releaser = std::thread::spawn({
+        let written = written.clone();
+        move || {
+            let waiting = written.wait(message, STEP);
+            release.send(()).unwrap();
+            waiting
+        }
     });
-    let _ = crate::cli::stop::teardown(
+    let status = crate::cli::stop::failed(
         runtime,
+        Arc::new(error),
+        None,
         crate::cli::stop::Held { closed: Some(closed.clone()), store: Some(store) },
-        Vec::new,
         &signals,
         now() + Duration::from_millis(300),
-        Wait::Completed,
     )
     .unwrap();
-    shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
-    assert!(closed.wait(Duration::ZERO), "teardown returned before redb closed");
-    assert!(written().contains("WARN shukuzo::node: Waiting held=\"\"\n"), "{:?}", written());
+    let waiting =
+        shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
+    let written = written.text();
+    assert!(waiting, "the teardown waits for the close: {written:?}");
+    assert_eq!(status, ExitCode::FAILURE);
+    assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
+    assert_eq!(written.matches(cause).count(), 1, "{written:?}");
+    assert!(
+        precedes(
+            &written,
+            &format!("ERROR shukuzo::node: Failed error=\"{cause}\" status=1\n"),
+            message
+        ),
+        "the failure is reported before its teardown: {written:?}"
+    );
     assert_eq!(reopened(directory.path()).head().map(|(number, _)| number), Some(1));
+}
+
+/// Whether `written` holds both lines, `first` before `second`.
+fn precedes(written: &str, first: &str, second: &str) -> bool {
+    let position =
+        |line: &str| written.find(line).ok_or_else(|| format!("{line:?} in {written:?}")).unwrap();
+    position(first) < position(second)
 }
 
 /// A worker the node cannot run without that fails ends every wait on the store and the stop with

@@ -40,7 +40,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         .unwrap();
     let StorageEntryType::Plain(ty) = declaration.ty else { panic!("event vector declaration") };
     let shukuzo_core::schema::SelectedStorage { schema, hashers } =
-        Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[])
+        Schema::try_new(Arc::clone(metadata.original()), &metadata.identity(), &[])
             .unwrap()
             .storage(&frame_decode::storage::StorageInfo {
                 keys: Vec::new().into(),
@@ -53,7 +53,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
     assert!(matches!(schema.columns()[0].1.data_type(), DataType::List(_)));
 
     let body_types =
-        Table::new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
+        Table::try_new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
     let native_body = shukuzo_core::schema::view(body_types.field());
     let DataType::Struct(body_fields) = native_body.data_type() else { panic!("extrinsic fields") };
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();

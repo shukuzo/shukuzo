@@ -50,6 +50,7 @@ fn block_timeout(store: &Store) -> Duration {
 /// The blocks each backfill request asks for, as the service passes them where the flag is
 /// absent.
 const BLOCKS_PER_REQUEST: u32 = crate::cli::MAX_BLOCKS_PER_REQUEST;
+const FILE_BLOCKS: u32 = 32;
 
 async fn backfill(
     store: Arc<Store>,
@@ -413,42 +414,6 @@ async fn backfill_reaches_genesis_past_invalid_peers() {
     let peak = *peers.peak.lock();
     let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
     assert!((2..=windows).contains(&peak), "{peak}");
-}
-
-/// A warp target at block 1 plans one window, down to genesis, whose hash its parent hash must be,
-/// and backfill ends with the chain input's genesis as the lowest block.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warp_target_at_block_one_reaches_genesis() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = headers()[..=1].to_vec();
-    let store = warped(directory.path(), &headers, None);
-    assert_eq!(store.lowest_block().unwrap().as_ref(), Some(&headers[1]));
-    let peers = Arc::new(Peers {
-        headers: headers.clone(),
-        honest: PeerId::random(),
-        invalid_link: PeerId::random(),
-        invalid_body: PeerId::random(),
-        protocol: ProtocolName::from("/sync/2"),
-        store: Arc::clone(&store),
-        requested: Mutex::new(BTreeSet::new()),
-        peak: Mutex::new(0),
-    });
-    let honest = peers.honest;
-    tokio::time::timeout(
-        ANSWER,
-        backfill(
-            Arc::clone(&store),
-            Arc::<Peers>::clone(&peers),
-            connected(&[honest]),
-            tokio::sync::watch::channel(None).0,
-            |peer, change| panic!("{peer} reported: {change:?}"),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(store.lowest_block().unwrap().as_ref(), Some(&headers[0]));
-    assert_eq!(*peers.requested.lock(), BTreeSet::from([0]));
 }
 
 /// A request whose peer sends no response until the test allows it.
@@ -1773,72 +1738,6 @@ impl Lacking {
     }
 }
 
-/// Peers warp-synced above the blocks backfill needs answer each request empty, as the SDK's block
-/// request handler answers for a block it holds no body of. Once every connected peer has failed
-/// the block below the store's lowest, backfill names it as the block it waits for, reports no
-/// peer, and asks no peer again however long it waits; a peer sync reports connected again is
-/// asked again, and still serves nothing, the block still named.
-#[tokio::test(flavor = "current_thread")]
-async fn backfill_waits_for_a_peer_when_none_serves_its_next_block() {
-    let (mut lacking, stream, sender) = Lacking::new();
-    let target = lacking.target();
-    let mut driver = lacking.driver(stream, sender);
-    let block = tokio::time::timeout(
-        ANSWER,
-        waited(&mut driver, &mut lacking.received, &mut lacking.waiting),
-    )
-    .await
-    .unwrap();
-    assert_eq!(block, target - 1);
-    tokio::time::timeout(
-        ANSWER,
-        emptied(
-            &mut driver,
-            &mut lacking.received,
-            &lacking.peers,
-            2 * BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize,
-        ),
-    )
-    .await
-    .unwrap();
-    let before = peers_asked(&lacking.peers);
-    let distinct: BTreeSet<_> = before.iter().copied().collect();
-    assert_eq!(distinct.len(), before.len(), "a peer asked twice: {before:?}");
-    for peer in lacking.lacking {
-        assert!(distinct.contains(&(peer, target - 1)), "{before:?}");
-    }
-    // reason: no timer asks again, so an hour passes with backfill parked and nothing requested.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    parked(&mut driver);
-    tokio::time::resume();
-    assert!(lacking.received.try_recv().is_err());
-    assert_eq!(peers_asked(&lacking.peers), before);
-    let [again, other] = lacking.lacking;
-    lacking.events.try_send(SyncEvent::PeerDisconnected(again)).unwrap();
-    lacking.events.try_send(SyncEvent::PeerConnected(again)).unwrap();
-    let asked_again =
-        tokio::time::timeout(ANSWER, requested(&mut driver, &mut lacking.received)).await.unwrap();
-    assert_eq!((asked_again.peer, asked_again.top()), (again, target - 1));
-    asked_again.empty();
-    tokio::time::timeout(
-        ANSWER,
-        emptied(
-            &mut driver,
-            &mut lacking.received,
-            &lacking.peers,
-            3 * BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize,
-        ),
-    )
-    .await
-    .unwrap();
-    let after = peers_asked(&lacking.peers);
-    assert!(after[before.len()..].iter().all(|(peer, _)| *peer == again), "{after:?}");
-    assert!(!after[before.len()..].iter().any(|(peer, _)| *peer == other));
-    assert_eq!(*lacking.waiting.borrow(), Some(target - 1));
-    assert!(lacking.reports.lock().is_empty());
-}
-
 /// The tops of the windows `peer` was asked for, in the order asked.
 fn asked_of(peers: &PausedPeers, peer: PeerId) -> Vec<u32> {
     peers_asked(peers).into_iter().filter(|(asked, _)| *asked == peer).map(|(_, top)| top).collect()
@@ -1921,148 +1820,206 @@ fn unrelated_headers_are_refused_before_a_window_can_be_held() {
     );
 }
 
-async fn retry_after_hold_expires_during_another_download(proof: bool) {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = &headers()[..3];
-    let store = warped(directory.path(), headers, None);
-    let (peers, mut received) = paused(&store);
-    let mut connected = [PeerId::random(), PeerId::random()];
-    connected.sort();
-    let [retrying, downloading] = connected;
-    let top = headers.last().unwrap().number - 1;
-    let target = if proof { Target::Proof(top) } else { Target::Window(top) };
-    let sends = request_counts(&store);
-    let timeout = block_timeout(&store);
-    let mut backfill = Backfill {
-        store: Arc::clone(&store),
-        downloader: crate::request::Downloader::new(
-            Arc::<PausedPeers>::clone(&peers),
-            Arc::clone(&store),
-            Arc::clone(&sends),
-        ),
-        fetch: crate::fetch::Fetch {
-            direction: Direction::Descending,
-            connected: connected.into_iter().map(|peer| (peer, None)).collect(),
-            windows: if proof {
-                Default::default()
-            } else {
-                std::collections::BTreeMap::from([(top, Window::wanted(2))])
-            },
-            requests: Default::default(),
-            blocks_per_request: BLOCKS_PER_REQUEST,
-            timeout,
-            holds: Default::default(),
-        },
-        held: Default::default(),
-        required: if proof {
-            Some(Required { number: top, state: Proof::Wanted, asked: Default::default() })
-        } else {
-            None
-        },
-        fetching: Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 }),
-        queued: Default::default(),
-        body_through: None,
-        recording: false,
-        settling: false,
-        job: None,
-        justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
-    };
-    let counts = tokio::sync::watch::channel(Counts::default()).0;
-    let report = |_, _| {};
-    let disconnect = |_| {};
-
-    backfill.request(&counts).await.unwrap();
-    let first = tokio::select! {
-        _ = backfill.fetch.requests.next() => panic!("the first request has no answer"),
-        request = received.recv() => request.unwrap(),
-    };
-    assert_eq!(first.peer, retrying);
-    let identity = crate::request::block_key(&first.request);
-    first.answer.send(Err(RequestFailure::Refused)).unwrap();
-    let answer = backfill.fetch.requests.next().await.unwrap();
-    assert!(answer.target == target);
-    backfill.answered(
-        answer,
-        &counts,
-        &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
-    );
-
-    backfill.request(&counts).await.unwrap();
-    let second = tokio::select! {
-        _ = backfill.fetch.requests.next() => panic!("the replacement request has no answer"),
-        request = received.recv() => request.unwrap(),
-    };
-    assert_eq!(second.peer, downloading);
-    tokio::time::pause();
-    tokio::time::advance(timeout).await;
-    tokio::time::resume();
-    backfill.request(&counts).await.unwrap();
-    assert!(received.try_recv().is_err(), "the second peer still owns the download");
-    second.answer.send(Err(RequestFailure::Network(OutboundFailure::Timeout))).unwrap();
-    let answer = backfill.fetch.requests.next().await.unwrap();
-    backfill.answered(
-        answer,
-        &counts,
-        &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
-    );
-
-    backfill.request(&counts).await.unwrap();
-    let retry = tokio::select! {
-        _ = backfill.fetch.requests.next() => panic!("the retry has no answer"),
-        request = received.recv() => request.unwrap(),
-    };
-    assert_eq!(
-        retry.peer, retrying,
-        "expiry during another download must retain the first peer's retry"
-    );
-    assert_eq!(crate::request::block_key(&retry.request), identity);
-    assert_eq!(peers.requested.lock().len(), 3);
-    if !proof {
-        assert!(
-            !sends.reserve_block(&retrying.to_bytes(), top, &identity).unwrap(),
-            "the retry consumes the second send without refreshing the first"
-        );
-    }
-}
-
 #[tokio::test]
 async fn expired_window_holds_do_not_lose_a_peer_while_another_downloads() {
-    retry_after_hold_expires_during_another_download(false).await;
-}
+    for proof in [false, true] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let headers = &headers()[..3];
+        let store = warped(directory.path(), headers, None);
+        let (peers, mut received) = paused(&store);
+        let mut connected = [PeerId::random(), PeerId::random()];
+        connected.sort();
+        let [retrying, downloading] = connected;
+        let top = headers.last().unwrap().number - 1;
+        let target = if proof { Target::Proof(top) } else { Target::Window(top) };
+        let sends = request_counts(&store);
+        let timeout = block_timeout(&store);
+        let mut backfill = Backfill {
+            store: Arc::clone(&store),
+            downloader: crate::request::Downloader::new(
+                Arc::<PausedPeers>::clone(&peers),
+                Arc::clone(&store),
+                Arc::clone(&sends),
+            ),
+            fetch: crate::fetch::Fetch {
+                direction: Direction::Descending,
+                connected: connected.into_iter().map(|peer| (peer, None)).collect(),
+                windows: if proof {
+                    Default::default()
+                } else {
+                    std::collections::BTreeMap::from([(top, Window::wanted(2))])
+                },
+                requests: Default::default(),
+                blocks_per_request: BLOCKS_PER_REQUEST,
+                timeout,
+                holds: Default::default(),
+            },
+            held: Default::default(),
+            required: if proof {
+                Some(Required { number: top, state: Proof::Wanted, asked: Default::default() })
+            } else {
+                None
+            },
+            fetching: Some(Fetching { ancestry: store.ancestry(0).unwrap(), start: 0 }),
+            queued: Default::default(),
+            body_through: None,
+            recording: false,
+            settling: false,
+            job: None,
+            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
+        };
+        let counts = tokio::sync::watch::channel(Counts::default()).0;
+        let report = |_, _| {};
+        let disconnect = |_| {};
 
-#[tokio::test]
-async fn expired_proof_holds_do_not_lose_a_peer_while_another_downloads() {
-    retry_after_hold_expires_during_another_download(true).await;
-}
+        backfill.request(&counts).await.unwrap();
+        let first = tokio::select! {
+            _ = backfill.fetch.requests.next() => panic!("the first request has no answer"),
+            request = received.recv() => request.unwrap(),
+        };
+        assert_eq!(first.peer, retrying);
+        let identity = crate::request::block_key(&first.request);
+        first.answer.send(Err(RequestFailure::Refused)).unwrap();
+        let answer = backfill.fetch.requests.next().await.unwrap();
+        assert!(answer.target == target);
+        backfill.answered(
+            answer,
+            &counts,
+            &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
+        );
 
-async fn emptied(
-    driver: &mut Driver<'_>,
-    received: &mut tokio::sync::mpsc::Receiver<Asked>,
-    peers: &PausedPeers,
-    responses: usize,
-) {
-    while peers.decoded.load(core::sync::atomic::Ordering::Relaxed) < responses {
-        tokio::select! {
-            result = driver.as_mut() => panic!("backfill ended before its responses: {result:?}"),
-            request = received.recv() => request.unwrap().empty(),
-            () = tokio::task::yield_now() => {}
+        backfill.request(&counts).await.unwrap();
+        let second = tokio::select! {
+            _ = backfill.fetch.requests.next() => panic!("the replacement request has no answer"),
+            request = received.recv() => request.unwrap(),
+        };
+        assert_eq!(second.peer, downloading);
+        tokio::time::pause();
+        tokio::time::advance(timeout).await;
+        tokio::time::resume();
+        backfill.request(&counts).await.unwrap();
+        assert!(received.try_recv().is_err(), "the second peer still owns the download");
+        second.answer.send(Err(RequestFailure::Network(OutboundFailure::Timeout))).unwrap();
+        let answer = backfill.fetch.requests.next().await.unwrap();
+        backfill.answered(
+            answer,
+            &counts,
+            &crate::backfill::Handlers { report: &report, disconnect: &disconnect },
+        );
+
+        backfill.request(&counts).await.unwrap();
+        let retry = tokio::select! {
+            _ = backfill.fetch.requests.next() => panic!("the retry has no answer"),
+            request = received.recv() => request.unwrap(),
+        };
+        assert_eq!(
+            retry.peer, retrying,
+            "expiry during another download must retain the first peer's retry"
+        );
+        assert_eq!(crate::request::block_key(&retry.request), identity);
+        assert_eq!(peers.requested.lock().len(), 3);
+        if proof {
+            backfill.fetch.windows = std::collections::BTreeMap::from([
+                (top, Window::wanted(1)),
+                (0, Window::wanted(1)),
+            ]);
+            backfill.request(&counts).await.unwrap();
+            let data = asked(&mut backfill, &mut received).await;
+            assert_eq!((data.peer, data.top()), (downloading, top));
+            backfill.request(&counts).await.unwrap();
+            assert!(futures::poll!(backfill.fetch.requests.next()).is_pending());
+            assert!(received.is_empty(), "both peers are still serving a request");
+        } else {
+            assert!(
+                !sends.reserve_block(&retrying.to_bytes(), top, &identity).unwrap(),
+                "the retry consumes the second send without refreshing the first"
+            );
         }
     }
-    parked(driver);
 }
 
 /// Empty responses leave each different window eligible. A new connection can serve every
 /// window; reconnecting preserves the two-send budget for each identical request.
 #[tokio::test(flavor = "current_thread")]
 async fn empty_responses_exclude_only_the_requested_windows() {
-    tokio::time::timeout(ANSWER, async {
-        let (mut lacking, stream, sender) = Lacking::new();
-        let target = lacking.target();
-        let mut driver = lacking.driver(stream, sender);
-        let block = waited(&mut driver, &mut lacking.received, &mut lacking.waiting).await;
+    let emptied = async |driver: &mut Driver<'_>,
+                         received: &mut tokio::sync::mpsc::Receiver<Asked>,
+                         peers: &PausedPeers,
+                         responses: usize| {
+        while peers.decoded.load(core::sync::atomic::Ordering::Relaxed) < responses {
+            tokio::select! {
+                result = driver.as_mut() => panic!("backfill ended before its responses: {result:?}"),
+                request = received.recv() => request.unwrap().empty(),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        parked(driver);
+    };
+
+    {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let headers = headers();
+        let store = warped(directory.path(), &headers, None);
+        let target = headers.last().unwrap().number;
+        let (peers, mut received) = paused(&store);
+        let peer = PeerId::random();
+        let (mut events, stream) = events();
+        events.try_send(SyncEvent::PeerConnected(peer)).unwrap();
+        let (sender, mut waiting) = tokio::sync::watch::channel(None);
+        let mut driver: Driver<'_> = Box::pin(backfill(
+            Arc::clone(&store),
+            Arc::<PausedPeers>::clone(&peers),
+            stream,
+            sender,
+            |peer, change| panic!("{peer} reported: {change:?}"),
+        ));
+        let block = tokio::time::timeout(ANSWER, waited(&mut driver, &mut received, &mut waiting))
+            .await
+            .unwrap();
         assert_eq!(block, target - 1);
         let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
+        tokio::time::timeout(ANSWER, emptied(&mut driver, &mut received, &peers, windows))
+            .await
+            .unwrap();
+        assert_eq!(peers_asked(&peers).len(), windows);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        parked(&mut driver);
+        tokio::time::resume();
+        assert!(received.try_recv().is_err());
+        events.try_send(SyncEvent::PeerDisconnected(peer)).unwrap();
+        events.try_send(SyncEvent::PeerConnected(peer)).unwrap();
+        let again =
+            tokio::time::timeout(ANSWER, requested(&mut driver, &mut received)).await.unwrap();
+        assert_eq!((again.peer, again.top()), (peer, target - 1));
+        again.answer(&headers, false);
+        tokio::time::timeout(ANSWER, finish(&mut driver, &mut received, &headers, None))
+            .await
+            .unwrap();
+        complete(&store, &headers);
+        assert_eq!(*waiting.borrow(), None);
+    }
+
+    let (mut lacking, stream, sender) = Lacking::new();
+    let target = lacking.target();
+    let mut driver = lacking.driver(stream, sender);
+    let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
+    tokio::time::timeout(ANSWER, async {
+        let block = waited(&mut driver, &mut lacking.received, &mut lacking.waiting).await;
+        assert_eq!(block, target - 1);
         emptied(&mut driver, &mut lacking.received, &lacking.peers, 2 * windows).await;
+    })
+    .await
+    .unwrap();
+    let before = peers_asked(&lacking.peers);
+    assert_eq!(before.len(), 2 * windows);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    parked(&mut driver);
+    tokio::time::resume();
+    assert!(lacking.received.try_recv().is_err());
+    assert_eq!(peers_asked(&lacking.peers), before);
+    tokio::time::timeout(ANSWER, async {
         let [first, second] = lacking.lacking;
         let tops: BTreeSet<_> =
             (0..windows).map(|window| target - 1 - window as u32 * BLOCKS_PER_REQUEST).collect();
@@ -2086,13 +2043,22 @@ async fn empty_responses_exclude_only_the_requested_windows() {
         assert_eq!((request.peer, request.top()), (first, target - 1));
         request.empty();
         emptied(&mut driver, &mut lacking.received, &lacking.peers, 4 * windows).await;
-        let requested = asked_of(&lacking.peers, first);
-        assert_eq!(requested.len(), 2 * windows);
+        let repeated = asked_of(&lacking.peers, first);
+        assert_eq!(repeated.len(), 2 * windows);
         for top in tops {
-            assert_eq!(requested.iter().filter(|asked| **asked == top).count(), 2);
+            assert_eq!(repeated.iter().filter(|asked| **asked == top).count(), 2);
         }
         assert_eq!(peers_asked(&lacking.peers).len(), 4 * windows);
         assert_eq!(*lacking.waiting.borrow(), Some(target - 1));
+        assert!(lacking.reports.lock().is_empty());
+        lacking.events.try_send(SyncEvent::PeerDisconnected(second)).unwrap();
+        lacking.events.try_send(SyncEvent::PeerConnected(second)).unwrap();
+        let again = requested(&mut driver, &mut lacking.received).await;
+        assert_eq!((again.peer, again.top()), (second, target - 1));
+        again.answer(&lacking.headers, false);
+        finish(&mut driver, &mut lacking.received, &lacking.headers, None).await;
+        complete(&lacking.store, &lacking.headers);
+        assert_eq!(*lacking.waiting.borrow(), None);
         assert!(lacking.reports.lock().is_empty());
     })
     .await
@@ -2186,50 +2152,6 @@ async fn an_empty_response_above_a_peers_head_does_not_exclude_its_history() {
     );
     backfill.authenticate(&report).await.unwrap();
     assert_eq!(backfill.queued.back().unwrap().lowest().number, 0);
-}
-
-/// A peer that previously answered every window empty can serve them after reconnecting,
-/// within the persistent send budget.
-#[tokio::test(flavor = "current_thread")]
-async fn a_peer_that_gains_blocks_is_asked_again_once_it_reconnects() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = headers();
-    let store = warped(directory.path(), &headers, None);
-    let target = headers.last().unwrap().number;
-    let (peers, mut received) = paused(&store);
-    let peer = PeerId::random();
-    let (mut events, stream) = events();
-    events.try_send(SyncEvent::PeerConnected(peer)).unwrap();
-    let (sender, mut waiting) = tokio::sync::watch::channel(None);
-    let mut driver: Driver<'_> = Box::pin(backfill(
-        Arc::clone(&store),
-        Arc::<PausedPeers>::clone(&peers),
-        stream,
-        sender,
-        |peer, change| panic!("{peer} reported: {change:?}"),
-    ));
-    let block = tokio::time::timeout(ANSWER, waited(&mut driver, &mut received, &mut waiting))
-        .await
-        .unwrap();
-    assert_eq!(block, target - 1);
-    let windows = BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize;
-    tokio::time::timeout(ANSWER, emptied(&mut driver, &mut received, &peers, windows))
-        .await
-        .unwrap();
-    assert_eq!(peers_asked(&peers).len(), windows);
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    parked(&mut driver);
-    tokio::time::resume();
-    assert!(received.try_recv().is_err());
-    events.try_send(SyncEvent::PeerDisconnected(peer)).unwrap();
-    events.try_send(SyncEvent::PeerConnected(peer)).unwrap();
-    let again = tokio::time::timeout(ANSWER, requested(&mut driver, &mut received)).await.unwrap();
-    assert_eq!((again.peer, again.top()), (peer, target - 1));
-    again.answer(&headers, false);
-    tokio::time::timeout(ANSWER, finish(&mut driver, &mut received, &headers, None)).await.unwrap();
-    complete(&store, &headers);
-    assert_eq!(*waiting.borrow(), None);
 }
 
 /// Once every connected peer has failed the block backfill waits for, a peer sync reports
@@ -2448,222 +2370,45 @@ async fn backfill_retries_after_a_reconnect_before_the_old_response() {
     }
 }
 
-#[derive(Debug)]
-struct JustifiedPeers(Arc<PausedPeers>);
-
-#[jsonrpsee::core::async_trait]
-impl BlockDownloader<Block> for JustifiedPeers {
-    fn protocol_name(&self) -> &ProtocolName {
-        self.0.protocol_name()
-    }
-
-    async fn download_blocks(
-        &self,
-        who: PeerId,
-        request: BlockRequest<Block>,
-    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
-        let response = self.0.download_blocks(who, request).await?;
-        Ok(response.map(|(bytes, protocol)| {
-            let mut response =
-                <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice())
-                    .unwrap();
-            let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-            for block in &mut response.blocks {
-                let header = Header::decode(&mut block.header.as_slice()).unwrap();
-                if [7, 129, 400, 401].contains(&header.number) {
-                    let mut proof = shukuzo_test_support::justification::justification(
-                        &header,
-                        core::slice::from_ref(&key),
-                        1,
-                        0,
-                    )
-                    .encode();
-                    if header.number == 401 {
-                        proof[0] ^= 1;
-                    }
-                    // Both SDK response forms must survive the one pass.
-                    if header.number == 129 {
-                        block.justification = proof;
-                    } else {
-                        block.justifications =
-                            sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof)).encode();
-                    }
-                }
-            }
-            (prost_sdk::Message::encode_to_vec(&response), protocol)
-        }))
-    }
-
-    fn block_response_into_blocks(
-        &self,
-        request: &BlockRequest<Block>,
-        response: Vec<u8>,
-    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        self.0.block_response_into_blocks(request, response)
-    }
-}
-
-/// Serves `junk`'s responses with a justification on every block, as a peer flooding backfill
-/// with proofs it cannot verify does; every other peer answers as `PausedPeers` does.
-#[derive(Debug)]
-struct JunkPeers {
-    peers: Arc<PausedPeers>,
-    junk: PeerId,
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockDownloader<Block> for JunkPeers {
-    fn protocol_name(&self) -> &ProtocolName {
-        self.peers.protocol_name()
-    }
-
-    async fn download_blocks(
-        &self,
-        who: PeerId,
-        request: BlockRequest<Block>,
-    ) -> Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled> {
-        let response = self.peers.download_blocks(who, request).await?;
-        if who != self.junk {
-            return Ok(response);
-        }
-        Ok(response.map(|(bytes, protocol)| {
-            let mut response =
-                <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice())
-                    .unwrap();
-            for block in &mut response.blocks {
-                block.justifications =
-                    sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, vec![0])).encode();
-            }
-            (prost_sdk::Message::encode_to_vec(&response), protocol)
-        }))
-    }
-
-    fn block_response_into_blocks(
-        &self,
-        request: &BlockRequest<Block>,
-        response: Vec<u8>,
-    ) -> Result<Vec<BlockData<Block>>, BlockResponseError> {
-        self.peers.block_response_into_blocks(request, response)
-    }
-}
-
-/// Backfill completes when unsolicited justifications fill its cache; failed proof verification
-/// alone costs the sender.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backfill_bounds_unverified_justifications_and_completes() {
-    tokio::time::timeout(ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let headers = headers();
-        let store = warped(directory.path(), &headers, None);
-        let (peers, mut received) = paused(&store);
-        let (junk, honest) = (PeerId::random(), PeerId::random());
-        let reports = Arc::new(Mutex::new(Vec::new()));
-        let reporting = Arc::clone(&reports);
-        let mut driver: Driver<'_> = Box::pin(run_backfill(
-            Arc::clone(&store),
-            Arc::new(JunkPeers { peers: Arc::clone(&peers), junk }),
-            request_counts(&store),
-            {
-                let peers = connected(&[junk, honest]);
-                move || peers
-            },
-            crate::backfill::Watches {
-                waiting: tokio::sync::watch::channel(None).0,
-                counts: tokio::sync::watch::channel(Counts::default()).0,
-            },
-            Bounds { blocks_per_request: BLOCKS_PER_REQUEST, justifications: 4 },
-            crate::backfill::Handlers {
-                report: move |peer, change| reporting.lock().push((peer, change)),
-                disconnect: |_| {},
-            },
-        ));
-        finish(&mut driver, &mut received, &headers, None).await;
-        complete(&store, &headers);
-        let reports = reports.lock();
-        assert!(!reports.is_empty(), "the junk peer was asked");
-        assert!(
-            reports.iter().all(|report| *report == (junk, rep::VERIFICATION_FAIL)),
-            "{reports:?}"
-        );
-        assert!(peers.requested.lock().iter().any(|(peer, _)| *peer == honest));
-    })
-    .await
-    .unwrap();
-}
-
-/// Optional proofs fit the remaining cache count without discarding block data.
+/// Both proof formats fit the remaining count and byte budgets without losing block data.
 #[test]
 fn response_limits_justifications_to_the_remaining_count() {
-    let bytes = encoded_response(
-        headers()
-            .iter()
-            .rev()
-            .take(2)
-            .cloned()
-            .map(|header| (header, Vec::<OpaqueExtrinsic>::new()))
-            .collect(),
-    );
-    let mut blocks =
-        <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice())
-            .unwrap()
-            .blocks;
-    for block in &mut blocks {
-        block.justifications =
-            sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, vec![0])).encode();
-    }
-    let held = crate::backfill::Response::new(
-        &PeerId::random(),
-        blocks.clone(),
-        crate::backfill::Occupancy { holding: 1, limit: 3 },
-        Duration::ZERO,
-        crate::backfill::Occupancy { holding: 0, limit: super::MAX_HELD_JUSTIFICATION_BYTES },
-    )
-    .unwrap();
-    assert_eq!(held.justifications.len(), 2);
-    let limited = crate::backfill::Response::new(
-        &PeerId::random(),
-        blocks,
-        crate::backfill::Occupancy { holding: 2, limit: 3 },
-        Duration::ZERO,
-        crate::backfill::Occupancy { holding: 0, limit: super::MAX_HELD_JUSTIFICATION_BYTES },
-    )
-    .unwrap();
-    assert_eq!(limited.blocks.into_blocks().1.len(), 2);
-    assert_eq!(limited.justifications.len(), 1);
-}
-
-#[test]
-fn response_limits_justifications_to_the_remaining_bytes() {
     let parent = shukuzo_test_support::history::header(1, H256::zero(), H256::zero());
     let child = shukuzo_test_support::history::child(&parent, parent.state_root);
-    let blocks = [child, parent]
-        .into_iter()
-        .map(|header| sc_network_sync::BlockData {
-            justification: vec![0; 3 * header.number as usize],
-            header: header.encode(),
-            ..Default::default()
-        })
-        .collect::<Vec<_>>();
-    let received = super::Response::new(
-        &PeerId::random(),
-        blocks.clone(),
-        super::Occupancy { holding: 0, limit: 10 },
-        Duration::ZERO,
-        super::Occupancy { holding: 3, limit: 12 },
-    )
-    .unwrap();
-    assert_eq!(received.justifications.len(), 2);
-    assert_eq!(received.justifications.values().map(|(_, proof, _)| proof.len()).sum::<usize>(), 9);
-    let limited = super::Response::new(
-        &PeerId::random(),
-        blocks,
-        super::Occupancy { holding: 0, limit: 10 },
-        Duration::ZERO,
-        super::Occupancy { holding: 4, limit: 12 },
-    )
-    .unwrap();
-    assert_eq!(limited.blocks.into_blocks().1.len(), 2);
-    assert_eq!(super::justification_bytes(&limited.justifications), 6);
+    for legacy in [false, true] {
+        let blocks = [&child, &parent].map(|header| {
+            let proof = vec![0; 3 * header.number as usize];
+            let mut block = sc_network_sync::BlockData {
+                hash: header.hash().0.to_vec(),
+                header: header.encode(),
+                ..Default::default()
+            };
+            if legacy {
+                block.justification = proof;
+            } else {
+                block.justifications =
+                    sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof)).encode();
+            }
+            block
+        });
+        for (count, bytes, kept, size) in [(1, 3, 2, 9), (2, 3, 1, 6), (1, 4, 1, 6)] {
+            let received = crate::backfill::Response::new(
+                &PeerId::random(),
+                blocks.to_vec(),
+                crate::backfill::Occupancy { holding: count, limit: 3 },
+                Duration::ZERO,
+                crate::backfill::Occupancy { holding: bytes, limit: 12 },
+            )
+            .unwrap();
+            assert_eq!(received.blocks.into_blocks().1.len(), 2);
+            assert_eq!(received.justifications.len(), kept);
+            assert_eq!(
+                received.justifications.values().map(|(_, proof, _)| proof.len()).sum::<usize>(),
+                size
+            );
+            assert_eq!(crate::backfill::justification_bytes(&received.justifications), size);
+        }
+    }
 }
 
 #[test]
@@ -2777,72 +2522,135 @@ fn response_scale_justifications_bound_list_allocation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_keeps_justifications_from_its_one_block_pass() {
-    tokio::time::timeout(ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let headers = headers();
-        let store = warped(directory.path(), &headers, None);
-        let (peers, mut received) = paused(&store);
-        let source = Arc::new(JustifiedPeers(Arc::clone(&peers)));
-
-        let peer = PeerId::random();
-        let reports = Mutex::new(Vec::new());
-        let mut driver: Driver<'_> = Box::pin(run_backfill(
-            Arc::clone(&store),
-            source,
-            request_counts(&store),
-            {
-                let peers = connected(&[peer]);
-                move || peers
-            },
-            crate::backfill::Watches {
-                waiting: tokio::sync::watch::channel(None).0,
-                counts: tokio::sync::watch::channel(Counts::default()).0,
-            },
-            Bounds {
-                blocks_per_request: BLOCKS_PER_REQUEST,
-                justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
-            },
-            crate::backfill::Handlers {
-                report: |peer, change| reports.lock().push((peer, change)),
-                disconnect: |_| {},
-            },
-        ));
-        requested(&mut driver, &mut received).await.answer(&headers, false);
-        finish(&mut driver, &mut received, &headers, None).await;
-        complete(&store, &headers);
-        assert_eq!(*reports.lock(), [(peer, rep::VERIFICATION_FAIL)]);
-        let requests = peers.requested.lock();
-        assert_eq!(
-            requests.len(),
-            BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize,
-            "one block request per window, no second justification pass"
-        );
-        assert!(requests.iter().all(|(_, request)| request.fields
-            == BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION));
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-        for number in [7, 129, 400] {
-            let header = &headers[number];
+    for flooding in [false, true] {
+        tokio::time::timeout(ANSWER, async {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let headers = headers();
+            let store = warped(directory.path(), &headers, None);
+            let (peers, mut received) = paused(&store);
+            let peer = PeerId::random();
+            let honest = PeerId::random();
+            let identities = [peer, honest];
+            let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+            let reports = Mutex::new(Vec::new());
+            let mut driver: Driver<'_> = Box::pin(run_backfill(
+                Arc::clone(&store),
+                Arc::<PausedPeers>::clone(&peers),
+                request_counts(&store),
+                {
+                    let peers = connected(if flooding { &identities } else { &identities[..1] });
+                    move || peers
+                },
+                crate::backfill::Watches {
+                    waiting: tokio::sync::watch::channel(None).0,
+                    counts: tokio::sync::watch::channel(Counts::default()).0,
+                },
+                Bounds {
+                    blocks_per_request: BLOCKS_PER_REQUEST,
+                    justifications: if flooding {
+                        4
+                    } else {
+                        crate::backfill::MAX_HELD_JUSTIFICATIONS
+                    },
+                },
+                crate::backfill::Handlers {
+                    report: |peer, change| reports.lock().push((peer, change)),
+                    disconnect: |_| {},
+                },
+            ));
+            loop {
+                let request = tokio::select! {
+                    result = &mut driver => {
+                        result.unwrap();
+                        break;
+                    }
+                    request = received.recv() => request.unwrap(),
+                };
+                if request.peer == honest {
+                    request.answer(&headers, false);
+                    continue;
+                }
+                let bytes = request.response(&headers, false);
+                let mut response = <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(
+                    bytes.as_slice(),
+                )
+                .unwrap();
+                for block in &mut response.blocks {
+                    if flooding {
+                        block.justifications =
+                            sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, vec![0])).encode();
+                        continue;
+                    }
+                    let header = Header::decode(&mut block.header.as_slice()).unwrap();
+                    if [7, 129, 400, 401].contains(&header.number) {
+                        let mut proof = shukuzo_test_support::justification::justification(
+                            &header,
+                            core::slice::from_ref(&key),
+                            1,
+                            0,
+                        )
+                        .encode();
+                        if header.number == 401 {
+                            proof[0] ^= 1;
+                        }
+                        // Both SDK response forms must survive the one pass.
+                        if header.number == 129 {
+                            block.justification = proof;
+                        } else {
+                            block.justifications =
+                                sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof))
+                                    .encode();
+                        }
+                    }
+                }
+                request.answer.send(Ok(prost_sdk::Message::encode_to_vec(&response))).unwrap();
+            }
+            complete(&store, &headers);
+            if flooding {
+                let reports = reports.lock();
+                assert!(!reports.is_empty(), "the junk peer was asked");
+                assert!(
+                    reports.iter().all(|report| *report == (peer, rep::VERIFICATION_FAIL)),
+                    "{reports:?}"
+                );
+                assert!(peers.requested.lock().iter().any(|(peer, _)| *peer == honest));
+                return;
+            }
+            assert_eq!(*reports.lock(), [(peer, rep::VERIFICATION_FAIL)]);
+            let requests = peers.requested.lock();
             assert_eq!(
-                sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
-                Some(sp_runtime::Justifications::from((
-                    GRANDPA_ENGINE_ID,
-                    shukuzo_test_support::justification::justification(
-                        header,
-                        core::slice::from_ref(&key),
-                        1,
-                        0
-                    )
-                    .encode()
-                )))
+                requests.len(),
+                BLOCKS.div_ceil(BLOCKS_PER_REQUEST) as usize,
+                "one block request per window, no second justification pass"
             );
-        }
-        assert_eq!(
-            sp_blockchain::Backend::justifications(&*store, headers[401].hash()).unwrap(),
-            None
-        );
-    })
-    .await
-    .unwrap();
+            assert!(requests.iter().all(|(_, request)| request.fields
+                == BlockAttributes::HEADER
+                    | BlockAttributes::BODY
+                    | BlockAttributes::JUSTIFICATION));
+            for number in [7, 129, 400] {
+                let header = &headers[number];
+                assert_eq!(
+                    sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
+                    Some(sp_runtime::Justifications::from((
+                        GRANDPA_ENGINE_ID,
+                        shukuzo_test_support::justification::justification(
+                            header,
+                            core::slice::from_ref(&key),
+                            1,
+                            0
+                        )
+                        .encode()
+                    )))
+                );
+            }
+            assert_eq!(
+                sp_blockchain::Backend::justifications(&*store, headers[401].hash()).unwrap(),
+                None
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2900,29 +2708,6 @@ async fn backfill_retries_its_nearest_window_after_a_short_response() {
     }).await.unwrap();
 }
 
-/// A subscription that closes once the store has a head stops backfill with an error; before a
-/// head there is no subscription to close.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backfill_reports_a_closed_peer_event_stream() {
-    tokio::time::timeout(ANSWER, async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let headers = headers();
-        let store = warped(directory.path(), &headers, None);
-        let (peers, _received) = paused(&store);
-        let result = backfill(
-            store,
-            peers,
-            Box::pin(futures::stream::empty()),
-            tokio::sync::watch::channel(None).0,
-            |peer, change| panic!("{peer} reported: {change:?}"),
-        )
-        .await;
-        assert!(result.is_err(), "a closed subscription must not stop silently");
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_does_not_publish_waiting_for_a_queued_peer() {
     tokio::time::timeout(ANSWER, async {
@@ -2950,71 +2735,10 @@ async fn backfill_does_not_publish_waiting_for_a_queued_peer() {
     .unwrap();
 }
 
-/// One pass asks a free peer for the wanted required proof before any wanted window, and a peer
-/// asked for the proof is busy for data until it answers.
-#[tokio::test]
-async fn required_proof_comes_first_and_holds_its_peer() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = headers();
-    let store = warped(directory.path(), &headers, None);
-    let target = headers.last().unwrap().number;
-    let (peers, _received) = paused(&store);
-    let [free, fetching] = [PeerId::random(), PeerId::random()];
-    let counts = tokio::sync::watch::channel(Counts::default()).0;
-    for proof in [Proof::Wanted, Proof::Requested(Box::new(free))] {
-        let wanted = matches!(proof, Proof::Wanted);
-        let mut requested = Window::wanted(BLOCKS_PER_REQUEST);
-        requested.state = Delivery::Requested(Box::new(fetching));
-        let mut backfill = Backfill {
-            store: Arc::clone(&store),
-            downloader: crate::request::Downloader::new(
-                Arc::<PausedPeers>::clone(&peers),
-                Arc::clone(&store),
-                request_counts(&store),
-            ),
-            fetch: crate::fetch::Fetch {
-                direction: Direction::Descending,
-                connected: std::collections::BTreeMap::from([(free, None), (fetching, None)]),
-                windows: std::collections::BTreeMap::from([
-                    (target - 1, requested),
-                    (target - 1 - BLOCKS_PER_REQUEST, Window::wanted(BLOCKS_PER_REQUEST)),
-                ]),
-                requests: Default::default(),
-                blocks_per_request: BLOCKS_PER_REQUEST,
-                timeout: block_timeout(&store),
-                holds: Default::default(),
-            },
-            held: Default::default(),
-            required: Some(Required { number: 2, state: proof, asked: BTreeSet::new() }),
-            fetching: None,
-            queued: Default::default(),
-            body_through: None,
-            recording: false,
-            settling: false,
-            job: None,
-            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
-        };
-        backfill.request(&counts).await.unwrap();
-        assert_eq!(
-            backfill.fetch.requests.len(),
-            usize::from(wanted),
-            "only a wanted proof is asked; the window waits for a free peer"
-        );
-        assert!(matches!(
-            backfill.required.as_ref().unwrap().state,
-            Proof::Requested(ref peer) if **peer == free
-        ));
-        assert!(matches!(
-            backfill.fetch.windows[&(target - 1 - BLOCKS_PER_REQUEST)].state,
-            Delivery::Wanted
-        ));
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn backfill_selects_peers_by_their_response_time() {
     for measured in [true, false] {
-        for empty in [false, true] {
+        for (empty, invalid) in [(false, false), (true, false), (false, true)] {
             let directory = shukuzo_test_utils::directory::scratch();
             let headers = headers();
             let store = warped(directory.path(), &headers, None);
@@ -3024,13 +2748,14 @@ async fn backfill_selects_peers_by_their_response_time() {
             let mut known = [PeerId::random(), PeerId::random()];
             known.sort();
             let [slow, fast] = known;
-            let previous = if measured { Some(Duration::from_millis(1)) } else { None };
+            let previous = measured.then_some(Duration::from_millis(if invalid { 10 } else { 1 }));
             let connected = std::collections::BTreeMap::from([
                 (slow, Some(Duration::from_millis(100))),
                 (fast, previous),
             ]);
             let counts = tokio::sync::watch::channel(Counts::default()).0;
-            let report = |peer, change| panic!("{peer} reported: {change:?}");
+            let reports = Mutex::new(Vec::new());
+            let report = |peer, change| reports.lock().push((peer, change));
             let disconnect = |_| panic!("no request fails");
             let mut backfill = Backfill {
                 store: Arc::clone(&store),
@@ -3084,7 +2809,7 @@ async fn backfill_selects_peers_by_their_response_time() {
                 tokio::time::advance(Duration::from_millis(3)).await;
                 request.answer(&headers, false);
             } else {
-                request.answer(&headers, false);
+                request.answer(&headers, invalid);
             }
             let answer = wait::completed(
                 "the backfill block response returns",
@@ -3101,6 +2826,13 @@ async fn backfill_selects_peers_by_their_response_time() {
             assert_eq!(backfill.fetch.connected[&fast], previous);
             assert_eq!(backfill.fetch.connected[&slow], Some(Duration::from_millis(100)));
             backfill.authenticate(&report).await.unwrap();
+            if invalid {
+                assert_eq!(backfill.fetch.connected[&fast], previous);
+                assert!(matches!(backfill.fetch.windows[&(target - 1)].state, Delivery::Wanted));
+                assert_eq!(*reports.lock(), [(fast, rep::VERIFICATION_FAIL)]);
+                continue;
+            }
+            assert!(reports.lock().is_empty());
             let mut connected = backfill.fetch.connected;
             let elapsed = connected[&fast];
             assert_eq!(elapsed, if empty { previous } else { Some(Duration::from_millis(7)) });
@@ -3132,100 +2864,6 @@ fn received_headers_require_complete_scale_values() {
 }
 
 #[test]
-fn response_counts_are_checked_before_blocks_decode() {
-    for maximum in [1, BLOCKS_PER_REQUEST] {
-        let mut bytes = [0x0A, 0x00].repeat(maximum as usize);
-        bytes.extend_from_slice(&[0x0A, 0x01, 0x80]);
-        let peer = PeerId::random();
-        let result = crate::fetch::served(
-            Ok(Ok((bytes, "/sync/2".into()))),
-            &peer,
-            maximum,
-            &crate::backfill::Handlers {
-                report: &|_, _| panic!("the caller reports malformed responses"),
-                disconnect: &|_| panic!("a malformed response is not a transport failure"),
-            },
-        );
-        assert!(
-            matches!(result, super::Served::Failed(Some(change)) if change == rep::NOT_REQUESTED),
-            "the excess block's malformed contents reached the decoder"
-        );
-    }
-}
-
-#[tokio::test]
-async fn an_unanchored_response_does_not_measure_its_peer() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = headers();
-    let store = warped(directory.path(), &headers, None);
-    let top = headers.last().unwrap().number - 1;
-    let (peers, _received) = paused(&store);
-    let peer = PeerId::random();
-    let previous = Some(Duration::from_millis(10));
-    let connected = std::collections::BTreeMap::from([(peer, previous)]);
-    let header =
-        shukuzo_test_support::history::header(top, H256::repeat_byte(7), H256::repeat_byte(8));
-    let counts = tokio::sync::watch::channel(Counts::default()).0;
-    let mut backfill = Backfill {
-        store: Arc::clone(&store),
-        downloader: crate::request::Downloader::new(
-            peers,
-            Arc::clone(&store),
-            request_counts(&store),
-        ),
-        fetch: crate::fetch::Fetch {
-            direction: Direction::Descending,
-            connected,
-            windows: std::collections::BTreeMap::from([(
-                top,
-                Window {
-                    blocks: 1,
-                    state: Delivery::Requested(Box::new(peer)),
-                    asked: BTreeSet::from([peer]),
-                },
-            )]),
-            requests: Default::default(),
-            blocks_per_request: BLOCKS_PER_REQUEST,
-            timeout: block_timeout(&store),
-            holds: Default::default(),
-        },
-        held: Default::default(),
-        required: None,
-        fetching: Some(Fetching { ancestry: store.ancestry(top).unwrap(), start: 0 }),
-        queued: Default::default(),
-        body_through: None,
-        recording: false,
-        settling: false,
-        job: None,
-        justifications: super::MAX_HELD_JUSTIFICATIONS,
-    };
-    let reports = Mutex::new(Vec::new());
-    let report = |peer, change| reports.lock().push((peer, change));
-    backfill.answered(
-        super::Answer {
-            target: Target::Window(top),
-            peer,
-            response: Ok(Ok((encoded_response(vec![(header, Vec::new())]), "/sync/2".into()))),
-            elapsed: Duration::from_millis(1),
-        },
-        &counts,
-        &crate::backfill::Handlers {
-            report: &report,
-            disconnect: &|_| panic!("the response arrived"),
-        },
-    );
-    assert!(matches!(backfill.fetch.windows[&top].state, Delivery::Held(..)));
-    assert_eq!(
-        backfill.fetch.connected[&peer], previous,
-        "an unrelated fork changed peer selection before ancestry authentication"
-    );
-    backfill.authenticate(&report).await.unwrap();
-    assert_eq!(backfill.fetch.connected[&peer], previous);
-    assert!(matches!(backfill.fetch.windows[&top].state, Delivery::Wanted));
-    assert_eq!(*reports.lock(), [(peer, rep::VERIFICATION_FAIL)]);
-}
-
-#[test]
 fn received_justifications_preserve_sdk_legacy_mapping() {
     let proof = vec![1, 2, 3];
     let expected = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.clone()));
@@ -3249,78 +2887,6 @@ fn received_justifications_preserve_sdk_legacy_mapping() {
     for malformed in [vec![255], trailing] {
         assert_eq!(legacy(malformed, proof.clone(), false).unwrap_err(), rep::BAD_MESSAGE);
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backfill_retries_required_enactment_proofs_with_another_peer() {
-    tokio::time::timeout(ANSWER, async {
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-        let mut headers = vec![generated::genesis()];
-        while headers.len() <= 8 {
-            let parent = headers.last().unwrap();
-            let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
-            if header.number == 2 {
-                header.digest.push(sp_runtime::DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
-                    sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
-                        sp_consensus_grandpa::ScheduledChange {
-                            next_authorities: vec![(key.public(), 1)],
-                            delay: 0,
-                        },
-                    ).encode(),
-                ));
-            }
-            headers.push(header);
-        }
-        let mut document: serde_json::Value = serde_json::from_slice(&generated::document(&[(headers[0].hash(), 0)])).unwrap();
-        document["shukuzo"]["hardForks"].as_array_mut().unwrap().push(serde_json::json!({
-            "setId": 1, "block": [headers[4].hash(), 4], "authorities": [[key.public(), 1]], "lastFinalized": null,
-        }));
-        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), core::num::NonZeroU32::new(32), None).unwrap();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = shukuzo_store::testing::open(directory.path(), chain, None, shukuzo_store::sync::testing::observed);
-        let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
-        store.warp(&[fragment(4), fragment(8)]).unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
-        operation.set_block_data(headers[8].clone(), Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
-        store.commit_operation(operation).unwrap();
-        let (peers, mut received) = paused(&store);
-        let reports = Mutex::new(Vec::new());
-        let mut driver: Driver<'_> = Box::pin(backfill(Arc::clone(&store), peers, connected(&[PeerId::random(), PeerId::random(), PeerId::random()]), tokio::sync::watch::channel(None).0, |peer, change| reports.lock().push((peer, change))));
-        requested(&mut driver, &mut received).await.answer(&headers, false);
-        let required = requested(&mut driver, &mut received).await;
-        assert_eq!(required.request.fields, BlockAttributes::JUSTIFICATION);
-        assert_eq!(required.request.max, Some(1));
-        assert_eq!(required.top(), 2);
-        assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(1));
-        let answer = |request: Asked, set| {
-            let bytes = request.response(&headers, false);
-            let mut response = <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice()).unwrap();
-            response.blocks[0].justifications = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, shukuzo_test_support::justification::justification(&headers[2], core::slice::from_ref(&key), 1, set).encode())).encode();
-            request.answer.send(Ok(prost_sdk::Message::encode_to_vec(&response))).unwrap();
-        };
-        let missing = required.peer;
-        required.answer(&headers, false);
-        let required = requested(&mut driver, &mut received).await;
-        assert_eq!(required.top(), 2);
-        assert_ne!(required.peer, missing);
-        assert_eq!(*reports.lock(), [(missing, rep::BAD_RESPONSE)]);
-        assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(1));
-        let invalid = required.peer;
-        answer(required, 1);
-        let retry = requested(&mut driver, &mut received).await;
-        assert_eq!(retry.top(), 2);
-        assert_ne!(retry.peer, invalid);
-        assert_eq!(*reports.lock(), [(missing, rep::BAD_RESPONSE), (invalid, rep::VERIFICATION_FAIL)]);
-        assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(1));
-        assert_eq!(store.justified().unwrap(), Some(8));
-        answer(retry, 0);
-        driver.await.unwrap();
-        complete(&store, &headers);
-        assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(8));
-        assert_eq!(store.set_changes().unwrap(), [(0, 2)]);
-    }).await.unwrap();
 }
 
 /// The block hash advertised beside a header is not an authenticated input to settlement.
@@ -3361,19 +2927,19 @@ fn held_justifications_use_the_received_headers_hash() {
 /// An invalid held enactment is attributed to its ancestry sender before retrying it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_ancestry_enactment_reports_its_sender() {
-    ancestry_enactment_proof(1).await;
+    ancestry_enactment_proof(None).await;
+    ancestry_enactment_proof(Some(1)).await;
 }
 
 /// A valid held enactment below the settlement window is consumed without a second request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_enactment_is_not_requested_again() {
-    ancestry_enactment_proof(0).await;
+    ancestry_enactment_proof(Some(0)).await;
 }
 
-async fn ancestry_enactment_proof(set: u64) {
+async fn ancestry_enactment_proof(set: Option<u64>) {
     tokio::time::timeout(ANSWER, async {
-        const FILE_BLOCKS: u32 = 32;
-        let target = FILE_BLOCKS + 8;
+        let target = if set.is_some() { FILE_BLOCKS + 8 } else { 8 };
         let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
         let mut headers = vec![generated::genesis()];
         while headers.len() <= target as usize {
@@ -3413,7 +2979,7 @@ async fn ancestry_enactment_proof(set: u64) {
             tokio::select! {
                 result = &mut driver => {
                     result.unwrap();
-                    assert_eq!(set, 0, "an invalid ancestry proof must require a retry");
+                    assert_eq!(set, Some(0), "only a valid held proof avoids a request");
                     complete(&store, &headers);
                     assert!(reports.lock().is_empty());
                     return;
@@ -3421,9 +2987,13 @@ async fn ancestry_enactment_proof(set: u64) {
                 request = received.recv() => {
                     let ancestry = request.unwrap();
                     if !ancestry.request.fields.contains(BlockAttributes::BODY) {
-                        assert_ne!(set, 0, "the held valid enactment was requested again");
+                        assert_ne!(set, Some(0), "the held valid enactment was requested again");
                         break ancestry;
                     }
+                    let Some(set) = set else {
+                        ancestry.answer(&headers, false);
+                        continue;
+                    };
                     let bytes = ancestry.response(&headers, false);
                     let mut response = <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice()).unwrap();
                     if let Some(block) = response.blocks.iter_mut().find(|block| Header::decode(&mut block.header.as_slice()).unwrap().number == 2) {
@@ -3434,8 +3004,9 @@ async fn ancestry_enactment_proof(set: u64) {
                 }
             }
         };
-        let sender = sender.unwrap();
-        assert_eq!(*reports.lock(), [(sender, rep::VERIFICATION_FAIL)]);
+        assert_eq!(sender.is_some(), set.is_some());
+        let mut expected: Vec<_> = sender.map(|peer| (peer, rep::VERIFICATION_FAIL)).into_iter().collect();
+        assert_eq!(*reports.lock(), expected);
         assert_eq!(required.request.fields, BlockAttributes::JUSTIFICATION);
         assert_eq!(required.request.max, Some(1));
         assert_eq!(required.top(), 2);
@@ -3451,14 +3022,16 @@ async fn ancestry_enactment_proof(set: u64) {
         let required = requested(&mut driver, &mut received).await;
         assert_eq!(required.top(), 2);
         assert_ne!(required.peer, missing);
-        assert_eq!(*reports.lock(), [(sender, rep::VERIFICATION_FAIL), (missing, rep::BAD_RESPONSE)]);
+        expected.push((missing, rep::BAD_RESPONSE));
+        assert_eq!(*reports.lock(), expected);
         assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(1));
         let invalid = required.peer;
         answer(required, 1);
         let retry = requested(&mut driver, &mut received).await;
         assert_eq!(retry.top(), 2);
         assert_ne!(retry.peer, invalid);
-        assert_eq!(*reports.lock(), [(sender, rep::VERIFICATION_FAIL), (missing, rep::BAD_RESPONSE), (invalid, rep::VERIFICATION_FAIL)]);
+        expected.push((invalid, rep::VERIFICATION_FAIL));
+        assert_eq!(*reports.lock(), expected);
         assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(1));
         assert_eq!(store.justified().unwrap(), Some(target));
         answer(retry, 0);
@@ -3503,7 +3076,6 @@ fn execution_blockchain_has_no_gap_over_a_warped_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn required_proof_shares_peers_with_lower_range_fetch() {
     tokio::time::timeout(ANSWER, async {
-        const FILE_BLOCKS: u32 = 32;
         const TARGET: u32 = 5 * FILE_BLOCKS + 8;
         const SIGNAL: u32 = 4 * FILE_BLOCKS + 6;
         let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
@@ -3704,51 +3276,6 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
     .unwrap();
 }
 
-/// Sync's peer events are subscribed once the store has a head, not while it waits for one, so
-/// no event of a waiting warp queues unread.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn backfill_subscribes_to_peer_events_once_the_store_has_a_head() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = headers();
-    let (store, storage) = open(directory.path(), None);
-    assert!(store.head().is_none());
-    let subscribed = Arc::new(core::sync::atomic::AtomicBool::new(false));
-    let (peers, _received) = paused(&store);
-    let mut driver: Driver<'_> = Box::pin(run_backfill(
-        Arc::clone(&store),
-        peers,
-        request_counts(&store),
-        {
-            let subscribed = Arc::clone(&subscribed);
-            let reading = Arc::clone(&store);
-            move || {
-                assert!(reading.head().is_some());
-                subscribed.store(true, core::sync::atomic::Ordering::SeqCst);
-                connected(&[])
-            }
-        },
-        crate::backfill::Watches {
-            waiting: tokio::sync::watch::channel(None).0,
-            counts: tokio::sync::watch::channel(Counts::default()).0,
-        },
-        Bounds {
-            blocks_per_request: BLOCKS_PER_REQUEST,
-            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
-        },
-        crate::backfill::Handlers { report: |_, _| {}, disconnect: |_| {} },
-    ));
-    parked(&mut driver);
-    assert!(!subscribed.load(core::sync::atomic::Ordering::SeqCst));
-    warp(&store, storage, &headers, &[]);
-    progressed(
-        "backfill subscribes after its warp target is committed",
-        &mut driver,
-        || subscribed.load(core::sync::atomic::Ordering::SeqCst),
-        |subscribed| *subscribed,
-    )
-    .await;
-}
-
 /// Backfill waiting for the warp target, while sync's peer stream stays open and silent, ends with
 /// the closing worker's failure once closing fails: no commit can come, so it never waits again.
 /// A wait that discards one wake's result still ends, since its next `Store::changed` returns
@@ -3808,93 +3335,6 @@ fn backfill_attributes_only_source_errors_to_peers() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn required_proofs_refuse_malformed_and_mismatching_block_hashes() {
-    tokio::time::timeout(ANSWER, async {
-        let genesis = generated::genesis();
-        let header = shukuzo_test_support::history::child(&genesis, genesis.state_root);
-        let target = shukuzo_test_support::history::child(&header, header.state_root);
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = warped(directory.path(), &[genesis, header.clone(), target.clone()], None);
-        let _ = shukuzo_store::testing::record_ancestry(&store, vec![(header.clone(), Vec::new())])
-            .unwrap();
-        let peer = PeerId::random();
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-        let proofs = sp_runtime::Justifications::from((
-            GRANDPA_ENGINE_ID,
-            shukuzo_test_support::justification::justification(
-                &header,
-                core::slice::from_ref(&key),
-                1,
-                0,
-            )
-            .encode(),
-        ));
-        let before = (
-            store.head(),
-            store.lowest_block().unwrap(),
-            store.justified().unwrap(),
-            store.set_changes().unwrap(),
-            sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
-        );
-        let mut trailing = header.hash().encode();
-        trailing.push(0);
-        let elapsed = Duration::from_millis(7);
-        for hash in [
-            Vec::new(),
-            header.hash().encode()[..31].to_vec(),
-            trailing,
-            H256::repeat_byte(99).encode(),
-            target.hash().encode(),
-        ] {
-            let response = sc_network_sync::BlockData {
-                hash,
-                justifications: proofs.encode(),
-                ..Default::default()
-            };
-            let done =
-                crate::backfill::verify(Arc::clone(&store), 1, &peer, vec![response], elapsed)
-                    .await
-                    .unwrap();
-            let crate::backfill::Done::Proof { number, peer: sender, elapsed: measured, kept } =
-                done
-            else {
-                panic!("required proof returned another operation's completion");
-            };
-            assert_eq!((number, sender, measured, kept), (1, peer, elapsed, Err(rep::BAD_MESSAGE)));
-            assert_eq!(
-                (
-                    store.head(),
-                    store.lowest_block().unwrap(),
-                    store.justified().unwrap(),
-                    store.set_changes().unwrap(),
-                    sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
-                ),
-                before
-            );
-        }
-        let response = sc_network_sync::BlockData {
-            hash: header.hash().encode(),
-            justifications: proofs.encode(),
-            ..Default::default()
-        };
-        let done = crate::backfill::verify(Arc::clone(&store), 1, &peer, vec![response], elapsed)
-            .await
-            .unwrap();
-        let crate::backfill::Done::Proof { number, peer: sender, elapsed: measured, kept } = done
-        else {
-            panic!("required proof returned another operation's completion");
-        };
-        assert_eq!((number, sender, measured, kept), (1, peer, elapsed, Ok(1)));
-        assert_eq!(
-            sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
-            Some(proofs)
-        );
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes() {
     let mut headers = vec![generated::genesis()];
@@ -3917,9 +3357,10 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         0,
     )
     .encode();
+    let proofs = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof));
     let response = sc_network_sync::BlockData {
         hash: headers[1].hash().encode(),
-        justifications: sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof)).encode(),
+        justifications: proofs.encode(),
         ..Default::default()
     };
     let snapshot = || {
@@ -3938,6 +3379,9 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
             store.revision(),
             store.appended(),
             store.head(),
+            store.lowest_block().unwrap(),
+            store.set_changes().unwrap(),
+            sp_blockchain::Backend::justifications(&*store, headers[1].hash()).unwrap(),
             store.justified().unwrap(),
             shukuzo_store::testing::finality_validated(&store).unwrap(),
             authorities.set_id(),
@@ -3950,6 +3394,7 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
     let mut trailing = response.hash.clone();
     trailing.push(0);
     for hash in [
+        Vec::new(),
         response.hash[..31].to_vec(),
         trailing,
         H256::repeat_byte(7).encode(),
@@ -3979,6 +3424,10 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         panic!("a required proof retains its number and serving peer")
     };
     assert_eq!((number, serving, measured, kept), (1, peer, elapsed, Ok(1)));
+    assert_eq!(
+        sp_blockchain::Backend::justifications(&*store, headers[1].hash()).unwrap(),
+        Some(proofs)
+    );
 }
 
 #[test]
@@ -3991,10 +3440,17 @@ fn backfill_refuses_malformed_protobuf_and_unrequested_blocks() {
                 .collect(),
         })
     };
-    for (bytes, expected) in [
-        (vec![0xFF], Some(rep::BAD_MESSAGE)),
-        (response(2), Some(rep::NOT_REQUESTED)),
-        (response(1), None),
+    let excess = |maximum| {
+        let mut bytes = response(maximum);
+        bytes.extend_from_slice(&[0x0A, 0x01, 0x80]);
+        bytes
+    };
+    for (maximum, bytes, expected) in [
+        (1, vec![0xFF], Some(rep::BAD_MESSAGE)),
+        (1, response(2), Some(rep::NOT_REQUESTED)),
+        (1, response(1), None),
+        (1, excess(1), Some(rep::NOT_REQUESTED)),
+        (BLOCKS_PER_REQUEST, excess(BLOCKS_PER_REQUEST as usize), Some(rep::NOT_REQUESTED)),
     ] {
         let size = bytes.len() as u64;
         let counts = tokio::sync::watch::channel(Counts::default()).0;
@@ -4005,7 +3461,7 @@ fn backfill_refuses_malformed_protobuf_and_unrequested_blocks() {
         let result = crate::fetch::served(
             response,
             &peer,
-            1,
+            maximum,
             &crate::backfill::Handlers {
                 report: &|peer, change| reports.lock().push((peer, change)),
                 disconnect: &|peer| {

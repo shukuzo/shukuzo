@@ -71,7 +71,7 @@ impl Native {
     }
 
     pub(crate) fn compile(&mut self, shape: &Schema) -> Result<()> {
-        self.program = Some(Program::new(shape, 0).map_err(external("dispatch error"))?);
+        self.program = Some(Program::try_new(shape, 0).map_err(external("dispatch error"))?);
         Ok(())
     }
 

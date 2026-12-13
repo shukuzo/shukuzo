@@ -427,7 +427,7 @@ fn finality(built: &Built, blocks_per_file: u32) {
     let _ = warped(&[fragment(first), fragment(&tampered)]).unwrap_err();
 }
 
-pub(crate) async fn query(store: &Arc<Store>, sql: String) -> Vec<RecordBatch> {
+async fn query(store: &Arc<Store>, sql: String) -> Vec<RecordBatch> {
     query_at(store, None, sql).await
 }
 
@@ -620,25 +620,6 @@ async fn sql(built: &Built) {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-async fn exercise(blocks_per_file: u32) -> Built {
-    let built = build(blocks_per_file);
-    assert_eq!(built.closed, complete(&built.headers, blocks_per_file));
-    assert!(
-        built.closed.last().unwrap().end() < &built.headers.last().unwrap().number,
-        "an open range holds the head"
-    );
-    history(&built);
-    let system = |entry: &str| {
-        [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(entry.as_bytes())]
-            .concat()
-    };
-    assert_eq!(changes(&built, &system("Number")), built.headers.len() - 1);
-    assert_eq!(changes(&built, &[system("Number"), vec![0]].concat()), 0);
-    finality(&built, blocks_per_file);
-    sql(&built).await;
-    built
-}
-
 /// Decoded reads at an older block answer the slice replayed there: a plain value and a map of
 /// over half a million accounts counted whole. Their capture holds `:code`, whose latest snapshot is
 /// the first history point, so it starts there while each read resolves absence for its own block.
@@ -671,18 +652,57 @@ async fn older_reads(built: &Built) {
 /// documented queries and the Index. One build serves every check, which only reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice_at_32_blocks_per_file() {
-    let built = exercise(32).await;
-    older_reads(&built).await;
-    documented_queries_answer_over_the_slice(&built.store).await;
-    // The bootstrap point has no held parent for key-membership changes.
-    let first = built.headers[1].number + 1;
-    let head = built.headers.last().unwrap().number;
-    crate::index::index_answers_the_recorded_insertion(&built.store, first, head).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slice_at_64_blocks_per_file() {
-    let _ = exercise(64).await;
+    for blocks_per_file in [64, 32] {
+        let built = build(blocks_per_file);
+        assert_eq!(built.closed, complete(&built.headers, blocks_per_file));
+        assert!(
+            built.closed.last().unwrap().end() < &built.headers.last().unwrap().number,
+            "an open range holds the head"
+        );
+        history(&built);
+        let system = |entry: &str| {
+            [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(entry.as_bytes())]
+                .concat()
+        };
+        assert_eq!(changes(&built, &system("Number")), built.headers.len() - 1);
+        assert_eq!(changes(&built, &[system("Number"), vec![0]].concat()), 0);
+        finality(&built, blocks_per_file);
+        sql(&built).await;
+        if blocks_per_file == 32 {
+            older_reads(&built).await;
+            documented_queries_answer_over_the_slice(&built.store).await;
+            // The bootstrap point has no held parent for key-membership changes.
+            let first = built.headers[1].number + 1;
+            let head = built.headers.last().unwrap().number;
+            // The recorded System.Account key is absent before 8,870,584 and inserted there.
+            let account = "fe72cf3000ee3e66c6d592a76ad140e80996406d30e64b3bdc540e401884f3a2";
+            let key = hex::decode(format!(
+                "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9400de092688939fca13665eba784507d{account}"
+            ))
+            .unwrap();
+            let sql = format!(
+                "SELECT * FROM index('sp_core::crypto::AccountId32', X'{account}', {first}, {head}) ORDER BY pallet, entry, key, block"
+            );
+            let answer = query(&built.store, sql).await;
+            assert!(
+                answer.iter().any(|batch| {
+                    let blocks = batch.column(0).as_primitive::<UInt32Type>();
+                    let pallets = batch.column(2).as_string_view();
+                    let entries = batch.column(3).as_string_view();
+                    let keys = batch.column(4).as_binary_view();
+                    let present = batch.column(5).as_boolean();
+                    (0..batch.num_rows()).any(|row| {
+                        blocks.value(row) == 8_870_584
+                            && pallets.value(row) == "System"
+                            && entries.value(row) == "Account"
+                            && keys.value(row) == key.as_slice()
+                            && present.value(row)
+                    })
+                }),
+                "the account insertion from the recorded slice was absent"
+            );
+        }
+    }
 }
 
 /// Every documented Finney SQL example answers rows over the slice, and the public runtime

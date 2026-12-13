@@ -2904,7 +2904,7 @@ fn cleared(cache: &Path) {
 
 /// An executor holding no runtime whose compiled runtimes persist in `cache`, empty at first.
 fn compiling(cache: &Path) -> shukuzo_executor::Executor {
-    shukuzo_executor::Executor::new(
+    shukuzo_executor::Executor::try_new(
         sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
         core::num::NonZeroU32::new(64).unwrap(),
         core::num::NonZeroU32::MIN,

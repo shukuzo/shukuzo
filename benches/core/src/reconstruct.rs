@@ -31,9 +31,9 @@ pub(crate) fn run() {
         panic!("events are a sequence")
     };
     let schemas = [
-        Schema::new(Arc::clone(&metadata), &identity, &[("record", sequence.type_param.id)])
+        Schema::try_new(Arc::clone(&metadata), &identity, &[("record", sequence.type_param.id)])
             .unwrap(),
-        Schema::new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap(),
+        Schema::try_new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap(),
     ];
     let event_id = native.outer_enums.event_enum_ty.id;
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
@@ -53,7 +53,7 @@ pub(crate) fn run() {
             let records = events::records(&mut input, count, event_id, &native.types);
             assert_eq!(input, <&[u8]>::default());
             for (whole, schema) in [false, true].into_iter().zip(&schemas) {
-                let program = Program::new(schema, 0).unwrap();
+                let program = Program::try_new(schema, 0).unwrap();
                 let field = program.field();
                 let column = events::array(&records, field, identity, whole);
                 let expected = if whole {

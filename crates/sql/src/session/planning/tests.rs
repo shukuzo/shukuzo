@@ -1,6 +1,10 @@
-use super::{LogicalPlan, Planning, Shape, Statement, StatementControl};
-use datafusion::common::Result;
 use std::sync::Arc;
+
+use datafusion::common::Result;
+use datafusion::logical_expr::LogicalPlan;
+
+use crate::session::control::StatementControl;
+use crate::session::planning::{Planning, Shape};
 
 impl Planning {
     pub(crate) fn plan(plan: &LogicalPlan) -> Result<Arc<Self>> {
@@ -12,10 +16,5 @@ impl Planning {
 
     pub(crate) fn work(&self) -> usize {
         self.admitted.work()
-    }
-
-    pub(crate) fn statement(statement: &Statement) -> Result<Arc<Self>> {
-        Self::controlled_statement(statement, Arc::new(StatementControl::default()), None)
-            .map(|(control, _)| control)
     }
 }

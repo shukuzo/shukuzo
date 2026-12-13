@@ -8,7 +8,6 @@ mod queue;
 mod relay;
 mod setup;
 mod support;
-mod warped;
 
 mod binary;
 mod client;
@@ -16,12 +15,9 @@ mod committed;
 mod execution;
 mod flight;
 mod genesis;
-mod index;
 mod proof;
 mod pruning;
-mod roots;
 mod rpc;
-mod slice;
 mod sync;
 
 mod light;

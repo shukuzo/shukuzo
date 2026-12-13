@@ -92,8 +92,9 @@ pub(crate) fn run() {
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
 
         let before = source.fetches();
-        let mut owners: Vec<_> =
-            (0..CALLS + 2).map(|_| Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap()).collect();
+        let mut owners: Vec<_> = (0..CALLS + 2)
+            .map(|_| Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap())
+            .collect();
         let mut prepare = || {
             let executor = owners.pop().unwrap();
             let mut ext = BasicExternalities::new_empty();

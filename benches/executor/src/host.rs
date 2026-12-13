@@ -132,7 +132,7 @@ pub(crate) fn run() {
     let wasm = runtime(MODULE);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).expect("executor");
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).expect("executor");
     check_writes(&executor, &code);
     let mut ext = BasicExternalities::new_empty();
     for index in 0..WORK {

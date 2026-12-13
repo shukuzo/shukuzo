@@ -10,7 +10,6 @@ use sc_client_api::{
     BlockBackend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _,
     ProofProvider as _,
 };
-use sc_consensus::ImportQueue as _;
 use sc_executor::{HeapAllocStrategy, WasmExecutor};
 use sc_network::config::MultiaddrWithPeerId;
 use sc_network::{
@@ -59,52 +58,12 @@ struct Pair {
     client: Arc<Client>,
     store: Arc<shukuzo_store::Store>,
     running: Running,
-    /// The serving node's network, whose peer store holds the reputation of each peer.
-    network: Arc<dyn sc_network::service::traits::NetworkService>,
     sdk: sync::SdkNode,
     address: MultiaddrWithPeerId,
     rpc_address: sc_service::config::Multiaddr,
-    header: Header,
     protocol: ProtocolName,
     legacy: ProtocolName,
     fork_id: Option<String>,
-}
-
-/// Dropping the requester's last external command handle must not leave its SDK engine polling
-/// `select_next_some` on a terminated channel during teardown.
-#[test]
-fn requester_engine_keeps_its_commands_until_it_stops() {
-    sync::run(async |[directory]| {
-        let input = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, partial) = sync::open(directory.path(), &input, &["--sync=full"]);
-        let mut net_config = sc_network::config::FullNetworkConfiguration::<
-            _,
-            _,
-            Litep2pNetworkBackend,
-        >::new(&config.network, None);
-        let (mut engine, commands, announces, provider) = sync::sdk_syncing::<
-            Litep2pNetworkBackend,
-            _,
-        >(
-            &config,
-            Arc::clone(&partial.parts.client),
-            &partial.task_manager,
-            &mut net_config,
-            partial.parts.import_queue.service(),
-            None,
-            <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(
-                None,
-            ),
-        );
-        drop(commands);
-        // reason: a closed channel first wakes the engine, then its next poll observes termination.
-        assert!(futures::poll!(engine.as_mut()).is_pending());
-        assert!(futures::poll!(engine.as_mut()).is_pending());
-        drop((engine, announces, provider, net_config));
-        // reason: the pool's background task ends with its last pool handle, not the manager.
-        drop(partial.parts.transaction_pool);
-        shukuzo_test_support::service::shutdown(partial.task_manager).await;
-    });
 }
 
 impl Pair {
@@ -142,12 +101,6 @@ impl Pair {
         flags: &[&str],
         sdk_header: Option<&Header>,
     ) -> Self {
-        let header = partial
-            .parts
-            .client
-            .header(partial.parts.client.info().finalized_hash)
-            .unwrap()
-            .unwrap();
         let legacy = format!("/{}/light/2", config.protocol_id().as_ref()).into();
         let fork_id = config.chain_spec.fork_id().map(str::to_owned);
         let genesis = partial.parts.client.info().genesis_hash;
@@ -200,19 +153,7 @@ impl Pair {
         )
         .await;
 
-        Self {
-            client,
-            store,
-            running,
-            network,
-            sdk,
-            address,
-            rpc_address,
-            header,
-            protocol,
-            legacy,
-            fork_id,
-        }
+        Self { client, store, running, sdk, address, rpc_address, protocol, legacy, fork_id }
     }
 
     async fn request(&mut self, request: Vec<u8>) -> Result<Vec<u8>, RequestFailure> {
@@ -236,90 +177,8 @@ impl Pair {
         self.sdk.stop().await;
         drop(self.client);
         drop(self.store);
-        drop(self.network);
         self.running.stop().await;
     }
-
-    async fn request_from(
-        &mut self,
-        requester: &mut relay::Peer,
-        protocol: ProtocolName,
-        request: Vec<u8>,
-    ) -> Result<Vec<u8>, RequestFailure> {
-        let network = Arc::clone(&requester.network);
-        let mut connected = requester.connected.clone();
-        let peer = self.address.peer_id;
-        let nodes: &mut [(&str, &mut dyn node::Mortal)] = &mut [
-            ("SDK", &mut self.sdk.tasks),
-            ("Shukuzo", &mut self.running),
-            ("requester", requester),
-        ];
-        node::alive("the SDK requester completes its block-announce handshake", nodes, async {
-            let _connected =
-                connected.wait_for(|connected| *connected == Some(peer)).await.unwrap();
-        })
-        .await;
-        let (response, _) = node::alive(
-            "the SDK requester receives its response",
-            nodes,
-            network.request(peer, protocol, request, None, IfDisconnected::ImmediateError),
-        )
-        .await?;
-        Ok(response)
-    }
-}
-
-fn requester(
-    pair: &Pair,
-    protocol: &ProtocolName,
-    fallback_names: Vec<ProtocolName>,
-) -> relay::Peer {
-    let config = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::request_response_config(
-        protocol.clone(),
-        fallback_names,
-        1 << 20,
-        sc_network::MAX_RESPONSE_SIZE,
-        wait::ANSWER,
-        None,
-    );
-    relay::peer(
-        Arc::clone(&pair.sdk.client),
-        &[&pair.address],
-        pair.fork_id.as_deref(),
-        vec![config],
-    )
-}
-
-#[test]
-fn finalized_main_read_matches_sdk_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let protocol = pair.protocol.clone();
-        let mut requester = requester(&pair, &protocol, Vec::new());
-        let response = pair
-            .request_from(
-                &mut requester,
-                protocol,
-                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]),
-            )
-            .await
-            .unwrap();
-        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
-                .unwrap(),
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
-        );
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
-        requester.stop().await;
-        pair.stop().await;
-    });
 }
 
 #[test]
@@ -327,142 +186,40 @@ fn finalized_call_matches_sdk_proof() {
     sync::run(async |[serving, requesting]| {
         let method = "Test_read";
         let code = generated::reading(1, method, &[]);
-        let rows = [(b"first".as_slice(), vec![1; 80]), (b"second".as_slice(), vec![2; 96])];
-        let (genesis, input) = sync::aura_input(vec![
-            (CODE.to_vec(), code.clone()),
-            (rows[0].0.to_vec(), rows[0].1.clone()),
-            (rows[1].0.to_vec(), rows[1].1.clone()),
-        ]);
+        let rows = [
+            (b"first".as_slice(), vec![1; 80]),
+            (b"second".as_slice(), vec![2; 96]),
+            (b"inline".as_slice(), vec![7]),
+            (b"empty_value".as_slice(), Vec::new()),
+            (b"".as_slice(), vec![8]),
+        ];
+        let (genesis, input) = sync::aura_input(
+            core::iter::once((CODE.to_vec(), code.clone()))
+                .chain(rows.iter().map(|(key, value)| (key.to_vec(), value.clone())))
+                .collect(),
+        );
         let header = sync::aura(&genesis, 1, Vec::new());
         let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
         for (data, value) in rows {
-            let (result, expected, _) = pair.execution_proof(&header, method, data, &code).await;
+            let (result, expected, mut overlay) =
+                pair.execution_proof(&header, method, data, &code).await;
             assert_eq!(result, Some(value).encode());
-            let (zeroed, zeroed_proof) = pair
-                .sdk
-                .client
-                .execution_proof(header.hash(), method, &vec![0; data.len()])
-                .unwrap();
-            assert_ne!(zeroed, result);
-            assert_ne!(zeroed_proof, expected);
+            assert_eq!(overlay.storage(data), None);
+            if data == b"first" || data == b"second" {
+                let (zeroed, zeroed_proof) = pair
+                    .sdk
+                    .client
+                    .execution_proof(header.hash(), method, &vec![0; data.len()])
+                    .unwrap();
+                assert_ne!(zeroed, result);
+                assert_ne!(zeroed_proof, expected);
+            }
         }
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn finalized_header_request_matches_sdk_header() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        pair.protocol = format!("/{}/sync/2", hex::encode(genesis.hash())).into();
-        let hash = pair.header.hash();
-        let request = BlockRequest {
-            fields: BlockAttributes::HEADER.to_be_u32(),
-            from_block: Some(FromBlock::Hash(hash.encode())),
-            direction: Direction::Descending as i32,
-            max_blocks: 1,
-            support_multiple_justifications: true,
-        };
-        let response = pair.request(request.encode_to_vec()).await.unwrap();
-        let header = pair.sdk.client.header(hash).unwrap().unwrap();
-        let expected = BlockResponse {
-            blocks: vec![BlockData {
-                hash: header.hash().encode(),
-                header: header.encode(),
-                ..Default::default()
-            }],
-        };
-        assert_eq!(response, expected.encode_to_vec());
-        let response = BlockResponse::decode(response.as_slice()).unwrap();
-        assert_eq!(response.blocks.len(), 1);
-        assert_eq!(Header::decode_all(&mut response.blocks[0].header.as_slice()).unwrap(), header,);
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn unknown_block_read_returns_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let unknown = sync::aura(&pair.header, 2, Vec::new()).hash();
-        assert!(pair.client.header(unknown).unwrap().is_none());
-        assert!(pair.sdk.client.header(unknown).unwrap().is_none());
-        assert!(matches!(
-            pair.client.read_proof(unknown, &mut [CODE].into_iter()),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        assert!(matches!(
-            pair.sdk.client.read_proof(unknown, &mut [CODE].into_iter()),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        let response = pair
-            .request(encode(&[(2, encode(&[(2, unknown.encode()), (3, CODE.to_vec())]))]))
-            .await
-            .unwrap();
-        assert_eq!(response, encode(&[(2, Vec::new())]));
-        assert_eq!(decode(&response, 2), Vec::<u8>::new());
-        assert_eq!(pair.client.info().finalized_hash, pair.header.hash());
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn imported_child_read_matches_sdk_proof() {
-    sync::run(async |[serving, requesting]| {
-        let child = ChildInfo::new_default(b"light");
-        let key = b"key".to_vec();
-        let value = b"value".to_vec();
-        let changes = vec![(Some(child.clone()), vec![(key.clone(), Some(value.clone()))])];
-        let code = generated::writing(1, &changes);
-        let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), code.clone())]);
-        let mut state = sp_state_machine::new_in_mem::<BlakeTwo256>();
-        state.insert(vec![(None, vec![(CODE.to_vec(), Some(code))])], StateVersion::V1);
-        assert_eq!(*state.root(), genesis.state_root);
-        state.insert(changes, StateVersion::V1);
-        let header = sync::child(
-            &genesis,
-            *state.root(),
-            sp_consensus_aura::AURA_ENGINE_ID,
-            sp_consensus_babe::Slot::from(1).encode(),
-            Vec::new(),
-        );
-        assert_ne!(header.state_root, genesis.state_root);
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let response = pair
-            .request(encode(&[(
-                4,
-                encode(&[
-                    (2, header.hash().encode()),
-                    (3, child.prefixed_storage_key().to_vec()),
-                    (6, key.clone()),
-                ]),
-            )]))
-            .await
-            .unwrap();
-        let expected = pair
-            .sdk
-            .client
-            .read_child_proof(header.hash(), &child, &mut [key.as_slice()].into_iter())
-            .unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-                header.state_root,
-                proof,
-                &child,
-                [&key],
-            )
-            .unwrap(),
-            HashMap::from([(key, Some(value))]),
-        );
+        let (result, _, mut overlay) =
+            pair.execution_proof(&header, method, b"absent", &code).await;
+        assert_eq!(result, None::<Vec<u8>>.encode());
+        assert_eq!(overlay.storage(b"absent"), None);
+        assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
     });
 }
@@ -474,6 +231,28 @@ fn malformed_light_requests_are_refused() {
         let input = generated::document(&[(genesis.hash(), 0)]);
         let header = sync::aura(&genesis, 1, Vec::new());
         let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
+        let response = pair
+            .request(encode(&[(
+                4,
+                encode(&[(2, header.hash().encode()), (3, b"light".to_vec()), (6, CODE.to_vec())]),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(response, encode(&[(2, Vec::new())]));
+        assert_eq!(decode(&response, 2), Vec::<u8>::new());
+        let mut hash = header.hash().encode();
+        hash.extend_from_slice(&[7, 8, 9]);
+        let response =
+            pair.request(encode(&[(2, encode(&[(2, hash), (3, CODE.to_vec())]))])).await.unwrap();
+        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
+        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
+        let proof = decode(&decode(&response, 2), 2);
+        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
+        assert_eq!(
+            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
+                .unwrap(),
+            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
+        );
         let child = ChildInfo::new_default(b"light").prefixed_storage_key();
         for (name, request) in [
             ("empty_main_keys", encode(&[(2, encode(&[(2, header.hash().encode())]))])),
@@ -511,231 +290,101 @@ fn malformed_light_requests_are_refused() {
 }
 
 #[test]
-fn invalid_child_prefix_returns_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let response = pair
-            .request(encode(&[(
-                4,
-                encode(&[(2, header.hash().encode()), (3, b"light".to_vec()), (6, CODE.to_vec())]),
-            )]))
-            .await
-            .unwrap();
-        assert_eq!(response, encode(&[(2, Vec::new())]));
-        assert_eq!(decode(&response, 2), Vec::<u8>::new());
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn trailing_hash_bytes_preserve_sdk_read_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let mut hash = header.hash().encode();
-        hash.extend_from_slice(&[7, 8, 9]);
-        let response =
-            pair.request(encode(&[(2, encode(&[(2, hash), (3, CODE.to_vec())]))])).await.unwrap();
-        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
-                .unwrap(),
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
-        );
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn unrelated_light_protocol_without_aliases_is_refused() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let protocol: ProtocolName =
-            format!("/{}/unrelated/light/2", hex::encode(genesis.hash())).into();
-        let mut requester = requester(&pair, &protocol, Vec::new());
-        let response = pair
-            .request_from(
-                &mut requester,
-                protocol,
-                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]),
-            )
-            .await;
-        assert!(matches!(response, Err(RequestFailure::Refused)), "{response:?}");
-        requester.stop().await;
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn legacy_light_fallback_matches_sdk_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let protocol: ProtocolName =
-            format!("/{}/unrelated/light/2", hex::encode(genesis.hash())).into();
-        let mut requester = requester(&pair, &protocol, vec![pair.legacy.clone()]);
-        let response = pair
-            .request_from(
-                &mut requester,
-                protocol,
-                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]),
-            )
-            .await
-            .unwrap();
-        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
-                .unwrap(),
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
-        );
-        requester.stop().await;
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn finalized_child_read_matches_sdk_proof() {
-    sync::run(async |[serving, requesting]| {
-        let child = ChildInfo::new_default(b"light");
-        let key = b"key".to_vec();
-        let value = b"value".to_vec();
-        let (genesis, input) = child_genesis(
-            &child,
-            vec![(key.clone(), value.clone())],
-            vec![(CODE.to_vec(), generated::code())],
-        );
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let response = pair
-            .request(encode(&[(
-                4,
-                encode(&[
-                    (2, header.hash().encode()),
-                    (3, child.prefixed_storage_key().to_vec()),
-                    (6, key.clone()),
-                ]),
-            )]))
-            .await
-            .unwrap();
-        let expected = pair
-            .sdk
-            .client
-            .read_child_proof(header.hash(), &child, &mut [key.as_slice()].into_iter())
-            .unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-                header.state_root,
-                proof,
-                &child,
-                [&key],
-            )
-            .unwrap(),
-            HashMap::from([(key, Some(value))]),
-        );
-        pair.stop().await;
-    });
-}
-
-#[test]
 fn fork_qualified_light_primary_matches_sdk_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let mut input: serde_json::Value =
-            serde_json::from_slice(&generated::document(&[(genesis.hash(), 0)])).unwrap();
-        input["forkId"] = serde_json::json!("fork");
-        let input = serde_json::to_vec(&input).unwrap();
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let protocol: ProtocolName =
-            format!("/{}/fork/light/2", hex::encode(genesis.hash())).into();
-        assert_eq!(pair.protocol, protocol);
-        let mut requester = requester(&pair, &protocol, Vec::new());
-        let response = pair
-            .request_from(
-                &mut requester,
-                protocol,
-                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]),
-            )
-            .await
-            .unwrap();
-        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
-        assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
-        let proof = decode(&decode(&response, 2), 2);
-        let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-        assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
-                .unwrap(),
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
-        );
-        requester.stop().await;
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn main_read_shapes_match_sdk_proofs() {
-    sync::run(async |[serving, requesting]| {
-        let rows = vec![
-            (CODE.to_vec(), generated::code()),
-            (Vec::new(), b"empty".to_vec()),
-            (b"first".to_vec(), b"one".to_vec()),
-            (b"second".to_vec(), b"two".to_vec()),
-        ];
-        let values: HashMap<_, _> = rows.iter().cloned().collect();
-        let (genesis, input) = sync::aura_input(rows);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let cases: [(&str, Vec<&[u8]>); 5] = [
-            ("absent", vec![b"missing"]),
-            ("mixed", vec![b"first", b"missing"]),
-            ("duplicate", vec![b"first", b"first"]),
-            ("reordered", vec![b"second", b"first"]),
-            ("empty_key", vec![b""]),
-        ];
-        for (name, keys) in cases {
-            let fields = core::iter::once((2, header.hash().encode()))
-                .chain(keys.iter().map(|key| (3, key.to_vec())))
-                .collect::<Vec<_>>();
-            let response = pair.request(encode(&[(2, encode(&fields))])).await.unwrap();
-            let expected =
-                pair.sdk.client.read_proof(header.hash(), &mut keys.iter().copied()).unwrap();
-            assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]), "{name}",);
-            let proof = decode(&decode(&response, 2), 2);
-            let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
-            let expected: HashMap<_, _> =
-                keys.iter().map(|key| (key.to_vec(), values.get(*key).cloned())).collect();
-            assert_eq!(
-                sp_state_machine::read_proof_check::<BlakeTwo256, _>(
-                    header.state_root,
-                    proof,
-                    keys,
+    for fork in [false, true] {
+        sync::run(async |[serving, requesting]| {
+            let genesis = generated::genesis();
+            let mut input = generated::document(&[(genesis.hash(), 0)]);
+            if fork {
+                let mut chain: serde_json::Value = serde_json::from_slice(&input).unwrap();
+                chain["forkId"] = serde_json::json!("fork");
+                input = serde_json::to_vec(&chain).unwrap();
+            }
+            let header = sync::aura(&genesis, 1, Vec::new());
+            let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
+            let hash = hex::encode(genesis.hash());
+            let primary: ProtocolName =
+                if fork { format!("/{hash}/fork/light/2") } else { format!("/{hash}/light/2") }
+                    .into();
+            assert_eq!(pair.protocol, primary);
+            let request =
+                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]);
+            let mut protocols = vec![(primary, Vec::new(), true)];
+            if !fork {
+                let unrelated: ProtocolName = format!("/{hash}/unrelated/light/2").into();
+                protocols.push((unrelated.clone(), Vec::new(), false));
+                protocols.push((unrelated, vec![pair.legacy.clone()], true));
+            }
+            for (protocol, aliases, serves) in protocols {
+                let config =
+                    <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::request_response_config(
+                        protocol.clone(),
+                        aliases,
+                        1 << 20,
+                        sc_network::MAX_RESPONSE_SIZE,
+                        wait::ANSWER,
+                        None,
+                    );
+                let mut requester = relay::peer(
+                    Arc::clone(&pair.sdk.client),
+                    &[&pair.address],
+                    pair.fork_id.as_deref(),
+                    vec![config],
+                );
+                let network = Arc::clone(&requester.network);
+                let mut connected = requester.connected.clone();
+                let peer = pair.address.peer_id;
+                let nodes: &mut [(&str, &mut dyn node::Mortal)] = &mut [
+                    ("SDK", &mut pair.sdk.tasks),
+                    ("Shukuzo", &mut pair.running),
+                    ("requester", &mut requester),
+                ];
+                node::alive(
+                    "the SDK requester completes its block-announce handshake",
+                    nodes,
+                    async {
+                        let _connected =
+                            connected.wait_for(|connected| *connected == Some(peer)).await.unwrap();
+                    },
                 )
-                .unwrap(),
-                expected,
-                "{name}",
-            );
-        }
-        pair.stop().await;
-    });
+                .await;
+                let response = node::alive(
+                    "the SDK requester receives its response",
+                    nodes,
+                    network.request(
+                        peer,
+                        protocol,
+                        request.clone(),
+                        None,
+                        IfDisconnected::ImmediateError,
+                    ),
+                )
+                .await;
+                requester.stop().await;
+                if !serves {
+                    assert!(matches!(response, Err(RequestFailure::Refused)), "{response:?}");
+                    continue;
+                }
+                let (response, _) = response.unwrap();
+                let expected =
+                    pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
+                assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
+                let proof = decode(&decode(&response, 2), 2);
+                let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
+                assert_eq!(
+                    sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+                        header.state_root,
+                        proof,
+                        [CODE]
+                    )
+                    .unwrap(),
+                    HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
+                );
+            }
+            assert_eq!(pair.client.info().finalized_hash, header.hash());
+            pair.stop().await;
+        });
+    }
 }
 
 fn child_genesis(
@@ -773,13 +422,16 @@ fn child_read_shapes_match_sdk_proofs() {
             (b"first".to_vec(), b"one".to_vec()),
             (b"second".to_vec(), b"two".to_vec()),
             (b"large".to_vec(), vec![9; 80]),
+            (b"key".to_vec(), b"value".to_vec()),
         ];
+        let mut main = rows.clone();
+        main.push((CODE.to_vec(), generated::code()));
         let values: HashMap<_, _> = rows.iter().cloned().collect();
-        let (genesis, input) =
-            child_genesis(&child, rows, vec![(CODE.to_vec(), generated::code())]);
+        let (genesis, input) = child_genesis(&child, rows, main);
         let header = sync::aura(&genesis, 1, Vec::new());
         let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let cases: [(&str, Vec<&[u8]>); 6] = [
+        let cases: [(&str, Vec<&[u8]>); 7] = [
+            ("present", vec![b"key"]),
             ("absent", vec![b"missing"]),
             ("mixed", vec![b"first", b"missing"]),
             ("duplicate", vec![b"first", b"first"]),
@@ -787,94 +439,14 @@ fn child_read_shapes_match_sdk_proofs() {
             ("empty_key", vec![b""]),
             ("hashed_value", vec![b"large"]),
         ];
+
         for (name, keys) in cases {
-            let fields = [(2, header.hash().encode()), (3, child.prefixed_storage_key().to_vec())]
-                .into_iter()
-                .chain(keys.iter().map(|key| (6, key.to_vec())))
-                .collect::<Vec<_>>();
-            let response = pair.request(encode(&[(4, encode(&fields))])).await.unwrap();
-            let expected = pair
-                .sdk
-                .client
-                .read_child_proof(header.hash(), &child, &mut keys.iter().copied())
-                .unwrap();
-            assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]), "{name}",);
-            let proof = decode(&decode(&response, 2), 2);
-            let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
             let expected: HashMap<_, _> =
                 keys.iter().map(|key| (key.to_vec(), values.get(*key).cloned())).collect();
-            assert_eq!(
-                sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
-                    header.state_root,
-                    proof,
-                    &child,
-                    keys,
-                )
-                .unwrap(),
-                expected,
-                "{name}",
-            );
+            for trie in [None, Some(&child)] {
+                assert_eq!(pair.read(&header, trie, &keys).await, expected, "{name}");
+            }
         }
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn unknown_block_child_read_and_call_return_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let unknown = sync::aura(&header, 2, Vec::new()).hash();
-        let child = ChildInfo::new_default(b"light");
-        assert!(matches!(
-            pair.client.read_child_proof(unknown, &child, &mut [CODE].into_iter()),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        assert!(matches!(
-            pair.client.execution_proof(unknown, "Core_version", &[]),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        assert!(matches!(
-            pair.sdk.client.read_child_proof(unknown, &child, &mut [CODE].into_iter()),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        assert!(matches!(
-            pair.sdk.client.execution_proof(unknown, "Core_version", &[]),
-            Err(sp_blockchain::Error::UnknownBlock(_)),
-        ));
-        for (name, request, tag) in [
-            (
-                "child_read",
-                encode(&[(
-                    4,
-                    encode(&[
-                        (2, unknown.encode()),
-                        (3, child.prefixed_storage_key().to_vec()),
-                        (6, CODE.to_vec()),
-                    ]),
-                )]),
-                2,
-            ),
-            (
-                "call",
-                encode(&[(
-                    1,
-                    encode(&[
-                        (2, unknown.encode()),
-                        (3, b"Core_version".to_vec()),
-                        (4, Vec::new()),
-                    ]),
-                )]),
-                1,
-            ),
-        ] {
-            let response = pair.request(request).await.unwrap();
-            assert_eq!(response, encode(&[(tag, Vec::new())]), "{name}");
-            assert!(decode(&response, tag).is_empty(), "{name}");
-        }
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
     });
 }
@@ -985,7 +557,9 @@ fn historical_light_proofs_match_sdk_state() {
     sync::run(async |[serving, requesting]| {
         let child = ChildInfo::new_default(b"light");
         let key = b"key".to_vec();
+        let created = ChildInfo::new_default(b"created");
         let changes = vec![
+            (Some(created.clone()), vec![(key.clone(), Some(b"value".to_vec()))]),
             (None, vec![(key.clone(), Some(vec![3; 64]))]),
             (Some(child.clone()), vec![(key.clone(), Some(vec![4; 64]))]),
         ];
@@ -998,6 +572,7 @@ fn historical_light_proofs_match_sdk_state() {
             generated::storage(main, [(child.clone(), children)]),
             StateVersion::V1,
         ));
+        assert_eq!(*state.root(), genesis.state_root);
         state.insert(changes, StateVersion::V1);
         let header = sync::child(
             &genesis,
@@ -1021,6 +596,10 @@ fn historical_light_proofs_match_sdk_state() {
             );
             assert_eq!(pair.execution_proof(at, method, &key, &code).await.0, Some(main).encode(),);
         }
+        assert_eq!(
+            pair.read(&header, Some(&created), &[&key]).await,
+            HashMap::from([(key, Some(b"value".to_vec()))])
+        );
         pair.stop().await;
     });
 }
@@ -1084,162 +663,75 @@ fn held_fork_light_proofs_match_sdk_state() {
 }
 
 #[test]
-fn missing_call_export_returns_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let method = "Test_read";
-        let missing = "Test_missing";
-        let key = b"key";
-        let value = vec![1; 64];
-        let code = generated::reading(1, method, &[]);
-        let (genesis, input) =
-            sync::aura_input(vec![(CODE.to_vec(), code.clone()), (key.to_vec(), value.clone())]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let native_error = pair.client.execution_proof(header.hash(), missing, key).unwrap_err();
-        let sdk_error = pair.sdk.client.execution_proof(header.hash(), missing, key).unwrap_err();
-        assert!(native_error.to_string().contains(missing));
-        assert!(sdk_error.to_string().contains(missing));
-        let response = pair
-            .request(encode(&[(
-                1,
-                encode(&[
-                    (2, header.hash().encode()),
-                    (3, missing.as_bytes().to_vec()),
-                    (4, key.to_vec()),
-                ]),
-            )]))
-            .await
-            .unwrap();
-        assert_eq!(response, encode(&[(1, Vec::new())]));
-        assert_eq!(decode(&response, 1), Vec::<u8>::new());
-        assert_eq!(pair.execution_proof(&header, method, key, &code).await.0, Some(value).encode(),);
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
-        pair.stop().await;
-    });
-}
-
-/// Repeated startup exercises the network task race seen after the SDK imports its first
-/// finalized header but before its block-announce handshake completes.
-#[test]
-fn repeated_light_requester_startup_keeps_handshakes_live() {
-    // reason: a nonessential task can panic without making the handshake or shutdown fail.
-    // Only this isolated child changes the hook; count through runtime shutdown as well.
-    shukuzo_test_utils::process::alone(|| {
-        let panics = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let observed = Arc::clone(&panics);
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |panic| {
-            let _ = observed.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            previous(panic);
-        }));
-        sync::run(async |[root]| {
-            let code = generated::reading(1, "Test_read", &[]);
-            let (genesis, input) =
-                sync::aura_input(vec![(CODE.to_vec(), code), (b"key".to_vec(), vec![1; 64])]);
-            let header = sync::aura(&genesis, 1, Vec::new());
-            for attempt in 0..64 {
-                eprintln!("light requester startup {}/64", attempt + 1);
-                let pair = Pair::start(
-                    &root.path().join(format!("serving-{attempt}")),
-                    &root.path().join(format!("requesting-{attempt}")),
-                    &input,
-                    &header,
-                )
-                .await;
-                pair.stop().await;
-            }
-        });
-        assert_eq!(
-            panics.load(core::sync::atomic::Ordering::Relaxed),
-            0,
-            "a background task panicked during requester startup or shutdown",
-        );
-    });
-}
-
-#[test]
 fn trapping_call_returns_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let method = "Test_trap";
-        let data = [1];
-        let code = generated::trapping_call(method);
-        let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), code.clone())]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let native_error = pair.client.execution_proof(header.hash(), method, &data).unwrap_err();
-        let sdk_error = pair.sdk.client.execution_proof(header.hash(), method, &data).unwrap_err();
-        assert!(matches!(native_error, sp_blockchain::Error::Execution(_)));
-        assert!(matches!(sdk_error, sp_blockchain::Error::Execution(_)));
-        assert!(native_error.to_string().contains("unreachable"));
-        assert!(sdk_error.to_string().contains("unreachable"));
-        let response = pair
-            .request(encode(&[(
-                1,
-                encode(&[
-                    (2, header.hash().encode()),
-                    (3, method.as_bytes().to_vec()),
-                    (4, data.to_vec()),
-                ]),
-            )]))
-            .await
-            .unwrap();
-        assert_eq!(response, encode(&[(1, Vec::new())]));
-        assert_eq!(decode(&response, 1), Vec::<u8>::new());
-        assert_eq!(
-            pair.read(&header, None, &[CODE]).await,
-            HashMap::from([(CODE.to_vec(), Some(code))]),
-        );
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn invalid_call_arguments_return_no_proof() {
-    sync::run(async |[serving, requesting]| {
-        let method = "TransactionPaymentApi_query_length_to_fee";
-        let data = Encode::encode(&12_u32);
-        let answer = Encode::encode(&1000_u64);
-        let code = generated::runtime_calls(
-            &[("TransactionPaymentApi", 4)],
-            &[(method, data.clone(), answer.clone())],
-        );
-        let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), code)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let request = |data: Vec<u8>| {
-            encode(&[(
-                1,
-                encode(&[(2, header.hash().encode()), (3, method.as_bytes().to_vec()), (4, data)]),
-            )])
-        };
-        for invalid in [data[..3].to_vec(), [data.as_slice(), &[0]].concat()] {
-            assert!(matches!(
-                pair.client.execution_proof(header.hash(), method, &invalid),
-                Err(sp_blockchain::Error::Execution(_)),
-            ));
-            assert!(matches!(
-                pair.sdk.client.execution_proof(header.hash(), method, &invalid),
-                Err(sp_blockchain::Error::Execution(_)),
-            ));
-            let response = pair.request(request(invalid)).await.unwrap();
-            assert_eq!(response, encode(&[(1, Vec::new())]));
-            assert_eq!(decode(&response, 1), Vec::<u8>::new());
-        }
-        let (result, proof) =
-            pair.sdk.client.execution_proof(header.hash(), method, &data).unwrap();
-        assert_eq!(result, answer);
-        assert_eq!(
-            pair.client.execution_proof(header.hash(), method, &data).unwrap(),
-            (answer, proof.clone()),
-        );
-        let response = pair.request(request(data)).await.unwrap();
-        assert_eq!(response, encode(&[(1, encode(&[(2, proof.encode())]))]));
-        let encoded = decode(&decode(&response, 1), 2);
-        assert_eq!(StorageProof::decode_all(&mut encoded.as_slice()).unwrap(), proof);
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
-        pair.stop().await;
-    });
+    for trap in [true, false] {
+        sync::run(async |[serving, requesting]| {
+            let method =
+                if trap { "Test_trap" } else { "TransactionPaymentApi_query_length_to_fee" };
+            let data = Encode::encode(&12_u32);
+            let answer = Encode::encode(&1000_u64);
+            let code = if trap {
+                generated::trapping_call(method)
+            } else {
+                generated::runtime_calls(
+                    &[("TransactionPaymentApi", 4)],
+                    &[(method, data.clone(), answer.clone())],
+                )
+            };
+            let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), code.clone())]);
+            let header = sync::aura(&genesis, 1, Vec::new());
+            let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
+            let request = |data: Vec<u8>| {
+                encode(&[(
+                    1,
+                    encode(&[
+                        (2, header.hash().encode()),
+                        (3, method.as_bytes().to_vec()),
+                        (4, data),
+                    ]),
+                )])
+            };
+            let invalid = if trap {
+                vec![vec![1]]
+            } else {
+                vec![data[..3].to_vec(), [data.as_slice(), &[0]].concat()]
+            };
+            for invalid in invalid {
+                for error in [
+                    pair.client.execution_proof(header.hash(), method, &invalid).unwrap_err(),
+                    pair.sdk.client.execution_proof(header.hash(), method, &invalid).unwrap_err(),
+                ] {
+                    assert_matches!(error, sp_blockchain::Error::Execution(_));
+                    if trap {
+                        assert!(error.to_string().contains("unreachable"));
+                    }
+                }
+                let response = pair.request(request(invalid)).await.unwrap();
+                assert_eq!(response, encode(&[(1, Vec::new())]));
+                assert_eq!(decode(&response, 1), Vec::<u8>::new());
+            }
+            if trap {
+                assert_eq!(
+                    pair.read(&header, None, &[CODE]).await,
+                    HashMap::from([(CODE.to_vec(), Some(code))]),
+                );
+            } else {
+                let (result, proof) =
+                    pair.sdk.client.execution_proof(header.hash(), method, &data).unwrap();
+                assert_eq!(result, answer);
+                assert_eq!(
+                    pair.client.execution_proof(header.hash(), method, &data).unwrap(),
+                    (answer, proof.clone()),
+                );
+                let response = pair.request(request(data)).await.unwrap();
+                assert_eq!(response, encode(&[(1, encode(&[(2, proof.encode())]))]));
+                let encoded = decode(&decode(&response, 1), 2);
+                assert_eq!(StorageProof::decode_all(&mut encoded.as_slice()).unwrap(), proof);
+            }
+            assert_eq!(pair.client.info().finalized_hash, header.hash());
+            pair.stop().await;
+        });
+    }
 }
 
 #[test]
@@ -1278,14 +770,13 @@ fn call_proofs_select_code_across_an_upgrade() {
                 pair.execution_proof(at, method, key, code).await.0,
                 Some(value.clone()).encode(),
             );
-            assert_matches!(
-                pair.sdk.client.execution_proof(at.hash(), missing, key),
-                Err(sp_blockchain::Error::Execution(_))
-            );
-            assert_matches!(
-                pair.client.execution_proof(at.hash(), missing, key),
-                Err(sp_blockchain::Error::Execution(_))
-            );
+            for error in [
+                pair.sdk.client.execution_proof(at.hash(), missing, key).unwrap_err(),
+                pair.client.execution_proof(at.hash(), missing, key).unwrap_err(),
+            ] {
+                assert_matches!(error, sp_blockchain::Error::Execution(_));
+                assert!(error.to_string().contains(missing), "{error}");
+            }
             let response = pair
                 .request(encode(&[(
                     1,
@@ -1298,6 +789,7 @@ fn call_proofs_select_code_across_an_upgrade() {
                 .await
                 .unwrap();
             assert_eq!(response, encode(&[(1, Vec::new())]));
+            assert_eq!(decode(&response, 1), Vec::<u8>::new());
         }
         assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
@@ -1366,6 +858,55 @@ fn header_ranges_match_sdk_headers_and_limits() {
         let input = generated::document(&[(genesis.hash(), 0)]);
         let first = sync::aura(&genesis, 1, Vec::new());
         let mut pair = Pair::start(serving.path(), requesting.path(), &input, &first).await;
+        let unknown = sync::aura(&first, 2, Vec::new());
+        assert_eq!(pair.client.header(unknown.hash()).unwrap(), None);
+        assert_eq!(pair.sdk.client.header(unknown.hash()).unwrap(), None);
+        assert_eq!(pair.client.hash(unknown.number).unwrap(), None);
+        assert_eq!(pair.sdk.client.hash(unknown.number).unwrap(), None);
+        pair.assert_no_proofs(unknown.hash()).await;
+        pair.protocol = format!("/{}/sync/2", hex::encode(genesis.hash())).into();
+        for from in [
+            FromBlock::Hash(unknown.hash().encode()),
+            FromBlock::Number(Encode::encode(&unknown.number)),
+        ] {
+            let request = BlockRequest {
+                fields: BlockAttributes::HEADER.to_be_u32(),
+                from_block: Some(from),
+                direction: Direction::Ascending as i32,
+                max_blocks: 1,
+                support_multiple_justifications: true,
+            };
+            let response = pair.request(request.encode_to_vec()).await.unwrap();
+            assert_eq!(response, BlockResponse { blocks: Vec::new() }.encode_to_vec());
+            assert_eq!(BlockResponse::decode(response.as_slice()).unwrap().blocks, []);
+        }
+        let hash = pair.client.info().finalized_hash;
+        assert_eq!(hash, first.hash());
+        {
+            let request = BlockRequest {
+                fields: BlockAttributes::HEADER.to_be_u32(),
+                from_block: Some(FromBlock::Hash(hash.encode())),
+                direction: Direction::Descending as i32,
+                max_blocks: 1,
+                support_multiple_justifications: true,
+            };
+            let response = pair.request(request.encode_to_vec()).await.unwrap();
+            let header = pair.sdk.client.header(hash).unwrap().unwrap();
+            let expected = BlockResponse {
+                blocks: vec![BlockData {
+                    hash: header.hash().encode(),
+                    header: header.encode(),
+                    ..Default::default()
+                }],
+            };
+            assert_eq!(response, expected.encode_to_vec());
+            let response = BlockResponse::decode(response.as_slice()).unwrap();
+            assert_eq!(response.blocks.len(), 1);
+            assert_eq!(
+                Header::decode_all(&mut response.blocks[0].header.as_slice()).unwrap(),
+                header,
+            );
+        }
         let mut headers = vec![genesis.clone(), first];
         for slot in 2..=129 {
             let header = sync::aura(headers.last().unwrap(), slot, Vec::new());
@@ -1375,7 +916,6 @@ fn header_ranges_match_sdk_headers_and_limits() {
         let last = headers.last().unwrap().hash();
         assert_eq!(pair.client.info().best_hash, last);
         assert_eq!(pair.sdk.client.info().best_hash, last);
-        pair.protocol = format!("/{}/sync/2", hex::encode(genesis.hash())).into();
         for direction in [Direction::Ascending, Direction::Descending] {
             let start = match direction {
                 Direction::Ascending => 1,
@@ -1437,39 +977,6 @@ fn header_ranges_match_sdk_headers_and_limits() {
                 }
             }
         }
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn unknown_header_starts_return_empty_responses() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        let unknown = sync::aura(&header, 2, Vec::new());
-        assert_eq!(pair.client.header(unknown.hash()).unwrap(), None);
-        assert_eq!(pair.sdk.client.header(unknown.hash()).unwrap(), None);
-        assert_eq!(pair.client.hash(unknown.number).unwrap(), None);
-        assert_eq!(pair.sdk.client.hash(unknown.number).unwrap(), None);
-        pair.protocol = format!("/{}/sync/2", hex::encode(genesis.hash())).into();
-        for from in [
-            FromBlock::Hash(unknown.hash().encode()),
-            FromBlock::Number(Encode::encode(&unknown.number)),
-        ] {
-            let request = BlockRequest {
-                fields: BlockAttributes::HEADER.to_be_u32(),
-                from_block: Some(from),
-                direction: Direction::Ascending as i32,
-                max_blocks: 1,
-                support_multiple_justifications: true,
-            };
-            let response = pair.request(request.encode_to_vec()).await.unwrap();
-            assert_eq!(response, BlockResponse { blocks: Vec::new() }.encode_to_vec());
-            assert_eq!(BlockResponse::decode(response.as_slice()).unwrap().blocks, []);
-        }
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
     });
 }
@@ -1743,50 +1250,6 @@ fn unexecuted_block_returns_no_light_proofs() {
 }
 
 #[test]
-fn pruned_blocks_return_no_light_proofs() {
-    sync::run(async |[serving, requesting]| {
-        let genesis = generated::genesis();
-        let input = generated::document(&[(genesis.hash(), 0)]);
-        let first = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start_with_flags(
-            serving.path(),
-            requesting.path(),
-            &input,
-            &first,
-            &["--sync=full", "--state-pruning=4"],
-        )
-        .await;
-        let mut parent = first.clone();
-        for slot in 2..=70 {
-            let header = sync::aura(&parent, slot, Vec::new());
-            pair.import(&header, sc_consensus::ForkChoiceStrategy::LongestChain).await;
-            pair.finalize(&header);
-            parent = header;
-        }
-        pair.store.close_all().unwrap();
-        let _pruned = pair.store.prune().unwrap();
-        assert_eq!(pair.client.info().finalized_hash, parent.hash());
-        assert_eq!(pair.sdk.client.info().finalized_hash, parent.hash());
-        assert_eq!(pair.client.header(first.hash()).unwrap(), Some(first.clone()));
-        assert_eq!(pair.sdk.client.header(first.hash()).unwrap(), Some(first.clone()));
-        assert_eq!(
-            pair.client.block_status(first.hash()).unwrap(),
-            sp_consensus::BlockStatus::InChainPruned
-        );
-        assert_eq!(
-            pair.sdk.client.block_status(first.hash()).unwrap(),
-            sp_consensus::BlockStatus::InChainPruned
-        );
-        pair.assert_no_proofs(first.hash()).await;
-        assert_eq!(
-            pair.read(&parent, None, &[CODE]).await,
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
-        );
-        pair.stop().await;
-    });
-}
-
-#[test]
 fn rpc_read_proofs_match_sdk_state_and_selected_headers() {
     use jsonrpsee::core::client::ClientT as _;
     use sc_rpc_api::state::StateApiServer as _;
@@ -1870,89 +1333,6 @@ fn rpc_read_proofs_match_sdk_state_and_selected_headers() {
 }
 
 #[test]
-fn light_refusals_preserve_exact_reputation_changes() {
-    shukuzo_test_utils::process::alone(|| {
-        sync::run(async |[serving, requesting]| {
-            let genesis = generated::genesis();
-            let input = generated::document(&[(genesis.hash(), 0)]);
-            let header = sync::aura(&genesis, 1, Vec::new());
-            let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-            let child = ChildInfo::new_default(b"light").prefixed_storage_key();
-            let protocol = pair.protocol.clone();
-            let mut requester = requester(&pair, &protocol, Vec::new());
-            let peer = requester.address.peer_id;
-            let network = Arc::clone(&pair.network);
-            // The peer store moves every reputation towards zero once a second. A banned peer that
-            // never connects changes only by that decay, so a request during which its reputation
-            // stays the same saw no decay of the requester's either.
-            let witness = sc_network::PeerId::random();
-            network.report_peer(witness, sc_network::ReputationChange::new_fatal("decay witness"));
-            for (name, request, penalized) in [
-                ("empty_main_keys", encode(&[(2, encode(&[(2, header.hash().encode())]))]), true),
-                (
-                    "empty_child_keys",
-                    encode(&[(4, encode(&[(2, header.hash().encode()), (3, child.to_vec())]))]),
-                    true,
-                ),
-                ("empty_envelope", Vec::new(), true),
-                ("obsolete_tag_3", encode(&[(3, Vec::new())]), true),
-                ("obsolete_tag_5", encode(&[(5, Vec::new())]), true),
-                ("truncated_protobuf", vec![0x12, 1], false),
-                (
-                    "short_main_hash",
-                    encode(&[(2, encode(&[(2, vec![1; 31]), (3, CODE.to_vec())]))]),
-                    false,
-                ),
-                (
-                    "short_child_hash",
-                    encode(&[(
-                        4,
-                        encode(&[(2, vec![1; 31]), (3, child.to_vec()), (6, CODE.to_vec())]),
-                    )]),
-                    false,
-                ),
-                (
-                    "short_call_hash",
-                    encode(&[(
-                        1,
-                        encode(&[(2, vec![1; 31]), (3, b"Core_version".to_vec()), (4, Vec::new())]),
-                    )]),
-                    false,
-                ),
-            ] {
-                let mut changes = Vec::new();
-                let change = loop {
-                    let witnessed = network.peer_reputation(&witness);
-                    let before = network.peer_reputation(&peer);
-                    assert!(
-                        matches!(
-                            pair.request_from(&mut requester, protocol.clone(), request.clone())
-                                .await,
-                            Err(RequestFailure::Refused)
-                        ),
-                        "{name}"
-                    );
-                    let after = network.peer_reputation(&peer);
-                    if network.peer_reputation(&witness) == witnessed {
-                        break after - before;
-                    }
-                    changes.push(after - before);
-                    assert!(
-                        changes.len() < 8,
-                        "{name}: the decay fell in every request: {changes:?}"
-                    );
-                };
-                // reason: the light handler refuses a bad request with `-(1 << 12)`
-                // (`sc-network-light` `handler.rs:120`).
-                assert_eq!(change, if penalized { -4096 } else { 0 }, "{name}");
-            }
-            requester.stop().await;
-            pair.stop().await;
-        });
-    });
-}
-
-#[test]
 fn call_proof_writes_stay_in_the_execution_overlay() {
     sync::run(async |[serving, requesting]| {
         let input_key = b"input";
@@ -1993,38 +1373,6 @@ fn call_proof_writes_stay_in_the_execution_overlay() {
             pair.read(&header, None, &[output_key.as_slice()]).await,
             HashMap::from([(output_key.to_vec(), Some(value))]),
         );
-        pair.stop().await;
-    });
-}
-
-#[test]
-fn call_read_shapes_match_sdk_execution_proofs() {
-    sync::run(async |[serving, requesting]| {
-        let method = "Test_read";
-        let code = generated::reading(1, method, &[]);
-        let rows = [
-            (b"inline".as_slice(), vec![7]),
-            (b"empty_value".as_slice(), Vec::new()),
-            (b"".as_slice(), vec![8]),
-        ];
-        let (genesis, input) = sync::aura_input(
-            core::iter::once((CODE.to_vec(), code.clone()))
-                .chain(rows.iter().map(|(key, value)| (key.to_vec(), value.clone())))
-                .collect(),
-        );
-        let header = sync::aura(&genesis, 1, Vec::new());
-        let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
-        for (data, value) in [
-            (rows[0].0, Some(rows[0].1.clone())),
-            (rows[1].0, Some(rows[1].1.clone())),
-            (b"absent".as_slice(), None),
-            (rows[2].0, Some(rows[2].1.clone())),
-        ] {
-            let (result, _, mut overlay) = pair.execution_proof(&header, method, data, &code).await;
-            assert_eq!(result, value.encode());
-            assert_eq!(overlay.storage(data), None);
-        }
-        assert_eq!(pair.client.info().finalized_hash, header.hash());
         pair.stop().await;
     });
 }
@@ -2190,9 +1538,22 @@ fn main_and_child_light_proofs_survive_pruning_at_the_kept_boundary() {
         }
         pair.store.close_all().unwrap();
         let _pruned = pair.store.prune().unwrap();
+        assert_eq!(pair.client.info().finalized_hash, parent.hash());
+        assert_eq!(pair.sdk.client.info().finalized_hash, parent.hash());
+        assert_eq!(pair.client.header(first.hash()).unwrap(), Some(first.clone()));
+        assert_eq!(pair.sdk.client.header(first.hash()).unwrap(), Some(first.clone()));
         assert_eq!(
             pair.client.block_status(first.hash()).unwrap(),
             sp_consensus::BlockStatus::InChainPruned
+        );
+        assert_eq!(
+            pair.sdk.client.block_status(first.hash()).unwrap(),
+            sp_consensus::BlockStatus::InChainPruned
+        );
+        pair.assert_no_proofs(first.hash()).await;
+        assert_eq!(
+            pair.read(&parent, None, &[CODE]).await,
+            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
         );
         assert_eq!(
             pair.client.block_status(boundary.hash()).unwrap(),

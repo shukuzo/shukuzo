@@ -30,17 +30,6 @@ pub(crate) async fn import(
     origin: BlockOrigin,
     blocks: Vec<IncomingBlock<Block>>,
 ) -> Processed {
-    import_while(tasks, queue, origin, blocks, core::future::ready(())).await
-}
-
-/// Keeps the queue's import interval open until `hold` completes.
-pub(crate) async fn import_while(
-    tasks: &mut TaskManager,
-    queue: &mut BasicQueue<Block>,
-    origin: BlockOrigin,
-    blocks: Vec<IncomingBlock<Block>>,
-    hold: impl Future<Output = ()>,
-) -> Processed {
     let count = blocks.len();
     queue.service_ref().import_blocks(origin, blocks);
     let results = Results::default();
@@ -49,15 +38,10 @@ pub(crate) async fn import_while(
         shukuzo_test_utils::process::PROGRESS,
         || format!("{} of {count} blocks processed", results.0.lock().len()),
         async { format!("the import queue's worker ended: {}", tasks.died().await) },
-        async {
-            futures::join!(
-                futures::future::poll_fn(|context| {
-                    queue.poll_actions(context, &results);
-                    if results.0.lock().len() == count { Poll::Ready(()) } else { Poll::Pending }
-                }),
-                hold,
-            )
-        },
+        futures::future::poll_fn(|context| {
+            queue.poll_actions(context, &results);
+            if results.0.lock().len() == count { Poll::Ready(()) } else { Poll::Pending }
+        }),
     )
     .await;
     results.0.into_inner()

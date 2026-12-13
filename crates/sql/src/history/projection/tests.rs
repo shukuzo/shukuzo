@@ -1,19 +1,20 @@
-use crate::history::projection::{memory, selected};
-use crate::history::{HistoryTable, Scan, Selection};
+use std::sync::Arc;
+
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::empty::EmptyTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::functions::core::expr_fn::get_field;
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableScan};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::ExecutionPlan as _;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::prelude::col;
 use futures::TryStreamExt as _;
 use shukuzo_store::import::Direction;
-use std::sync::Arc;
+
+use crate::history::projection::{memory, selected};
+use crate::history::{HistoryTable, Scan, Selection};
 
 fn fields() -> SchemaRef {
     let structure =
@@ -37,62 +38,35 @@ fn fields() -> SchemaRef {
     ]))
 }
 
-fn scan(projection: Option<Vec<usize>>) -> TableScan {
+#[test]
+fn selected_value_paths_preserve_siblings_and_ancestors() {
     let plan = LogicalPlanBuilder::scan(
         "history",
         provider_as_source(Arc::new(EmptyTable::new(fields()))),
-        projection,
+        None,
     )
     .unwrap()
     .build()
     .unwrap();
     let LogicalPlan::TableScan(scan) = plan else { panic!("a scan") };
-    scan
-}
-
-fn paths(scan: &TableScan, expressions: &[Expr]) -> Option<Vec<Vec<usize>>> {
-    selected(expressions, scan, 1, fields().field(1).data_type()).unwrap()
-}
-
-fn get(expression: Expr, names: &[&str]) -> Expr {
-    names.iter().fold(expression, |expression, name| get_field(expression, *name))
-}
-
-#[test]
-fn selected_value_paths_preserve_siblings_and_ancestors() {
-    let scan = scan(None);
+    let paths = |expressions: &[Expr]| {
+        selected(expressions, &scan, 1, fields().field(1).data_type()).unwrap()
+    };
+    let get = |expression: Expr, names: &[&str]| {
+        names.iter().fold(expression, |expression, name| {
+            datafusion::functions::core::expr_fn::get_field(expression, *name)
+        })
+    };
     assert_eq!(
-        paths(
-            &scan,
-            &[
-                get(col("value"), &["call", "A", "x"]),
-                get(col("value"), &["address"]),
-                get(col("value"), &["call", "A"]),
-            ]
-        ),
+        paths(&[
+            get(col("value"), &["call", "A", "x"]),
+            get(col("value"), &["address"]),
+            get(col("value"), &["call", "A"]),
+        ]),
         Some(vec![vec![0], vec![1, 0]])
     );
-}
-
-#[test]
-fn selected_value_paths_follow_nested_get_field_through_a_projected_scan() {
-    let scan = scan(Some(vec![1, 0]));
-    assert_eq!(
-        paths(&scan, &[get(get(col("value"), &["call"]), &["A", "x"])]),
-        Some(vec![vec![1, 0, 0]])
-    );
-}
-
-#[test]
-fn selected_value_paths_keep_arbitrary_whole_value_consumers() {
-    let scan = scan(None);
-    assert_eq!(paths(&scan, &[get(col("value"), &["address"]), col("value").is_null()]), None);
-}
-
-#[test]
-fn selected_value_paths_skip_value_for_envelope_only_projection() {
-    let scan = scan(None);
-    assert_eq!(paths(&scan, &[col("block")]), Some(Vec::new()));
+    assert_eq!(paths(&[get(col("value"), &["address"]), col("value").is_null()]), None);
+    assert_eq!(paths(&[col("block")]), Some(Vec::new()));
 }
 
 #[test]

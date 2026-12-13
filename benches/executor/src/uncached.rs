@@ -11,7 +11,7 @@ const CALLS: u32 = 1;
 
 pub(crate) fn run() {
     for heap_pages in [0, HEAP_PAGES] {
-        let executor = Executor::new(heap_pages, LIVE, KEPT, None).unwrap();
+        let executor = Executor::try_new(heap_pages, LIVE, KEPT, None).unwrap();
         let heap = HeapAllocStrategy::Static { extra_pages: heap_pages };
         let sdk = WasmExecutor::<HostFunctions>::builder()
             .with_onchain_heap_alloc_strategy(heap)

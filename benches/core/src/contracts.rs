@@ -141,5 +141,5 @@ fn declarations(left: &PortableRegistry, right: &PortableRegistry) -> bool {
 
 fn schema(types: PortableRegistry, id: u32, identity: [u8; 32]) -> Schema {
     let metadata = crate::columns::metadata(types);
-    Schema::new(Arc::new(metadata), &identity, &[("value", id)]).unwrap()
+    Schema::try_new(Arc::new(metadata), &identity, &[("value", id)]).unwrap()
 }

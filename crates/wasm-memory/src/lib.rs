@@ -31,6 +31,7 @@
 )]
 
 use core::ptr::NonNull;
+
 use wasmtime::{
     Caller, Extern, Func, Global, Instance, InstancePre, Memory, Store, TypedFunc, Val, WasmParams,
     WasmResults,
@@ -72,11 +73,6 @@ pub struct FixedStore<T: 'static> {
 impl<T: 'static> FixedStore<T> {
     /// Instantiates `pre` once in a fresh store and binds its exported fixed-size linear memory
     /// `memory_export`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InstantiateError`] if instantiation fails, `memory_export` is absent or not a
-    /// linear memory, or the memory is growable.
     pub fn instantiate(
         pre: &InstancePre<Bound<T>>,
         memory_export: &str,
@@ -108,22 +104,6 @@ impl<T: 'static> FixedStore<T> {
         &self.store.data().data
     }
 
-    /// Returns a mutable reference to the store's caller state.
-    #[inline]
-    pub fn data_mut(&mut self) -> &mut T {
-        &mut self.store.data_mut().data
-    }
-
-    /// Looks up export `name` on the store's instance.
-    pub fn export(&mut self, name: &str) -> Option<Extern> {
-        self.instance.get_export(&mut self.store, name)
-    }
-
-    /// Reads the current value of `global`.
-    pub fn global_get(&mut self, global: &Global) -> Val {
-        global.get(&mut self.store)
-    }
-
     /// Type-checks `func` against `(Params) -> Results`.
     ///
     /// # Errors
@@ -141,6 +121,22 @@ impl<T: 'static> FixedStore<T> {
     #[must_use]
     pub fn memory(&self) -> &[u8] {
         self.memory.data(&self.store)
+    }
+
+    /// Returns a mutable reference to the store's caller state.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut T {
+        &mut self.store.data_mut().data
+    }
+
+    /// Looks up export `name` on the store's instance.
+    pub fn export(&mut self, name: &str) -> Option<Extern> {
+        self.instance.get_export(&mut self.store, name)
+    }
+
+    /// Reads the current value of `global`.
+    pub fn global_get(&mut self, global: &Global) -> Val {
+        global.get(&mut self.store)
     }
 
     /// Returns a mutable slice of the bound linear memory.
@@ -172,7 +168,7 @@ pub fn memory_and_data_mut<'caller, T: 'static>(
     let bound = caller.data_mut();
     let bytes = match bound.view {
         Some(view) => {
-            // SAFETY: By the crate-level soundness invariant, `view` was bound in this store and
+            // SAFETY: by the crate-level soundness invariant, `view` was bound in this store and
             // cannot outlive it (`wasmtime-50.0.3/src/runtime/store.rs:141-143,2496-2541`,
             // `vm/instance/allocator/pooling.rs:674-700`). `Extern::into_memory()` rejects shared
             // memories (`externals.rs:134-137`), `Memory::limit_new` allocates `minimum` bytes
@@ -193,9 +189,11 @@ pub fn memory_and_data_mut<'caller, T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Bound, FixedStore, InstantiateError, memory_and_data_mut};
     use core::assert_matches;
+
     use wasmtime::{Caller, Engine, Linker, Module};
+
+    use crate::{Bound, FixedStore, InstantiateError, memory_and_data_mut};
 
     #[test]
     fn instantiate_rejects_growable_memory() {

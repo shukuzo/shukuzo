@@ -135,7 +135,8 @@ impl tracing::Subscriber for Information {
 /// Each recorded block, under the chain spec's substitute where it applies and without its seal.
 fn execute() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, Some(directory.path())).expect("executor");
+    let executor =
+        Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(directory.path())).expect("executor");
     let substitutes = recordings::substitutes();
     for recorded in recordings::recordings() {
         let backend: TrieBackend<MemoryDB<BlakeTwo256>, BlakeTwo256> =

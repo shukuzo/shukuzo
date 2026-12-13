@@ -39,13 +39,13 @@ pub(crate) fn run() {
     let cache = directory.path();
 
     bench("create an executor", 10, || {
-        Executor::new(HEAP_PAGES, LIVE, KEPT, None).expect("executor")
+        Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).expect("executor")
     });
     bench("create the SDK executor", 10, sdk);
     let (smallest, largest) = (codes.first_key_value(), codes.last_key_value());
     for (spec, code) in [smallest, largest].into_iter().flatten() {
         bench(&format!("compile the spec {spec} runtime"), 1, || {
-            let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None);
+            let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None);
             let version = executor.expect("executor").runtime_version(&mut ext, &runtime(code));
             assert_eq!(version.expect("version").spec_version, *spec);
         });
@@ -56,12 +56,12 @@ pub(crate) fn run() {
         });
     }
     if let Some((spec, code)) = largest {
-        let _ = Executor::new(HEAP_PAGES, LIVE, KEPT, Some(cache))
+        let _ = Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache))
             .expect("executor")
             .runtime_version(&mut ext, &runtime(code))
             .expect("version");
         bench(&format!("load the spec {spec} runtime from the compile cache"), 3, || {
-            Executor::new(HEAP_PAGES, LIVE, KEPT, Some(cache))
+            Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache))
                 .expect("executor")
                 .runtime_version(&mut ext, &runtime(code))
                 .expect("version")
@@ -69,7 +69,7 @@ pub(crate) fn run() {
         preparation(*spec, &code.0, cache);
     }
 
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, Some(cache)).expect("executor");
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache)).expect("executor");
     let sdk = sdk();
     for (newest, (spec, code)) in codes.iter().rev().take(2).enumerate() {
         let code = runtime(code);

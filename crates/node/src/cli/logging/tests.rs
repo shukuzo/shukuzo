@@ -164,72 +164,6 @@ fn typed_events_escape_their_values() {
     assert!(written.contains("Query status="), "{written}");
 }
 
-#[test]
-fn typed_events_keep_native_target_and_level_filtering() {
-    let buffer = Buffer::default();
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("off,shukuzo::query=info,shukuzo::node=error"))
-        .with(output(buffer.clone()));
-    shukuzo_test_support::capture::scope(subscriber, || {
-        event::Ending::Query { status: "ready" }.emit();
-        event::Ending::Stopping { signal: "interrupt" }.emit();
-        event::Ending::Failed { error: "disk full", status: 1 }.emit();
-    });
-    let bytes = buffer.0.lock();
-    let written = core::str::from_utf8(&bytes).unwrap();
-    let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines.len(), 1, "{written}");
-    assert!(lines[0].contains("ERROR shukuzo::node: Failed "), "{written}");
-    drop(bytes);
-
-    let debug_buffer = Buffer::default();
-    let debug_subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("off,shukuzo::query=debug"))
-        .with(output(debug_buffer.clone()));
-    shukuzo_test_support::capture::scope(debug_subscriber, || {
-        event::Ending::Query { status: "ready" }.emit();
-        event::Ending::Failed { error: "disk full", status: 1 }.emit();
-    });
-    let bytes = debug_buffer.0.lock();
-    let written = core::str::from_utf8(&bytes).unwrap();
-    let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines.len(), 1, "{written}");
-    assert!(lines[0].contains("DEBUG shukuzo::query: Query "), "{written}");
-}
-
-/// The public listeners' warning states that they have no authentication and no encryption and
-/// that a proxy must provide both.
-#[test]
-fn public_listeners_warning_names_the_proxy() {
-    let written = capture(|| {
-        event::Serving::Public { addresses: "0.0.0.0:8815" }.emit();
-    });
-    assert!(written.contains(" WARN "), "{written}");
-    assert!(
-        written.trim_end().ends_with(
-            "Public addresses=\"0.0.0.0:8815\" authentication=\"none\" encryption=\"none\" \
-             proxy=\"required\""
-        ),
-        "{written}"
-    );
-}
-
-/// The hard fork's line names the start that continues the node, with the restart policies that
-/// make it.
-#[test]
-fn crossed_names_the_restart() {
-    let written = capture(|| {
-        event::Ending::Crossed { set: 7, block: 2 }.emit();
-    });
-    assert!(
-        written.trim_end().ends_with(
-            " INFO shukuzo::node: Crossed set=7 block=2 action=\"start again, as systemd \
-             Restart=always or docker --restart unless-stopped does\""
-        ),
-        "{written}"
-    );
-}
-
 /// Every line names its target, an SDK line's among them, which names its crate.
 #[test]
 fn lines_keep_sdk_targets() {
@@ -266,6 +200,8 @@ fn every_event_states_its_fields() {
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
         event::Network::Connected { peers: 1, ms: None }.emit();
         event::Network::Live { best: 11, finalized: 9 }.emit();
+        event::Serving::Public { addresses: "0.0.0.0:8815" }.emit();
+        event::Ending::Crossed { set: 7, block: 2 }.emit();
         event::Serving::History { from: 0, to: 9_691_135 }.emit();
         event::Serving::Unserved { range: 2, bytes: 4_294_967_296 }.emit();
         event::Warp::Proof { block: 9, ms: 4800 }.emit();
@@ -309,6 +245,8 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",
             " INFO shukuzo::sync: Live best=11 finalized=9",
+            " WARN shukuzo::serve: Public addresses=\"0.0.0.0:8815\" authentication=\"none\" encryption=\"none\" proxy=\"required\"",
+            " INFO shukuzo::node: Crossed set=7 block=2 action=\"start again, as systemd Restart=always or docker --restart unless-stopped does\"",
             " INFO shukuzo::serve: History from=0 to=9691135",
             " WARN shukuzo::serve: Unserved range=2 bytes=4294967296",
             " INFO shukuzo::sync: Warp phase=\"finality proofs verified\" block=9 ms=4800",
@@ -383,7 +321,10 @@ fn logger_initialization_uses_directives() {
             let case = case.to_str().unwrap();
             let mut arguments = vec!["shukuzo", "--chain=chain.json"];
             if case == "command" {
-                arguments.extend(["--log", ",shukuzo=debug,sc_network=error,"]);
+                arguments.extend([
+                    "--log",
+                    ",shukuzo=debug,sc_network=error,shukuzo::query=debug,shukuzo::node=off,",
+                ]);
             }
             let arguments: Vec<std::ffi::OsString> =
                 arguments.into_iter().map(Into::into).collect();
@@ -399,6 +340,9 @@ fn logger_initialization_uses_directives() {
                 return;
             }
             initialized.unwrap();
+            event::Ending::Query { status: "ready" }.emit();
+            event::Ending::Stopping { signal: "interrupt" }.emit();
+            event::Ending::Failed { error: "disk full", status: 1 }.emit();
             tracing::debug!(target: "shukuzo", "logging_debug");
             tracing::info!(target: "shukuzo", "logging_info");
             tracing::error!(target: "shukuzo", "logging_error");
@@ -425,7 +369,10 @@ fn logger_initialization_uses_directives() {
                 .stdout(Stdio::null())
                 .stderr(stderr);
             if matches!(case, "environment" | "command") {
-                let _ = process.env("RUST_LOG", ",shukuzo=error,sc_network=info,");
+                let _ = process.env(
+                    "RUST_LOG",
+                    ",shukuzo=error,sc_network=info,shukuzo::query=info,shukuzo::node=error,",
+                );
             } else if case == "invalid_environment" {
                 let _ = process.env("RUST_LOG", "shukuzo=invalid");
             }
@@ -438,7 +385,10 @@ fn logger_initialization_uses_directives() {
                 assert!(text.is_empty(), "{case}: {text}");
                 continue;
             }
-            for (message, enabled) in [
+            let messages = [
+                ("DEBUG shukuzo::query: Query ", case == "command"),
+                ("ERROR shukuzo::node: Failed ", case != "command"),
+                ("INFO shukuzo::node: Stopping ", case == "default"),
                 ("logging_debug", case == "command"),
                 ("logging_info", case != "environment"),
                 ("logging_error", true),
@@ -446,8 +396,18 @@ fn logger_initialization_uses_directives() {
                 ("logging_sdk_warn", case != "command"),
                 ("logging_sdk_error", true),
                 ("logging_disabled", false),
-            ] {
-                assert_eq!(text.contains(message), enabled, "{case}: {message}: {text}");
+            ];
+            assert_eq!(
+                text.lines().count(),
+                messages.iter().filter(|(_, enabled)| *enabled).count(),
+                "{case}: {text}"
+            );
+            for (message, enabled) in messages {
+                assert_eq!(
+                    text.matches(message).count(),
+                    usize::from(enabled),
+                    "{case}: {message}: {text}"
+                );
             }
             assert!(!text.contains('\u{1b}'), "{case}: {text}");
             for line in text.lines().filter(|line| line.contains("logging_")) {

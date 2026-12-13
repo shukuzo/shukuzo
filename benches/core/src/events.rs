@@ -70,9 +70,9 @@ pub(crate) fn run() {
         TypeDef::Primitive(scale_info::TypeDefPrimitive::U32)
     ));
     let records_schema =
-        Schema::new(Arc::clone(&metadata), &identity, &[("record", record_id)]).unwrap();
+        Schema::try_new(Arc::clone(&metadata), &identity, &[("record", record_id)]).unwrap();
     let values_schema =
-        Schema::new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap();
+        Schema::try_new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap();
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
         let block: serde_json::Value =
             serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
@@ -95,7 +95,7 @@ pub(crate) fn run() {
             whole.extend(chunks.iter().flat_map(|chunk| chunk.iter()).copied());
             for is_whole in [false, true] {
                 let schema = if is_whole { &values_schema } else { &records_schema };
-                let program = Program::new(schema, 0).unwrap();
+                let program = Program::try_new(schema, 0).unwrap();
                 let field = program.field();
                 let record_field = if is_whole {
                     let DataType::List(item) = field.data_type() else {

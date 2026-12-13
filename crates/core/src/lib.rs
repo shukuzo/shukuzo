@@ -20,24 +20,15 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, missing_debug_implementations)]
-/// The block and header types of the chain.
+
 pub mod block;
-/// SCALE values decoded into Arrow columns through runtime metadata.
 pub mod decode;
-/// Arrow rows encoded back into canonical SCALE values.
 pub mod encode;
-/// The classes of failure callers act on, and the rendering of a cause chain.
 pub mod error;
-/// Extrinsic decoding and the Arrow table of a block's extrinsics.
 pub mod extrinsic;
 pub mod identifier;
-/// Byte limits and ownership of charged allocations.
 pub mod memory;
-/// Merkle values: trie nodes, state roots and the proofs that commit a state.
 pub mod merkle;
-/// Bounded SCALE decoding: the decode limits and the refusals of a decode.
 pub mod scale;
-/// Arrow schemas that runtime metadata gives portable types.
 pub mod schema;
-/// Storage keys decoded into typed Arrow key columns.
 pub mod storage;

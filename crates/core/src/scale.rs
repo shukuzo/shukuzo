@@ -1,3 +1,5 @@
+//! Bounds memory use and nesting depth during SCALE decoding.
+
 use core::fmt;
 
 use parity_scale_codec::{Decode, DecodeLimit as _, Input, MemTrackingInput};
@@ -189,7 +191,6 @@ mod tests {
     use parity_scale_codec::{Compact, Encode as _};
 
     use super::*;
-    use crate::error::report;
     use crate::memory::{Budget, MemoryError};
 
     #[test]
@@ -197,7 +198,7 @@ mod tests {
         let error = decode_all::<u16>(&[1, 0, 9, 9]).unwrap_err();
         assert_eq!(error, ScaleError::UnexpectedBytes { count: 2 });
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(report(&error), "SCALE value is followed by 2 trailing bytes");
+        assert_eq!(crate::error::report(&error), "SCALE value is followed by 2 trailing bytes");
         let mapped = Cell::new(0);
         let error = decode_all_with::<u16, _, _, _>(
             &[1, 0, 9, 9],
@@ -220,7 +221,7 @@ mod tests {
         };
         let error = ScaleError::Decode(source.clone());
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(report(&error), format!("SCALE value does not decode: {source}"));
+        assert_eq!(crate::error::report(&error), format!("SCALE value does not decode: {source}"));
     }
 
     #[derive(Debug)]
@@ -247,9 +248,9 @@ mod tests {
         }
     }
 
+    const CAPACITY: usize = 8;
     #[test]
     fn counted_decoding_keeps_the_exclusive_limit_and_codec_cause() {
-        const CAPACITY: usize = 8;
         let value = vec![7_u8; CAPACITY];
         let mut encoded = value.encode();
         encoded.push(0);

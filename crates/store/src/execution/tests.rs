@@ -1098,7 +1098,7 @@ fn pruning_window_reads_its_executed_prefix() {
     );
     {
         let current = store.core().published.load_full();
-        assert!(crate::store::require_kept(&current.published.states(4), &(3..=3)).is_err());
+        assert!(crate::availability::require_kept(&current.published.states(4), &(3..=3)).is_err());
     }
     assert!(rows(&store, crate::store::PENDING).keys().any(|(_, from)| *from == 3));
     let public = store.availability(3..=3, 4).unwrap();

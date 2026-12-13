@@ -297,7 +297,7 @@ fn executor(
     else {
         return Err(refused(config));
     };
-    Executor::new(HEAP_PAGES, instances, runtimes, cache_path)
+    Executor::try_new(HEAP_PAGES, instances, runtimes, cache_path)
 }
 
 /// The error of an executor setting outside 1 to `u32::MAX`.

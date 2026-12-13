@@ -1,13 +1,13 @@
 use core::ops::ControlFlow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::vectors::protected;
-use std::collections::BTreeSet;
-use std::sync::Arc;
 
 /// The account values and the values of every type in the event records of Finney blocks
 /// 8,870,129, 8,870,204 and 8,874,603, as `state_getStorage` of `System.Events` at each block
@@ -19,7 +19,7 @@ use std::sync::Arc;
 fn finney_event_scans_report_every_value_of_their_types() {
     let metadata = Arc::new(
         RuntimeMetadataPrefixed::decode_all(
-            &mut protected("shapes/finney/metadata.scale").as_slice(),
+            &mut shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale").as_slice(),
         )
         .unwrap(),
     );
@@ -29,7 +29,7 @@ fn finney_event_scans_report_every_value_of_their_types() {
     else {
         panic!("events sequence")
     };
-    let schema = Schema::new(
+    let schema = Schema::try_new(
         Arc::clone(&metadata),
         &crate::support::schema::IDENTITY,
         &[("record", sequence.type_param.id)],
@@ -95,8 +95,10 @@ fn finney_event_scans_report_every_value_of_their_types() {
     for (types, blocks) in recorded {
         let program = Program::scanner(&schema, 0, types, &mut Charge::default()).unwrap();
         for (number, records, reported, digest) in blocks {
-            let block: serde_json::Value =
-                serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+            let block: serde_json::Value = serde_json::from_slice(
+                &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
+            )
+            .unwrap();
             let bytes = hex::decode(block["events"].as_str().unwrap()).unwrap();
             let mut input = bytes.as_slice();
             let count = Compact::<u32>::decode(&mut input).unwrap().0;
@@ -123,7 +125,7 @@ fn finney_event_scans_report_every_value_of_their_types() {
                     },
                 )
                 .unwrap();
-            assert_eq!(cursor, [0u8; 0]);
+            assert_eq!(cursor, [0_u8; 0]);
             assert_eq!(
                 (records_seen, reports, hex::encode(sp_crypto_hashing::blake2_256(&encoded)),),
                 (records, reported, digest.to_owned())

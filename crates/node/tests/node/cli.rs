@@ -5,6 +5,7 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use std::ffi::OsString;
 
 use sc_network::config::SyncMode;
+use sc_service::config::MultiaddrWithPeerId;
 use shukuzo_node::cli::options::{Decided, Misuse, Takes};
 use shukuzo_node::cli::pruning::{self, Existence, Mode, Retention};
 use shukuzo_node::cli::{self, Chain, Command, Interfaces, Metrics};
@@ -185,6 +186,15 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
             },
         ),
     ];
+    let configure = |run: &cli::Run, document: &[u8], cpus| {
+        cli::configuration(
+            run,
+            cli::chain_spec(document).unwrap(),
+            NonZeroUsize::new(cpus).unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+    };
     let document = Chain::Finney.document().unwrap();
     for (name, arguments, expected) in cases {
         let line = [&["shukuzo"][..], &arguments].concat();
@@ -197,19 +207,41 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         assert_eq!(run.pruning.archive(), expected.states == Some(Mode::Archive), "{name}");
         assert_eq!(run.metrics, Metrics::Served, "{name}");
         assert_eq!(run.bootnodes.len(), 1, "{name}");
-        let config = cli::configuration(
-            &run,
-            cli::chain_spec(&document).unwrap(),
-            NonZeroUsize::new(8).unwrap(),
-            tokio::runtime::Handle::current(),
-        )
-        .unwrap();
+        let config = configure(&run, &document, 8);
         assert_eq!(config.network.sync_mode, expected.sync, "{name}");
         assert_eq!(config.rpc.cors, None, "{name}");
         assert!(config.network.boot_nodes.iter().any(|node| node.to_string() == BOOTNODE));
         assert!(config.rpc.rate_limit.is_none(), "{name}");
         // reason: Finney's largest answers, `getAllMechagraphs` at 22.4 MB among them, fit.
         assert!(config.rpc.max_response_size >= 22, "{name}");
+    }
+
+    let input = shukuzo_test_support::spec::finney(&[]);
+    let spec: serde_json::Value = serde_json::from_slice(&input).unwrap();
+    let bootnodes: Vec<MultiaddrWithPeerId> = spec["bootNodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|address| address.as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_ne!(bootnodes, []);
+    let peer: MultiaddrWithPeerId =
+        "/ip4/127.0.0.1/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp"
+            .parse()
+            .unwrap();
+    assert!(!bootnodes.contains(&peer));
+    let explicit = format!("--bootnodes={peer}");
+    for arguments in [&[][..], &[explicit.as_str()][..]] {
+        let line =
+            [&["shukuzo", chain, "--base-path=/data", "--no-prometheus"][..], arguments].concat();
+        let Command::Run(run) = parse(&line).unwrap().command else {
+            panic!("the service command")
+        };
+        let mut expected = bootnodes.clone();
+        if !arguments.is_empty() {
+            expected.push(peer.clone());
+        }
+        assert_eq!(configure(&run, &input, 2).network.boot_nodes, expected, "{arguments:?}");
     }
 }
 

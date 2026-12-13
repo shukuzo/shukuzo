@@ -1,3 +1,5 @@
+//! Classifies failures and renders their cause chains.
+
 use core::fmt::Write as _;
 
 /// The classes callers act on differently.
@@ -16,9 +18,9 @@ pub fn report(error: &(dyn core::error::Error + 'static)) -> String {
     joined(core::iter::successors(Some(error), |&layer| layer.source()).map(render))
 }
 
+const SEPARATOR: &str = ": ";
 /// Joins the layers outermost first, omitting a cause already shown as a complete layer.
 pub fn joined<Layers: Iterator<Item = String>>(layers: Layers) -> String {
-    const SEPARATOR: &str = ": ";
     let mut message = String::new();
     for text in layers {
         if let Some(prefix) = message.strip_suffix(&text)

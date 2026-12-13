@@ -1,8 +1,9 @@
-use crate::decode::program::Program;
-use crate::schema::{Mapping, Schema};
 use arrow::datatypes::{DataType, FieldRef};
 use scale_info::form::PortableForm;
 use scale_info::{Path, Type, TypeDef, TypeInfo as _};
+
+use crate::decode::program::Program;
+use crate::schema::{Mapping, Schema};
 
 /// An accepted account declaration.
 #[derive(Debug)]
@@ -94,7 +95,7 @@ fn multi_address(schema: &Schema, ty: &Type<PortableForm>) -> Option<Account> {
             4 => {
                 matches!(schema.mapping(member_id), Mapping::Bytes { element: _, length: Some(20) })
             }
-            // reason: MultiAddress::type_info defines exactly these five SCALE indices.
+            // reason: the five SCALE indices are exactly those in `MultiAddress::type_info`.
             _ => unreachable!("SDK MultiAddress variant"),
         };
         if !matches {
@@ -104,10 +105,10 @@ fn multi_address(schema: &Schema, ty: &Type<PortableForm>) -> Option<Account> {
     let encoding = match fixed_width(schema, account.id) {
         Some(width) => Encoding::Fixed(width),
         None => Encoding::Walked(
-            Program::new(&schema.select(&[("account", account.id)]).ok()?, 0).ok()?,
+            Program::try_new(&schema.select(&[("account", account.id)]).ok()?, 0).ok()?,
         ),
     };
-    // reason: Schema orders variants by SCALE index, and SDK Id is index zero.
+    // reason: the schema orders variants by SCALE index, and SDK Id is index zero.
     Some(Account {
         id: account.id,
         fields: vec![1, 0, 0],

@@ -277,8 +277,8 @@ impl Selected {
 
     pub(crate) fn size(&self) -> usize {
         match self {
-            Self::Storage { program } => program.size(),
-            Self::Extrinsics { selection } => selection.size(),
+            Self::Storage { program } => program.retained_bytes(),
+            Self::Extrinsics { selection } => selection.retained_bytes(),
         }
     }
 
@@ -485,7 +485,7 @@ impl Storage {
         info: &StorageInfo<'_, u32>,
     ) -> Result<Self, StoreError> {
         let (identity, metadata) = runtime;
-        let types = schema::Schema::new(metadata, &identity, &[])?;
+        let types = schema::Schema::try_new(metadata, &identity, &[])?;
         Self::prepared(&types, info, None)
     }
 
@@ -535,7 +535,7 @@ impl Storage {
         fields.push(Arc::new(value));
         let fields = Arc::new(arrow::datatypes::Schema::new(fields));
         let programs: Result<Vec<Program>, _> =
-            (0..types.columns().len()).map(|column| Program::new(&types, column)).collect();
+            (0..types.columns().len()).map(|column| Program::try_new(&types, column)).collect();
         let programs = programs?;
         Ok(Self { types, info: info.clone().into_owned(), hashers, fields, programs })
     }

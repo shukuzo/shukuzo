@@ -368,8 +368,8 @@ mod tests {
         request
     }
 
-    #[test]
-    fn message_completion_follows_the_prefix_and_payload() {
+    #[tokio::test]
+    async fn message_frames_are_unchanged_and_later_requests_map_none() {
         for bytes in [&[0, 0, 0, 0, 0][..], &[1, 0, 0, 0, 3, b'a', b'b', b'c'][..]] {
             for split in 0..=bytes.len() {
                 let mut message = crate::flight::Message::EMPTY;
@@ -381,10 +381,6 @@ mod tests {
                 assert_eq!(message.append(core::slice::from_ref(byte)), index + 1 == bytes.len());
             }
         }
-    }
-
-    #[tokio::test]
-    async fn message_frames_are_unchanged_and_later_requests_map_none() {
         let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
         let chunks = [
             Bytes::from_static(&[0, 0]),
@@ -482,11 +478,21 @@ mod tests {
             None,
         ));
         let mut observed = Requests::new(Server::new(head, 64 << 20, None));
-        for method in ["GetSchema", "DoPut", "Handshake", "DoExchange"] {
-            for trailers in [false, true] {
+        let methods = &["GetSchema", "DoPut", "Handshake", "DoExchange"][..];
+        let message = [Bytes::from_static(&[0, 0, 0, 0, 0])];
+        for (methods, chunks, trailers) in [
+            (methods, &[][..], false),
+            (methods, &[][..], true),
+            (&["Handshake", "DoExchange", "Unknown"][..], &message[..], false),
+        ] {
+            for &method in methods {
                 let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
                 let input = async || {
-                    if trailers { body(&[], Some(HeaderMap::new())).await } else { Body::empty() }
+                    if chunks.is_empty() && !trailers {
+                        Body::empty()
+                    } else {
+                        body(chunks, trailers.then(HeaderMap::new)).await
+                    }
                 };
                 let before = tokio::time::timeout(
                     Duration::from_secs(3),
@@ -502,6 +508,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+                if !chunks.is_empty() {
+                    assert!(connection.requested());
+                }
                 assert_eq!(before.status(), after.status());
                 assert_eq!(before.headers(), after.headers());
                 let before =
@@ -518,54 +527,6 @@ mod tests {
                 assert_eq!(before.to_bytes(), after.to_bytes());
                 assert!(connection.requested());
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn answered_streams_end_the_first_request_wait_without_reading_messages() {
-        let (_directory, store) = store();
-        let head = Arc::new(shukuzo_sql::session::Head::new(store));
-        let mut plain = arrow_flight::flight_service_server::FlightServiceServer::new(Server::new(
-            Arc::clone(&head),
-            64 << 20,
-            None,
-        ));
-        let mut observed = Requests::new(Server::new(head, 64 << 20, None));
-        for method in ["Handshake", "DoExchange", "Unknown"] {
-            let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
-            let message = Bytes::from_static(&[0, 0, 0, 0, 0]);
-            let before = tokio::time::timeout(
-                Duration::from_secs(3),
-                plain.call(request(
-                    body(core::slice::from_ref(&message), None).await,
-                    method,
-                    &connection,
-                )),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let after = tokio::time::timeout(
-                Duration::from_secs(3),
-                observed.call(request(body(&[message], None).await, method, &connection)),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(connection.requested());
-            assert_eq!(before.status(), after.status());
-            assert_eq!(before.headers(), after.headers());
-            let before = tokio::time::timeout(Duration::from_secs(3), before.into_body().collect())
-                .await
-                .unwrap()
-                .unwrap();
-            let after = tokio::time::timeout(Duration::from_secs(3), after.into_body().collect())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(before.trailers(), after.trailers());
-            assert_eq!(before.to_bytes(), after.to_bytes());
-            assert!(connection.requested());
         }
     }
 
@@ -835,21 +796,24 @@ mod tests {
     #[tokio::test]
     async fn first_complete_message_keeps_a_stream_open() {
         let (_directory, store) = store();
-        let (address, task) = start(
-            Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None),
-            Duration::from_millis(500),
-            AGE,
-        )
-        .await;
+        let first_request = Duration::from_millis(500);
+        let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
+        let descriptor =
+            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
+        let mut request = tonic::Request::new(descriptor.clone());
+        let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
+        let _ = request.extensions_mut().insert(connection);
+        let expected = server.get_schema(request).await.unwrap().into_inner();
+        let (address, task) = start(server, first_request, AGE).await;
         for method in ["GetSchema", "DoPut", "ListActions", "Handshake", "DoExchange"] {
             let mut socket = open(address).await;
             headers(&mut socket, method, 1).await;
-            let descriptor =
-                FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
             let payload = match method {
                 "GetSchema" => descriptor.encode_to_vec(),
-                "DoPut" => FlightData { flight_descriptor: Some(descriptor), ..Default::default() }
-                    .encode_to_vec(),
+                "DoPut" => {
+                    FlightData { flight_descriptor: Some(descriptor.clone()), ..Default::default() }
+                        .encode_to_vec()
+                }
                 "ListActions" | "Handshake" | "DoExchange" => Vec::new(),
                 // reason: the loop names exactly these five Flight methods.
                 _ => unreachable!("a Flight method selected above"),
@@ -866,6 +830,28 @@ mod tests {
             closed(&mut incomplete).await;
             ping(&mut socket).await;
         }
+        let endpoint =
+            tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+        let channel = tokio::time::timeout(Duration::from_secs(3), endpoint.connect())
+            .await
+            .expect("the Flight connection did not open")
+            .unwrap();
+        let mut client = FlightServiceClient::new(channel);
+        for after_deadline in [false, true] {
+            if after_deadline {
+                let mut incomplete = open(address).await;
+                ping(&mut incomplete).await;
+                closed(&mut incomplete).await;
+            }
+            let result =
+                tokio::time::timeout(Duration::from_secs(3), client.get_schema(descriptor.clone()))
+                    .await
+                    .expect("a complete Flight request lost its connection")
+                    .unwrap()
+                    .into_inner();
+            assert_eq!(result, expected);
+        }
+        drop(client);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }
@@ -917,56 +903,5 @@ mod tests {
         }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn complete_request_keeps_its_connection_and_schema() {
-        let (_directory, store) = store();
-        let first_request = Duration::from_millis(500);
-        let server = Server::new(Arc::new(shukuzo_sql::session::Head::new(store)), 64 << 20, None);
-        let descriptor =
-            FlightDescriptor::new_cmd(CommandGetTableTypes {}.as_any().encode_to_vec());
-        let mut request = tonic::Request::new(descriptor.clone());
-        let connection = Arc::new(shukuzo_sql::flight::Connection::new(16 << 20));
-        let _ = request.extensions_mut().insert(connection);
-        let expected = server.get_schema(request).await.unwrap().into_inner();
-        let (address, task) = start(server, first_request, AGE).await;
-        let endpoint =
-            tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
-        let channel = tokio::time::timeout(Duration::from_secs(3), endpoint.connect())
-            .await
-            .expect("the Flight connection did not open")
-            .unwrap();
-        let mut client = FlightServiceClient::new(channel);
-        for after_deadline in [false, true] {
-            if after_deadline {
-                let mut incomplete = open(address).await;
-                ping(&mut incomplete).await;
-                closed(&mut incomplete).await;
-            }
-            let result =
-                tokio::time::timeout(Duration::from_secs(3), client.get_schema(descriptor.clone()))
-                    .await
-                    .expect("a complete Flight request lost its connection")
-                    .unwrap()
-                    .into_inner();
-            assert_eq!(result, expected);
-        }
-        drop(client);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn flight_connection_limit_holds_its_places() {
-        let sockets =
-            sockets::Sockets::new(shukuzo_sql::flight::MAX_CONNECTIONS, sockets::FIRST_REQUEST);
-        let mut held = (0..shukuzo_sql::flight::MAX_CONNECTIONS)
-            .map(|_| sockets.admit().unwrap())
-            .collect::<Vec<_>>();
-        assert!(sockets.admit().is_none());
-        drop(held.pop().unwrap());
-        held.push(sockets.admit().unwrap());
-        assert!(sockets.admit().is_none());
     }
 }

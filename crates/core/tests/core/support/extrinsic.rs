@@ -1,14 +1,15 @@
 //! A decoded extrinsic row encoded back to its canonical length-prefixed bytes, so a test proves
 //! the row keeps every byte of the extrinsic it was decoded from.
 
+use core::ops::Range;
+use std::collections::BTreeMap;
+
 use arrow::array::{Array, AsArray as _};
 use arrow::datatypes::{DataType, UInt8Type};
-use core::ops::Range;
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::encode::{self, EncodeError};
 use shukuzo_core::extrinsic::table::Table;
 use sp_runtime::generic::Preamble;
-use std::collections::BTreeMap;
 
 /// The encoder of `value`'s rows, each a complete extrinsic of `table`'s Arrow value.
 pub fn encode<'a>(

@@ -4,16 +4,16 @@
 
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_executor::RuntimeVersionOf;
 use sp_core::offchain::{DbExternalities, OffchainDbExt, StorageKind};
 use sp_core::traits::{CallContext, CodeExecutor, ReadRuntimeVersionExt, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
-use std::sync::Arc;
 
-use crate::crafted::answering;
-use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version};
+use crate::wasm;
 
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("two is not zero");
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("one is not zero");
@@ -52,13 +52,13 @@ impl DbExternalities for Hook {
                 gate.wait().expect("paired calls entered");
                 let _ = inside.fetch_sub(1, Ordering::SeqCst);
             }
-            (Self::Preparation { gate, holds, .. }, b"hold") => {
+            (Self::Preparation { gate, holds, counted: _ }, b"hold") => {
                 if holds.swap(false, Ordering::SeqCst) {
                     gate.wait().expect("preparation entered");
                     gate.wait().expect("preparation released");
                 }
             }
-            (Self::Preparation { counted, .. }, b"count") => {
+            (Self::Preparation { counted, gate: _, holds: _ }, b"count") => {
                 let _ = counted.fetch_add(1, Ordering::SeqCst);
             }
             (Self::Wait(gate), b"wait") => {
@@ -71,7 +71,7 @@ impl DbExternalities for Hook {
 }
 
 fn bounded() -> shukuzo_executor::Executor {
-    shukuzo_executor::Executor::new(crate::HEAP_PAGES, TWO, ONE, Some(&crate::cache()))
+    shukuzo_executor::Executor::try_new(crate::HEAP_PAGES, TWO, ONE, Some(&crate::cache()))
         .expect("executor")
 }
 
@@ -88,7 +88,7 @@ const PAIR_CALL: &str = r#"(func (export "pair") (param i32 i32) (result i64)
 fn calls_beyond_the_instances_wait_and_all_complete() {
     let _pair = Owner(&PAIR);
     let executor = bounded();
-    let wasm = runtime(&[HOOK_IMPORT, MEMORY, HEAP_BASE, PAIR_DATA, PAIR_CALL]);
+    let wasm = wasm::runtime(&[HOOK_IMPORT, wasm::MEMORY, wasm::HEAP_BASE, PAIR_DATA, PAIR_CALL]);
     // All six call at once, so four find both instances taken.
     let start = Arc::new(Gate::new(6));
     let _start = Owner(&start);
@@ -104,7 +104,7 @@ fn calls_beyond_the_instances_wait_and_all_complete() {
                 let mut ext = BasicExternalities::default();
                 ext.register_extension(OffchainDbExt::new(hook));
                 executor
-                    .call(&mut ext, &code(&fetcher, None), "pair", &[], CallContext::Onchain)
+                    .call(&mut ext, &wasm::code(&fetcher, None), "pair", &[], CallContext::Onchain)
                     .0
                     .map_err(Box::new)
             })
@@ -123,13 +123,13 @@ static MEET: Gate = Gate::new(2);
 /// A legacy runtime whose preparation, its one `Core_version` call, counts and, when `held`,
 /// holds.
 fn counted(spec_version: u32, held: bool) -> Vec<u8> {
-    let answer = version(spec_version).encode();
+    let answer = wasm::version(spec_version).encode();
     let bytes: String = answer.iter().map(|byte| format!("\\{byte:02x}")).collect();
     let hold = if held { "(drop (call $hook (i32.const 0) (i64.const 0x400000208)))" } else { "" };
-    legacy(&[
+    wasm::legacy(&[
         HOOK_IMPORT,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         &format!(r#"(data (i32.const 0) "{bytes}")"#),
         r#"(data (i32.const 512) "count")"#,
         r#"(data (i32.const 520) "hold")"#,
@@ -151,7 +151,7 @@ fn version_of<E: RuntimeVersionOf>(
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
     let mut ext = BasicExternalities::default();
     ext.register_extension(OffchainDbExt::new(hook));
-    match executor.runtime_version(&mut ext, &code(&fetcher, None)) {
+    match executor.runtime_version(&mut ext, &wasm::code(&fetcher, None)) {
         Ok(version) => Ok(version.spec_version),
         Err(error) => Err(Box::new(error)),
     }
@@ -202,11 +202,11 @@ static READS: Gate = Gate::new(2);
 #[test]
 fn version_reads_inside_every_instance_complete() {
     let _meeting = Owner(&READS);
-    let reading = runtime(&[
+    let reading = wasm::runtime(&[
         HOOK_IMPORT,
         r#"(import "env" "ext_misc_runtime_version_version_1" (func $version (param i64) (result i64)))"#,
-        MEMORY,
-        HEAP_BASE,
+        wasm::MEMORY,
+        wasm::HEAP_BASE,
         r#"(data (i32.const 0) "wait")"#,
         r#"(func (export "read") (param $ptr i32) (param $len i32) (result i64)
             (drop (call $hook (i32.const 0) (i64.const 0x400000000)))
@@ -215,8 +215,9 @@ fn version_reads_inside_every_instance_complete() {
                     (i64.extend_i32_u (local.get $ptr))
                     (i64.shl (i64.extend_i32_u (local.get $len)) (i64.const 32)))))"#,
     ]);
-    let answered = version(4).encode();
-    let unversioned = legacy(&[MEMORY, HEAP_BASE, &answering(&answered)]);
+    let answered = wasm::version(4).encode();
+    let unversioned =
+        wasm::legacy(&[wasm::MEMORY, wasm::HEAP_BASE, &crate::crafted::answering(&answered)]);
     let expected = Some(answered).encode();
     let ours = bounded();
     let sdk = crate::sdk();
@@ -242,7 +243,13 @@ fn read_in_every_instance<E: CodeExecutor<Error = sc_executor::error::Error>>(
                 ext.register_extension(ReadRuntimeVersionExt::new(executor.clone()));
                 ext.register_extension(OffchainDbExt::new(Hook::Wait(&READS)));
                 executor
-                    .call(&mut ext, &code(&fetcher, None), "read", &data, CallContext::Onchain)
+                    .call(
+                        &mut ext,
+                        &wasm::code(&fetcher, None),
+                        "read",
+                        &data,
+                        CallContext::Onchain,
+                    )
                     .0
                     .map_err(Box::new)
             })

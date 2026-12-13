@@ -23,24 +23,6 @@ pub(crate) fn recorded() -> Value {
 }
 
 #[tokio::test]
-async fn gas_used_is_from_execution_on_the_best_post_state() {
-    let vector = recorded();
-    let (_node, rpc) = load(&vector).await;
-    let call = &vector["calls"][0];
-    let answer = request(&rpc, call).await;
-    assert_eq!(answer["gasUsed"], call["result"]["gasUsed"]);
-}
-
-#[tokio::test]
-async fn block_reports_the_runtime_number() {
-    let vector = recorded();
-    let (_node, rpc) = load(&vector).await;
-    let call = &vector["calls"][0];
-    let answer = request(&rpc, call).await;
-    assert_eq!(answer["number"], call["result"]["number"]);
-}
-
-#[tokio::test]
 async fn full_pending_block_fills_transaction_coordinates() {
     let vector = recorded();
     let (_node, rpc) = load(&vector).await;

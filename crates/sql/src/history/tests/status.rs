@@ -170,6 +170,32 @@ async fn result_status_pinned() {
     assert_eq!(input["to_block"], 3_u64);
     assert!(!input.as_object().unwrap().contains_key("availability"));
 
+    let session = tests::session(&complete, 64 << 20).await;
+    for (sql, count) in [
+        ("WITH unused AS (SELECT * FROM blocks) SELECT 1", 0),
+        ("SELECT number FROM blocks LIMIT 0", 1),
+        ("SELECT b.number FROM blocks b CROSS JOIN blocks c LIMIT 0", 1),
+        (
+            "WITH used AS (SELECT number FROM blocks) SELECT a.number FROM used a CROSS JOIN used b LIMIT 0",
+            1,
+        ),
+        ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT number FROM blocks LIMIT 0", 1),
+    ] {
+        let (plan, statement) =
+            session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        assert!(!statement.inputs.lock().is_empty(), "{sql}");
+        let inputs = crate::status::read(&statement, &plan).unwrap();
+        assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
+        for input in inputs {
+            assert_eq!(input["requested_entries"], serde_json::json!([]), "{sql}");
+            assert_eq!(input["from_block"], 0, "{sql}");
+            assert_eq!(
+                input["to_block"],
+                u64::from(session.tables().head.header().number) + 1,
+                "{sql}"
+            );
+        }
+    }
     for suffix in ["LIMIT 0", "WHERE false"] {
         let sql = format!("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 {suffix}");
         let reader = execute(&store, &head, &sql).await;
@@ -333,37 +359,6 @@ async fn result_status_is_constant_size() {
     // runtimes state equal-width facts.
     assert_eq!(sizes[0], sizes[1], "{sizes:?}");
     assert!(sizes[0] < 1024, "{sizes:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_status_follows_native_view_sources() {
-    let (_directory, store) = tests::genesis_store(2);
-    let session = tests::session(&store, 64 << 20).await;
-    for (sql, count) in [
-        ("WITH unused AS (SELECT * FROM blocks) SELECT 1", 0),
-        ("SELECT number FROM blocks LIMIT 0", 1),
-        ("SELECT b.number FROM blocks b CROSS JOIN blocks c LIMIT 0", 1),
-        (
-            "WITH used AS (SELECT number FROM blocks) SELECT a.number FROM used a CROSS JOIN used b LIMIT 0",
-            1,
-        ),
-        ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT number FROM blocks LIMIT 0", 1),
-    ] {
-        let (plan, statement) =
-            session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
-        assert!(!statement.inputs.lock().is_empty(), "{sql}");
-        let inputs = crate::status::read(&statement, &plan).unwrap();
-        assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
-        for input in inputs {
-            assert_eq!(input["requested_entries"], serde_json::json!([]), "{sql}");
-            assert_eq!(input["from_block"], 0, "{sql}");
-            assert_eq!(
-                input["to_block"],
-                u64::from(session.tables().head.header().number) + 1,
-                "{sql}"
-            );
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

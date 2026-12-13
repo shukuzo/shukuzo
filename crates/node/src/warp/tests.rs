@@ -1508,7 +1508,8 @@ async fn another_connected_peer_takes_over_a_rejected_sdk_download() {
     )));
 }
 
-fn refused_sdk_conversion(block: sc_network_sync::BlockData) {
+#[test]
+fn sdk_block_conversion_bounds_header_allocation() {
     let responses = BlockResponses::new(&Warped::new());
     let request = BlockRequest::<Block> {
         id: 0,
@@ -1517,38 +1518,35 @@ fn refused_sdk_conversion(block: sc_network_sync::BlockData) {
         direction: Direction::Descending,
         max: Some(1),
     };
-    let bytes = sc_network_sync::BlockResponse { blocks: vec![block] }.encode_to_vec();
-    let ordinary = responses.decoder.block_response_into_blocks(&request, bytes.clone()).unwrap();
-    assert_eq!(ordinary.len(), 1);
-    drop(ordinary);
     let (_directory, store, _) = starting();
     let bounded = downloads(&store, responses.clone());
-    assert_matches!(bounded.block_response_into_blocks(&request, bytes), Err(_));
-    assert_eq!(responses.conversions.load(Ordering::Relaxed), 0);
-}
+    let refused = |block| {
+        let bytes = sc_network_sync::BlockResponse { blocks: vec![block] }.encode_to_vec();
+        let ordinary =
+            responses.decoder.block_response_into_blocks(&request, bytes.clone()).unwrap();
+        assert_eq!(ordinary.len(), 1);
+        drop(ordinary);
+        assert_matches!(bounded.block_response_into_blocks(&request, bytes), Err(_));
+        assert_eq!(responses.conversions.load(Ordering::Relaxed), 0);
+    };
 
-#[test]
-fn sdk_block_conversion_bounds_header_allocation() {
     let items = sc_network::MAX_RESPONSE_SIZE as usize / size_of::<sp_runtime::DigestItem>() + 1;
-    let mut encoded = Encode::encode(&header(1, sp_core::H256::zero()));
-    assert_eq!(encoded.pop(), Some(0));
-    encoded.extend(Encode::encode(&Compact(items as u32)));
+    let mut encoded_header = Encode::encode(&header(1, sp_core::H256::zero()));
+    assert_eq!(encoded_header.pop(), Some(0));
+    encoded_header.extend(Encode::encode(&Compact(items as u32)));
     let item = sp_runtime::DigestItem::RuntimeEnvironmentUpdated.encode();
-    encoded.resize(encoded.len() + items, item[0]);
-    refused_sdk_conversion(sc_network_sync::BlockData {
+    encoded_header.resize(encoded_header.len() + items, item[0]);
+    refused(sc_network_sync::BlockData {
         hash: vec![0; 32],
-        header: encoded,
+        header: encoded_header,
         ..Default::default()
     });
-}
 
-#[test]
-fn sdk_block_conversion_bounds_justification_allocation() {
     let items = sc_network::MAX_RESPONSE_SIZE as usize / size_of::<([u8; 4], Vec<u8>)>() + 1;
     let mut encoded = Encode::encode(&Compact(items as u32));
     encoded
         .extend((sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(items));
-    refused_sdk_conversion(sc_network_sync::BlockData {
+    refused(sc_network_sync::BlockData {
         hash: vec![0; 32],
         header: Encode::encode(&header(1, sp_core::H256::zero())),
         justifications: encoded,
@@ -1953,7 +1951,7 @@ fn chain_sync_peers_join_at_the_warp_target() {
     let admitted = downloads(&store, downloader.clone());
     let mut strategy =
         Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Warp);
-    strategy.add_peer(at, target.hash(), target.number);
+    let leaving = PeerId::random();
     strategy.add_peer(ahead, sp_core::H256::repeat_byte(3), 90);
     assert_eq!(
         strategy.on_validated_block_announce(true, ahead, &best(&next)),
@@ -1963,6 +1961,15 @@ fn chain_sync_peers_join_at_the_warp_target() {
         strategy.on_validated_block_announce(false, ahead, &best(&header(102, next.hash()))),
         None
     );
+    strategy.add_peer(leaving, next.hash(), 101);
+    assert_eq!(strategy.num_peers(), 2);
+    strategy.remove_peer(&leaving);
+    assert_eq!(strategy.num_peers(), 1);
+    assert_eq!(
+        strategy.on_validated_block_announce(true, leaving, &best(&header(102, next.hash()))),
+        Some((header(102, next.hash()).hash(), 102))
+    );
+    strategy.add_peer(at, target.hash(), target.number);
     for _ in 0..3 {
         assert_eq!(requested(strategy.actions(&handle).unwrap(), &downloader), []);
     }
@@ -1996,39 +2003,6 @@ fn chain_sync_peers_join_at_the_warp_target() {
         [(late, FromBlock::Number(target.number), Some(1))]
     );
     assert_eq!(strategy.num_peers(), 3);
-}
-
-/// A peer that connects during the warp and leaves before the target is imported is kept while
-/// connected and dropped when it leaves: it never joins chain sync and is never asked.
-#[test]
-fn a_peer_leaving_during_the_warp_never_joins_chain_sync() {
-    let client = Warped::new();
-    let downloader = Recording::new();
-    let handle = NetworkServiceProvider::new().handle();
-    let target = client.target.clone();
-    let next = header(101, target.hash());
-    let (staying, leaving) = (PeerId::random(), PeerId::random());
-    let (_directory, store, _) = starting();
-    let admitted = downloads(&store, downloader.clone());
-    let mut strategy =
-        Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Warp);
-    strategy.add_peer(staying, next.hash(), 101);
-    strategy.add_peer(leaving, next.hash(), 101);
-    assert_eq!(strategy.num_peers(), 2);
-    strategy.remove_peer(&leaving);
-    assert_eq!(strategy.num_peers(), 1);
-    assert_eq!(
-        strategy.on_validated_block_announce(true, leaving, &best(&header(102, next.hash()))),
-        Some((header(102, next.hash()).hash(), 102))
-    );
-    client.imported.store(true, Ordering::Relaxed);
-    strategy.update_chain_info(&target.hash(), target.number);
-    strategy.on_block_finalized(&target.hash(), target.number);
-    assert_eq!(
-        requested(strategy.actions(&handle).unwrap(), &downloader),
-        [(staying, FromBlock::Number(target.number), Some(1))]
-    );
-    assert_eq!(strategy.num_peers(), 1);
 }
 
 /// Every store-direct commit below the warp target moves the best block, which sync hears as a
@@ -2067,219 +2041,140 @@ fn best_blocks_below_the_warp_target_keep_every_peer_held() {
     assert!(!strategy.is_major_syncing());
 }
 
-/// With no connected peer at the target, the reception keeps its fixed target in typed Waiting,
-/// without an exit or a deadline; a peer reaching the target resumes it to the target's root.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn warp_target_unserved_waits_for_peers() {
-    tokio::time::timeout(core::time::Duration::from_secs(60), async {
-        let (_directory, store, source) = starting();
-        let target = store.chain().genesis().clone();
-        let genesis = target.hash();
-        let (serving_config, serving_requests) = config(genesis);
-        let protocol = serving_config.protocol_name().clone();
-        let serving = request_peer(&genesis, &[], serving_config);
-        let receiver = request_peer(&genesis, &[&serving], config(genesis).0);
-        connect(&receiver, &serving, &protocol, &serving_requests).await;
-        let (commands, mut received) = sc_utils::mpsc::tracing_unbounded("warp-test", 16);
-        let sync = Arc::new(SyncingService::<Block>::new(
-            commands,
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicBool::new(true)),
-        ));
-        let peers = Arc::new(Mutex::new(Vec::<(PeerId, ExtendedPeerInfo<Block>)>::new()));
-        let answering = Arc::clone(&peers);
-        receiver.spawn("sync-peers", async move {
-            while let Some(command) = futures::StreamExt::next(&mut received).await {
-                if let ToServiceCommand::PeersInfo(sender) = command {
-                    sender.send(answering.lock().clone()).unwrap();
-                }
-            }
-        });
-        let requests = Arc::new(
-            shukuzo_store::execution::Requests::open(
-                Arc::clone(&store),
-                crate::service::STATE_REQUEST_CACHE_BYTES,
-            )
-            .unwrap(),
-        );
-        let network = Network {
-            sync,
-            handle: NetworkServiceProvider::new().handle(),
-            announce: "/announces/1".into(),
-            service: Arc::clone(receiver.network()),
-            state: (protocol, config(genesis).0.request_timeout),
-            parallel: 2,
-            blocks: crate::request::Downloader::new(
-                Recording::new(),
-                Arc::clone(&store),
-                Arc::clone(&requests),
-            ),
-            requests,
-            history: "/history/1".into(),
-            fetch: (64, core::time::Duration::from_secs(10)),
-        };
-        let (status, mut shown) = tokio::sync::watch::channel(None);
-        let receiving = super::receive(&store, target.clone(), &network, &status);
-        tokio::pin!(receiving);
-        let waiting = Warping::Waiting { number: 0, hash: genesis };
-        tokio::select! {
-            ended = &mut receiving => panic!("an unserved target ended its warp: {ended:?}"),
-            seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
-        }
-        peers.lock().push((
-            serving.network().local_peer_id(),
-            ExtendedPeerInfo { roles: sc_network::Roles::FULL, best_hash: genesis, best_number: 0 },
-        ));
-        let mut served = 0;
-        let completed = loop {
-            tokio::select! {
-                completed = &mut receiving => break completed.unwrap(),
-                request = serving_requests.recv() => {
-                    let request = request.unwrap();
-                    let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
-                        .unwrap()
-                        .start;
-                    served += 1;
-                    answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
-                }
-            }
-        };
-        assert!(served > 1);
-        assert_eq!(completed.header().hash(), genesis);
-        let state = completed;
-        assert_eq!(state.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
-    })
-    .await
-    .unwrap();
-}
-
 /// A connected peer whose identical-request counts are spent leaves the reception in typed
 /// Waiting with nothing in flight; a newly eligible peer resumes the same target to its root, and
 /// the spent peer is never sent its spent cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_target_exhausted_waits_for_peers() {
-    tokio::time::timeout(core::time::Duration::from_secs(60), async {
-        let (_directory, store, source) = starting();
-        let target = store.chain().genesis().clone();
-        let genesis = target.hash();
-        let (spent_config, spent_requests) = config(genesis);
-        let protocol = spent_config.protocol_name().clone();
-        let spent = request_peer(&genesis, &[], spent_config);
-        let (fresh_config, fresh_requests) = config(genesis);
-        let fresh = request_peer(&genesis, &[], fresh_config);
-        let receiver = request_peer(&genesis, &[&spent, &fresh], config(genesis).0);
-        connect(&receiver, &spent, &protocol, &spent_requests).await;
-        connect(&receiver, &fresh, &protocol, &fresh_requests).await;
-        let requests = Arc::new(
-            shukuzo_store::execution::Requests::open(
-                Arc::clone(&store),
-                crate::service::STATE_REQUEST_CACHE_BYTES,
-            )
-            .unwrap(),
-        );
-        let block = Encode::encode(&genesis);
-        for _ in 0..2 {
-            assert!(
-                requests
-                    .reserve(&spent.network().local_peer_id().to_bytes(), 0, &block, &[])
-                    .unwrap()
+    for spent_first in [false, true] {
+        tokio::time::timeout(core::time::Duration::from_secs(60), async {
+            let (_directory, store, source) = starting();
+            let target = store.chain().genesis().clone();
+            let genesis = target.hash();
+            let (spent_config, spent_requests) = config(genesis);
+            let protocol = spent_config.protocol_name().clone();
+            let spent = request_peer(&genesis, &[], spent_config);
+            let (fresh_config, fresh_requests) = config(genesis);
+            let fresh = request_peer(&genesis, &[], fresh_config);
+            let receiver = request_peer(&genesis, &[&spent, &fresh], config(genesis).0);
+            connect(&receiver, &spent, &protocol, &spent_requests).await;
+            connect(&receiver, &fresh, &protocol, &fresh_requests).await;
+            let requests = Arc::new(
+                shukuzo_store::execution::Requests::open(
+                    Arc::clone(&store),
+                    crate::service::STATE_REQUEST_CACHE_BYTES,
+                )
+                .unwrap(),
             );
-        }
-        let (commands, mut received) = sc_utils::mpsc::tracing_unbounded("warp-test", 16);
-        let sync = Arc::new(SyncingService::<Block>::new(
-            commands,
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicBool::new(true)),
-        ));
-        let info =
-            ExtendedPeerInfo { roles: sc_network::Roles::FULL, best_hash: genesis, best_number: 0 };
-        let peers = Arc::new(Mutex::new(Vec::<(PeerId, ExtendedPeerInfo<Block>)>::new()));
-        let answering = Arc::clone(&peers);
-        receiver.spawn("sync-peers", async move {
-            while let Some(command) = futures::StreamExt::next(&mut received).await {
-                if let ToServiceCommand::PeersInfo(sender) = command {
-                    sender.send(answering.lock().clone()).unwrap();
-                }
-            }
-        });
-        let network = Network {
-            sync,
-            handle: NetworkServiceProvider::new().handle(),
-            announce: "/announces/1".into(),
-            service: Arc::clone(receiver.network()),
-            state: (protocol, config(genesis).0.request_timeout),
-            parallel: 2,
-            blocks: crate::request::Downloader::new(
-                Recording::new(),
-                Arc::clone(&store),
-                Arc::clone(&requests),
-            ),
-            requests,
-            history: "/history/1".into(),
-            fetch: (64, core::time::Duration::from_secs(10)),
-        };
-        let (status, mut shown) = tokio::sync::watch::channel(None);
-        let receiving = super::receive(&store, target.clone(), &network, &status);
-        tokio::pin!(receiving);
-        let waiting = Warping::Waiting { number: 0, hash: genesis };
-        tokio::select! {
-            ended = &mut receiving => panic!("an unserved target ended its warp: {ended:?}"),
-            seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
-        }
-        // Only the spent peer joins: the reception wakes, finds every count spent, and must show
-        // Waiting again with nothing in flight.
-        peers.lock().push((spent.network().local_peer_id(), info));
-        tokio::select! {
-            ended = &mut receiving => panic!("a spent peer ended its warp: {ended:?}"),
-            changed = shown.changed() => changed.unwrap(),
-        }
-        tokio::select! {
-            ended = &mut receiving => panic!("a spent peer ended its warp: {ended:?}"),
-            seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
-        }
-        peers.lock().push((fresh.network().local_peer_id(), info));
-        let mut served = 0;
-        let completed = loop {
-            tokio::select! {
-                completed = &mut receiving => break completed.unwrap(),
-                request = fresh_requests.recv() => {
-                    let request = request.unwrap();
-                    let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
+            let block = Encode::encode(&genesis);
+            for _ in 0..2 {
+                assert!(
+                    requests
+                        .reserve(&spent.network().local_peer_id().to_bytes(), 0, &block, &[])
                         .unwrap()
-                        .start;
-                    if served == 0 {
-                        assert!(start.is_empty(), "the new peer resumes the spent cursor");
+                );
+            }
+            let (commands, mut received) = sc_utils::mpsc::tracing_unbounded("warp-test", 16);
+            let sync = Arc::new(SyncingService::<Block>::new(
+                commands,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(true)),
+            ));
+            let info =
+                ExtendedPeerInfo { roles: sc_network::Roles::FULL, best_hash: genesis, best_number: 0 };
+            let peers = Arc::new(Mutex::new(Vec::<(PeerId, ExtendedPeerInfo<Block>)>::new()));
+            let answering = Arc::clone(&peers);
+            receiver.spawn("sync-peers", async move {
+                while let Some(command) = futures::StreamExt::next(&mut received).await {
+                    if let ToServiceCommand::PeersInfo(sender) = command {
+                        sender.send(answering.lock().clone()).unwrap();
                     }
-                    served += 1;
-                    answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
                 }
-                // Counts are spent per cursor: the spent peer may be asked from later cursors,
-                // never from the first. It answers them, so no request waits out the SDK's 40 s
-                // state-request timeout.
-                request = spent_requests.recv() => {
-                    let request = request.unwrap();
-                    let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
-                        .unwrap()
-                        .start;
-                    assert!(!start.is_empty(), "a spent count was sent again");
-                    answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
+            });
+            let network = Network {
+                sync,
+                handle: NetworkServiceProvider::new().handle(),
+                announce: "/announces/1".into(),
+                service: Arc::clone(receiver.network()),
+                state: (protocol, config(genesis).0.request_timeout),
+                parallel: 2,
+                blocks: crate::request::Downloader::new(
+                    Recording::new(),
+                    Arc::clone(&store),
+                    Arc::clone(&requests),
+                ),
+                requests,
+                history: "/history/1".into(),
+                fetch: (64, core::time::Duration::from_secs(10)),
+            };
+            let (status, mut shown) = tokio::sync::watch::channel(None);
+            let receiving = super::receive(&store, target.clone(), &network, &status);
+            tokio::pin!(receiving);
+            let waiting = Warping::Waiting { number: 0, hash: genesis };
+            tokio::select! {
+                ended = &mut receiving => panic!("an unserved target ended its warp: {ended:?}"),
+                seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
+            }
+            if spent_first {
+                // Only the spent peer joins: the reception wakes, finds every count spent, and must show
+                // Waiting again with nothing in flight.
+                peers.lock().push((spent.network().local_peer_id(), info));
+                tokio::select! {
+                    ended = &mut receiving => panic!("a spent peer ended its warp: {ended:?}"),
+                    changed = shown.changed() => changed.unwrap(),
+                }
+                tokio::select! {
+                    ended = &mut receiving => panic!("a spent peer ended its warp: {ended:?}"),
+                    seen = shown.wait_for(|status| status.as_ref() == Some(&waiting)) => { let _ = seen.unwrap(); }
                 }
             }
-        };
-        assert!(served > 0);
-        assert_eq!(
-            network.requests.count(&spent.network().local_peer_id().to_bytes(), &block, &[]).unwrap(),
-            2
-        );
-        assert_eq!(
-            network.requests.count(&fresh.network().local_peer_id().to_bytes(), &block, &[]).unwrap(),
-            1
-        );
-        let state = completed;
-        assert_eq!(state.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
-    })
-    .await
-    .unwrap();
+            peers.lock().push((fresh.network().local_peer_id(), info));
+            let mut served = 0;
+            let completed = loop {
+                tokio::select! {
+                    completed = &mut receiving => break completed.unwrap(),
+                    request = fresh_requests.recv() => {
+                        let request = request.unwrap();
+                        let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
+                            .unwrap()
+                            .start;
+                        if served == 0 {
+                            assert!(start.is_empty(), "the new peer resumes the spent cursor");
+                        }
+                        served += 1;
+                        answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
+                    }
+                    // Counts are spent per cursor: the spent peer may be asked from later cursors,
+                    // never from the first. It answers them, so no request waits out the SDK's 40 s
+                    // state-request timeout.
+                    request = spent_requests.recv() => {
+                        assert!(spent_first);
+                        let request = request.unwrap();
+                        let start = sc_network_sync::StateRequest::decode(request.payload.as_slice())
+                            .unwrap()
+                            .start;
+                        assert!(!start.is_empty(), "a spent count was sent again");
+                        served += 1;
+                        answer(request, Ok(response(&source, &start, 1).encode_to_vec()));
+                    }
+                }
+            };
+            assert!(served > 1);
+            assert_eq!(completed.header().hash(), genesis);
+            assert_eq!(
+                network.requests.count(&spent.network().local_peer_id().to_bytes(), &block, &[]).unwrap(),
+                2
+            );
+            assert_eq!(
+                network.requests.count(&fresh.network().local_peer_id().to_bytes(), &block, &[]).unwrap(),
+                1
+            );
+            let state = completed;
+            assert_eq!(state.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
+        })
+        .await
+        .unwrap();
+    }
 }
 
 /// An SDK client with no block beyond the genesis hash it names, so SDK warp sync waits for

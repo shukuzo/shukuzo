@@ -65,7 +65,7 @@ impl Payload {
                 };
                 let (_, field) = native.find(name).expect("a declared member has its native field");
                 let ty =
-                    Declaration::from_member_charged(&declared.schema, *id, field, &mut charge)
+                    Declaration::try_from_member_charged(&declared.schema, *id, field, &mut charge)
                         .map_err(external("variant declarations"))?;
                 types.push(ty);
                 runs.push(*run);

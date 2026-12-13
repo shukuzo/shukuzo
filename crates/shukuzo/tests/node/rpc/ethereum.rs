@@ -42,6 +42,7 @@ async fn admitting(
             ("EthereumRuntimeRPCApi", 6),
         ],
         &[
+            ("EthereumRuntimeRPCApi_chain_id", Vec::new(), 964_u64.encode()),
             (filter, vec![0], vec![0]),
             (filter, filter_input, filter_output),
             (
@@ -89,6 +90,17 @@ async fn admitting(
 async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_admission() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (node, vector, _, _) = admitting(directory.path()).await;
+    let unsigned: Value = serde_json::from_str(include_str!(
+        "../../../../../vectors/finney/ethereum-signing-disabled.json"
+    ))
+    .unwrap();
+    let chain = node.call("eth_chainId", json!([])).await;
+    assert_eq!(chain["result"], unsigned["chainId"]);
+    assert_ne!(unsigned["params"][0]["chainId"], unsigned["chainId"]);
+    let answer = node.call("eth_sendTransaction", unsigned["params"].clone()).await;
+    assert_eq!(answer["error"], unsigned["shukuzo"]["error"], "{answer}");
+    assert!(answer.get("result").is_none(), "{answer}");
+
     let raw = vector["envelope"].as_str().unwrap();
     for (input, message) in [
         ("0x".to_owned(), "transaction data is empty"),
@@ -210,56 +222,6 @@ async fn hashes_outside_the_kept_history_answer_from_the_pool_or_null() {
     node.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn send_transaction_reports_the_missing_signer_before_chain_id_validation() {
-    let vector: Value = serde_json::from_str(include_str!(
-        "../../../../../vectors/finney/ethereum-signing-disabled.json"
-    ))
-    .unwrap();
-    let code = generated::runtime_calls(
-        &[("EthereumRuntimeRPCApi", 6)],
-        &[("EthereumRuntimeRPCApi_chain_id", Vec::new(), 964_u64.encode())],
-    );
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start_code(directory.path(), code);
-    let chain = node.call("eth_chainId", json!([])).await;
-    assert_eq!(chain["result"], vector["chainId"]);
-    assert_ne!(vector["params"][0]["chainId"], vector["chainId"]);
-    let answer = node.call("eth_sendTransaction", vector["params"].clone()).await;
-    assert_eq!(answer["error"], vector["shukuzo"]["error"], "{answer}");
-    assert!(answer.get("result").is_none(), "{answer}");
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ethereum_manifest_matches_registered_methods() {
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../../../vectors/ethereum/manifest.json"))
-            .unwrap();
-    let expected: std::collections::BTreeSet<_> = manifest["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["served"] == true)
-        .map(|row| row["method"].as_str().unwrap())
-        .collect();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = crate::rpc::start(directory.path(), crate::rpc::genesis(), &["--sync=full"], None);
-    let answer = node.call("rpc_methods", json!([])).await;
-    let served = answer["result"]["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|method| method.as_str().unwrap())
-        .filter(|method| {
-            ["eth_", "debug_", "net_", "web3_"].iter().any(|prefix| method.starts_with(prefix))
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(served, expected);
-    assert!(!served.contains("eth_getProof"));
-    node.shutdown().await;
-}
-
 /// The public Finney vectors run over the HTTP listener of a node with its real historical
 /// runtime, including pending finalization, isolated gas probes and rollback after overrides.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -272,7 +234,12 @@ async fn simulation_serves_the_finney_vectors() {
         &["--sync=full", "--reserved-only"],
         32,
     );
-    let node = super::configured_store(config, store, crate::committed::chain(32).1.clone());
+    let node = crate::rpc::configured_store(
+        config,
+        store,
+        crate::committed::chain(32).1.clone(),
+        &shukuzo_node::service::Moment::now(),
+    );
     let file: Value = serde_json::from_str(include_str!(
         "../../../../../vectors/finney/ethereum-simulation.json"
     ))

@@ -42,7 +42,7 @@ pub(crate) fn run() {
                 );
                 let mut ext = BasicExternalities::new_empty();
                 let mut ours = || {
-                    Executor::new(HEAP_PAGES, LIVE, KEPT, None)
+                    Executor::try_new(HEAP_PAGES, LIVE, KEPT, None)
                         .unwrap()
                         .runtime_version(&mut ext, &code)
                         .unwrap()

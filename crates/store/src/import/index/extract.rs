@@ -131,7 +131,7 @@ impl Events {
             domains.iter().flat_map(|(_, domain)| domain.ids()).collect();
         let _ = reported.insert(outer);
         let program = Program::scanner_item(storage.types(), 0, &reported, &mut work)?;
-        admit.absorb(work.split(program.size()));
+        admit.absorb(work.split(program.retained_bytes()));
         Ok(Self { program, outer, keyed, domains })
     }
 
@@ -315,7 +315,7 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
         | AlignmentError::IncompatibleMember(_)
         | AlignmentError::UnknownDeclaration
         | AlignmentError::Nesting
-        | AlignmentError::TrailingBytes
+        | AlignmentError::UnexpectedTrailingBytes
         | AlignmentError::Encode(_)
         | AlignmentError::Arrow(_)
         | AlignmentError::OutsideDomain) => StoreError::InvalidIndexDomain(Arc::new(cause)),

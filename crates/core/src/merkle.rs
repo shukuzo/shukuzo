@@ -1,26 +1,30 @@
-use crate::decode::Depth;
-use crate::error::ErrorKind;
-use crate::scale::ScaleError;
+//! Trie nodes, Merkle roots and proofs that commit a state.
+
 use core::cmp::Ordering;
 use core::error;
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
 use hash_db::{HashDB, Prefix};
 use parity_scale_codec::{Compact, Decode, DecodeWithMemTracking, Encode, Input};
 use scale_info::Path;
 use scale_info::form::PortableForm;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+use sp_storage::well_known_keys;
 use sp_trie::LayoutV1;
-use std::fmt;
-use std::sync::{Arc, OnceLock};
 use trie_db::node::{Node, NodeHandle, OwnedNode, Value};
 use trie_db::{
     ChildReference, MerkleValue, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode,
-    TrieRoot, trie_visit,
+    TrieRoot,
 };
 
+use crate::decode::Depth;
+use crate::error::ErrorKind;
+use crate::scale::ScaleError;
+
 /// Bytes of the key prefix that names a main-trie boundary node.
-const PREFIX_LEN: usize = 32;
+const PREFIX_BYTES: usize = 32;
 
 /// Children of a branch node, one for each nibble.
 const BRANCH_CHILDREN: usize = 16;
@@ -155,7 +159,7 @@ impl error::Error for MerkleError {
 #[derive(Debug, Clone)]
 pub enum Key<S> {
     /// Every key outside the child-storage prefix that starts with these 32 bytes.
-    Prefix([u8; PREFIX_LEN]),
+    Prefix([u8; PREFIX_BYTES]),
     /// One key shorter than 32 bytes, outside the child-storage prefix.
     Short(S),
     /// Every key under the child-storage prefix, where the main trie holds child trie roots.
@@ -186,6 +190,23 @@ impl<S: Encode> Encode for Key<S> {
     }
 }
 
+fn take<'input>(
+    input: &mut &'input [u8],
+    length: usize,
+) -> Result<&'input [u8], parity_scale_codec::Error> {
+    let (value, rest) = input.split_at_checked(length).ok_or("not enough Entry input")?;
+    *input = rest;
+    Ok(value)
+}
+
+fn bytes<'input>(input: &mut &'input [u8]) -> Result<&'input [u8], parity_scale_codec::Error> {
+    let declared = Compact::<u32>::decode(input)?.0;
+    let Ok(length) = usize::try_from(declared) else {
+        return Err(parity_scale_codec::Error::from("Entry too long"));
+    };
+    take(input, length)
+}
+
 /// One kind of history the store keeps per block.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Entry {
@@ -207,33 +228,18 @@ impl Entry {
         reason = "the skip of `Decode` advances over a decoded value, and callers name this one on `Entry`"
     )]
     pub fn skip(input: &mut &[u8]) -> Result<(), parity_scale_codec::Error> {
-        fn take<'input>(
-            input: &mut &'input [u8],
-            length: usize,
-        ) -> Result<&'input [u8], parity_scale_codec::Error> {
-            let (value, rest) = input.split_at_checked(length).ok_or("not enough Entry input")?;
-            *input = rest;
-            Ok(value)
-        }
-        fn bytes<'input>(
-            input: &mut &'input [u8],
-        ) -> Result<&'input [u8], parity_scale_codec::Error> {
-            let declared = Compact::<u32>::decode(input)?.0;
-            let Ok(length) = usize::try_from(declared) else {
-                return Err(parity_scale_codec::Error::from("Entry too long"));
-            };
-            take(input, length)
-        }
         match u8::decode(input)? {
             0 => {
-                let prefix = take(input, PREFIX_LEN)?;
-                if prefix.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+                let prefix = take(input, PREFIX_BYTES)?;
+                if prefix.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
                     return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
                 }
             }
             1 => {
                 let key = bytes(input)?;
-                if key.len() >= PREFIX_LEN || key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+                if key.len() >= PREFIX_BYTES
+                    || key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                {
                     return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
                 }
             }
@@ -256,10 +262,10 @@ impl Entry {
 
     /// The main-trie key region that holds `key`.
     pub fn of(key: &[u8]) -> Key<&[u8]> {
-        if key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+        if key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
             Key::ChildRoots
         } else {
-            match key.first_chunk::<PREFIX_LEN>() {
+            match key.first_chunk::<PREFIX_BYTES>() {
                 Some(prefix) => Key::Prefix(*prefix),
                 None => Key::Short(key),
             }
@@ -273,7 +279,7 @@ impl<S: AsRef<[u8]>> Key<S> {
         match self {
             Self::Prefix(id) => id,
             Self::Short(key) => key.as_ref(),
-            Self::ChildRoots => DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+            Self::ChildRoots => well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
         }
     }
 
@@ -328,7 +334,7 @@ impl Key<Box<[u8]>> {
     /// The key a variant tag introduces, refused unless it is the key `Entry::of` gives its bytes.
     fn tagged<I: Input>(tag: u8, input: &mut I) -> Result<Self, parity_scale_codec::Error> {
         let key = match tag {
-            0 => Self::Prefix(<[u8; PREFIX_LEN]>::decode(input)?),
+            0 => Self::Prefix(<[u8; PREFIX_BYTES]>::decode(input)?),
             1 => Self::Short(Vec::<u8>::decode(input)?.into_boxed_slice()),
             2 => Self::ChildRoots,
             _ => return Err(parity_scale_codec::Error::from("invalid Key variant")),
@@ -341,9 +347,12 @@ impl Key<Box<[u8]>> {
 
     fn canonical(&self) -> bool {
         match self {
-            Self::Prefix(prefix) => !prefix.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX),
+            Self::Prefix(prefix) => {
+                !prefix.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            }
             Self::Short(key) => {
-                key.len() < PREFIX_LEN && !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                key.len() < PREFIX_BYTES
+                    && !key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
             }
             Self::ChildRoots => true,
         }
@@ -475,7 +484,7 @@ pub enum Element {
     /// The trie node at a 32-byte key prefix.
     Prefix {
         /// The key prefix.
-        id: [u8; PREFIX_LEN],
+        id: [u8; PREFIX_BYTES],
         /// The trie node at the prefix.
         node: Arc<OwnedNode<Vec<u8>>>,
     },
@@ -517,11 +526,33 @@ impl Element {
     /// Decodes a value at `entry`, without establishing its descendant depth. Supply node bytes
     /// for prefix and child-root entries, or an inline value or 32-byte hash for a short key.
     /// Refuses noncanonical keys, encodings and hash lengths as source errors.
-    pub fn new(entry: Key<Box<[u8]>>, value: StorageBytes<Vec<u8>>) -> Result<Self, MerkleError> {
+    pub fn try_new(
+        entry: Key<Box<[u8]>>,
+        value: StorageBytes<Vec<u8>>,
+    ) -> Result<Self, MerkleError> {
         if !entry.canonical() {
             return Err(MerkleError::NonCanonicalKey);
         }
         Self::decoded(entry, value)
+    }
+
+    /// Whether the bytes are a hash, and the node bytes or the short key's value or hash.
+    pub fn value(&self) -> StorageBytes<&[u8]> {
+        match self {
+            Self::Prefix { node, id: _ } | Self::ChildRoots { node } => {
+                StorageBytes::inline(node.data())
+            }
+            Self::Short { hashed, value, key: _ } => StorageBytes { hashed: *hashed, bytes: value },
+        }
+    }
+
+    /// The main-trie bytes of the element's key region.
+    pub fn key(&self) -> &[u8] {
+        match self {
+            Self::Prefix { id, node: _ } => id,
+            Self::ChildRoots { node: _ } => well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+            Self::Short { key, hashed: _, value: _ } => key,
+        }
     }
 
     fn decoded(entry: Key<Box<[u8]>>, value: StorageBytes<Vec<u8>>) -> Result<Self, MerkleError> {
@@ -539,25 +570,6 @@ impl Element {
             Key::Prefix(id) => Self::Prefix { id, node: boundary_node(value)? },
             Key::ChildRoots => Self::ChildRoots { node: boundary_node(value)? },
         })
-    }
-
-    /// Whether the bytes are a hash, and the node bytes or the short key's value or hash.
-    pub fn value(&self) -> StorageBytes<&[u8]> {
-        match self {
-            Self::Prefix { node, id: _ } | Self::ChildRoots { node } => {
-                StorageBytes::inline(node.data())
-            }
-            Self::Short { hashed, value, key: _ } => StorageBytes { hashed: *hashed, bytes: value },
-        }
-    }
-
-    /// The main-trie bytes of the element's key region.
-    pub fn key(&self) -> &[u8] {
-        match self {
-            Self::Prefix { id, node: _ } => id,
-            Self::ChildRoots { node: _ } => DEFAULT_CHILD_STORAGE_KEY_PREFIX,
-            Self::Short { key, hashed: _, value: _ } => key,
-        }
     }
 }
 
@@ -672,14 +684,14 @@ impl MerkleValues {
     /// ```
     pub fn new(rows: Vec<Row>) -> Result<Self, MerkleError> {
         let elements: Result<Vec<Element>, MerkleError> =
-            rows.into_iter().map(|Row { entry, value }| Element::new(entry, value)).collect();
-        Self::from_elements(elements?)
+            rows.into_iter().map(|Row { entry, value }| Element::try_new(entry, value)).collect();
+        Self::try_from_elements(elements?)
     }
 
     /// Orders decoded elements and positions each at its descendant depth, refusing duplicate keys
     /// and nodes that do not continue their entry's path.
     #[expect(clippy::disallowed_types, reason = "the memo cells belong to the value being built")]
-    pub fn from_elements(mut elements: Vec<Element>) -> Result<Self, MerkleError> {
+    pub fn try_from_elements(mut elements: Vec<Element>) -> Result<Self, MerkleError> {
         elements.sort_unstable_by(|left, right| left.key().cmp(right.key()));
         // reason: `Entry::of` makes every key that prefixes another entry's key a short key,
         // whose node is the branch with its value, so distinct keys are distinct entries.
@@ -700,6 +712,16 @@ impl MerkleValues {
             derived: Arc::from(derived),
             root: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Verifies and decodes rows that `encode` wrote.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
+        let rows: Vec<Stored> = crate::scale::decode_all(bytes)?;
+        let mut values = Vec::with_capacity(rows.len());
+        for Stored { entry, hashed, value } in rows {
+            values.push(Element::decoded(entry, StorageBytes { hashed, bytes: value })?);
+        }
+        Self::try_from_elements(values)
     }
 
     /// Derives a successor from strictly byte-key-ordered, unique changes. `source_depth`
@@ -730,6 +752,7 @@ impl MerkleValues {
         let mut previous = self.elements.iter().enumerate().peekable();
         let mut changes = rows.into_iter().peekable();
         let mut merged = core::iter::from_fn(|| {
+            // Bound: only a deletion repeats the loop, consuming one change each time.
             loop {
                 let old = match changes.peek() {
                     Some((key, _)) => previous.next_if(|(_, element)| element.key() < key.bytes()),
@@ -750,6 +773,7 @@ impl MerkleValues {
         });
         let mut pending = merged.next().transpose()?;
         let mut left = None;
+        // Bound: each pass takes one element until the merged rows run out.
         while let Some((mut element, origin)) = pending {
             pending = merged.next().transpose()?;
             let unchanged = origin
@@ -778,59 +802,9 @@ impl MerkleValues {
         })
     }
 
-    /// Whether the element kept from `old` still has the neighbors it had in this version.
-    fn is_unchanged(
-        &self,
-        old: usize,
-        left: Option<usize>,
-        kept: usize,
-        pending: Option<&(Element, Option<usize>)>,
-    ) -> bool {
-        let left_unchanged = match old.checked_sub(1) {
-            Some(before) => left == Some(before),
-            None => kept == 0,
-        };
-        let right_unchanged = match (pending, self.elements.get(old + 1)) {
-            (Some((_, Some(next))), Some(_)) => *next == old + 1,
-            (None, None) => true,
-            _ => false,
-        };
-        left_unchanged && right_unchanged
-    }
-
-    /// The element moved from its depth in this version, or from `source_depth`, to `depth`.
-    fn repositioned<F: Fn(&[u8], usize) -> usize>(
-        &self,
-        element: Element,
-        origin: Option<usize>,
-        depth: usize,
-        source_depth: F,
-    ) -> Result<Element, MerkleError> {
-        let from = match origin {
-            Some(old) => self.derived_at(old).0,
-            None => source_depth(element.key(), depth),
-        };
-        let element = moved(element, from, depth)?;
-        // reason: repositioning a proven node keeps its own partial key below the new depth,
-        // so only a changed row is checked.
-        if origin.is_none() {
-            validate_depth(&element, depth)?;
-        }
-        Ok(element)
-    }
-
     /// The descendant depth derived from this version's ordered entry keys.
     pub fn depth(&self, index: usize) -> usize {
         self.derived_at(index).0
-    }
-
-    #[expect(clippy::disallowed_types, reason = "the memo cell belongs to the value that holds it")]
-    fn derived_at(&self, index: usize) -> &(usize, OnceLock<(bool, ChildReference<H256>)>) {
-        self.derived.get(index).expect("derived holds one entry for each element")
-    }
-
-    fn element_at(&self, index: usize) -> &Element {
-        self.elements.get(index).expect("an index names one element of these values")
     }
 
     /// The root if an earlier fold or materialization computed it.
@@ -847,21 +821,6 @@ impl MerkleValues {
     pub fn materialize(&self, db: &mut dyn HashDB<BlakeTwo256, Vec<u8>>) -> H256 {
         let root = self.fold(Some(db));
         *self.root.get_or_init(|| root)
-    }
-
-    fn fold<'fold>(&'fold self, db: Option<&'fold mut dyn HashDB<BlakeTwo256, Vec<u8>>>) -> H256 {
-        let mut substitution = Substitution { values: self, db, root: TrieRoot::default() };
-        // reason: each placeholder value is its element's index, inline under either layout,
-        // so every node holding a value names the element it stands for.
-        trie_visit::<LayoutV1<BlakeTwo256>, _, _, _, _>(
-            self.elements
-                .iter()
-                .enumerate()
-                .map(|(index, element)| (element.key(), index.to_le_bytes())),
-            &mut substitution,
-        );
-        // reason: trie_visit always emits a root, including the empty input.
-        substitution.root.root.expect("trie_visit emitted its root")
     }
 
     /// The SCALE rows of these values.
@@ -888,16 +847,6 @@ impl MerkleValues {
         bytes
     }
 
-    /// Verifies and decodes rows that `encode` wrote.
-    pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
-        let rows: Vec<Stored> = crate::scale::decode_all(bytes)?;
-        let mut values = Vec::with_capacity(rows.len());
-        for Stored { entry, hashed, value } in rows {
-            values.push(Element::decoded(entry, StorageBytes { hashed, bytes: value })?);
-        }
-        Self::from_elements(values)
-    }
-
     /// The changes that take these values to `next`, in key order, each changed node at its
     /// key's own depth: the rows `apply` takes with `|key, _| key.len() * 2` to derive `next`.
     #[expect(clippy::type_complexity, reason = "the changes have the shape `apply` takes")]
@@ -908,6 +857,7 @@ impl MerkleValues {
         let mut changes = Vec::new();
         let mut before = self.elements.iter().enumerate().peekable();
         let mut after = next.elements.iter().enumerate().peekable();
+        // Bound: advance at least one cursor until both key sets are exhausted.
         loop {
             let order = match (before.peek(), after.peek()) {
                 (None, None) => return Ok(changes),
@@ -952,6 +902,71 @@ impl MerkleValues {
     /// so none names an empty one, which a proof shows absent.
     pub fn position(&self, key: &[u8]) -> Option<usize> {
         self.elements.binary_search_by(|element| element.key().cmp(key)).ok()
+    }
+
+    /// Whether the element kept from `old` still has the neighbors it had in this version.
+    fn is_unchanged(
+        &self,
+        old: usize,
+        left: Option<usize>,
+        kept: usize,
+        pending: Option<&(Element, Option<usize>)>,
+    ) -> bool {
+        let left_unchanged = match old.checked_sub(1) {
+            Some(before) => left == Some(before),
+            None => kept == 0,
+        };
+        let right_unchanged = match (pending, self.elements.get(old + 1)) {
+            (Some((_, Some(next))), Some(_)) => *next == old + 1,
+            (None, None) => true,
+            _ => false,
+        };
+        left_unchanged && right_unchanged
+    }
+
+    /// The element moved from its depth in this version, or from `source_depth`, to `depth`.
+    fn repositioned<F: Fn(&[u8], usize) -> usize>(
+        &self,
+        element: Element,
+        origin: Option<usize>,
+        depth: usize,
+        source_depth: F,
+    ) -> Result<Element, MerkleError> {
+        let from = match origin {
+            Some(old) => self.derived_at(old).0,
+            None => source_depth(element.key(), depth),
+        };
+        let element = moved(element, from, depth)?;
+        // reason: repositioning a proven node keeps its own partial key below the new depth,
+        // so only a changed row is checked.
+        if origin.is_none() {
+            validate_depth(&element, depth)?;
+        }
+        Ok(element)
+    }
+
+    #[expect(clippy::disallowed_types, reason = "the memo cell belongs to the value that holds it")]
+    fn derived_at(&self, index: usize) -> &(usize, OnceLock<(bool, ChildReference<H256>)>) {
+        self.derived.get(index).expect("derived holds one entry for each element")
+    }
+
+    fn element_at(&self, index: usize) -> &Element {
+        self.elements.get(index).expect("an index names one element of these values")
+    }
+
+    fn fold<'fold>(&'fold self, db: Option<&'fold mut dyn HashDB<BlakeTwo256, Vec<u8>>>) -> H256 {
+        let mut substitution = Substitution { values: self, db, root: TrieRoot::default() };
+        // reason: each placeholder value is its element's index, inline under either layout,
+        // so every node holding a value names the element it stands for.
+        trie_db::trie_visit::<LayoutV1<BlakeTwo256>, _, _, _, _>(
+            self.elements
+                .iter()
+                .enumerate()
+                .map(|(index, element)| (element.key(), index.to_le_bytes())),
+            &mut substitution,
+        );
+        // reason: trie_visit always emits a root, including the empty input.
+        substitution.root.root.expect("trie_visit emitted its root")
     }
 }
 
@@ -1101,7 +1116,7 @@ impl Substitution<'_> {
         if is_root {
             match reference {
                 ChildReference::Hash(hash) => self.root.root = Some(hash),
-                // reason: TrieRoot always hashes a root, regardless of its encoded length.
+                // reason: a trie root is always hashed, regardless of its encoded length.
                 ChildReference::Inline(..) => unreachable!("inline root memo"),
             }
         }

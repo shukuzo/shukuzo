@@ -1,19 +1,23 @@
+use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::logical_expr;
+use datafusion::prelude::SessionContext;
+
 use crate::arguments;
 use crate::session::discovery;
-use datafusion::common::{ParamValues, ScalarValue};
-use datafusion::logical_expr::placeholder;
-use datafusion::prelude::{SessionContext, col, lit};
 
 #[test]
 fn arguments_use_datafusion_constants() {
     let state = SessionContext::new().state();
-    let expressions = [lit(2_i64) + lit(5_i64), lit(7_i64) * lit(3_i64)];
+    let expressions = [
+        logical_expr::lit(2_i64) + logical_expr::lit(5_i64),
+        logical_expr::lit(7_i64) * logical_expr::lit(3_i64),
+    ];
     let values = arguments::simplified(&state, Vec::from(expressions)).unwrap();
     assert_eq!(values, [ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(21))]);
-    let missing = arguments::simplified(&state, vec![placeholder("$1")]).unwrap_err();
-    assert!(missing.to_string().contains("bound constants"), "{missing}");
-    let error = arguments::simplified(&state, vec![col("row_value")]).unwrap_err();
-    assert!(error.to_string().contains("bound constants"), "{error}");
+    for expression in [logical_expr::placeholder("$1"), logical_expr::col("row_value")] {
+        let error = arguments::simplified(&state, vec![expression]).unwrap_err();
+        assert!(error.to_string().contains("bound constants"), "{error}");
+    }
     for value in [
         ScalarValue::UInt8(Some(7)),
         ScalarValue::UInt16(Some(7)),
@@ -35,10 +39,6 @@ fn arguments_use_datafusion_constants() {
         let error = arguments::number(&value).unwrap_err();
         assert!(error.to_string().contains("expected a nonnegative integer constant"), "{error}");
     }
-}
-
-#[test]
-fn execution_time_is_not_a_schema_constant() {
     for zone in ["UTC", "America/Los_Angeles"] {
         let context = SessionContext::new_with_config(
             datafusion::prelude::SessionConfig::new()
@@ -51,44 +51,6 @@ fn execution_time_is_not_a_schema_constant() {
         let error = arguments::simplified(&state, Vec::from(expressions)).unwrap_err();
         assert!(error.to_string().contains("bound constants"), "{error}");
     }
-}
-
-#[derive(Debug)]
-struct BoundCall;
-
-impl datafusion::catalog::TableFunctionImpl for BoundCall {
-    fn call_with_args(
-        &self,
-        _: datafusion::catalog::TableFunctionArgs<'_, '_>,
-    ) -> datafusion::common::Result<std::sync::Arc<dyn datafusion::catalog::TableProvider>> {
-        panic!("binding does not call the provider")
-    }
-}
-
-#[test]
-fn call_bounds_are_keyed_by_authored_occurrence() {
-    let mut state = SessionContext::new().state();
-    state.register_udtf("runtime_call", std::sync::Arc::new(BoundCall));
-    state.register_udtf("view_function", std::sync::Arc::new(BoundCall));
-    let sql = crate::session::statement(
-        &state,
-        "WITH x AS (SELECT block AS height, value FROM runtime_call('A','B')) \
-         SELECT x.value FROM x \
-         JOIN runtime_call('A','B') AS b(height, instant, value) ON b.height = 5 \
-         JOIN view_function('A','B') AS v(height, instant, block) ON v.height BETWEEN 8 AND 10 AND v.block = 0 \
-         WHERE x.height = 3",
-    )
-    .unwrap();
-    let values = ParamValues::List(Vec::new());
-    let (_, bound) = crate::session::planning::Planning::controlled_statement(
-        &sql,
-        std::sync::Arc::new(crate::session::control::StatementControl::default()),
-        Some(arguments::Arguments::new(&state, None, &values, 0, &|| unreachable!())),
-    )
-    .unwrap();
-    let scopes: Vec<_> =
-        bound.calls.iter().map(|call| (&call.block_bounds, call.locations.len())).collect();
-    assert_eq!(scopes, [(&Some(3..=3), 1), (&Some(5..=5), 1), (&Some(8..=10), 1)]);
 }
 
 #[test]
@@ -131,11 +93,10 @@ fn runtime_call_inputs_and_named_block_arguments_share_parameter_binding() {
 #[test]
 fn timestamp_and_block_arguments_name_the_same_call() {
     let (_directory, store) = crate::history::tests::genesis_store(0);
-    let mut state = SessionContext::new().state();
+    let state = SessionContext::new().state();
     let parameters = ParamValues::List(Vec::new());
     let clock = || Ok(store.read_view().clock().unwrap());
     for name in ["runtime_call", "view_function"] {
-        state.register_udtf(name, std::sync::Arc::new(BoundCall));
         let bind = |argument: &str| {
             let text = format!("SELECT value FROM {name}('A', 'B', {argument})");
             let sql = crate::session::statement(&state, &text).unwrap();

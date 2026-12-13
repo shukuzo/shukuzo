@@ -13,7 +13,7 @@ const CALLS: u32 = 16;
 const ZSTD_PREFIX: [u8; 8] = [82, 188, 83, 118, 70, 219, 142, 5];
 
 pub(crate) fn run() {
-    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = versions::sdk(KEPT.get() as usize);
     for (name_bytes, apis, padding) in versions::CASES {
         let version = versions::version(name_bytes, apis, 2468, 11);

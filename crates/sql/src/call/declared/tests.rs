@@ -27,7 +27,8 @@ fn only_the_sdk_account_takes_ss58_text() {
     let sdk = registry.register_type(&meta_type::<AccountId32>()).id;
     let foreign = registry.register_type(&meta_type::<Foreign>()).id;
     let metadata = Arc::new(registry_metadata(registry.into()));
-    let schema = Schema::new(metadata, &[0; 32], &[("sdk", sdk), ("foreign", foreign)]).unwrap();
+    let schema =
+        Schema::try_new(metadata, &[0; 32], &[("sdk", sdk), ("foreign", foreign)]).unwrap();
     let [(_, sdk), (_, foreign)] = schema.columns() else { panic!("two roots") };
     let account = AccountId32::new([7; 32]);
     let text = ScalarValue::Utf8(Some(account.to_ss58check()));

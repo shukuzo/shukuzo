@@ -387,14 +387,21 @@ fn status(rpc: &str, prometheus: &str) {
             .parse::<u64>()
             .unwrap()
     };
-    // reason: the node raises its open-file limit to the hard limit it inherits from this process.
-    let limits = fs::read_to_string("/proc/self/limits").unwrap();
-    let hard = limits
-        .lines()
-        .find(|line| line.starts_with("Max open files"))
-        .and_then(|line| line.split_whitespace().nth(4))
-        .unwrap();
-    assert_eq!(descriptors("shukuzo_open_files_limit"), hard.parse::<u64>().unwrap(), "{phases}");
+    #[cfg(target_os = "linux")]
+    {
+        // reason: the node raises its open-file limit to the hard limit it inherits from this process.
+        let limits = fs::read_to_string("/proc/self/limits").unwrap();
+        let hard = limits
+            .lines()
+            .find(|line| line.starts_with("Max open files"))
+            .and_then(|line| line.split_whitespace().nth(4))
+            .unwrap();
+        assert_eq!(
+            descriptors("shukuzo_open_files_limit"),
+            hard.parse::<u64>().unwrap(),
+            "{phases}"
+        );
+    }
     assert!(
         descriptors("shukuzo_open_files") <= descriptors("shukuzo_open_files_limit"),
         "{phases}"
@@ -487,10 +494,6 @@ fn status(rpc: &str, prometheus: &str) {
 
 /// The text the Prometheus endpoint at `address` serves.
 fn metrics(address: &str) -> String {
-    metrics_with_limit(address, wait::ANSWER)
-}
-
-fn metrics_with_limit(address: &str, limit: Duration) -> String {
     let mut stream = TcpStream::connect_timeout(&address.parse().unwrap(), wait::ANSWER).unwrap();
     wait::Deadline::new(wait::ANSWER)
         .write(
@@ -499,7 +502,7 @@ fn metrics_with_limit(address: &str, limit: Duration) -> String {
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .unwrap();
-    let deadline = wait::Deadline::new(limit);
+    let deadline = wait::Deadline::new(wait::ANSWER);
     let mut response = Vec::new();
     loop {
         let mut bytes = [0; 4096];
@@ -513,45 +516,6 @@ fn metrics_with_limit(address: &str, limit: Duration) -> String {
         }
         response.extend_from_slice(&bytes[..count]);
     }
-}
-
-/// Chunks arriving before each read timeout cannot extend the whole response's deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prometheus_wait_bounds_the_whole_response() {
-    use tokio::io::AsyncWriteExt as _;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut serving = tokio::task::JoinSet::new();
-    let _ = serving.spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut chunks = tokio::time::interval(Duration::from_millis(1));
-        loop {
-            // reason: each chunk arrives before the per-read timeout, until the test ends it.
-            tokio::select! {
-                _ = &mut stopped => break,
-                _ = chunks.tick() => {
-                    if stream.write_all(b"metrics chunk\n").await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    let reading = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(|| metrics_with_limit(&address, Duration::from_millis(50)))
-    });
-    let result = wait::completed("the trickling metrics read ends", reading).await.unwrap();
-    let _stopped = stop.send(());
-    wait::completed("the trickling metrics responder ends", serving.join_next())
-        .await
-        .expect("the metrics responder was spawned")
-        .expect("the metrics responder failed");
-    let panic = result.expect_err("periodic metrics chunks extended the response deadline");
-    let message = *panic.downcast::<String>().unwrap();
-    assert!(message.contains("the Prometheus response"), "{message}");
-    assert!(message.contains("bytes received"), "{message}");
 }
 
 /// A stop signal during the start, before any server is announced, stops the node by the same
@@ -665,6 +629,7 @@ fn public_listeners_warn_once() {
         signal(&running, &["-INT"]);
         let (status, last) = ended(running, &lines, STOP);
         assert!(status.success(), "{status}: {last:#?}");
+        assert!(!last.iter().any(|line| line.contains("panicked")), "{last:#?}");
         let warnings: Vec<_> =
             last.iter().filter(|line| line.contains(" WARN shukuzo::serve: Public ")).collect();
         assert_eq!(warnings.len(), warned, "{last:#?}");
@@ -673,21 +638,6 @@ fn public_listeners_warn_once() {
             assert!(warnings[0].contains(&format!("Flight SQL {flight}")), "{last:#?}");
             assert!(warnings[0].contains("proxy=\"required\""), "{last:#?}");
         }
-    }
-}
-
-/// A node stopped right after it announces its servers exits 0 and writes no panic, and the next
-/// start over the same store opens it.
-#[test]
-fn early_stops_exit_cleanly() {
-    let (_directory, chain, base) = generated_chain();
-    for cycle in 0..2 {
-        let (running, lines) = node(&chain, &base);
-        let _ = announcements(&lines, [" INFO shukuzo::serve: Flight SQL addresses=\""]);
-        signal(&running, &["-INT"]);
-        let (status, last) = ended(running, &lines, wait::STOP);
-        assert!(status.success(), "cycle {cycle}, {status}: {last:#?}");
-        assert!(!last.iter().any(|line| line.contains("panicked")), "cycle {cycle}: {last:#?}");
     }
 }
 

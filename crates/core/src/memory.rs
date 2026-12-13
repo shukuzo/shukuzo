@@ -9,18 +9,18 @@ use parking_lot::Mutex;
 /// Why a byte reservation failed.
 #[derive(Debug)]
 pub enum MemoryError {
-    /// The limit is zero.
-    InvalidLimit,
-    /// The budget refused growth.
-    Exhausted,
-    /// An external reservation refused growth and supplied the cause.
-    Reservation(Box<dyn error::Error + Send + Sync>),
-    /// The requested size does not fit in `usize`.
-    Overflow,
     /// The allocator refused a reservation.
     Allocation,
     /// Only an account without an external reservation can wait.
     CannotWait,
+    /// The budget refused growth.
+    Exhausted,
+    /// The limit is zero.
+    InvalidLimit,
+    /// The requested size does not fit in `usize`.
+    Overflow,
+    /// An external reservation refused growth and supplied the cause.
+    Reservation(Box<dyn error::Error + Send + Sync>),
 }
 
 impl fmt::Display for MemoryError {
@@ -95,14 +95,6 @@ impl Budget {
         self.limit
     }
 
-    /// Spends bytes for the lifetime of this budget. A plain owned budget needs no lock
-    /// or allocation.
-    pub fn spend(&mut self, bytes: usize) -> Result<(), MemoryError> {
-        let used = self.used.get_mut();
-        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
-        Ok(())
-    }
-
     /// The remaining capacity within this budget. The resize hook may impose another limit when
     /// bytes are charged.
     pub fn remaining(&self) -> usize {
@@ -114,15 +106,30 @@ impl Budget {
         *self.waiting.lock()
     }
 
-    fn watch_wait(&self) -> Waiting<'_> {
-        *self.waiting.lock() += 1;
-        Waiting(&self.waiting)
-    }
-
     /// Admits bytes before allocating. The charge releases them when it drops.
     pub fn charge(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
         self.reserve(bytes)?;
         Ok(Charge { budget: Some(Arc::clone(self)), bytes })
+    }
+
+    /// Admits bytes on a plain budget, waiting for releases when the budget is full.
+    /// A request larger than the limit is refused. Dropping the future cancels the wait.
+    pub async fn charge_wait(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
+        self.reserve_wait(bytes).await?;
+        Ok(Charge { budget: Some(Arc::clone(self)), bytes })
+    }
+
+    /// Spends bytes for the lifetime of this budget. A plain owned budget needs no lock
+    /// or allocation.
+    pub fn spend(&mut self, bytes: usize) -> Result<(), MemoryError> {
+        let used = self.used.get_mut();
+        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
+        Ok(())
+    }
+
+    fn watch_wait(&self) -> Waiting<'_> {
+        *self.waiting.lock() += 1;
+        Waiting(&self.waiting)
     }
 
     fn reserve(&self, bytes: usize) -> Result<(), MemoryError> {
@@ -164,13 +171,6 @@ impl Budget {
         }
     }
 
-    /// Admits bytes on a plain budget, waiting for releases when the budget is full.
-    /// A request larger than the limit is refused. Dropping the future cancels the wait.
-    pub async fn charge_wait(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
-        self.reserve_wait(bytes).await?;
-        Ok(Charge { budget: Some(Arc::clone(self)), bytes })
-    }
-
     async fn reserve_wait(&self, bytes: usize) -> Result<(), MemoryError> {
         if self.resize.is_some() {
             return Err(MemoryError::CannotWait);
@@ -182,6 +182,7 @@ impl Budget {
             return Ok(());
         }
         let _waiting_guard = self.watch_wait();
+        // Bound: stop when the reservation fits, otherwise consume one release notification.
         loop {
             // Register before retrying so a concurrent release cannot be missed.
             let released = self.released.listen();

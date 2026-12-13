@@ -11,7 +11,7 @@ use arrow::array::{Array as _, ArrayRef, AsArray as _, FixedSizeBinaryArray, Str
 use arrow::datatypes::DataType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15, v16};
 use parity_scale_codec::{Compact, DecodeAll as _, Encode};
-use scale_info::{MetaType, TypeDef, TypeInfo, meta_type};
+use scale_info::{MetaType, TypeDef, TypeInfo};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::encode::EncodeError;
 use shukuzo_core::error::ErrorKind;
@@ -19,8 +19,7 @@ use shukuzo_core::extrinsic::ExtrinsicError;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::schema::SchemaError;
-use shukuzo_test_utils::allocations;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::{allocations, vectors};
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
@@ -82,14 +81,14 @@ struct Empty([u8; 0]);
 enum Void {}
 
 fn metadata(address: MetaType) -> RuntimeMetadata {
-    let unit = meta_type::<()>();
+    let unit = scale_info::meta_type::<()>();
     RuntimeMetadata::V16(v16::RuntimeMetadataV16::new(
         Vec::new(),
         v16::ExtrinsicMetadata {
             versions: vec![4, 5],
             address_ty: address,
-            signature_ty: meta_type::<[u8; 64]>(),
-            call_ty: meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            call_ty: scale_info::meta_type::<Call>(),
             transaction_extensions_by_version: BTreeMap::from([
                 (0, vec![Compact(0)]),
                 (3, Vec::new()),
@@ -98,19 +97,19 @@ fn metadata(address: MetaType) -> RuntimeMetadata {
             transaction_extensions: vec![
                 v16::TransactionExtensionMetadata {
                     identifier: "Sequence",
-                    ty: meta_type::<u16>(),
+                    ty: scale_info::meta_type::<u16>(),
                     implicit: unit,
                 },
                 v16::TransactionExtensionMetadata {
                     identifier: "Mode",
-                    ty: meta_type::<u32>(),
-                    implicit: meta_type::<u128>(),
+                    ty: scale_info::meta_type::<u32>(),
+                    implicit: scale_info::meta_type::<u128>(),
                 },
             ],
         },
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
             event_enum_ty: unit,
             error_enum_ty: unit,
         },
@@ -123,7 +122,7 @@ fn prepared(metadata: RuntimeMetadata) -> Arc<RuntimeMetadataPrefixed> {
 }
 
 fn table(metadata: RuntimeMetadata) -> Table {
-    Table::new(prepared(metadata), &crate::support::schema::IDENTITY).unwrap().unwrap()
+    Table::try_new(prepared(metadata), &crate::support::schema::IDENTITY).unwrap().unwrap()
 }
 
 /// A Signed payload whose address names no account: the account reader and a row decode that
@@ -165,7 +164,7 @@ fn round_trip(table: &Table, payload: Vec<u8>, named: bool) -> ArrayRef {
 
 #[test]
 fn extrinsic_rows_match_bodies() {
-    let table = table(metadata(meta_type::<MultiAddress<AccountId32, u32>>()));
+    let table = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
     let DataType::Struct(fields) = table.field().data_type() else { panic!("extrinsic fields") };
     let (account, _) = table.account().unwrap();
     assert_eq!(fields[5], *account);
@@ -208,7 +207,8 @@ fn extrinsic_rows_match_bodies() {
         payload.extend(batch(vec![amount(37), batch(vec![empty()])]).encode());
         check(&table, payload, account);
     }
-    let narrow = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Account20, u32>>()));
+    let narrow =
+        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Account20, u32>>()));
     for (address, account) in [
         (MultiAddress::<_, u32>::Id(Account20([19; 20])), Some(vec![19; 20])),
         (MultiAddress::Address20([19; 20]), Some(vec![19; 20])),
@@ -233,7 +233,8 @@ fn extrinsic_rows_match_bodies() {
         let _ = round_trip(&table, payload, false);
     }
 
-    let walked = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Account, u32>>()));
+    let walked =
+        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let (_, path) = walked.account().unwrap();
     assert_eq!(
         path.segments.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -261,13 +262,15 @@ fn extrinsic_rows_match_bodies() {
         payload.extend(empty().encode());
         unnamed(&walked, &payload);
     }
-    let table = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Unit, u32>>()));
+    let table =
+        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Unit, u32>>()));
     let mut payload =
         Preamble::<_, _, _>::Signed(MultiAddress::<_, u32>::Id(Unit), [23_u8; 64], 29_u16).encode();
     payload.extend(empty().encode());
     check(&table, payload, Some(Vec::new()));
     // An account of no bytes or no values is named by `Id` alone, and its rows still decode.
-    let table = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Empty, u32>>()));
+    let table =
+        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Empty, u32>>()));
     for (address, named) in
         [(MultiAddress::<_, u32>::Id(Empty([])), true), (MultiAddress::Raw(vec![23]), false)]
     {
@@ -279,7 +282,8 @@ fn extrinsic_rows_match_bodies() {
             unnamed(&table, &payload);
         }
     }
-    let table = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Void, u32>>()));
+    let table =
+        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Void, u32>>()));
     let mut payload = Preamble::<(), (), ()>::Bare(4).encode();
     payload.extend(empty().encode());
     assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
@@ -289,7 +293,7 @@ fn extrinsic_rows_match_bodies() {
 /// A signed account the input ends inside is refused, whichever address form holds it.
 #[test]
 fn a_signed_account_cut_short_is_refused() {
-    let fixed = table(metadata(meta_type::<MultiAddress<AccountId32, u32>>()));
+    let fixed = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
     for address in [&[0_u8, 19][..], &[3, 19], &[2, 8, 19]] {
         let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
         payload.extend_from_slice(address);
@@ -297,7 +301,7 @@ fn a_signed_account_cut_short_is_refused() {
         let refused = fixed.signed_account(&encoded, &mut Charge::default());
         assert!(matches!(refused, Err(ExtrinsicError::UnexpectedEnd)), "{address:?}: {refused:?}");
     }
-    let unfixed = table(metadata(meta_type::<MultiAddress<Account, u32>>()));
+    let unfixed = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
     payload.extend_from_slice(&[0, 1]);
     let encoded = payload.encode();
@@ -311,7 +315,7 @@ struct Nested(Box<MultiAddress<Self, u32>>);
 
 #[test]
 fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
-    let table = table(metadata(meta_type::<MultiAddress<Nested, u32>>()));
+    let table = table(metadata(scale_info::meta_type::<MultiAddress<Nested, u32>>()));
     assert!(table.account().is_none());
     for address in [
         MultiAddress::Id(Nested(Box::new(MultiAddress::Index(3)))),
@@ -340,22 +344,25 @@ fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
 
 #[test]
 fn kept_extrinsics_reconstruct() {
-    let metadata =
-        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
-            .unwrap();
+    let metadata = RuntimeMetadataPrefixed::decode_all(
+        &mut &vectors::protected("shapes/finney/metadata.scale")[..],
+    )
+    .unwrap();
     let owner = Arc::new(metadata);
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
-    let calls = shukuzo_core::schema::Schema::new(
+    let calls = shukuzo_core::schema::Schema::try_new(
         Arc::clone(&owner),
         &crate::support::schema::IDENTITY,
         &[("value", metadata.extrinsic.call_ty.id)],
     )
     .unwrap();
-    let table = Table::new(Arc::clone(&owner), &crate::support::schema::IDENTITY).unwrap().unwrap();
+    let table =
+        Table::try_new(Arc::clone(&owner), &crate::support::schema::IDENTITY).unwrap().unwrap();
     let mut count = 0;
     for (number, sample) in [(8_870_129, Some(17)), (8_870_204, Some(11)), (8_874_603, None)] {
         let vector: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+            serde_json::from_slice(&vectors::protected(format!("shapes/finney/{number}.json")))
+                .unwrap();
         let body = vector["body"].as_array().unwrap();
         if let Some(index) = sample {
             assert!(index < body.len());
@@ -407,7 +414,7 @@ fn kept_extrinsics_reconstruct() {
 
 #[test]
 fn extrinsic_extension_versions_cover_the_byte_domain() {
-    let RuntimeMetadata::V16(mut metadata) = metadata(meta_type::<[u8; 32]>()) else {
+    let RuntimeMetadata::V16(mut metadata) = metadata(scale_info::meta_type::<[u8; 32]>()) else {
         unreachable!()
     };
     metadata.extrinsic.transaction_extensions_by_version = (0..=255)
@@ -428,11 +435,12 @@ fn extrinsic_extension_versions_cover_the_byte_domain() {
 
 #[test]
 fn extrinsic_ranges_bind_the_envelope() {
-    let original = metadata(meta_type::<MultiAddress<AccountId32, u32>>());
+    let original = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>());
     let first = table(original);
-    let same = table(metadata(meta_type::<MultiAddress<AccountId32, u32>>()));
+    let same = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
     assert!(first.compatible(&same));
-    let RuntimeMetadata::V16(mut changed) = metadata(meta_type::<MultiAddress<AccountId32, u32>>())
+    let RuntimeMetadata::V16(mut changed) =
+        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>())
     else {
         panic!("unexpected metadata version")
     };
@@ -441,7 +449,8 @@ fn extrinsic_ranges_bind_the_envelope() {
     let changed = table(RuntimeMetadata::V16(changed));
 
     assert!(!first.compatible(&changed));
-    let RuntimeMetadata::V16(mut renamed) = metadata(meta_type::<MultiAddress<AccountId32, u32>>())
+    let RuntimeMetadata::V16(mut renamed) =
+        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>())
     else {
         panic!("unexpected metadata version")
     };
@@ -457,25 +466,25 @@ fn extrinsic_ranges_bind_the_envelope() {
 }
 
 fn legacy(address: MetaType) -> RuntimeMetadata {
-    let unit = meta_type::<()>();
+    let unit = scale_info::meta_type::<()>();
     RuntimeMetadata::V15(v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
             version: 4,
             address_ty: address,
-            signature_ty: meta_type::<[u8; 64]>(),
-            call_ty: meta_type::<Call>(),
-            extra_ty: meta_type::<u16>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            extra_ty: scale_info::meta_type::<u16>(),
             signed_extensions: vec![v15::SignedExtensionMetadata {
                 identifier: "Sequence",
-                ty: meta_type::<u16>(),
+                ty: scale_info::meta_type::<u16>(),
                 additional_signed: unit,
             }],
         },
         unit,
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
             event_enum_ty: unit,
             error_enum_ty: unit,
         },
@@ -488,7 +497,7 @@ fn extrinsic_identity_is_metadata_bound() {
     let address = AccountId32::new([53; 32]);
     let mut payload = Preamble::<_, _, _>::Signed(address.clone(), [59_u8; 64], 61_u16).encode();
     payload.extend(empty().encode());
-    let canonical = legacy(meta_type::<AccountId32>());
+    let canonical = legacy(scale_info::meta_type::<AccountId32>());
     let canonical_table = table(canonical);
     let row = round_trip(&canonical_table, payload.clone(), true);
     let bytes =
@@ -500,8 +509,8 @@ fn extrinsic_identity_is_metadata_bound() {
     let signer =
         row.as_any().downcast_ref::<StructArray>().unwrap().column_by_name("address").unwrap();
     assert_eq!(signer.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(0), &[53; 32]);
-    let _ = round_trip(&table(legacy(meta_type::<[u8; 32]>())), payload.clone(), false);
-    let RuntimeMetadata::V15(mut renamed) = legacy(meta_type::<AccountId32>()) else {
+    let _ = round_trip(&table(legacy(scale_info::meta_type::<[u8; 32]>())), payload.clone(), false);
+    let RuntimeMetadata::V15(mut renamed) = legacy(scale_info::meta_type::<AccountId32>()) else {
         unreachable!()
     };
     renamed.types.types[renamed.extrinsic.address_ty.id as usize].ty.path.segments =
@@ -510,8 +519,9 @@ fn extrinsic_identity_is_metadata_bound() {
     let _ = round_trip(&renamed_table, payload, false);
     assert!(!canonical_table.compatible(&renamed_table));
 
-    let canonical = legacy(meta_type::<MultiAddress<AccountId32, u32>>());
-    let RuntimeMetadata::V15(mut reordered) = legacy(meta_type::<MultiAddress<AccountId32, u32>>())
+    let canonical = legacy(scale_info::meta_type::<MultiAddress<AccountId32, u32>>());
+    let RuntimeMetadata::V15(mut reordered) =
+        legacy(scale_info::meta_type::<MultiAddress<AccountId32, u32>>())
     else {
         unreachable!()
     };
@@ -538,26 +548,26 @@ fn extrinsic_identity_is_metadata_bound() {
 
 #[test]
 fn extrinsic_errors_are_exact() {
-    let RuntimeMetadata::V16(mut invalid) = metadata(meta_type::<[u8; 32]>()) else {
+    let RuntimeMetadata::V16(mut invalid) = metadata(scale_info::meta_type::<[u8; 32]>()) else {
         unreachable!()
     };
     invalid.extrinsic.transaction_extensions_by_version.get_mut(&7).unwrap().push(Compact(17));
     let invalid = RuntimeMetadata::V16(invalid);
     assert!(matches!(
-        Table::new(prepared(invalid), &crate::support::schema::IDENTITY),
+        Table::try_new(prepared(invalid), &crate::support::schema::IDENTITY),
         Err(ExtrinsicError::UnknownExtension { version: 7, index: 17 })
     ));
 
-    let RuntimeMetadata::V16(mut duplicate) = metadata(meta_type::<[u8; 32]>()) else {
+    let RuntimeMetadata::V16(mut duplicate) = metadata(scale_info::meta_type::<[u8; 32]>()) else {
         unreachable!()
     };
     duplicate.extrinsic.transaction_extensions[1].identifier = "Sequence".into();
     let duplicate = RuntimeMetadata::V16(duplicate);
     assert!(matches!(
-        Table::new(prepared(duplicate), &crate::support::schema::IDENTITY),
-        Err(ExtrinsicError::InvalidSchema(SchemaError::DuplicateColumn { .. }))
+        Table::try_new(prepared(duplicate), &crate::support::schema::IDENTITY),
+        Err(ExtrinsicError::InvalidSchema(SchemaError::DuplicateColumn { index: _ }))
     ));
-    let metadata = metadata(meta_type::<[u8; 32]>());
+    let metadata = metadata(scale_info::meta_type::<[u8; 32]>());
 
     let table = table(metadata);
     assert!(matches!(
@@ -576,7 +586,7 @@ fn extrinsic_errors_are_exact() {
             .unwrap();
         assert!(matches!(
             crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-            Err(EncodeError::InvalidOpaque { .. })
+            Err(EncodeError::InvalidOpaque { ty: _, source: _ })
         ));
     }
     // A body's call is the rest of its bytes, which the body's length prefix delimits and its
@@ -584,7 +594,7 @@ fn extrinsic_errors_are_exact() {
     let row = table.rows(&[Some(&vec![4_u8, 7, 0, 9].encode())], &mut Charge::default()).unwrap();
     assert!(matches!(
         crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-        Err(EncodeError::UnexpectedBytes { count: 1, .. })
+        Err(EncodeError::UnexpectedBytes { count: 1, ty: _ })
     ));
     for header in 0..=255_u8 {
         if [4, 5, 0x84, 0x45].contains(&header) {
@@ -602,7 +612,7 @@ fn extrinsic_errors_are_exact() {
         table.rows(&[Some(&vec![0x45_u8, 255, 7].encode())], &mut Charge::default()),
         Err(ExtrinsicError::UnknownVersion { version: 255 })
     ));
-    let legacy = crate::extrinsic::table(legacy(meta_type::<[u8; 32]>()));
+    let legacy = crate::extrinsic::table(legacy(scale_info::meta_type::<[u8; 32]>()));
     assert!(matches!(
         legacy.rows(&[Some(&vec![0x45_u8, 0, 0, 0, 7].encode())], &mut Charge::default()),
         Err(ExtrinsicError::UnknownVersion { version: 0 })
@@ -611,7 +621,7 @@ fn extrinsic_errors_are_exact() {
 
 #[test]
 fn extrinsic_batches_preserve_envelopes() {
-    let table = table(metadata(meta_type::<MultiAddress<Account, u32>>()));
+    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let account = |number: u8| {
         let nested = Account::Next(Box::new(Account::Data(vec![number; 3])));
         if number == 7 { nested } else { Account::Next(Box::new(nested)) }
@@ -681,8 +691,10 @@ fn extrinsic_batches_preserve_envelopes() {
 #[test]
 fn nested_calls_close_to_runtime_depth() {
     let owner = Arc::new(
-        RuntimeMetadataPrefixed::decode_all(&mut &protected("shapes/finney/metadata.scale")[..])
-            .unwrap(),
+        RuntimeMetadataPrefixed::decode_all(
+            &mut &vectors::protected("shapes/finney/metadata.scale")[..],
+        )
+        .unwrap(),
     );
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("pinned Finney metadata version") };
     let pallets = metadata
@@ -703,7 +715,7 @@ fn nested_calls_close_to_runtime_depth() {
     let batch = call("Utility", "batch");
     let remark = call("System", "remark");
     let table = table(RuntimeMetadata::V16(metadata.clone()));
-    let calls = shukuzo_core::schema::Schema::new(
+    let calls = shukuzo_core::schema::Schema::try_new(
         Arc::clone(&owner),
         &crate::support::schema::IDENTITY,
         &[("call", metadata.extrinsic.call_ty.id)],
@@ -727,7 +739,7 @@ fn nested_calls_close_to_runtime_depth() {
     let row = table.rows(&[Some(&body(257))], &mut Charge::default()).unwrap();
     assert!(matches!(
         crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-        Err(EncodeError::InvalidOpaque { source: DecodeError::RecursionTooDeep, .. })
+        Err(EncodeError::InvalidOpaque { source: DecodeError::RecursionTooDeep, ty: _ })
     ));
     for depth in [21, 256] {
         let encoded = nested(depth);
@@ -750,7 +762,7 @@ fn nested_calls_close_to_runtime_depth() {
 
 #[test]
 fn recursive_signed_accounts_keep_each_rows_bytes_and_metadata() {
-    let table = table(metadata(meta_type::<MultiAddress<Account, u32>>()));
+    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let accounts = [
         Account::Next(Box::new(Account::Data(vec![7, 11]))),
         Account::Next(Box::new(Account::Next(Box::new(Account::Data(vec![13]))))),
@@ -802,7 +814,7 @@ fn recursive_signed_accounts_keep_each_rows_bytes_and_metadata() {
 
 #[test]
 fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
-    let table = table(metadata(meta_type::<MultiAddress<Account, u32>>()));
+    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let encoded: Vec<_> = [7_u8, 11]
         .into_iter()
         .map(|number| {
@@ -902,7 +914,7 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
 
     let signer =
         MultiAddress::<_, u32>::Id(Account::Next(Box::new(Account::Data(vec![7; 32])))).encode();
-    let program = shukuzo_core::decode::program::Program::new(table.types(), 0).unwrap();
+    let program = shukuzo_core::decode::program::Program::try_new(table.types(), 0).unwrap();
     for count in [1_usize, 2, 17] {
         let mut charge = crate::support::decode::limited(1_000_000);
         let decoder = program.decoder(count, count * signer.len(), &mut charge).unwrap();

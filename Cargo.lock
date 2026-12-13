@@ -9450,6 +9450,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "shukuzo-kernel"
+version = "0.1.0"
+
+[[package]]
 name = "shukuzo-node"
 version = "0.1.0"
 dependencies = [
@@ -9758,6 +9762,7 @@ dependencies = [
  "serde_json",
  "shukuzo-core",
  "shukuzo-executor",
+ "shukuzo-kernel",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",

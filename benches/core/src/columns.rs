@@ -23,7 +23,7 @@ pub(crate) fn schema<T: TypeInfo + 'static>() -> Schema {
 
 pub(crate) fn portable(types: PortableRegistry, id: u32) -> Schema {
     let metadata = metadata(types);
-    Schema::new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap()
+    Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap()
 }
 
 pub(crate) fn metadata(types: PortableRegistry) -> RuntimeMetadataPrefixed {
@@ -72,7 +72,7 @@ pub(crate) fn measure<T: Encode + Decode>(
     array: impl Fn(&[T], &Field) -> ArrayRef,
 ) {
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-    let program = Program::new(schema, 0).unwrap();
+    let program = Program::try_new(schema, 0).unwrap();
     let field = &schema.columns()[0].1;
     for count in [1, 16, values.len()] {
         let values = &values[..count];

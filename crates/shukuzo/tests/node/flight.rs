@@ -916,76 +916,6 @@ async fn flight_parameters_are_flat_scalars() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flight_refuses_invalid_parameters() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, _) = store(directory.path());
-    let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
-    let mut client = client(&uri, &task).await;
-    let mut prepared = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap();
-    for values in [Vec::<&str>::new(), vec!["first", "second"]] {
-        let column: ArrayRef = Arc::new(StringArray::from(values));
-        prepared.set_parameters(RecordBatch::try_from_iter([("value", column)]).unwrap()).unwrap();
-        assert!(
-            task.wait("the Flight query executes", prepared.execute())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("one Arrow row")
-        );
-    }
-    task.wait("the prepared statement closes", prepared.close()).await.unwrap();
-    for (query, expected) in
-        [("SELECT 1; SELECT 2", Code::Unimplemented), ("this is not SQL", Code::InvalidArgument)]
-    {
-        let mut statement = prepare(&mut client, query.into(), &task).await.unwrap();
-        let error = task.wait("the Flight query executes", statement.execute()).await.unwrap_err();
-        let FlightError::Tonic(status) = error else {
-            panic!("SQL import must keep its wire status: {error}")
-        };
-        assert_eq!(status.code(), expected);
-        task.wait("the prepared statement closes", statement.close()).await.unwrap();
-    }
-    let error = task
-        .wait("the Flight result stream opens", client.inner_mut().do_get(Ticket::new(vec![255])))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument);
-    drop(client);
-    task.abort();
-    assert!(task.stopped().await.unwrap_err().is_cancelled());
-
-    let (uri, task) = start(store, 1, Duration::from_secs(60)).await;
-    let mut client = crate::flight::client(&uri, &task).await;
-    let error = match task
-        .wait(
-            "the Flight query executes",
-            client.execute("SELECT key_0, value, block FROM \"Ledger\".\"Packets\"".into(), None),
-        )
-        .await
-    {
-        Err(error) => error,
-        Ok(info) => {
-            match task.wait("the Flight result stream opens", client.do_get(ticket(&info))).await {
-                Err(error) => error,
-                Ok(stream) => task
-                    .wait("the refused Flight query's result stream ends", async {
-                        stream.try_collect::<Vec<_>>().await
-                    })
-                    .await
-                    .unwrap_err(),
-            }
-        }
-    };
-    let FlightError::Tonic(status) = error else {
-        panic!("pool refusal must keep its wire status: {error}")
-    };
-    assert_eq!(status.code(), Code::ResourceExhausted);
-    drop(client);
-    task.abort();
-    assert!(task.stopped().await.unwrap_err().is_cancelled());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flight_selects_authenticated_heads() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, heads) = restored(directory.path());
@@ -1121,7 +1051,7 @@ async fn flight_messages_respect_client_limits() {
 async fn wire_errors_preserve_class() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
-    let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
+    let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
     let unknown = H256::repeat_byte(0xAB);
     for (at, sql, code) in [
         (None, "SELEC 1", Code::InvalidArgument),
@@ -1139,7 +1069,69 @@ async fn wire_errors_preserve_class() {
         let FlightError::Tonic(status) = error else { panic!("{error}") };
         assert_eq!(status.code(), code, "{sql}: {status}");
     }
+    let mut client = client(&uri, &task).await;
+    let mut prepared = prepare(&mut client, "SELECT $1".into(), &task).await.unwrap();
+    for values in [Vec::<&str>::new(), vec!["first", "second"]] {
+        let column: ArrayRef = Arc::new(StringArray::from(values));
+        prepared.set_parameters(RecordBatch::try_from_iter([("value", column)]).unwrap()).unwrap();
+        assert!(
+            task.wait("the Flight query executes", prepared.execute())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("one Arrow row")
+        );
+    }
+    task.wait("the prepared statement closes", prepared.close()).await.unwrap();
+    for (query, expected) in
+        [("SELECT 1; SELECT 2", Code::Unimplemented), ("this is not SQL", Code::InvalidArgument)]
+    {
+        let mut statement = prepare(&mut client, query.into(), &task).await.unwrap();
+        let error = task.wait("the Flight query executes", statement.execute()).await.unwrap_err();
+        let FlightError::Tonic(status) = error else {
+            panic!("SQL import must keep its wire status: {error}")
+        };
+        assert_eq!(status.code(), expected);
+        task.wait("the prepared statement closes", statement.close()).await.unwrap();
+    }
+    let error = task
+        .wait("the Flight result stream opens", client.inner_mut().do_get(Ticket::new(vec![255])))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    drop(client);
     task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
+
+    let (uri, task) = start(store, 1, Duration::from_secs(60)).await;
+    let mut client = crate::flight::client(&uri, &task).await;
+    let error = match task
+        .wait(
+            "the Flight query executes",
+            client.execute("SELECT key_0, value, block FROM \"Ledger\".\"Packets\"".into(), None),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(info) => {
+            match task.wait("the Flight result stream opens", client.do_get(ticket(&info))).await {
+                Err(error) => error,
+                Ok(stream) => task
+                    .wait("the refused Flight query's result stream ends", async {
+                        stream.try_collect::<Vec<_>>().await
+                    })
+                    .await
+                    .unwrap_err(),
+            }
+        }
+    };
+    let FlightError::Tonic(status) = error else {
+        panic!("pool refusal must keep its wire status: {error}")
+    };
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    drop(client);
+    task.abort();
+    assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

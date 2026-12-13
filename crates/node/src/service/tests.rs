@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Waker};
 use std::sync::{Arc, mpsc};
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
@@ -159,13 +159,16 @@ async fn startup_tasks_release_registered_and_stopped_owners() {
 #[test]
 fn closing_task_reports_its_final_error_to_commits() {
     let (directory, store, finalized) = crate::tests::closing_store();
-    let changed = store.changed().unwrap();
+    // The queue polls a pending commit again only after its waker fires.
+    let mut commits = futures::stream::FuturesUnordered::new();
+    commits.push(store.changed().unwrap());
+    assert!(commits.next().now_or_never().is_none());
     crate::tests::store_mode(directory.path(), 0o555);
     let mut task = Box::pin(crate::service::closing(Arc::downgrade(&store)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(task.as_mut().poll(&mut context).is_ready());
     assert!(
-        matches!(futures::FutureExt::now_or_never(changed), Some(Err(_))),
+        matches!(commits.next().now_or_never(), Some(Some(Err(_)))),
         "closing must wake waiting commits with its failure"
     );
     let Some(End::Failed(failure)) = store.ended() else {
@@ -448,11 +451,20 @@ fn a_fresh_base_path_and_its_store_survive_power_loss() {
     crate::service::data_directories(&base, &data, shukuzo_store::sync::testing::observed).unwrap();
     let (store, _) = open(&crate::service::store_directory(&data));
     drop(store);
-    let mut parent = root;
+    let mut parent = root.clone();
     for name in ["base", "chains", "generated", "store", "store.redb"] {
         assert!(durable(&synced, &parent, name), "{name} in {}", parent.display());
         parent = parent.join(name);
     }
+    let dotted = root.join("dotted");
+    let data = dotted.join("chains").join("generated");
+    crate::service::data_directories(
+        &dotted,
+        &data.join("."),
+        shukuzo_store::sync::testing::observed,
+    )
+    .unwrap();
+    assert!(data.is_dir());
 }
 
 /// A start after one that made the directories and stopped before synchronizing them
@@ -476,8 +488,8 @@ fn a_start_after_an_interrupted_one_synchronizes_every_directory() {
 /// A name below the base path that is a file is refused by its path, and nothing is made behind
 /// it; one that is a link to a directory is followed, and each directory is synchronized by the
 /// name the data path gives it. A base path that is a link is followed.
-#[test]
-fn a_data_path_component_is_followed_to_a_directory_and_otherwise_refused_by_its_path() {
+#[tokio::test]
+async fn a_data_path_component_is_followed_to_a_directory_and_otherwise_refused_by_its_path() {
     let directory = shukuzo_test_utils::directory::scratch();
     let root = std::fs::canonicalize(directory.path()).unwrap();
     let elsewhere = root.join("elsewhere");
@@ -492,9 +504,22 @@ fn a_data_path_component_is_followed_to_a_directory_and_otherwise_refused_by_its
             .unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::NotADirectory);
     assert!(refused.to_string().contains(&chains.display().to_string()), "{refused}");
+    let (config, document) = configured(&root, &base);
+    let Err(refused) = started(&config, &document) else { panic!("a start through a file") };
+    let expected = format!("{} is not a directory", chains.display());
+    assert!(refused.to_string().contains(&expected), "{refused}");
+    std::fs::remove_file(&chains).unwrap();
+    std::os::unix::fs::symlink(root.join("absent"), &chains).unwrap();
+    let (synced, _observing) = recorded(&root);
+    let refused =
+        crate::service::data_directories(&base, &data, shukuzo_store::sync::testing::observed)
+            .unwrap_err();
+    let expected = format!("{} is a link whose target is missing", chains.display());
+    assert!(refused.to_string().contains(&expected), "{refused}");
+    assert!(!root.join("absent").exists(), "{refused}");
+    assert!(synced.lock().is_empty(), "{:?}", synced.lock());
     std::fs::remove_file(&chains).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &chains).unwrap();
-    let (synced, _observing) = recorded(&root);
     crate::service::data_directories(&base, &data, shukuzo_store::sync::testing::observed).unwrap();
     assert!(elsewhere.join("generated").is_dir());
     assert!(durable(&synced, &chains, "generated"), "the link synchronized by its name");
@@ -547,40 +572,6 @@ fn a_data_path_with_a_parent_component_is_refused_before_anything_is_made() {
     assert!(synced.lock().is_empty(), "{:?}", synced.lock());
 }
 
-/// A level of the data path that is a link to nothing is refused by its name before anything is
-/// made or synchronized.
-#[test]
-fn a_dangling_data_path_component_is_refused_before_anything_is_made() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    std::fs::create_dir(&base).unwrap();
-    let chains = base.join("chains");
-    std::os::unix::fs::symlink(root.join("absent"), &chains).unwrap();
-    let (synced, _observing) = recorded(&root);
-    let refused = crate::service::data_directories(
-        &base,
-        &chains.join("generated"),
-        shukuzo_store::sync::testing::observed,
-    )
-    .unwrap_err();
-    let expected = format!("{} is a link whose target is missing", chains.display());
-    assert!(refused.to_string().contains(&expected), "{refused}");
-    assert!(!root.join("absent").exists(), "{refused}");
-    assert!(synced.lock().is_empty(), "{:?}", synced.lock());
-}
-
-/// A fresh data path whose last level is spelled with a trailing `.` is made level by level.
-#[test]
-fn a_fresh_data_path_ending_in_a_dot_is_made() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    let data = base.join("chains").join("generated").join(".");
-    crate::service::data_directories(&base, &data, shukuzo_store::sync::testing::observed).unwrap();
-    assert!(base.join("chains").join("generated").is_dir());
-}
-
 /// A base path that is a link to nothing is refused by its name however its spelling ends, by
 /// the read-only check and before anything is made.
 #[test]
@@ -605,10 +596,11 @@ fn a_dangling_base_path_is_refused_whatever_its_spelling_ends_with() {
 }
 
 /// A missing base path whose own parent is missing is refused by its path and its cause.
-#[test]
-fn a_base_path_without_a_parent_is_refused_by_its_path() {
+#[tokio::test]
+async fn a_base_path_without_a_parent_is_refused_by_its_path() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let base = directory.path().join("absent").join("base");
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let base = root.join("absent").join("base");
     let refused = crate::service::data_directories(
         &base,
         &base.join("chains"),
@@ -617,7 +609,11 @@ fn a_base_path_without_a_parent_is_refused_by_its_path() {
     .unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
     assert!(refused.to_string().contains(&base.display().to_string()), "{refused}");
-    assert!(!directory.path().join("absent").exists());
+    assert!(!root.join("absent").exists());
+    let (config, document) = configured(&root, &base);
+    let Err(refused) = started(&config, &document) else { panic!("a start without a parent") };
+    assert!(refused.contains(&format!("{}: ", base.display())), "{refused}");
+    assert!(!refused.contains("is not created"), "{refused}");
 }
 
 /// The configuration of a node of the generated chain at the base path `base`, whose chain
@@ -693,22 +689,6 @@ async fn a_store_behind_a_link_below_the_base_path_starts() {
     assert!(std::fs::symlink_metadata(&chains).unwrap().is_symlink());
 }
 
-/// A creating start whose data path passes through a file below the base path is refused by that
-/// file's path.
-#[tokio::test]
-async fn a_creating_start_names_the_data_path_file_by_its_path() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    std::fs::create_dir(&base).unwrap();
-    let (config, document) = configured(&root, &base);
-    let chains = config.data_path.parent().unwrap();
-    std::fs::write(chains, b"file").unwrap();
-    let Err(refused) = started(&config, &document) else { panic!("a start through a file") };
-    let expected = format!("{} is not a directory", chains.display());
-    assert!(refused.to_string().contains(&expected), "{refused}");
-}
-
 /// A start whose keystore path is a file, or holds the earlier generational layout, is refused
 /// before any directory is made.
 #[tokio::test]
@@ -743,19 +723,6 @@ async fn an_obstructed_executor_cache_refuses_a_start_before_the_store_is_create
     std::fs::write(config.data_path.join("executor"), b"file").unwrap();
     let Err(refused) = started(&config, &document) else { panic!("a start over the cache") };
     assert!(!crate::service::store_directory(&config.data_path).exists(), "{refused}");
-}
-
-/// A creating start whose base path cannot be made reports the node's own error for it, the path
-/// and its cause, rather than a store's.
-#[tokio::test]
-async fn a_base_path_that_cannot_be_made_is_refused_by_the_node() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("absent").join("base");
-    let (config, document) = configured(&root, &base);
-    let Err(refused) = started(&config, &document) else { panic!("a start without a parent") };
-    assert!(refused.contains(&format!("{}: ", base.display())), "{refused}");
-    assert!(!refused.contains("is not created"), "{refused}");
 }
 
 /// Opening the store prepares the head block runtime under the cache key the client asks for, for

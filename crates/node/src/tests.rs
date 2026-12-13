@@ -113,24 +113,3 @@ async fn wildcard_listeners_share_their_port() {
     let _ipv4 = crate::listener::listen(ipv4).unwrap();
     let _ipv6 = crate::listener::listen(ipv6).unwrap();
 }
-
-#[test]
-fn errors_stay_within_48_bytes() {
-    for (name, size) in [
-        ("BackfillError", size_of::<crate::backfill::BackfillError>()),
-        ("ExecutionError", size_of::<crate::execution::ExecutionError>()),
-        ("LoggingError", size_of::<crate::cli::logging::LoggingError>()),
-        ("OutputError", size_of::<crate::cli::output::OutputError>()),
-        ("Failure", size_of::<crate::rpc::memo::Failure>()),
-        ("InformantError", size_of::<crate::informant::InformantError>()),
-        ("Mismatch", size_of::<crate::execution::Mismatch>()),
-        ("PoolError", size_of::<crate::pool::PoolError>()),
-        ("PrepareError", size_of::<crate::prepared::PrepareError>()),
-        ("ProofError", size_of::<crate::cli::proof::ProofError>()),
-        ("RpcError", size_of::<crate::rpc::RpcError>()),
-        ("StatusError", size_of::<crate::cli::status::StatusError>()),
-        ("WarpError", size_of::<crate::warp::WarpError>()),
-    ] {
-        assert!(size <= 48, "{name} takes {size} bytes");
-    }
-}

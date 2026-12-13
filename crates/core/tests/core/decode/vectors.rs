@@ -2,7 +2,7 @@ use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use frame_decode::storage::{StorageTypeInfo as _, encode_storage_key_prefix};
+use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::decode::program::Program;
@@ -10,14 +10,14 @@ use shukuzo_core::encode;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
 use shukuzo_core::storage::KeyBatch;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 
 use crate::support::decode;
 
 #[test]
 fn entries() {
     let recorded: serde_json::Value =
-        serde_json::from_slice(&protected("shapes/finney/entries.json")).unwrap();
+        serde_json::from_slice(&vectors::protected("shapes/finney/entries.json")).unwrap();
     assert_eq!(recorded["format"], 1);
     let mut samples = BTreeMap::new();
     for row in recorded["samples"].as_array().unwrap() {
@@ -39,7 +39,7 @@ fn entries() {
     }
     assert_eq!(samples.len(), 269);
     let metadata = RuntimeMetadataPrefixed::decode_all(
-        &mut protected("shapes/finney/metadata.scale").as_slice(),
+        &mut vectors::protected("shapes/finney/metadata.scale").as_slice(),
     )
     .unwrap();
     let owner = Arc::new(metadata);
@@ -52,7 +52,8 @@ fn entries() {
         };
         for entry in &storage.entries {
             declared += 1;
-            let prefix = encode_storage_key_prefix(&storage.prefix, &entry.name);
+            let prefix =
+                frame_decode::storage::encode_storage_key_prefix(&storage.prefix, &entry.name);
             let Some((pallet_name, entry_name, key, value)) = samples.remove(prefix.as_slice())
             else {
                 continue;
@@ -68,15 +69,17 @@ fn entries() {
                 .map(|(key, name)| (name.as_str(), key.key_id))
                 .collect();
             roots.push(("value", info.value_id));
-            let schema = Schema::new(Arc::clone(&owner), &crate::support::schema::IDENTITY, &roots)
-                .map_err(|error| format!("{}.{} schema: {error}", pallet.name, entry.name))
-                .unwrap();
+            let schema =
+                Schema::try_new(Arc::clone(&owner), &crate::support::schema::IDENTITY, &roots)
+                    .map_err(|error| format!("{}.{} schema: {error}", pallet.name, entry.name))
+                    .unwrap();
 
             let hashers: Vec<_> = info.keys.iter().map(|key| key.hasher).collect();
             let programs = decode::programs(&schema);
-            let key_row = KeyBatch::new(&programs, &hashers, &[&key[32..]], &mut Charge::default())
-                .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
-                .unwrap();
+            let key_row =
+                KeyBatch::try_new(&programs, &hashers, &[&key[32..]], &mut Charge::default())
+                    .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
+                    .unwrap();
             assert_eq!(
                 crate::decode::reencoded(&key_row, &schema, &hashers, 0),
                 key[32..],
@@ -108,7 +111,7 @@ fn entries() {
 fn finney_event_scans_report_compact_u64_values() {
     let metadata = Arc::new(
         RuntimeMetadataPrefixed::decode_all(
-            &mut protected("shapes/finney/metadata.scale").as_slice(),
+            &mut vectors::protected("shapes/finney/metadata.scale").as_slice(),
         )
         .unwrap(),
     );
@@ -118,7 +121,7 @@ fn finney_event_scans_report_compact_u64_values() {
     else {
         panic!("events sequence")
     };
-    let schema = Schema::new(
+    let schema = Schema::try_new(
         Arc::clone(&metadata),
         &crate::support::schema::IDENTITY,
         &[("record", sequence.type_param.id)],
@@ -150,7 +153,8 @@ fn finney_event_scans_report_compact_u64_values() {
     let mut integer_matches = 0;
     for number in [8_870_129, 8_870_204, 8_874_603] {
         let vector: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+            serde_json::from_slice(&vectors::protected(format!("shapes/finney/{number}.json")))
+                .unwrap();
         let bytes = hex::decode(vector["events"].as_str().unwrap()).unwrap();
         let mut input = bytes.as_slice();
         let count = Compact::<u32>::decode(&mut input).unwrap().0;

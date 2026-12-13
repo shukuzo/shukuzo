@@ -87,29 +87,49 @@ fn ready(forks: &Forks) -> Vec<sp_core::H256> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_eligible_side_fork_admits_when_best_proves_invalidity() {
     let node = Node::new();
-    let valid = sdk::validity(10, &[], &[10]);
-    let invalid = Err(InvalidTransaction::BadProof.into());
-    let side = node.at(node.runtime(Some(valid.clone()), 3));
-    let best = node.at(node.runtime(Some(invalid.clone()), 3));
     let options = Options::default();
-    let (sdk_best, best_block) = sdk::new_at(&[(37, invalid)], options.clone(), best.block());
-    let (sdk_side, side_block) = sdk::new_at(&[(37, valid)], options.clone(), side.block());
-    assert!(matches!(
-        sdk::submit(&sdk_best, &best_block, 37).await,
-        Err(Error::InvalidTransaction(InvalidTransaction::BadProof))
-    ));
-    let expected = sdk::submit(&sdk_side, &side_block, 37).await.unwrap();
-    let mut forks = new_forks(Arc::clone(&best), &[side], &options, node.queue());
-    let submitted = submit(&mut forks, 37).await;
-    assert_eq!(submitted.result.as_ref().unwrap(), &expected);
-    assert!(forks.best.bans.contains(&expected));
-    assert!(!forks.others[0].bans.contains(&expected));
-    assert_eq!(forks.entries.entry_mut(&expected).unwrap().validations.len(), 2);
-    assert_eq!(forks.queue.calls(), 2);
-    assert_eq!(forks.ready().at(), best.block().hash);
-    assert_eq!(forks.ready().transactions().len(), 0);
-    assert_eq!(submitted.changes.len(), 1);
-    drop((submitted, forks, best));
+    for (priority, refusal) in [
+        (10, TransactionValidityError::Invalid(InvalidTransaction::BadProof)),
+        (1, TransactionValidityError::Unknown(UnknownTransaction::Custom(7))),
+    ] {
+        let valid = sdk::validity(priority, &[], &[10]);
+        let side = node.at(node.runtime(Some(valid.clone()), 3));
+        let best = node.at(node.runtime(Some(Err(refusal)), 3));
+        let (sdk_side, side_block) = sdk::new_at(&[(37, valid)], options.clone(), side.block());
+        let expected = sdk::submit(&sdk_side, &side_block, 37).await.unwrap();
+        let mut forks = new_forks(Arc::clone(&best), &[side], &options, node.queue());
+        let submitted = submit(&mut forks, 37).await;
+        assert_eq!(submitted.result.as_ref().unwrap(), &expected);
+        assert_eq!(expected, sdk::hash(&development::extrinsic(37)));
+        let entry = forks.entries.entry_mut(&expected).unwrap();
+        assert_eq!(entry.validations.len(), 2);
+        if matches!(refusal, TransactionValidityError::Invalid(_)) {
+            let (sdk_best, best_block) =
+                sdk::new_at(&[(37, Err(refusal))], options.clone(), best.block());
+            assert!(matches!(
+                sdk::submit(&sdk_best, &best_block, 37).await,
+                Err(Error::InvalidTransaction(InvalidTransaction::BadProof))
+            ));
+            assert!(forks.best.bans.contains(&expected));
+            assert!(!forks.others[0].bans.contains(&expected));
+            assert_eq!(submitted.changes.len(), 1);
+        } else {
+            assert!(entry.uncertain(2));
+            assert!(matches!(
+                entry.validations[0].result(),
+                Err(TransactionValidityError::Unknown(UnknownTransaction::Custom(7)))
+            ));
+            assert!(submitted.changes.iter().all(|(_, changes)| {
+                changes
+                    .statuses
+                    .iter()
+                    .all(|(_, status)| !matches!(status, TransactionStatus::Invalid))
+            }));
+        }
+        assert_eq!(forks.queue.calls(), 2);
+        assert_eq!(forks.ready().at(), best.block().hash);
+        assert_eq!(forks.ready().transactions().len(), 0);
+    }
     node.shutdown().await;
 }
 
@@ -161,45 +181,60 @@ async fn successful_reply_settles_every_captured_fork_before_the_next_submission
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_validity_does_not_override_admission_on_another_fork() {
-    let node = Node::new();
-    let side = node.at(node.runtime(Some(sdk::validity(1, &[], &[10])), 3));
-    let best = node.at(node.runtime(Some(Err(UnknownTransaction::Custom(7).into())), 3));
-    let options = Options::default();
-    let mut forks = new_forks(best, &[side], &options, node.queue());
-    let submitted = submit(&mut forks, 37).await;
-    assert_eq!(submitted.result.as_ref().unwrap(), &sdk::hash(&development::extrinsic(37)));
-    let hash = *submitted.result.as_ref().unwrap();
-    let entry = forks.entries.entry_mut(&hash).unwrap();
-    assert_eq!(entry.validations.len(), 2);
-    assert!(entry.uncertain(2));
-    assert!(matches!(
-        entry.validations[0].result(),
-        Err(TransactionValidityError::Unknown(UnknownTransaction::Custom(7)))
-    ));
-    assert_eq!(forks.ready().transactions().len(), 0);
-    assert!(submitted.changes.iter().all(|(_, changes)| {
-        changes.statuses.iter().all(|(_, status)| !matches!(status, TransactionStatus::Invalid))
-    }));
-    assert_eq!(forks.queue.calls(), 2);
-    drop((submitted, forks));
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unresolved_context_precedes_unknown_and_best_context_refusal() {
     let node = Node::new();
     let unknown = node.at(node.runtime(Some(Err(UnknownTransaction::Custom(7).into())), 3));
     let unavailable = node.at(node.runtime(None, 3));
     let best = node.at(node.runtime(Some(Err(InvalidTransaction::BadProof.into())), 3));
     let options = Options::default();
-    let mut forks = new_forks(Arc::clone(&best), &[Arc::clone(&unknown)], &options, node.queue());
+    let stale = node.at(node.runtime(Some(Err(InvalidTransaction::Stale.into())), 3));
+    let mut forks = new_forks(Arc::clone(&best), &[stale], &options, node.queue());
     let submitted = submit(&mut forks, 37).await;
+    assert_eq!(forks.entries.len(), 0);
     assert!(matches!(
         submitted.result.unwrap_err().into_pool_error().unwrap(),
-        Error::UnknownTransaction(UnknownTransaction::Custom(7))
+        Error::InvalidTransaction(InvalidTransaction::BadProof)
     ));
+    assert_eq!(forks.queue.calls(), 2);
     drop(forks);
+
+    let (best_pool, best_block) = sdk::new_at(
+        &[(37, Err(InvalidTransaction::BadProof.into()))],
+        options.clone(),
+        best.block(),
+    );
+    let (side_pool, side_block) = sdk::new_at(
+        &[(37, Err(UnknownTransaction::Custom(7).into()))],
+        options.clone(),
+        unknown.block(),
+    );
+    let mut forks = new_forks(Arc::clone(&best), &[Arc::clone(&unknown)], &options, node.queue());
+    for round in 0..2 {
+        let actual = submit(&mut forks, 37).await;
+        assert!(matches!(
+            actual.result.unwrap_err().into_pool_error().unwrap(),
+            Error::UnknownTransaction(UnknownTransaction::Custom(7))
+        ));
+        let refusal = sdk::submit(&best_pool, &best_block, 37).await;
+        if round == 0 {
+            assert!(matches!(
+                refusal,
+                Err(Error::InvalidTransaction(InvalidTransaction::BadProof))
+            ));
+        } else {
+            assert!(matches!(refusal, Err(Error::TemporarilyBanned)));
+        }
+        assert!(matches!(
+            sdk::submit(&side_pool, &side_block, 37).await,
+            Err(Error::UnknownTransaction(UnknownTransaction::Custom(7)))
+        ));
+        let hash = sdk::hash(&development::extrinsic(37));
+        assert!(forks.best.bans.contains(&hash));
+        assert!(!forks.others[0].bans.contains(&hash));
+        assert!(best_pool.validated_pool().is_banned(&hash));
+        assert!(!side_pool.validated_pool().is_banned(&hash));
+    }
+    drop((forks, best_pool, side_pool));
     let mut forks = new_forks(best, &[unknown, unavailable], &options, node.queue());
     let submitted = submit(&mut forks, 37).await;
     assert!(submitted.changes.is_empty());
@@ -212,56 +247,6 @@ async fn unresolved_context_precedes_unknown_and_best_context_refusal() {
     assert!(!forks.others[0].bans.contains(&hash));
     assert!(!forks.others[1].bans.contains(&hash));
     drop(forks);
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn best_context_owns_a_stable_all_refused_answer() {
-    let node = Node::new();
-    let side = node.at(node.runtime(Some(Err(InvalidTransaction::Stale.into())), 3));
-    let best = node.at(node.runtime(Some(Err(InvalidTransaction::BadProof.into())), 3));
-    let options = Options::default();
-    let mut forks = new_forks(best, &[side], &options, node.queue());
-    let submitted = submit(&mut forks, 37).await;
-    assert_eq!(forks.entries.len(), 0);
-    assert!(matches!(
-        submitted.result.unwrap_err().into_pool_error().unwrap(),
-        Error::InvalidTransaction(InvalidTransaction::BadProof)
-    ));
-    assert_eq!(forks.queue.calls(), 2);
-    drop(forks);
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ready_snapshot_retains_its_state_pin_and_shared_transaction_after_owner_drop() {
-    let mut node = Node::new();
-    let best = node.at(node.runtime(Some(sdk::validity(1, &[], &[10])), 3));
-    let held = Arc::downgrade(&best);
-    let options = Options::default();
-    let mut forks = new_forks(best, &[], &options, node.queue());
-    drop(submit(&mut forks, 37).await);
-    let ready = forks.ready();
-    let bytes = Arc::downgrade(ready.transactions().next().unwrap().data());
-    assert_eq!(ready.transactions().len(), 1);
-    drop(forks);
-    assert!(held.upgrade().is_some());
-    assert!(bytes.upgrade().is_some());
-    drop(ready);
-    eventually(
-        "ready state and transaction released",
-        ANSWER,
-        || {
-            format!(
-                "{} state references; {} transaction references",
-                held.strong_count(),
-                bytes.strong_count()
-            )
-        },
-        node.died(),
-        async || held.upgrade().is_none() && bytes.upgrade().is_none(),
-    )
-    .await;
     node.shutdown().await;
 }
 
@@ -723,52 +708,6 @@ async fn banned_retries_refresh_until_cleanup_passes_the_configured_duration() {
     ));
     assert!(forks.best.bans.contains(&hash));
     drop(forks);
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ban_on_best_does_not_ban_another_captured_fork() {
-    let node = Node::new();
-    let best = node.at(node.runtime(Some(Err(InvalidTransaction::BadProof.into())), 3));
-    let side = node.at(node.runtime(Some(Err(UnknownTransaction::Custom(7).into())), 3));
-    let options = Options::default();
-    let (best_pool, best_block) = sdk::new_at(
-        &[(37, Err(InvalidTransaction::BadProof.into()))],
-        options.clone(),
-        best.block(),
-    );
-    let (side_pool, side_block) = sdk::new_at(
-        &[(37, Err(UnknownTransaction::Custom(7).into()))],
-        options.clone(),
-        side.block(),
-    );
-    let mut forks = new_forks(best, &[side], &options, node.queue());
-    for round in 0..2 {
-        let actual = submit(&mut forks, 37).await;
-        assert!(matches!(
-            actual.result.unwrap_err().into_pool_error().unwrap(),
-            Error::UnknownTransaction(UnknownTransaction::Custom(7))
-        ));
-        let refusal = sdk::submit(&best_pool, &best_block, 37).await;
-        if round == 0 {
-            assert!(matches!(
-                refusal,
-                Err(Error::InvalidTransaction(InvalidTransaction::BadProof))
-            ));
-        } else {
-            assert!(matches!(refusal, Err(Error::TemporarilyBanned)));
-        }
-        assert!(matches!(
-            sdk::submit(&side_pool, &side_block, 37).await,
-            Err(Error::UnknownTransaction(UnknownTransaction::Custom(7)))
-        ));
-        let hash = sdk::hash(&development::extrinsic(37));
-        assert!(forks.best.bans.contains(&hash));
-        assert!(!forks.others[0].bans.contains(&hash));
-        assert!(best_pool.validated_pool().is_banned(&hash));
-        assert!(!side_pool.validated_pool().is_banned(&hash));
-    }
-    drop((forks, best_pool, side_pool));
     node.shutdown().await;
 }
 

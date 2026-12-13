@@ -2,16 +2,17 @@
 //! (`runtime-calls/calls.json`) through both executors, each over the storage proof it reads
 //! (`state-calls`) and the runtime the blocks execute (`shapes/finney/runtime.code`).
 
-use crate::Header;
+use std::borrow::Cow;
+
 use parity_scale_codec::{Decode as _, DecodeAll};
-use sp_core::storage::well_known_keys::{CODE, HEAP_PAGES};
 use sp_core::traits::{
     CallContext, CodeExecutor, ReadRuntimeVersionExt, RuntimeCode, WrappedRuntimeCode,
 };
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, OverlayedChanges, StateMachine};
 use sp_trie::StorageProof;
-use std::borrow::Cow;
+
+use crate::Header;
 
 /// One recorded call: its block, method, parameters and the trie nodes it reads.
 type Recorded = (u32, String, Vec<u8>, StorageProof);
@@ -39,12 +40,12 @@ fn call<E: CodeExecutor + sp_core::traits::ReadRuntimeVersion + Clone + 'static>
     )
     .expect("a proof under the header's state root");
     assert_eq!(
-        backend.storage_hash(CODE).expect("the :code leaf"),
+        backend.storage_hash(sp_core::storage::well_known_keys::CODE).expect("the :code leaf"),
         Some(BlakeTwo256::hash(code)),
         "block {number}: the state holds the runtime's code"
     );
     let heap_pages = backend
-        .storage(HEAP_PAGES)
+        .storage(sp_core::storage::well_known_keys::HEAP_PAGES)
         .expect(":heappages")
         .map(|pages| u64::decode(&mut pages.as_slice()).expect("heap pages"));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(code));

@@ -17,7 +17,7 @@ pub(crate) fn run() {
     let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
-    let schema = Schema::new(Arc::clone(&metadata), &identity, &[]).unwrap();
+    let schema = Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap();
     for event in [false, true] {
         let kind = if event { "event" } else { "call" };
         let pallets: Vec<_> = native

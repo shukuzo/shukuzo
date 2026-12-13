@@ -3,7 +3,6 @@ use crate::history::tests;
 use crate::session::{Head, Session};
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Decimal256Type, Schema, UInt32Type, i256};
-use core::time::Duration;
 use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v15};
@@ -354,10 +353,6 @@ async fn status_and_fee_each_validate_their_own_events() {
         &["4094", "index 0", "TransactionFeePaid"],
     )
     .await;
-}
-
-#[tokio::test]
-async fn missing_fee_declaration_is_null_and_missing_outcome_is_a_refusal() {
     let data =
         records(vec![(Phase::ApplyExtrinsic(0), WithoutFees::System(System::ExtrinsicSuccess))]);
     let (_directory, mut session) =
@@ -432,18 +427,6 @@ async fn declared_fee_without_tip_refuses_only_fee_projection() {
 }
 
 #[tokio::test]
-async fn malformed_event_record_refuses_the_used_block() {
-    let mut data = records(vec![passed(0), fee(0, u128::MAX, 5)]);
-    data.truncate(data.len() - 8);
-    let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 1).await;
-    let rows =
-        tests::rows(&mut session, "SELECT block, index FROM extrinsics WHERE block = 4094").await;
-    assert_eq!(rows.num_rows(), 1);
-    refusal(&session, "SELECT fee FROM extrinsics WHERE block = 4094", &["4094", "event"]).await;
-}
-
-#[tokio::test]
 async fn outcomes_and_events_refuse_an_unwrapped_event() {
     let mut metadata = metadata::<Event>(Some(meta_type::<Payment>()), true);
     let primitive = metadata
@@ -482,6 +465,14 @@ async fn outcomes_and_events_refuse_an_unwrapped_event() {
     ] {
         refusal(&session, sql, &["event 1 at block 4094"]).await;
     }
+    let mut data = records(vec![passed(0), fee(0, u128::MAX, 5)]);
+    data.truncate(data.len() - 8);
+    let (_directory, mut session) =
+        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 1).await;
+    let rows =
+        tests::rows(&mut session, "SELECT block, index FROM extrinsics WHERE block = 4094").await;
+    assert_eq!(rows.num_rows(), 1);
+    refusal(&session, "SELECT fee FROM extrinsics WHERE block = 4094", &["4094", "event"]).await;
 }
 
 #[test]
@@ -506,46 +497,6 @@ fn reservations_share_the_stream_ledger() {
     assert_eq!(pool.reserved(), 24);
     drop(held);
     assert_eq!(pool.reserved(), 0);
-}
-
-#[tokio::test]
-async fn reads_one_event_record_across_body_batches() {
-    let data = records(vec![passed(0), fee(0, 7, 0), passed(1), passed(2)]);
-    let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 3).await;
-    let config = session.state().config().clone().with_batch_size(1);
-    *session.state_mut() =
-        datafusion::execution::SessionStateBuilder::new_from_existing(session.state().clone())
-            .with_config(config)
-            .build();
-    for (sql, expected) in [
-        ("EXPLAIN ANALYZE SELECT block, index FROM extrinsics WHERE block = 4094", 0.0),
-        ("EXPLAIN ANALYZE SELECT fee FROM extrinsics WHERE block = 4094", 1.0),
-    ] {
-        let rows = tests::rows(&mut session, sql).await;
-        let reads = tests::point_read::counters(&rows, "event_blocks_read");
-        assert_eq!(reads.into_iter().sum::<f64>(), expected, "{sql}");
-    }
-    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let mut stream = session
-        .stream(
-            "SELECT block, index, success, fee FROM extrinsics WHERE block = 4094",
-            ParamValues::List(Vec::new()),
-        )
-        .await
-        .unwrap();
-    let first = stream.try_next().await.unwrap().unwrap();
-    drop(stream);
-    assert!(first.num_rows() > 0);
-    assert!(pool.reserved() > 0);
-    drop(first);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.reserved() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
 }
 
 /// Rows and bytes bound a batch: two blocks' extrinsics share one, whether their bodies are open
@@ -573,6 +524,12 @@ async fn a_batch_joins_the_outcomes_of_its_blocks() {
             close,
         );
         let mut session = tests::session(&store, 64 << 20).await;
+        let mut single = tests::session(&store, 64 << 20).await;
+        let config = single.state().config().clone().with_batch_size(1);
+        *single.state_mut() =
+            datafusion::execution::SessionStateBuilder::new_from_existing(single.state().clone())
+                .with_config(config)
+                .build();
         for columns in [
             "index, success, fee",
             "index, signed_account, success, fee, tip",
@@ -597,16 +554,32 @@ async fn a_batch_joins_the_outcomes_of_its_blocks() {
             assert_eq!(blocks.values(), &[4094, 4094, 4094, 4095, 4095], "{close} {sql}");
             let indexes = batch.column(1).as_primitive::<UInt32Type>();
             assert_eq!(indexes.values(), &[0, 1, 2, 0, 1], "{close} {sql}");
-            let mut single = tests::session(&store, 64 << 20).await;
-            let config = single.state().config().clone().with_batch_size(1);
-            *single.state_mut() = datafusion::execution::SessionStateBuilder::new_from_existing(
-                single.state().clone(),
-            )
-            .with_config(config)
-            .build();
             let expected = tests::rows(&mut single, &sql).await;
             assert_eq!(batch.columns(), expected.columns(), "{close} {sql}");
         }
+        for (sql, expected) in [
+            ("EXPLAIN ANALYZE SELECT block, index FROM extrinsics WHERE block = 4094", 0.0),
+            ("EXPLAIN ANALYZE SELECT fee FROM extrinsics WHERE block = 4094", 1.0),
+        ] {
+            let rows = tests::rows(&mut single, sql).await;
+            let reads = tests::point_read::counters(&rows, "event_blocks_read");
+            assert_eq!(reads.into_iter().sum::<f64>(), expected, "{sql}");
+        }
+        let pool = Arc::clone(&single.state().runtime_env().memory_pool);
+        let mut stream = single
+            .stream(
+                "SELECT block, index, success, fee FROM extrinsics WHERE block = 4094",
+                ParamValues::List(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        drop(stream);
+        assert!(first.num_rows() > 0);
+        assert!(pool.reserved() > 0);
+        drop(first);
+
+        assert_eq!(pool.reserved(), 0);
         let plan = tests::rows(
             &mut session,
             "EXPLAIN ANALYZE SELECT success FROM extrinsics WHERE block BETWEEN 4094 AND 4095",

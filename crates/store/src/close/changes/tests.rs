@@ -583,7 +583,9 @@ fn selected_extrinsic_bridge_preserves_envelopes_and_omits_call_fields() {
     };
     native.extrinsic.ty = id.into();
     let table = Arc::new(
-        shukuzo_core::extrinsic::table::Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap(),
+        shukuzo_core::extrinsic::table::Table::try_new(Arc::new(metadata), &[0; 32])
+            .unwrap()
+            .unwrap(),
     );
     let (_, compiled_bytes) = crate::tests::allocated_bytes(|| table.selection(&[]).unwrap());
     let compiled_allocations = crate::tests::calls();
@@ -892,8 +894,9 @@ fn raw_batch_decoders_refuse_invalid_schemas_and_nulls() {
         refuse(altered);
     }
 
-    let table =
-        Arc::new(shukuzo_core::extrinsic::table::Table::new(metadata, &[7; 32]).unwrap().unwrap());
+    let table = Arc::new(
+        shukuzo_core::extrinsic::table::Table::try_new(metadata, &[7; 32]).unwrap().unwrap(),
+    );
     let mut bare = vec![4];
     bare.extend(SelectedCall::Example(ExampleCall::First(17)).encode());
     let bare = bare.encode();

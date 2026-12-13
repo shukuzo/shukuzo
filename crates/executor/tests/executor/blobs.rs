@@ -2,13 +2,14 @@
 //! asset hub's) through both executors: their versions, read and prepared, and their stateless
 //! calls, each the SDK executor's and, for the metadata, the recorded `OpaqueMetadata`'s bytes.
 
+use std::borrow::Cow;
+
 use parity_scale_codec::DecodeAll as _;
 use sc_executor::RuntimeVersionOf as _;
 use sp_core::traits::{
     CallContext, CodeExecutor as _, ReadRuntimeVersion as _, WrappedRuntimeCode,
 };
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 
 #[test]
 fn tracked_runtimes_answer_as_the_sdk() {

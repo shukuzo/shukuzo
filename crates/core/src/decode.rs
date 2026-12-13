@@ -1,11 +1,14 @@
-use crate::error::ErrorKind;
-use crate::scale::MAX_RECURSION;
-use crate::schema::SchemaError;
-use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, FieldRef, Fields};
+//! Decodes SCALE values into Arrow columns using runtime metadata.
+
 use core::str::Utf8Error;
 use core::{error, fmt};
 use std::sync::Arc;
+
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType, FieldRef, Fields};
+
+use crate::error::ErrorKind;
+use crate::schema::SchemaError;
 
 pub(crate) mod admission;
 pub(crate) mod fixed;
@@ -51,7 +54,7 @@ impl Depth {
 /// recursive types, and a Finney call 256 batches deep nests 257, so no value a runtime accepts
 /// comes near it; at about a kilobyte of stack a level, the deepest walk fits a thread's two
 /// megabytes.
-const MAX_NESTED_TYPES: usize = 4 * (MAX_RECURSION + 1);
+const MAX_NESTED_TYPES: usize = 4 * (crate::scale::MAX_RECURSION + 1);
 
 /// The budget of the types a walk over a value may enter: every type a resolution enters, and
 /// every value of a recursive type a program's walk enters. Each type also bounds its own levels;
@@ -70,8 +73,6 @@ pub enum DecodeError {
     },
     /// The codec refused the bytes of a value.
     Decode(parity_scale_codec::Error),
-    /// An external reservation or the allocator refused the operation.
-    Memory(crate::memory::MemoryError),
     /// The byte limit refused an allocation.
     InsufficientMemory {
         /// Bytes the refused allocation requested.
@@ -103,6 +104,8 @@ pub enum DecodeError {
     LengthOverflow,
     /// A string value is not UTF-8.
     MalformedText(Utf8Error),
+    /// An external reservation or the allocator refused the operation.
+    Memory(crate::memory::MemoryError),
     /// Portable types nest deeper than the runtime's call depth.
     NestingTooDeep {
         /// The type met beyond the bound.
@@ -202,7 +205,11 @@ impl fmt::Display for DecodeError {
             Self::LengthOverflow => f.write_str("sequence length exceeds usize"),
             Self::MalformedText(_) => f.write_str("string is not UTF-8"),
             Self::NestingTooDeep { ty } => {
-                write!(f, "portable type {ty} nests more than {MAX_RECURSION} types deep")
+                write!(
+                    f,
+                    "portable type {ty} nests more than {} types deep",
+                    crate::scale::MAX_RECURSION
+                )
             }
             Self::RecursionTooDeep => {
                 f.write_str("decoding exceeds the runtime's nested call depth")
@@ -251,7 +258,7 @@ impl error::Error for DecodeError {
 ///
 #[derive(Debug)]
 pub struct Column<'program> {
-    _program: core::marker::PhantomData<&'program ()>,
+    program: core::marker::PhantomData<&'program ()>,
     field: FieldRef,
     value: ArrayRef,
 }
@@ -328,6 +335,7 @@ fn select_at(
         .count();
     let mut selected = Vec::with_capacity(groups);
     let mut rest = paths;
+    // Bound: each group removes at least its first path until none remain.
     while let Some(first) = rest.first() {
         let index = position(first, depth);
         let end = rest.iter().take_while(|path| position(path, depth) == index).count();

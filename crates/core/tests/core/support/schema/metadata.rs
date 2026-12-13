@@ -1,7 +1,8 @@
+use std::sync::Arc;
+
 use frame_metadata::v14::{ExtrinsicMetadata, RuntimeMetadataV14};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use scale_info::PortableRegistry;
-use std::sync::Arc;
 
 pub fn metadata(registry: Arc<PortableRegistry>) -> Arc<RuntimeMetadataPrefixed> {
     Arc::new(RuntimeMetadataPrefixed(

@@ -1263,7 +1263,7 @@ fn finalized_raw_address_signer_closes_with_its_index_row() {
     let (_, extrinsics, metadata) = raw_signer::block();
     // reason: decoded metadata is not Clone; the code below serves its own decoding.
     let table =
-        shukuzo_core::extrinsic::table::Table::new(Arc::new(raw_signer::block().2), &[0; 32])
+        shukuzo_core::extrinsic::table::Table::try_new(Arc::new(raw_signer::block().2), &[0; 32])
             .unwrap()
             .unwrap();
     let state = BTreeMap::from([(CODE.to_vec(), metadata_code(490, 1, metadata))]);

@@ -142,21 +142,12 @@ fn protocol_names_the_chain() {
     );
 }
 
-/// An answer carries at most 2 MiB, and none from the end of the file on.
-#[test]
-fn count_is_the_rest_of_the_file_up_to_two_mebibytes() {
-    let five = 5 * 1024 * 1024;
-    assert_eq!(super::count(five, 0), 2 * 1024 * 1024);
-    assert_eq!(super::count(five, 4 * 1024 * 1024), 1024 * 1024);
-    assert_eq!(super::count(10, 9), 1);
-    assert_eq!(super::count(10, 10), 0);
-    assert_eq!(super::count(10, u32::MAX), 0);
-}
-
-/// Each answer is the file's length and exactly the bytes [`super::count`] gives from the
-/// offset; two answers join to the file.
+/// Answers carry at most 2 MiB each and join to the original file.
 #[tokio::test]
 async fn answers_are_exact_and_join_to_the_file() {
+    let mib = 1024 * 1024;
+    assert_eq!(crate::history::count(5 * mib, 0), 2 * 1024 * 1024);
+    assert_eq!(crate::history::count(5 * mib, 4 * mib), 1024 * 1024);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = store(directory.path());
     let queue = handler(&store);
@@ -166,7 +157,8 @@ async fn answers_are_exact_and_join_to_the_file() {
     for offset in [0, bytes / 2, bytes - 1, bytes, u32::MAX] {
         let answer = answered(&queue, 1, offset).await;
         assert_eq!(length(&answer), bytes, "{offset}");
-        assert_eq!(answer.len(), 4 + super::count(bytes, offset), "{offset}");
+        let expected = bytes.saturating_sub(offset).min(2 * 1024 * 1024);
+        assert_eq!(answer.len(), 4 + expected as usize, "{offset}");
     }
     let first = answered(&queue, 1, 0).await;
     let second = answered(&queue, 1, u32::try_from(first.len() - 4).unwrap()).await;

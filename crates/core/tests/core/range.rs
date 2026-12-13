@@ -1,11 +1,11 @@
-use crate::support::schema::{from_registry, schema};
+use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use parity_scale_codec::Compact;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo};
-
 use shukuzo_core::schema::Schema;
-use std::sync::Arc;
+
+use crate::support::schema;
 
 #[derive(TypeInfo)]
 pub struct Link {
@@ -38,30 +38,32 @@ fn schema_compatibility_preserves_encoding() {
         assert_eq!(left.compatible(right), expected);
         assert_eq!(right.compatible(left), expected);
     };
-    let fixed = schema::<u32>();
+    let fixed = schema::schema::<u32>();
     assert_eq!(fixed.columns()[0].1.data_type(), &DataType::UInt32);
     compare(&fixed, &fixed, true);
-    for (left, right) in [(fixed, schema::<Compact<u32>>()), (schema::<char>(), schema::<String>())]
-    {
+    for (left, right) in [
+        (fixed, schema::schema::<Compact<u32>>()),
+        (schema::schema::<char>(), schema::schema::<String>()),
+    ] {
         assert_eq!(left.columns()[0].1.data_type(), right.columns()[0].1.data_type());
         compare(&left, &right, false);
     }
     for (left, right) in [
-        (schema::<u32>(), schema::<u64>()),
-        (schema::<Option<u8>>(), schema::<Option<Option<u8>>>()),
-        (schema::<[u16; 1]>(), schema::<Vec<u16>>()),
-        (schema::<[u8; 4]>(), schema::<[u8; 5]>()),
+        (schema::schema::<u32>(), schema::schema::<u64>()),
+        (schema::schema::<Option<u8>>(), schema::schema::<Option<Option<u8>>>()),
+        (schema::schema::<[u16; 1]>(), schema::schema::<Vec<u16>>()),
+        (schema::schema::<[u8; 4]>(), schema::schema::<[u8; 5]>()),
     ] {
         compare(&left, &right, false);
     }
 
-    let option = schema::<Option<u8>>();
+    let option = schema::schema::<Option<u8>>();
     let root = option.columns()[0].0;
     let mut custom = option.registry().clone();
     custom.types[root as usize].ty.path.segments = vec!["custom".into(), "Option".into()];
-    compare(&option, &from_registry(custom, root), false);
+    compare(&option, &schema::from_registry(custom, root), false);
 
-    let left = schema::<Snapshot>();
+    let left = schema::schema::<Snapshot>();
     let root = left.columns()[0].0;
     let original = left.registry();
     let mut registry = original.clone();
@@ -75,10 +77,10 @@ fn schema_compatibility_preserves_encoding() {
             value.variants.reverse();
         }
     }
-    compare(&left, &from_registry(registry, root), true);
-    let renamed = Schema::new(
-        crate::support::schema::metadata::metadata(Arc::new(original.clone())),
-        &crate::support::schema::IDENTITY,
+    compare(&left, &schema::from_registry(registry, root), true);
+    let renamed = Schema::try_new(
+        schema::metadata::metadata(Arc::new(original.clone())),
+        &schema::IDENTITY,
         &[("renamed", root)],
     )
     .unwrap();
@@ -90,34 +92,34 @@ fn schema_compatibility_preserves_encoding() {
     let change = value.fields[5].ty.id;
     let link = value.fields[6].ty.id;
     value.fields[0].name = Some("renamed".into());
-    compare(&left, &from_registry(registry, root), false);
+    compare(&left, &schema::from_registry(registry, root), false);
     let mut registry = original.clone();
     let TypeDef::Composite(value) = &mut registry.types[root as usize].ty.type_def else {
         panic!("snapshot")
     };
     value.fields.swap(0, 1);
-    compare(&left, &from_registry(registry, root), false);
+    compare(&left, &schema::from_registry(registry, root), false);
     let mut registry = original.clone();
     let TypeDef::Variant(value) = &mut registry.types[change as usize].ty.type_def else {
         panic!("change")
     };
     value.variants[0].index = 42;
-    compare(&left, &from_registry(registry, root), false);
+    compare(&left, &schema::from_registry(registry, root), false);
     let mut registry = original.clone();
     let TypeDef::Composite(value) = &mut registry.types[link as usize].ty.type_def else {
         panic!("recursive link")
     };
     value.fields[0].name = Some("renamed".into());
-    compare(&left, &from_registry(registry, root), true);
+    compare(&left, &schema::from_registry(registry, root), true);
 
     for (schema, ty) in [
-        (schema::<Link>(), scale_info::meta_type::<Link>()),
-        (schema::<u32>(), scale_info::meta_type::<u32>()),
+        (schema::schema::<Link>(), scale_info::meta_type::<Link>()),
+        (schema::schema::<u32>(), scale_info::meta_type::<u32>()),
     ] {
         let mut registry = Registry::new();
         let _ = registry.register_type(&scale_info::meta_type::<u64>());
         let root = registry.register_type(&ty).id;
-        let renumbered = from_registry(registry.into(), root);
+        let renumbered = schema::from_registry(registry.into(), root);
         assert_ne!(schema.columns()[0].0, renumbered.columns()[0].0);
         compare(&schema, &renumbered, true);
     }
@@ -147,15 +149,15 @@ fn schema_compatibility_preserves_encoding() {
     }
     let registry = Arc::new(registry);
 
-    let shared = Schema::new(
-        crate::support::schema::metadata::metadata(Arc::clone(&registry)),
-        &crate::support::schema::IDENTITY,
+    let shared = Schema::try_new(
+        schema::metadata::metadata(Arc::clone(&registry)),
+        &schema::IDENTITY,
         &[("a", link), ("b", link), ("c", link + offset)],
     )
     .unwrap();
-    let duplicated = Schema::new(
-        crate::support::schema::metadata::metadata(registry),
-        &crate::support::schema::IDENTITY,
+    let duplicated = Schema::try_new(
+        schema::metadata::metadata(registry),
+        &schema::IDENTITY,
         &[("a", link), ("b", link + offset), ("c", link + offset)],
     )
     .unwrap();
@@ -175,8 +177,8 @@ fn schema_compatibility_preserves_encoding() {
         bit_order_type: order.into(),
     }
     .into();
-    let left = from_registry(registry.clone(), root);
-    let booleans = schema::<Vec<bool>>();
+    let left = schema::from_registry(registry.clone(), root);
+    let booleans = schema::schema::<Vec<bool>>();
     for schema in [&left, &booleans] {
         assert!(
             matches!(schema.columns()[0].1.data_type(), DataType::List(field) if field.data_type() == &DataType::Boolean)
@@ -184,13 +186,13 @@ fn schema_compatibility_preserves_encoding() {
     }
     compare(&left, &booleans, false);
     registry.types[order as usize].ty.path.segments = vec!["other".into(), "Lsb0".into()];
-    compare(&left, &from_registry(registry.clone(), root), true);
+    compare(&left, &schema::from_registry(registry.clone(), root), true);
     registry.types[order as usize].ty.path.segments = vec!["Msb0".into()];
-    compare(&left, &from_registry(registry.clone(), root), false);
+    compare(&left, &schema::from_registry(registry.clone(), root), false);
     registry.types[order as usize].ty.path.segments = vec!["Lsb0".into()];
     let TypeDef::BitSequence(value) = &mut registry.types[root as usize].ty.type_def else {
         panic!("bits")
     };
     value.bit_store_type = word.into();
-    compare(&left, &from_registry(registry, root), false);
+    compare(&left, &schema::from_registry(registry, root), false);
 }

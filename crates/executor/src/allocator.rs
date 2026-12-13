@@ -6,17 +6,17 @@
 //! - Free: bit 32 clear, low 32 bits hold the next free header offset (`u32::MAX` ends the list).
 
 use sc_allocator::Error;
-use sp_core::MAX_POSSIBLE_ALLOCATION;
 use sp_wasm_interface::{Pointer, WordSize};
 
-const _: () = assert!(size_of::<usize>() >= size_of::<u32>());
+const _: () = assert!(
+    size_of::<usize>() >= size_of::<u32>(),
+    "every 32-bit guest address fits in a host slice index",
+);
 
 /// Minimum alignment and minimum allocation size in bytes (`2^3`).
 const ALIGNMENT: u32 = 8;
 /// Allocation header length in bytes.
-const HEADER_SIZE: u32 = 8;
-/// Allocation header length as `usize`.
-const HEADER_BYTES: usize = 8;
+const HEADER_BYTES: u32 = u64::BITS / u8::BITS;
 /// Number of power-of-two size classes (`2^3..=2^25`).
 const ORDERS: usize = 23;
 /// Number of power-of-two size classes as `u32`.
@@ -60,6 +60,11 @@ impl HeapAllocator {
         }
     }
 
+    /// Whether an allocation overflowed the bumper.
+    pub(crate) const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     /// Allocates `size` bytes from `memory`, returning the payload pointer after the 8-byte header.
     #[inline]
     pub(crate) fn allocate(
@@ -92,8 +97,6 @@ impl HeapAllocator {
         }
     }
 
-    // reason: allocator refusal ends execution; marking poison cold keeps error handling off the hot path.
-    #[cold]
     const fn poison<T>(&mut self, error: Error) -> Result<T, Error> {
         self.poisoned = true;
         Err(error)
@@ -106,15 +109,10 @@ impl HeapAllocator {
         Err(Error::Other(OVERFLOWED))
     }
 
-    /// Whether an allocation overflowed the bumper.
-    pub(crate) const fn overflowed(&self) -> bool {
-        self.overflowed
-    }
-
     #[inline]
     fn allocate_inner(&mut self, memory: &mut [u8], size: WordSize) -> Result<Pointer<u8>, Error> {
         let order = order_of(size)?;
-        let total = order_size(order) + HEADER_SIZE;
+        let total = order_bytes(order) + HEADER_BYTES;
         let slot = self.free_lists.get_mut(to_usize(order)).expect("an order is below ORDERS");
         let head = *slot;
         let occupied = (u64::from(order) | OCCUPIED_BIT).to_le_bytes();
@@ -146,12 +144,12 @@ impl HeapAllocator {
             pointer
         };
         self.bytes_allocated += total;
-        Ok(Pointer::new(header_ptr + HEADER_SIZE))
+        Ok(Pointer::new(header_ptr + HEADER_BYTES))
     }
 
     #[inline]
     fn deallocate_inner(&mut self, memory: &mut [u8], pointer: Pointer<u8>) -> Result<(), Error> {
-        let Some(header_ptr) = u32::from(pointer).checked_sub(HEADER_SIZE) else {
+        let Some(header_ptr) = u32::from(pointer).checked_sub(HEADER_BYTES) else {
             return Err(Error::Other(INVALID_DEALLOC_PTR));
         };
         let header = header_mut(memory, header_ptr, READ_OUT_OF_BOUNDS)?;
@@ -167,7 +165,7 @@ impl HeapAllocator {
             self.free_lists.get_mut(to_usize(order)).expect("a validated order is below ORDERS");
         let previous = core::mem::replace(slot, header_ptr);
         *header = u64::from(previous).to_le_bytes();
-        let total = order_size(order) + HEADER_SIZE;
+        let total = order_bytes(order) + HEADER_BYTES;
         let Some(remaining) = self.bytes_allocated.checked_sub(total) else {
             return Err(Error::Other(ALLOCATED_UNDERFLOW));
         };
@@ -178,7 +176,7 @@ impl HeapAllocator {
 
 #[inline]
 const fn order_of(size: u32) -> Result<u32, Error> {
-    if size > MAX_POSSIBLE_ALLOCATION {
+    if size > sp_core::MAX_POSSIBLE_ALLOCATION {
         return Err(Error::RequestedAllocationTooLarge);
     }
     let clamped = if size < ALIGNMENT { ALIGNMENT } else { size };
@@ -186,7 +184,7 @@ const fn order_of(size: u32) -> Result<u32, Error> {
 }
 
 #[inline]
-const fn order_size(order: u32) -> u32 {
+const fn order_bytes(order: u32) -> u32 {
     ALIGNMENT.wrapping_shl(order)
 }
 
@@ -211,13 +209,11 @@ fn header_mut<'memory>(
     memory: &'memory mut [u8],
     offset: u32,
     out_of_bounds: &'static str,
-) -> Result<&'memory mut [u8; HEADER_BYTES], Error> {
-    if offset.checked_add(HEADER_SIZE).is_none() {
+) -> Result<&'memory mut [u8; size_of::<u64>()], Error> {
+    if offset.checked_add(HEADER_BYTES).is_none() {
         return Err(Error::Other(out_of_bounds));
     }
-    let Some(slot) =
-        memory.get_mut(to_usize(offset)..).and_then(<[u8]>::first_chunk_mut::<HEADER_BYTES>)
-    else {
+    let Some(slot) = memory.get_mut(to_usize(offset)..).and_then(<[u8]>::first_chunk_mut) else {
         return Err(Error::Other(out_of_bounds));
     };
     Ok(slot)
@@ -225,13 +221,10 @@ fn header_mut<'memory>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ALIGNMENT, Error, HEADER_BYTES, HEADER_SIZE, HeapAllocator, OCCUPIED_BIT, ORDERS_U32,
-    };
-    use crate::PAGE_SIZE;
     use sc_allocator::FreeingBumpHeapAllocator;
-    use sp_core::MAX_POSSIBLE_ALLOCATION;
     use sp_wasm_interface::Pointer;
+
+    use crate::allocator::{self, Error, HeapAllocator};
 
     struct StaticMemory<'memory> {
         bytes: &'memory mut [u8],
@@ -270,7 +263,7 @@ mod tests {
 
     impl Oracle {
         fn new(pages: u32, heap_base: u32) -> Self {
-            let len = usize::try_from(pages).expect("pages fit in usize") * PAGE_SIZE;
+            let len = usize::try_from(pages).expect("pages fit in usize") * crate::PAGE_BYTES;
             Self {
                 ours: HeapAllocator::new(heap_base),
                 sdk: FreeingBumpHeapAllocator::new(heap_base),
@@ -330,9 +323,9 @@ mod tests {
         }
 
         fn assert_poisoned(&mut self) {
-            let alloc = self.allocate(ALIGNMENT);
+            let alloc = self.allocate(allocator::ALIGNMENT);
             assert_eq!(alloc, Err(Error::Other("the allocator has been poisoned")));
-            let dealloc = self.deallocate(Pointer::new(HEADER_SIZE));
+            let dealloc = self.deallocate(Pointer::new(allocator::HEADER_BYTES));
             assert_eq!(dealloc, Err(Error::Other("the allocator has been poisoned")));
         }
     }
@@ -390,18 +383,20 @@ mod tests {
             }
         }
 
-        // Power-of-two boundaries up to MAX_POSSIBLE_ALLOCATION + 1.
+        // Power-of-two boundaries up to sp_core::MAX_POSSIBLE_ALLOCATION + 1.
         for shift in 3_u32..=25 {
             let power = 1_u32.wrapping_shl(shift);
             for size in [power - 1, power, power.saturating_add(1)] {
-                let pages = if size > MAX_POSSIBLE_ALLOCATION {
+                let pages = if size > sp_core::MAX_POSSIBLE_ALLOCATION {
                     1
                 } else {
-                    (size.max(ALIGNMENT).next_power_of_two() + HEADER_SIZE).div_ceil(65_536) + 1
+                    (size.max(allocator::ALIGNMENT).next_power_of_two() + allocator::HEADER_BYTES)
+                        .div_ceil(65_536)
+                        + 1
                 };
                 let mut oracle = Oracle::new(pages, 0);
                 let result = oracle.allocate(size);
-                if size > MAX_POSSIBLE_ALLOCATION {
+                if size > sp_core::MAX_POSSIBLE_ALLOCATION {
                     assert_eq!(result, Err(Error::RequestedAllocationTooLarge));
                     oracle.assert_poisoned();
                 } else {
@@ -442,15 +437,15 @@ mod tests {
     #[test]
     fn corrupted_headers_and_underflow_match_sdk() {
         for (raw, expect_err) in [
-            (OCCUPIED_BIT | 1, true),
-            (OCCUPIED_BIT | u64::from(ORDERS_U32), true),
+            (allocator::OCCUPIED_BIT | 1, true),
+            (allocator::OCCUPIED_BIT | u64::from(allocator::ORDERS_U32), true),
             (0xFFFF_FFFE_0000_0000 | u64::from(u32::MAX), false),
         ] {
             let mut oracle = Oracle::new(1, 0);
             let first = oracle.allocate(16).expect("initial allocation should succeed");
             oracle.deallocate(first).expect("initial free should succeed");
-            let header =
-                usize::try_from(u32::from(first) - HEADER_SIZE).expect("header offset fits usize");
+            let header = usize::try_from(u32::from(first) - allocator::HEADER_BYTES)
+                .expect("header offset fits usize");
             oracle.write_raw(header, &raw.to_le_bytes());
             let next = oracle.allocate(16);
             if expect_err {
@@ -464,8 +459,8 @@ mod tests {
         let mut oob = Oracle::new(1, 0);
         let first = oob.allocate(16).expect("initial allocation should succeed");
         oob.deallocate(first).expect("initial free should succeed");
-        let header =
-            usize::try_from(u32::from(first) - HEADER_SIZE).expect("header offset fits usize");
+        let header = usize::try_from(u32::from(first) - allocator::HEADER_BYTES)
+            .expect("header offset fits usize");
         oob.write_raw(header, &u64::from(65_536_u32).to_le_bytes());
         assert_eq!(oob.allocate(16).expect("popping first installs corrupted next link"), first);
         assert_eq!(
@@ -476,21 +471,25 @@ mod tests {
 
         let mut bad_order = Oracle::new(1, 0);
         let pointer = bad_order.allocate(16).expect("initial allocation should succeed");
-        let header =
-            usize::try_from(u32::from(pointer) - HEADER_SIZE).expect("header offset fits usize");
-        bad_order.write_raw(header, &(OCCUPIED_BIT | u64::from(ORDERS_U32)).to_le_bytes());
+        let header = usize::try_from(u32::from(pointer) - allocator::HEADER_BYTES)
+            .expect("header offset fits usize");
+        bad_order.write_raw(
+            header,
+            &(allocator::OCCUPIED_BIT | u64::from(allocator::ORDERS_U32)).to_le_bytes(),
+        );
         let _ = bad_order.deallocate(pointer).expect_err("invalid header order is refused");
         bad_order.assert_poisoned();
 
         let mut underflow = Oracle::new(1, 0);
         let pointer = underflow.allocate(8).expect("small allocation should succeed");
-        let header =
-            usize::try_from(u32::from(pointer) - HEADER_SIZE).expect("header offset fits usize");
-        underflow.write_raw(header, &(OCCUPIED_BIT | 4).to_le_bytes());
-        let err = underflow.deallocate(pointer).expect_err("allocated bytes underflow is refused");
-        assert_eq!(err, Error::Other("underflow of the currently allocated bytes count"));
+        let header = usize::try_from(u32::from(pointer) - allocator::HEADER_BYTES)
+            .expect("header offset fits usize");
+        underflow.write_raw(header, &(allocator::OCCUPIED_BIT | 4).to_le_bytes());
+        let error =
+            underflow.deallocate(pointer).expect_err("allocated bytes underflow is refused");
+        assert_eq!(error, Error::Other("underflow of the currently allocated bytes count"));
         assert_eq!(
-            underflow.ours_mem.get(header..header + HEADER_BYTES),
+            underflow.ours_mem.get(header..header + size_of::<u64>()),
             Some(u64::from(u32::MAX).to_le_bytes().as_slice())
         );
         underflow.assert_poisoned();
@@ -540,14 +539,14 @@ mod tests {
                         break;
                     }
                 } else if action == 98 {
-                    if oracle.allocate(MAX_POSSIBLE_ALLOCATION + 1).is_err() {
+                    if oracle.allocate(sp_core::MAX_POSSIBLE_ALLOCATION + 1).is_err() {
                         oracle.assert_poisoned();
                         break;
                     }
                 } else if let Some(&pointer) = live.first() {
-                    let header = usize::try_from(u32::from(pointer) - HEADER_SIZE)
+                    let header = usize::try_from(u32::from(pointer) - allocator::HEADER_BYTES)
                         .expect("header offset fits usize");
-                    let bad_order = u64::from(ORDERS_U32) | OCCUPIED_BIT;
+                    let bad_order = u64::from(allocator::ORDERS_U32) | allocator::OCCUPIED_BIT;
                     oracle.write_raw(header, &bad_order.to_le_bytes());
                     let _ =
                         oracle.deallocate(pointer).expect_err("corrupted header order is refused");

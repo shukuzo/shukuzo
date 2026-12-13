@@ -1,5 +1,6 @@
-use super::Inner;
 use parity_scale_codec::Encode;
+
+use crate::decode::tests::differential::Inner;
 
 #[derive(Encode, scale_info::TypeInfo)]
 pub(crate) enum Call {

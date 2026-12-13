@@ -1354,7 +1354,7 @@ fn files(directory: &std::path::Path) -> usize {
 #[tokio::test]
 async fn runtime_version_answers_without_compiling() {
     let executor = |compiled: &std::path::Path| {
-        shukuzo_executor::Executor::new(
+        shukuzo_executor::Executor::try_new(
             sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
             core::num::NonZeroU32::new(4).unwrap(),
             core::num::NonZeroU32::new(4).unwrap(),
@@ -1853,18 +1853,14 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
     let pool = Arc::new(tokio::sync::Semaphore::new(POOL as usize));
-    let served = crate::rpc::replaced(
-        sdk.clone(),
-        &client,
-        &store,
-        tasks.spawn_handle(),
-        Arc::new(crate::rpc::memo::Memo::new(
-            1 << 20,
-            Arc::clone(&pool),
-            shukuzo_store::SeedableRandomState::fixed(),
-        )),
-    )
-    .unwrap();
+    let memo = Arc::new(crate::rpc::memo::Memo::new(
+        1 << 20,
+        Arc::clone(&pool),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
+    let served =
+        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
+            .unwrap();
     let config = crate::rpc::server::tests::configuration();
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
@@ -1883,7 +1879,8 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let mut expected = BTreeMap::new();
     let mut requests = Vec::new();
     for (id, method, params) in [
-        (1_u64, "state_call", json!(["Core_version", "0x", hash])),
+        // Empty input selects the code-only answer and needs no serving permit.
+        (1_u64, "state_call", json!(["Core_version", "0x00", hash])),
         (2, "state_getKeysPaged", json!(["0x", 100, "0x", hash])),
         (3, "state_getKeysPaged", json!(["0x3a", 100, "0x3a", hash])),
     ] {
@@ -1934,6 +1931,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         assert!(received.insert(answer["id"].as_u64().unwrap(), answer).is_none());
     }
     assert_eq!(received, expected);
+    assert_eq!(memo.executions(), 1);
     let stopped = server.handle().clone();
     drop((sender, receiver, server));
     wait::completed("the RPC server stops", stopped.stopped()).await;

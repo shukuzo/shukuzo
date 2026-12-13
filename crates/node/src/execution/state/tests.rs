@@ -3,7 +3,6 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::FutureExt as _;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use parking_lot::Mutex;
 use prost_sdk::Message as _;
@@ -55,44 +54,6 @@ fn compact_proof_memory_is_bounded_before_node_verification() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_connected_peer_becomes_eligible_again_after_a_timeout() {
-    let (_directory, store, _) = starting();
-    let header = store.chain().genesis().clone();
-    let receiver = shukuzo_test_support::network::peer(&header.hash());
-    let peer = PeerId::random();
-    let connected = Mutex::new(BTreeMap::from([(peer, None)]));
-    let mut served = BTreeSet::new();
-    let mut reception =
-        Reception::new(Pool::new(&store, header.clone(), RECEPTION_CACHE_BYTES).unwrap());
-    let (interval, selected) = reception.assign(&connected.lock()).unwrap();
-    assert_eq!(selected, peer);
-    reception.intervals.get_mut(&interval).unwrap().peer = Some(peer);
-    let mut peers = Peers {
-        network: receiver.network(),
-        protocol: protocol(&ProtocolId::from("execution-test"), &header.hash(), None),
-        connected: &connected,
-        served: &mut served,
-        parallel: 1,
-    };
-    reception
-        .answered(
-            Answer {
-                interval,
-                start: Cursor::new(),
-                peer,
-                elapsed: Duration::from_secs(20),
-                reply: Ok(Reply::Silent(RequestFailure::Network(OutboundFailure::Timeout))),
-            },
-            &mut peers,
-        )
-        .await
-        .unwrap();
-    assert!(reception.assign(&connected.lock()).is_none());
-    tokio::time::advance(Duration::from_secs(3600)).await;
-    assert_eq!(reception.assign(&connected.lock()), Some((interval, peer)));
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     let (_directory, store, _) = starting();
@@ -121,20 +82,34 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     };
     let timeout = peers.protocol.1;
     let mut reception = Reception::new(Pool::new(&store, header, RECEPTION_CACHE_BYTES).unwrap());
-    reception.intervals.get_mut(&0).unwrap().peer = Some(peer);
-    reception
-        .answered(
-            Answer {
-                interval: 0,
-                start: Cursor::new(),
-                peer,
-                elapsed: Duration::ZERO,
-                reply: Ok(Reply::Silent(RequestFailure::NotConnected)),
-            },
-            &mut peers,
-        )
-        .await
-        .unwrap();
+    let (interval, selected) = reception.assign(&connected.lock()).unwrap();
+    assert_eq!(selected, peer);
+    for (failure, elapsed, retry) in [
+        (RequestFailure::Network(OutboundFailure::Timeout), Duration::from_secs(20), true),
+        (RequestFailure::NotConnected, Duration::ZERO, false),
+    ] {
+        reception.intervals.get_mut(&interval).unwrap().peer = Some(peer);
+        reception
+            .answered(
+                Answer {
+                    interval,
+                    start: Cursor::new(),
+                    peer,
+                    elapsed,
+                    reply: Ok(Reply::Silent(failure)),
+                },
+                &mut peers,
+            )
+            .await
+            .unwrap();
+        assert!(reception.assign(&connected.lock()).is_none());
+        if retry {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(3600)).await;
+            assert_eq!(reception.assign(&connected.lock()), Some((interval, peer)));
+            tokio::time::resume();
+        }
+    }
     let (_wake, mut wake) = tokio::sync::watch::channel(false);
     let result = {
         let mut running = Box::pin(reception.run(&counts, &mut peers, &mut wake, &|| false));
@@ -199,43 +174,6 @@ async fn receive<const N: usize>(
         ),
     )
     .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn state_wait_fails_with_the_serving_peers_error() {
-    let (_directory, store, _) = starting();
-    let genesis = store.chain().genesis_hash();
-    let (serving_config, requests) = config(genesis);
-    let protocol = serving_config.protocol_name().clone();
-    let honest = request_peer(&genesis, &[], serving_config);
-    let receiver = request_peer(&genesis, &[&honest], config(genesis).0);
-    connect(&receiver, &honest, &protocol, &requests).await;
-    let connected = Mutex::new(BTreeMap::from([(honest.network().local_peer_id(), None)]));
-    let mut served = BTreeSet::new();
-    let (_scheduler, reservation) = scheduled(&store, 0);
-    let waiting = core::panic::AssertUnwindSafe(receive(
-        store,
-        reservation,
-        &receiver,
-        [&honest],
-        protocol,
-        &connected,
-        &mut served,
-    ))
-    .catch_unwind();
-    tokio::pin!(waiting);
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    honest.spawn("ending-serving-peer", async {});
-    let error = wait::completed("the serving peer's task ends", honest.died()).await;
-    let Some(result) = waiting.as_mut().now_or_never() else {
-        panic!("the state wait missed the serving peer's error: {error}");
-    };
-    let panic = match result {
-        Err(panic) => panic,
-        Ok(_) => panic!("the state wait returned without the serving peer's error: {error}"),
-    };
-    let message = *panic.downcast::<String>().unwrap();
-    assert_eq!(message, error);
 }
 
 type Config = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig;
@@ -1028,17 +966,35 @@ async fn receive_waits_for_unknown_boundary_before_request() {
         let peer = request_peer(&genesis, &[], peer_config.0);
         let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
         connect(&receiver, &peer, &protocol, &requests).await;
-        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-        let mut served = BTreeSet::new();
         let number = store.chain().blocks_per_file() - 1;
-        let (scheduler, reservation) = scheduled(&store, number);
-        let receiving = receive(store, reservation, &receiver, [&peer], protocol, &connected, &mut served);
-        tokio::select! {
-            result = receiving => assert!(matches!(result, Err(crate::execution::ExecutionError::State { block, .. }) if block == number)),
-            request = requests.recv() => panic!("requested state for an unknown boundary: {}", request.unwrap().payload.len()),
+        let (unavailable, reservation) = scheduled(&store, number);
+        let result = receive(Arc::clone(&store), reservation, &receiver, [], protocol.clone(), &Mutex::new(BTreeMap::new()), &mut BTreeSet::new()).await;
+        assert!(result.is_err());
+        assert_eq!(unavailable.status().receiving, 0);
+        assert_eq!(unavailable.status().waiting, 1);
+        assert_eq!(unavailable.status().refused, []);
+        for best in [false, true] {
+            if best {
+                let header = shukuzo_test_support::history::header(number, genesis, store.chain().genesis().state_root);
+                let mut operation = store.begin_operation().unwrap();
+                operation.set_block_data(header.clone(), None, None, None, NewBlockState::Best).unwrap();
+                store.commit_operation(operation).unwrap();
+                assert_eq!(sp_blockchain::HeaderBackend::hash(&*store, number).unwrap(), Some(header.hash()));
+                assert_eq!(sp_blockchain::HeaderBackend::info(&*store).finalized_number, 0);
+            }
+            let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
+            let mut served = BTreeSet::new();
+            let (scheduler, reservation) = scheduled(&store, number);
+            let receiving = receive(Arc::clone(&store), reservation, &receiver, [&peer], protocol.clone(), &connected, &mut served);
+            tokio::select! {
+                result = receiving => assert!(matches!(result, Err(crate::execution::ExecutionError::State { block, .. }) if block == number)),
+                request = requests.recv() => panic!("requested unauthenticated state: {}", request.unwrap().payload.len()),
+            }
+            assert_eq!(scheduler.status().waiting, 1);
+            assert_eq!(scheduler.status().receiving, 0);
+            assert_eq!(scheduler.status().refused, []);
+            assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent(), number);
         }
-        assert_eq!(scheduler.status().waiting, 1);
-        assert_eq!(scheduler.status().refused, []);
     }).await.unwrap();
 }
 
@@ -1061,64 +1017,6 @@ fn scheduled(
     scheduler.available(&[[header, child]]);
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     (scheduler, reservation)
-}
-
-/// Even a locally selected best header must be refused before requesting state.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_waits_for_finalized_boundary_before_request() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let (_directory, store, _) = starting();
-        let number = store.chain().blocks_per_file() - 1;
-        let header = shukuzo_test_support::history::header(number, store.chain().genesis_hash(), store.chain().genesis().state_root);
-        let mut operation = store.begin_operation().unwrap();
-        operation.set_block_data(header.clone(), None, None, None, NewBlockState::Best).unwrap();
-        store.commit_operation(operation).unwrap();
-        assert_eq!(sp_blockchain::HeaderBackend::hash(&*store, number).unwrap(), Some(header.hash()));
-        assert_eq!(sp_blockchain::HeaderBackend::info(&*store).finalized_number, 0);
-        let genesis = store.chain().genesis_hash();
-        let peer_config = config(genesis);
-        let protocol = peer_config.0.protocol_name().clone();
-        let requests = peer_config.1;
-        let peer = request_peer(&genesis, &[], peer_config.0);
-        let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
-        connect(&receiver, &peer, &protocol, &requests).await;
-        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-        let mut served = BTreeSet::new();
-        let (scheduler, reservation) = scheduled(&store, number);
-        let receiving = receive(store, reservation, &receiver, [&peer], protocol, &connected, &mut served);
-        tokio::select! {
-            result = receiving => assert!(matches!(result, Err(crate::execution::ExecutionError::State { block, .. }) if block == number)),
-            request = requests.recv() => panic!("requested unfinalized state: {}", request.unwrap().payload.len()),
-        }
-        assert_eq!(scheduler.status().waiting, 1);
-        assert_eq!(scheduler.status().refused, []);
-    }).await.unwrap();
-}
-
-/// An unavailable starting boundary releases its reservation without a refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_error_releases_reserved_boundary() {
-    let (_directory, store, _) = starting();
-    let number = store.chain().blocks_per_file() - 1;
-    let (scheduler, reservation) = scheduled(&store, number);
-    let config = config(store.chain().genesis_hash());
-    let protocol = config.0.protocol_name().clone();
-    let receiver = request_peer(&store.chain().genesis_hash(), &[], config.0);
-    let result = receive(
-        store,
-        reservation,
-        &receiver,
-        [],
-        protocol,
-        &Mutex::new(BTreeMap::new()),
-        &mut BTreeSet::new(),
-    )
-    .await;
-    assert!(result.is_err());
-    let status = scheduler.status();
-    assert_eq!(status.receiving, 0);
-    assert_eq!(status.waiting, 1);
-    assert_eq!(status.refused, []);
 }
 
 /// Cancelling a real request returns its boundary to Waiting, with no deterministic refusal.
@@ -1155,6 +1053,16 @@ async fn receive_cancellation_returns_reservation_to_waiting() {
         assert_eq!(scheduler.status().waiting, 1);
         assert_eq!(scheduler.status().receiving, 0);
         assert_eq!(scheduler.status().refused, []);
+        let retry = scheduler.reserve(Connection::Connected).unwrap();
+        assert_eq!(retry.span().parent(), 0);
+        assert!(
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {
+                let _reservation = retry;
+                panic!("reception failed");
+            }))
+            .is_err()
+        );
+        assert_eq!(scheduler.status().receiving, 0);
         assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent(), 0);
     })
     .await

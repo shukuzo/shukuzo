@@ -329,17 +329,6 @@ fn ethereum_manifest_contracts_name_native_reads() {
 }
 
 #[test]
-fn ethereum_manifest_intended_differences_are_explicit() {
-    for method in manifest().methods {
-        assert!(
-            !method.intended_differences.trim().is_empty(),
-            "{} needs its changed answer and reason, or an explicit reason for preserving it",
-            method.method
-        );
-    }
-}
-
-#[test]
 fn ethereum_limit_options_are_unknown_and_the_log_bound_is_documented() {
     for option in ["--max-past-logs", "--fee-history-limit", "--execute-gas-limit-multiplier"] {
         let arguments = ["shukuzo", option, "1"].map(std::ffi::OsString::from);

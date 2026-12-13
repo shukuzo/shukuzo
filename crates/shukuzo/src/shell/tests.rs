@@ -31,6 +31,7 @@ fn published_guides_have_parsed_commands_and_sql() {
     for (path, source, expected) in guides {
         let parts = source.split("```").collect::<Vec<_>>();
         assert_eq!(parts.len() % 2, 1, "{path} has an unclosed code block");
+        let mut proofs = Vec::new();
         let mut published = (0, 0);
         let mut consumed = (0, 0);
         for (index, part) in parts.iter().enumerate() {
@@ -81,12 +82,25 @@ fn published_guides_have_parsed_commands_and_sql() {
                                 assert_eq!(quoted.next(), Some(""));
                                 assert_eq!(quoted.next(), None);
                             }
-                            if let cli::Command::Query(query) = tests::parse(&arguments).command
-                                && let Some(sql) = &query.sql
-                            {
-                                published.1 += 1;
-                                parse_sql(sql);
-                                consumed.1 += 1;
+                            match tests::parse(&arguments).command {
+                                cli::Command::Query(query) => {
+                                    if let Some(sql) = &query.sql {
+                                        published.1 += 1;
+                                        parse_sql(sql);
+                                        consumed.1 += 1;
+                                    }
+                                }
+                                cli::Command::Prove(prove) => {
+                                    let kind = match prove.scope {
+                                        cli::proof::Scope::Point { .. } => "point",
+                                        cli::proof::Scope::Interval { .. } => "interval",
+                                    };
+                                    proofs.push((kind, prove.output));
+                                }
+                                cli::Command::Verify(verify) => {
+                                    proofs.push(("verify", verify.proof))
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -143,6 +157,17 @@ fn published_guides_have_parsed_commands_and_sql() {
             published.1 += 1;
             parse_sql(&sql);
             consumed.1 += 1;
+        }
+        if path == "docs/QUERYING.md" {
+            assert_eq!(
+                proofs,
+                [
+                    ("point", "point.proof".into()),
+                    ("interval", "range.proof".into()),
+                    ("verify", "point.proof".into()),
+                    ("verify", "range.proof".into()),
+                ]
+            );
         }
         assert_eq!(published, expected, "{path} command and SQL counts");
         assert_eq!(consumed, published, "{path} parsed command and SQL counts");

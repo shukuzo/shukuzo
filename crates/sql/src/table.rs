@@ -323,7 +323,6 @@ pub(crate) mod tests {
     pub(crate) struct Observations {
         pub starts: core::sync::atomic::AtomicUsize,
         pub rows: core::sync::atomic::AtomicUsize,
-        pub finished: tokio::sync::Notify,
         pub completions: core::sync::atomic::AtomicUsize,
     }
 
@@ -332,9 +331,7 @@ pub(crate) mod tests {
 
     impl Drop for Production {
         fn drop(&mut self) {
-            // reason: the test waits on `finished`, which orders the count before the wakeup.
             let _ = self.0.completions.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-            self.0.finished.notify_one();
         }
     }
 

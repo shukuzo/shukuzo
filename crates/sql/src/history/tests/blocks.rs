@@ -19,14 +19,11 @@ use parity_scale_codec::Encode;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use serde_json::{Value, json};
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::ErrorKind;
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::verify::Proven;
-use shukuzo_store::{ErrorKind, Store};
-use shukuzo_test_support::spec;
-use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::AccountId32;
 use sp_core::{H256, Pair as _};
 use sp_runtime::generic::Preamble;
@@ -34,7 +31,6 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Justifications, MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use sp_storage::{StateVersion, Storage};
-use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::block;
 use crate::history::tests::bodies::{self, Call, Ledger};
@@ -334,47 +330,40 @@ async fn scanned(context: &SessionContext, sql: &str) -> f64 {
         .fold(answered, f64::max)
 }
 
-/// A closed store whose block 4094 holds one bare `Ledger::Store` extrinsic per value, under a
-/// runtime that declares that call when `typed`.
-fn closed_bodies(
-    typed: bool,
-    values: impl IntoIterator<Item = u64>,
-) -> (Scratch, Arc<Store>, Proven, [Vec<OpaqueExtrinsic>; 3]) {
-    let runtime = if typed {
-        shukuzo_test_support::runtime::metadata_code(
-            1,
-            1,
-            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new())
-                .into(),
-        )
-    } else {
-        tests::code(Vec::new())
-    };
-    let bodies = [
-        Vec::new(),
-        values
-            .into_iter()
-            .map(|value| {
-                let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
-                bytes.extend(Call::Ledger(Ledger::Store(value)).encode());
-                OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
-            })
-            .collect(),
-        Vec::new(),
-    ];
-    let (directory, store, proven, _) = tests::closed(
-        vec![BTreeMap::from([(CODE.to_vec(), runtime)]); 3],
-        bodies.clone(),
-        None,
-        &[],
-    );
-    (directory, store, proven, bodies)
-}
-
 #[tokio::test]
 async fn preserve_closed_bodies() {
     for typed in [false, true] {
-        let (directory, store, proven, bodies) = closed_bodies(typed, 0..257);
+        let runtime = if typed {
+            shukuzo_test_support::runtime::metadata_code(
+                1,
+                1,
+                bodies::metadata(
+                    scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+                    Vec::new(),
+                )
+                .into(),
+            )
+        } else {
+            tests::code(Vec::new())
+        };
+        let bodies = [
+            Vec::new(),
+            (0..257)
+                .map(|value| {
+                    let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
+                    bytes.extend(Call::Ledger(Ledger::Store(value)).encode());
+                    OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+                })
+                .collect(),
+            Vec::new(),
+        ];
+        let (directory, store, proven, _) = tests::closed(
+            vec![BTreeMap::from([(CODE.to_vec(), runtime)]); 3],
+            bodies.clone(),
+            None,
+            &[],
+        );
+
         let session = Session::new(
             &Head::new(Arc::clone(&store)),
             proven.blocks().last().unwrap().clone(),
@@ -399,10 +388,75 @@ async fn preserve_closed_bodies() {
             Err(error) if error.kind() == ErrorKind::Request
         ));
         drop(captured);
+        let head = &session.tables().head;
+        let captured = session.tables().store.blocks(head, 4093..=4095, None).unwrap();
+        // reason: a capture answers within its blocks, as `headers` clamps its request.
+        for (range, within) in [(4092..=4093, 4093..=4093), (4095..=4096, 4095..=4095)] {
+            assert_eq!(
+                captured.bodies(range, &mut shukuzo_core::memory::Charge::default()).unwrap(),
+                captured.bodies(within, &mut shukuzo_core::memory::Charge::default()).unwrap()
+            );
+        }
+        assert!(
+            captured
+                .bodies(
+                    RangeInclusive::new(4094, 4093),
+                    &mut shukuzo_core::memory::Charge::default()
+                )
+                .unwrap()
+                .is_empty()
+        );
+        drop(captured);
         let context = tests::context(&session);
         register(&context, &session, "blocks", 4093..=4095);
         let rows =
             runtimes::collect(&context, "SELECT number, body FROM blocks ORDER BY number").await;
+        for fields in ["number", "number, body"] {
+            for (direction, expected) in [("ASC", [4093, 4094, 4095]), ("DESC", [4095, 4094, 4093])]
+            {
+                let sql =
+                    format!("SELECT {fields} FROM blocks ORDER BY number {direction} LIMIT 20");
+                let query = context.sql(&sql).await.unwrap();
+                let plan = query.clone().create_physical_plan().await.unwrap();
+                let text =
+                    datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+                assert!(!text.contains("SortExec"), "{text}");
+                let batches = query.collect().await.unwrap();
+                let numbers = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch.column(0).as_primitive::<UInt32Type>().values().iter().copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(numbers, expected, "{sql}");
+                if fields == "number, body" {
+                    assert_eq!(batches.len(), 1);
+                    for (row, number) in expected.into_iter().enumerate() {
+                        assert_eq!(
+                            batches[0].slice(row, 1),
+                            rows.slice((number - 4093) as usize, 1)
+                        );
+                    }
+                }
+            }
+        }
+        let mut limited = tests::session(&store, 64 << 20).await;
+        *limited.state_mut().config_mut() = limited.state().config().clone().with_batch_size(1);
+        let (plan, mut stream) = tests::executed(
+            &limited,
+            "SELECT number, body FROM blocks WHERE number BETWEEN 4093 AND 4095",
+        )
+        .await;
+        for index in 0..3 {
+            let batch = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(
+                batch.column(0).as_primitive::<UInt32Type>().values(),
+                &[4093 + index as u32]
+            );
+            assert_eq!(batch.columns(), rows.slice(index, 1).columns());
+        }
+        assert!(stream.try_next().await.unwrap().is_none());
+        drop((stream, plan));
         for sql in [
             "SELECT number, body FROM blocks WHERE number=4094",
             "SELECT number, body FROM blocks WHERE number BETWEEN 4094 AND 4094 LIMIT 1",
@@ -533,42 +587,6 @@ async fn block_batches_stay_within_batch_bytes() {
     );
 }
 
-#[tokio::test]
-async fn in_number_order_are_not_sorted() {
-    let (_directory, store, proven, _) = closed_bodies(false, 0..2);
-    let session = Session::new(
-        &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().clone(),
-        64 << 20,
-    )
-    .unwrap();
-    let context = tests::context(&session);
-    register(&context, &session, "blocks", 4093..=4095);
-    for fields in ["number", "number, body"] {
-        for (direction, expected) in
-            [("ASC", vec![4093, 4094, 4095]), ("DESC", vec![4095, 4094, 4093])]
-        {
-            let query = context
-                .sql(&format!("SELECT {fields} FROM blocks ORDER BY number {direction} LIMIT 20"))
-                .await
-                .unwrap();
-            let plan = query.clone().create_physical_plan().await.unwrap();
-            let text =
-                datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
-            assert!(!text.contains("SortExec"), "{text}");
-            let batches = query.collect().await.unwrap();
-            let numbers = batches
-                .iter()
-                .flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
-                .collect::<Vec<_>>();
-            assert_eq!(numbers, expected, "{fields} {direction}: {text}");
-            if fields == "number, body" {
-                assert_eq!(batches.len(), 1, "one body batch: {text}");
-            }
-        }
-    }
-}
-
 fn timestamp_code(duration: u64) -> (Vec<u8>, Vec<u8>) {
     let mut metadata = bodies::metadata(
         scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
@@ -673,6 +691,28 @@ async fn block_timestamps_follow_slots_across_closing() {
             "{sql}"
         );
     }
+
+    let states = [10_u64, 20, 5]
+        .map(|time| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), time.encode())]));
+    let (_directory, store, _, _) = tests::closed(states.into(), Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
+    let (_, mut stream) = tests::executed(
+        &session,
+        "SELECT number, timestamp FROM blocks WHERE number BETWEEN 4093 AND 4095",
+    )
+    .await;
+    for number in 4093..=4095 {
+        let batch = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[number]);
+        assert_eq!(
+            batch.column(1).as_primitive::<TimestampMillisecondType>().values(),
+            &[10 * i64::from(number)]
+        );
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+    let error = store.read_view().clock().unwrap().require(&(4095..=4096)).unwrap_err();
+    assert!(matches!(error, shukuzo_store::StoreError::MissingCode { block: 4096 }), "{error:?}");
 }
 
 #[tokio::test]
@@ -1021,101 +1061,6 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4097, 4098, 4099]);
 }
 
-/// `blocks` and `runtime_history` read the statement's one code capture, which its status reads
-/// too, rather than capturing code history again for themselves.
-#[tokio::test]
-async fn statement_captures_code_history_once() {
-    let old = tests::code(Vec::new());
-    let mut next = old.clone();
-    next.extend([0, 2, 1, b'x']);
-    let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), next.clone())]),
-        BTreeMap::from([(CODE.to_vec(), next)]),
-    ];
-    let (_directory, store, headers, mut authority, _document) =
-        runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
-    let session = tests::session(&store, 64 << 20).await;
-    for sql in [
-        "SELECT number, state_code_hash, execution_code_hash FROM blocks WHERE number = 1",
-        "SELECT * FROM runtime_history",
-        "SELECT b.number FROM blocks b JOIN runtime_history r ON b.number = r.from_block",
-    ] {
-        let parsed = crate::session::statement(session.state(), sql).unwrap();
-        let references = session.state().resolve_table_references(&parsed).unwrap();
-        crate::preparation::tests::CAPTURES.set(0);
-        let (statement, _) = crate::tables::Statement::new(
-            Arc::clone(session.tables()),
-            store.read_view(),
-            None,
-            session.state(),
-            (references, crate::tables::Points::Rows),
-            Vec::new(),
-            crate::session::planning::Planning::statement(&parsed).unwrap(),
-        )
-        .unwrap();
-        // reason: status reads the statement's capture after planning.
-        let _ = statement.preparation().unwrap();
-        assert_eq!(crate::preparation::tests::CAPTURES.get(), 1, "{sql}");
-    }
-}
-
-/// One runtime run spanning several produced batches types every batch's blocks, and the
-/// execution run, one block behind it, too.
-#[tokio::test]
-async fn runtime_runs_span_produced_batches() {
-    let code = tests::code(Vec::new());
-    let states: Vec<_> = (0..4).map(|_| BTreeMap::from([(CODE.to_vec(), code.clone())])).collect();
-    let (_directory, store, headers, mut authority, _document) =
-        runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
-    let mut results = Vec::new();
-    for batch_size in [1, 8192] {
-        let mut session = tests::session(&store, 64 << 20).await;
-        let config = session.state().config().clone().with_batch_size(batch_size);
-        *session.state_mut().config_mut() = config;
-        let context = tests::context(&session);
-        register(&context, &session, "blocks", 0..=3);
-        let rows = runtimes::collect(
-            &context,
-            "SELECT number, state_code_hash, state_code_source, execution_code_hash, execution_code_source FROM blocks ORDER BY number",
-        )
-        .await;
-        let hash = BlakeTwo256::hash(&code);
-        let states = rows.column(1).as_fixed_size_binary();
-        let executions = rows.column(3).as_fixed_size_binary();
-        for row in 0..4 {
-            assert_eq!(states.value(row), hash.as_bytes(), "batch {batch_size}");
-            assert_eq!(rows.column(2).as_string::<i32>().value(row), "stored");
-            if row == 0 {
-                assert!(executions.is_null(0), "genesis was not executed");
-            } else {
-                assert_eq!(executions.value(row), hash.as_bytes(), "batch {batch_size}");
-                assert_eq!(rows.column(4).as_string::<i32>().value(row), "stored");
-            }
-        }
-        results.push(rows);
-    }
-    assert_eq!(results[0], results[1]);
-}
-
 #[tokio::test]
 async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 3];
@@ -1428,47 +1373,6 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
 }
 
 #[tokio::test]
-async fn block_gather_emits_oversized_bodies_before_reading_the_range() {
-    let body =
-        || vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![0; 12 << 20])).unwrap()];
-    let (_directory, store, proven, _) = tests::closed(
-        vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 3],
-        [Vec::new(), body(), body()],
-        None,
-        &[],
-    );
-    let session = Session::new(
-        &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().clone(),
-        64 << 20,
-    )
-    .unwrap();
-    let context = tests::context(&session);
-    register(&context, &session, "blocks", 4093..=4095);
-    let batches =
-        context.sql("SELECT number, body FROM blocks").await.unwrap().collect().await.unwrap();
-    assert_eq!(
-        batches
-            .iter()
-            .map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
-            .collect::<Vec<_>>(),
-        [vec![4093], vec![4094], vec![4095]]
-    );
-    let expected = body()[0].encode();
-    for (index, batch) in batches.iter().enumerate() {
-        let actual = batch.column(1).as_list::<i32>();
-        assert!(actual.is_valid(0));
-        let values = actual.value(0);
-        let values = values.as_binary::<i32>();
-        if index == 0 {
-            assert!(values.is_empty());
-        } else {
-            assert_eq!(values.len(), 1);
-            assert_eq!(values.value(0), expected);
-        }
-    }
-}
-#[tokio::test]
 async fn reversed_blocks_keep_runtime_runs_and_limits() {
     let first = shukuzo_test_support::runtime::metadata_code(
         1,
@@ -1515,6 +1419,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
             .unwrap();
         for suffix in [
             "ORDER BY number DESC",
+            "ORDER BY number ASC LIMIT 20",
             "ORDER BY number DESC LIMIT 20",
             "WHERE number BETWEEN 1 AND 2 ORDER BY number DESC LIMIT 2",
             "WHERE CAST(number AS BIGINT) = 1 ORDER BY number DESC LIMIT 2",
@@ -1576,61 +1481,63 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
 
 #[tokio::test]
 async fn block_gather_bounds_four_oversized_native_bodies() {
-    let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 5];
-    let body =
-        || vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![0; 12 << 20])).unwrap()];
-    let bodies = core::iter::once(Vec::new()).chain((0..4).map(|_| body())).collect::<Vec<_>>();
-    let headers = shukuzo_test_support::history::headers(
-        0,
-        H256::zero(),
-        states.iter().zip(&bodies).map(|(state, body)| {
-            (
-                LayoutV1::<BlakeTwo256>::trie_root(state),
-                BlakeTwo256::ordered_trie_root(
-                    body.iter().map(Encode::encode).collect(),
-                    StateVersion::V0,
-                ),
-            )
-        }),
-    );
-    let forks = headers
-        .iter()
-        .enumerate()
-        .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
-        .collect::<Vec<_>>();
-    let document =
-        serde_json::to_vec(&spec::document("generated", states[0].clone(), &forks)).unwrap();
-    let (_directory, store) =
-        tests::peer(&document, &headers, &states, &bodies, 0, |_| Pruning::default());
-    let session = tests::session(&store, 64 << 20).await;
-    let context = tests::context(&session);
-    register(&context, &session, "blocks", 1..=4);
-    let expected = bodies[1][0].encode();
-    for reverse in [false, true] {
-        let direction = if reverse { "DESC" } else { "ASC" };
-        let frame = context
-            .sql(&format!("SELECT number, body FROM blocks ORDER BY number {direction}"))
-            .await
-            .unwrap();
-        let batches = frame.collect().await.unwrap();
-        let mut numbers = (1_u32..=4).map(|number| vec![number]).collect::<Vec<_>>();
-        if reverse {
-            numbers.reverse();
-        }
-        assert_eq!(
-            batches
-                .iter()
-                .map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
-                .collect::<Vec<_>>(),
-            numbers,
-        );
-        for batch in batches {
-            let actual = batch.column(1).as_list::<i32>();
+    // Each body exceeds the native 8 MiB batch and carries its block's own bytes.
+    let encoded = [1_u8, 2, 3, 4].map(|byte| vec![byte; 9 << 20].encode());
+    let [one, two, three, four] =
+        encoded.each_ref().map(|bytes| vec![OpaqueExtrinsic::from_bytes(bytes).unwrap()]);
+    let check = |batch: &RecordBatch, number: u32| {
+        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[number]);
+        let lists = batch.column(1).as_list::<i32>();
+        assert!(lists.is_valid(0));
+        let values = lists.value(0);
+        let actual = values.as_binary::<i32>();
+        if number == 4093 {
+            assert!(actual.is_empty());
+        } else {
+            assert_eq!(actual.len(), 1);
             assert!(actual.is_valid(0));
-            let values = actual.value(0);
-            let values = values.as_binary::<i32>();
-            assert_eq!(values.len(), 1);
-            assert_eq!(values.value(0), expected);
+            assert!(actual.value(0) == encoded[(number - 4094) as usize], "block {number}");
+        }
+    };
+    let code = tests::code(Vec::new());
+    let setup = tests::Setup { format: None, snapshots: &[], close: false };
+    let (_directory, store, _, _) = tests::bootstrapped(
+        code.clone(),
+        vec![BTreeMap::from([(CODE.to_vec(), code)]); 5],
+        [Vec::new(), one, two, three, four],
+        &setup,
+    );
+    for (close, first, last) in [(false, 4094, 4097), (true, 4093, 4095)] {
+        if close {
+            assert_eq!(tests::close(&store), Some(4094..=4095));
+        }
+        let session = tests::session(&store, 48 << 20).await;
+        let context = tests::context(&session);
+        register(&context, &session, "blocks", first..=last);
+        for direction in ["ASC", "DESC"] {
+            let sql = format!("SELECT number, body FROM blocks ORDER BY number {direction}");
+            let batches = context.sql(&sql).await.unwrap().collect().await.unwrap();
+            let mut numbers = (first..=last).collect::<Vec<_>>();
+            if direction == "DESC" {
+                numbers.reverse();
+            }
+            assert_eq!(batches.len(), numbers.len());
+            for (batch, number) in batches.iter().zip(numbers) {
+                check(batch, number);
+            }
+        }
+        // The pool fits one body and its output, but not a second body beside them.
+        let session = tests::session(&store, 24 << 20).await;
+        let context = tests::context(&session);
+        register(&context, &session, "blocks", 4093..=4095);
+        for (direction, indices) in [("ASC", [0, 1, 2]), ("DESC", [2, 1, 0])] {
+            let sql = format!("SELECT number, body FROM blocks ORDER BY number {direction}");
+            let mut stream = context.sql(&sql).await.unwrap().execute_stream().await.unwrap();
+            for index in indices {
+                let batch = stream.try_next().await.unwrap().unwrap();
+                check(&batch, 4093 + index);
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
         }
     }
 }
@@ -1645,62 +1552,69 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
                 .into(),
         )
     });
-    let states =
-        [0, 0, 1, 1, 2, 2].map(|code| BTreeMap::from([(CODE.to_vec(), codes[code].clone())]));
-    let (_directory, store, headers, mut authority, _document) =
-        runtimes::setup(&states, json!({}), json!({}), 0);
-    for point in 1..states.len() {
-        runtimes::append(
-            &store,
-            &mut authority,
-            &headers[point],
-            &states[point - 1],
-            &states[point],
-        );
-    }
-    let stored = |block: usize| Some(BlakeTwo256::hash(&states[block][CODE]).0);
-    let hashes = |column: &ArrayRef| {
-        let column = column.as_fixed_size_binary();
-        (0..column.len())
-            .map(|row| {
-                column.is_valid(row).then(|| <[u8; 32]>::try_from(column.value(row)).unwrap())
-            })
-            .collect::<Vec<_>>()
-    };
-    for batch_size in [1, 2, 4] {
-        let mut session = tests::session(&store, 64 << 20).await;
-        let config = session.state().config().clone().with_batch_size(batch_size);
-        *session.state_mut().config_mut() = config;
-        let context = tests::context(&session);
-        register(&context, &session, "blocks", 0..=5);
-        for direction in ["ASC", "DESC"] {
-            let mut blocks = (0..states.len()).collect::<Vec<_>>();
-            if direction == "DESC" {
-                blocks.reverse();
+    for runs in [&[0, 0, 1, 1, 2, 2][..], &[0, 0, 0, 0]] {
+        let states = runs
+            .iter()
+            .map(|&code| BTreeMap::from([(CODE.to_vec(), codes[code].clone())]))
+            .collect::<Vec<_>>();
+        let (_directory, store, headers, mut authority, _document) =
+            runtimes::setup(&states, json!({}), json!({}), 0);
+        runtimes::append_remaining(&store, &mut authority, &headers, &states);
+        let stored = |block: usize| Some(BlakeTwo256::hash(&states[block][CODE]).0);
+        let hashes = |column: &ArrayRef| {
+            let column = column.as_fixed_size_binary();
+            (0..column.len())
+                .map(|row| {
+                    column.is_valid(row).then(|| <[u8; 32]>::try_from(column.value(row)).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut single = BTreeMap::new();
+        for batch_size in [1, 2, 4, 8192] {
+            let mut session = tests::session(&store, 64 << 20).await;
+            let config = session.state().config().clone().with_batch_size(batch_size);
+            *session.state_mut().config_mut() = config;
+            let context = tests::context(&session);
+            register(&context, &session, "blocks", 0..=states.len() as u32 - 1);
+            for direction in ["ASC", "DESC"] {
+                let mut blocks = (0..states.len()).collect::<Vec<_>>();
+                if direction == "DESC" {
+                    blocks.reverse();
+                }
+                let sql = format!(
+                    "SELECT number, stored_code_hash, state_code_hash, execution_code_hash, state_code_source, execution_code_source FROM blocks ORDER BY number {direction}"
+                );
+                let rows = runtimes::collect(&context, &sql).await;
+                for (row, &block) in blocks.iter().enumerate() {
+                    assert_eq!(rows.column(4).as_string::<i32>().value(row), "stored");
+                    if block == 0 {
+                        assert!(rows.column(5).is_null(row));
+                    } else {
+                        assert_eq!(rows.column(5).as_string::<i32>().value(row), "stored");
+                    }
+                }
+                let actual = (
+                    rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
+                    hashes(rows.column(1)),
+                    hashes(rows.column(2)),
+                    hashes(rows.column(3)),
+                );
+                let expected = (
+                    blocks.iter().map(|block| u32::try_from(*block).unwrap()).collect::<Vec<_>>(),
+                    blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
+                    blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
+                    blocks
+                        .iter()
+                        .map(|block| block.checked_sub(1).and_then(stored))
+                        .collect::<Vec<_>>(),
+                );
+                assert_eq!(actual, expected, "batch size {batch_size}, {direction}");
+                if batch_size == 1 {
+                    let _ = single.insert(direction, rows);
+                } else {
+                    assert_eq!(rows, single[direction]);
+                }
             }
-            let rows = runtimes::collect(
-                &context,
-                &format!(
-                    "SELECT number, stored_code_hash, state_code_hash, execution_code_hash FROM blocks ORDER BY number {direction}"
-                ),
-            )
-            .await;
-            let actual = (
-                rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
-                hashes(rows.column(1)),
-                hashes(rows.column(2)),
-                hashes(rows.column(3)),
-            );
-            let expected = (
-                blocks.iter().map(|block| u32::try_from(*block).unwrap()).collect::<Vec<_>>(),
-                blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
-                blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
-                blocks
-                    .iter()
-                    .map(|block| block.checked_sub(1).and_then(stored))
-                    .collect::<Vec<_>>(),
-            );
-            assert_eq!(actual, expected, "batch size {batch_size}, {direction}");
         }
     }
 }

@@ -297,6 +297,7 @@ fn future_capacity_removes_oldest_and_ready_removal_keeps_unrelated_futures() {
             (2, sdk::validity(2, &[10], &[20])),
             (3, sdk::validity(100, &[30], &[40])),
             (4, sdk::validity(1, &[50], &[60])),
+            (5, sdk::validity(1, &[], &[50])),
         ];
         let mut options = options();
         options.future.count = 1;
@@ -320,6 +321,10 @@ fn future_capacity_removes_oldest_and_ready_removal_keeps_unrelated_futures() {
         status(&graph, &sdk);
         assert_eq!(graph.status().future, 1);
         assert_eq!(graph.ready().unwrap().transactions().len(), 0);
+        submit(&mut graph, &sdk, &rows, 5).await;
+        let ready = hashes(&graph.ready().unwrap());
+        assert_eq!(ready, sdk::inventory(&sdk));
+        assert_eq!(ready, [5, 4].map(|id| sdk::hash(&development::extrinsic(id))));
     });
 }
 
@@ -328,10 +333,11 @@ fn ready_publication_keeps_shared_extrinsics_and_their_charges_until_drop() {
     let rows = [(1, sdk::validity(1, &[], &[10]))];
     let (mut graph, _, budget) = new(&rows, options());
     let empty = budget.remaining();
-    let transaction = transaction(development::extrinsic(1));
-    let weak = Arc::downgrade(&transaction);
-    let data = Arc::clone(&transaction.data);
-    let changes = graph.import(transaction, rows[0].1.clone().unwrap()).unwrap();
+    let capacity = graph.entries.capacity();
+    let first = transaction(development::extrinsic(1));
+    let weak = Arc::downgrade(&first);
+    let data = Arc::clone(&first.data);
+    let changes = graph.import(first, rows[0].1.clone().unwrap()).unwrap();
     assert!(matches!(changes.updates.statuses.as_slice(), [(_, TransactionStatus::Ready)]));
     drop(changes);
     let ready = graph.ready().unwrap();
@@ -342,6 +348,17 @@ fn ready_publication_keeps_shared_extrinsics_and_their_charges_until_drop() {
     drop(ready);
     assert!(weak.upgrade().is_none());
     assert_eq!(budget.remaining(), empty);
+    for id in 0..256 {
+        let transaction = transaction(development::extrinsic(id));
+        let hash = transaction.hash;
+        let weak = Arc::downgrade(&transaction);
+        drop(graph.import(transaction, sdk::validity(1, &[], &[10]).unwrap()).unwrap());
+        drop(graph.ready().unwrap());
+        drop(graph.remove(&[hash]).unwrap());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(budget.remaining(), empty);
+        assert_eq!(graph.entries.capacity(), capacity);
+    }
     drop(graph);
     assert_eq!(budget.remaining(), budget.limit());
 }
@@ -375,26 +392,6 @@ fn ready_snapshot_replacement_keeps_the_previous_view_and_releases_its_evicted_o
     drop(previous);
     assert!(evicted.upgrade().is_none());
     assert_eq!(hashes(&next), hashes(&graph.ready().unwrap()));
-}
-
-#[test]
-fn submissions_and_removals_release_facts_without_growing_the_reserved_slots() {
-    for count in [16, 64, 256] {
-        let (mut graph, _, budget) = new(&[], options());
-        let empty = budget.remaining();
-        let capacity = graph.entries.capacity();
-        for id in 0..count {
-            let transaction = transaction(development::extrinsic(id));
-            let hash = transaction.hash;
-            let weak = Arc::downgrade(&transaction);
-            drop(graph.import(transaction, sdk::validity(1, &[], &[10]).unwrap()).unwrap());
-            drop(graph.ready().unwrap());
-            drop(graph.remove(&[hash]).unwrap());
-            assert!(weak.upgrade().is_none());
-            assert_eq!(budget.remaining(), empty);
-            assert_eq!(graph.entries.capacity(), capacity);
-        }
-    }
 }
 
 #[test]
@@ -687,41 +684,14 @@ fn removed_sibling_edges_keep_sdk_unlock_order_when_the_slot_is_reused() {
 #[test]
 fn invalid_sibling_batches_keep_sdk_removal_order_without_changing_parent_edges() {
     futures::executor::block_on(async {
-        let rows = [
+        let siblings = [
             (1, sdk::validity(100, &[], &[10])),
             (2, sdk::validity(1, &[10], &[20])),
             (3, sdk::validity(1, &[10], &[30])),
             (4, sdk::validity(1, &[10], &[40])),
             (5, sdk::validity(1, &[10], &[50])),
         ];
-        for (removed, survivors) in [([2, 3], [1, 5, 4]), ([3, 2], [1, 4, 5])] {
-            let (mut graph, sdk, _) = new(&rows, options());
-            for id in 1..=5 {
-                submit(&mut graph, &sdk, &rows, id).await;
-            }
-            let before = graph.ready().unwrap();
-            let invalid = removed.map(|id| sdk::hash(&development::extrinsic(id)));
-            let resubmission = graph.resubmission(&invalid);
-            let excluded = sdk.validated_pool().remove_invalid(&invalid);
-            assert_eq!(excluded.len(), 2);
-            let root = sdk::hash(&development::extrinsic(1));
-            let expected = sdk.validated_pool().remove_invalid(&[root]);
-            let expected: Vec<_> = expected.iter().map(|fact| *fact.hash()).collect();
-            assert_eq!(expected, survivors.map(|id| sdk::hash(&development::extrinsic(id))));
-            assert_eq!(resubmission, expected);
-            assert_eq!(
-                graph.resubmission(&[]),
-                [1, 5, 4, 3, 2].map(|id| sdk::hash(&development::extrinsic(id)))
-            );
-            assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
-        }
-    });
-}
-
-#[test]
-fn shared_providers_keep_sdk_edge_order_after_repeated_dependency_removal() {
-    futures::executor::block_on(async {
-        let rows = [
+        let repeated = [
             (1, sdk::validity(100, &[], &[10])),
             (2, sdk::validity(100, &[], &[20])),
             (3, sdk::validity(1, &[10, 10, 20], &[30])),
@@ -729,25 +699,36 @@ fn shared_providers_keep_sdk_edge_order_after_repeated_dependency_removal() {
             (5, sdk::validity(1, &[10, 10, 20, 20], &[50])),
             (6, sdk::validity(1, &[10], &[60])),
         ];
-        for invalid_id in [3, 4, 5, 6] {
-            let (mut graph, sdk, _) = new(&rows, options());
-            for id in 1..=6 {
-                submit(&mut graph, &sdk, &rows, id).await;
+        let hash = |id| sdk::hash(&development::extrinsic(id));
+        for (rows, invalid, roots, survivors) in [
+            (&siblings[..], &[hash(2), hash(3)][..], &[1][..], Some([1, 5, 4])),
+            (&siblings, &[hash(3), hash(2)], &[1], Some([1, 4, 5])),
+            (&repeated, &[hash(3)], &[1, 2], None),
+            (&repeated, &[hash(4)], &[1, 2], None),
+            (&repeated, &[hash(5)], &[1, 2], None),
+            (&repeated, &[hash(6)], &[1, 2], None),
+        ] {
+            let (mut graph, sdk, _) = new(rows, options());
+            for (id, _) in rows {
+                submit(&mut graph, &sdk, rows, *id).await;
             }
             let before = graph.ready().unwrap();
-            let invalid = [sdk::hash(&development::extrinsic(invalid_id))];
-            let resubmission = graph.resubmission(&invalid);
-            assert_eq!(sdk.validated_pool().remove_invalid(&invalid).len(), 1);
+            let resubmission = graph.resubmission(invalid);
+            assert_eq!(sdk.validated_pool().remove_invalid(invalid).len(), invalid.len());
             let mut expected = Vec::new();
-            for id in [1, 2] {
+            for id in roots {
                 expected.extend(
                     sdk.validated_pool()
-                        .remove_invalid(&[sdk::hash(&development::extrinsic(id))])
+                        .remove_invalid(&[hash(*id)])
                         .iter()
                         .map(|fact| *fact.hash()),
                 );
             }
-            assert_eq!(resubmission, expected, "transaction {invalid_id} became invalid");
+            assert_eq!(resubmission, expected, "removed {invalid:?}");
+            if let Some(order) = survivors {
+                assert_eq!(expected, order.map(hash));
+                assert_eq!(graph.resubmission(&[]), [1, 5, 4, 3, 2].map(hash));
+            }
             assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
             assert_eq!(graph.edges, []);
         }

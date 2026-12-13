@@ -6,10 +6,6 @@ use super::Site;
 /// Adds `amount` to the count of `site` on this thread, then runs its hook.
 pub(crate) fn count(site: Site<'_>, amount: usize) {
     match site {
-        Site::Captured => {
-            crate::preparation::tests::CAPTURES
-                .set(crate::preparation::tests::CAPTURES.get() + amount);
-        }
         Site::EventsPassed { value } => {
             for watched in WATCHED.lock().iter().filter(|watched| watched.value == *value) {
                 let _ = watched.passes.fetch_add(amount, Ordering::Relaxed);
@@ -24,7 +20,7 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
 pub(crate) fn reach(site: Site<'_>) {
     match site {
         Site::BeforeHistory { state } => crate::tables::tests::before_history(state),
-        Site::Captured | Site::EventsPassed { value: _ } => {}
+        Site::EventsPassed { value: _ } => {}
     }
 }
 

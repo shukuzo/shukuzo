@@ -2,7 +2,7 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::Path;
 use shukuzo_core::merkle::{Entry, Key, MerkleError, MerkleValues, Row, StorageBytes};
 use shukuzo_core::scale::ScaleError;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+use sp_storage::well_known_keys;
 
 #[test]
 fn entry_identities_preserve_commitment_routes() {
@@ -11,7 +11,7 @@ fn entry_identities_preserve_commitment_routes() {
     let entries = [
         Entry::Main(Entry::of(&[0; 32]).into_owned()),
         Entry::Main(Entry::of(b"child").into_owned()),
-        Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+        Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
         Entry::Child((b"child").to_vec().into_boxed_slice()),
         Entry::Extrinsics,
         Entry::Index(path),
@@ -31,7 +31,7 @@ fn merkle_values_refuse_other_commitment_routes() {
         Entry::Extrinsics,
         Entry::Index(Path { segments: vec!["types".into(), "Key".into()] }),
     ] {
-        let encoded = vec![(entry, true, vec![0u8; 32])].encode();
+        let encoded = vec![(entry, true, vec![0_u8; 32])].encode();
         assert!(
             matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "invalid Key variant")
         );
@@ -41,12 +41,12 @@ fn merkle_values_refuse_other_commitment_routes() {
             .is_err_and(|error| error.to_string() == "invalid Entry variant")
     );
     let mut child_prefix = [0; 32];
-    child_prefix[..DEFAULT_CHILD_STORAGE_KEY_PREFIX.len()]
-        .copy_from_slice(DEFAULT_CHILD_STORAGE_KEY_PREFIX);
+    child_prefix[..well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.len()]
+        .copy_from_slice(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX);
     for key in [
         Key::Short(vec![0; 32].into()),
         Key::Short(vec![0; 33].into()),
-        Key::Short(DEFAULT_CHILD_STORAGE_KEY_PREFIX.into()),
+        Key::Short(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.into()),
         Key::Prefix(child_prefix),
     ] {
         assert!(matches!(
@@ -56,7 +56,7 @@ fn merkle_values_refuse_other_commitment_routes() {
             }]),
             Err(MerkleError::NonCanonicalKey)
         ));
-        let encoded = vec![(key.clone(), false, vec![1u8])].encode();
+        let encoded = vec![(key.clone(), false, vec![1_u8])].encode();
         assert!(
             matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "noncanonical main-trie entry")
         );
@@ -77,7 +77,7 @@ fn classification_borrows_short_input() {
 
 #[test]
 fn borrowed_and_owned_classification_order_and_encode_identically() {
-    let keys: &[&[u8]] = &[&[255; 32], b"", DEFAULT_CHILD_STORAGE_KEY_PREFIX];
+    let keys: &[&[u8]] = &[&[255; 32], b"", well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX];
     for (left, key) in keys.iter().enumerate() {
         let borrowed = Entry::of(key);
         let owned = borrowed.clone().into_owned();

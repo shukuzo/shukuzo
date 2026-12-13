@@ -5,7 +5,6 @@ use arrow::array::{Array as _, AsArray as _};
 use datafusion::common::{ParamValues, ScalarValue};
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
 
 use shukuzo_core::merkle::Entry;
 use sp_storage::well_known_keys::CODE;
@@ -14,7 +13,7 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn value_metadata_comes_from_the_version_read() {
-    let runtime = |default: Vec<u8>, modifier| {
+    let runtime = |ty, default: Vec<u8>, modifier| {
         code(vec![v14::PalletMetadata {
             name: "Visible",
             storage: Some(v14::PalletStorageMetadata {
@@ -22,7 +21,7 @@ async fn value_metadata_comes_from_the_version_read() {
                 entries: vec![v14::StorageEntryMetadata {
                     name: "Value",
                     modifier,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Option<u32>>()),
+                    ty: v14::StorageEntryType::Plain(ty),
                     default,
                     docs: Vec::new(),
                 }],
@@ -36,11 +35,21 @@ async fn value_metadata_comes_from_the_version_read() {
     };
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     // reason: each `:code` is written one block before the block it executes.
-    let optional =
-        runtime(Err::<Option<u32>, u16>(0x1234).encode(), v14::StorageEntryModifier::Optional);
+    let optional = runtime(
+        scale_info::meta_type::<Option<u32>>(),
+        Err::<Option<u32>, u16>(0x1234).encode(),
+        v14::StorageEntryModifier::Optional,
+    );
     let states = [
         BTreeMap::from([
-            (CODE.to_vec(), runtime(Some(2_u32).encode(), v14::StorageEntryModifier::Default)),
+            (
+                CODE.to_vec(),
+                runtime(
+                    scale_info::meta_type::<Option<u32>>(),
+                    Some(2_u32).encode(),
+                    v14::StorageEntryModifier::Default,
+                ),
+            ),
             (key.to_vec(), None::<u32>.encode()),
         ]),
         BTreeMap::from([(CODE.to_vec(), optional.clone())]),
@@ -63,6 +72,25 @@ async fn value_metadata_comes_from_the_version_read() {
         assert_eq!(batch.column(0).null_count(), unwritten, "{sql}");
         assert_eq!(batch.schema().field(1).metadata()["modifier"], modifier, "{sql}");
         assert_eq!(batch.schema().field(1).metadata()["default"], default, "{sql}");
+    }
+
+    let code = runtime(
+        scale_info::meta_type::<u32>(),
+        0xFE_u32.encode(),
+        v14::StorageEntryModifier::Default,
+    );
+    let state = BTreeMap::from([(CODE.to_vec(), code)]);
+    let (_directory, store, _, _) = closed(vec![state; 3], Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
+        let sql =
+            format!("SELECT block, hashed, value FROM Visible.Value VERSION AS OF 4094{suffix}");
+        let batch = tests::rows(&mut session, &sql).await;
+        assert_eq!(batch.num_rows(), rows);
+        let schema = batch.schema();
+        let field = schema.field_with_name("value").unwrap();
+        assert_eq!(field.metadata()["modifier"], "Default");
+        assert_eq!(field.metadata()["default"], "0xfe000000");
     }
 }
 
@@ -116,26 +144,26 @@ async fn keyed_reads_keep_whole_values_and_digests() {
                 (
                     "Map",
                     vec![v14::StorageHasher::Twox64Concat, v14::StorageHasher::Blake2_128Concat],
-                    meta_type::<(u32, u16)>(),
-                    meta_type::<Option<u32>>(),
+                    scale_info::meta_type::<(u32, u16)>(),
+                    scale_info::meta_type::<Option<u32>>(),
                 ),
                 (
                     "Recursive",
                     vec![v14::StorageHasher::Identity],
-                    meta_type::<Tree>(),
-                    meta_type::<Option<u32>>(),
+                    scale_info::meta_type::<Tree>(),
+                    scale_info::meta_type::<Option<u32>>(),
                 ),
                 (
                     "Vector",
                     vec![v14::StorageHasher::Identity],
-                    meta_type::<u32>(),
-                    meta_type::<Vec<Option<u32>>>(),
+                    scale_info::meta_type::<u32>(),
+                    scale_info::meta_type::<Vec<Option<u32>>>(),
                 ),
                 (
                     "Hash",
                     vec![v14::StorageHasher::Blake2_256],
-                    meta_type::<u32>(),
-                    meta_type::<Option<u32>>(),
+                    scale_info::meta_type::<u32>(),
+                    scale_info::meta_type::<Option<u32>>(),
                 ),
             ]
             .into_iter()
@@ -267,40 +295,5 @@ async fn keyed_reads_keep_whole_values_and_digests() {
                 77
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn absent_values_keep_field_metadata_in_the_schema() {
-    let runtime = code(vec![v14::PalletMetadata {
-        name: "Visible",
-        storage: Some(v14::PalletStorageMetadata {
-            prefix: "Physical",
-            entries: vec![v14::StorageEntryMetadata {
-                name: "Empty",
-                modifier: v14::StorageEntryModifier::Default,
-                ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
-                default: 0xFE_u32.encode(),
-                docs: Vec::new(),
-            }],
-        }),
-        calls: None,
-        event: None,
-        constants: Vec::new(),
-        error: None,
-        index: 8,
-    }]);
-    let state = BTreeMap::from([(CODE.to_vec(), runtime)]);
-    let (_directory, store, _, _document) = closed(vec![state; 3], Default::default(), None, &[]);
-    let mut session = tests::session(&store, 64 << 20).await;
-    for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
-        let sql =
-            format!("SELECT block, hashed, value FROM Visible.Empty VERSION AS OF 4094{suffix}");
-        let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), rows);
-        let fields = batch.schema();
-        let field = fields.field_with_name("value").unwrap();
-        assert_eq!(field.metadata()["default"], "0xfe000000");
-        assert_eq!(field.metadata()["modifier"], "Default");
     }
 }

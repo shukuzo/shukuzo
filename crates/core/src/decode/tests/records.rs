@@ -1,8 +1,3 @@
-use crate::decode::tests::ReferenceError;
-use crate::decode::tests::visitor::{Resolver, Values};
-use crate::decode::{self, admission};
-use crate::memory::{Charge, MemoryError};
-use crate::schema::{Mapping, Schema};
 use arrow::array::{
     ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal256Builder, FixedSizeBinaryBuilder,
     FixedSizeListBuilder, Int8Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder,
@@ -11,13 +6,16 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Fields, i256};
 use parity_scale_codec::{Compact, Decode as _};
-use scale_decode::visitor;
 use scale_decode::visitor::types::{Array, BitSequence, Composite, Sequence, Str, Tuple, Variant};
-use scale_decode::visitor::{
-    DecodeAsTypeResult, DecodeError, DecodeItemIterator, decode_with_visitor,
-};
+use scale_decode::visitor::{self, DecodeAsTypeResult, DecodeError, DecodeItemIterator};
 use scale_info::TypeDefPrimitive;
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
+
+use crate::decode::tests::ReferenceError;
+use crate::decode::tests::visitor::{Resolver, Values};
+use crate::decode::{self, admission};
+use crate::memory::{Charge, MemoryError};
+use crate::schema::{Mapping, Schema};
 
 pub(crate) struct Records<'a> {
     admit: &'a mut Charge,
@@ -29,12 +27,12 @@ impl<'a> Records<'a> {
         Self { admit, rows }
     }
 
-    pub(crate) fn admit(&mut self) -> &mut Charge {
-        self.admit
-    }
-
     pub(crate) const fn rows(&self) -> usize {
         self.rows
+    }
+
+    pub(crate) fn admit(&mut self) -> &mut Charge {
+        self.admit
     }
 }
 
@@ -114,7 +112,7 @@ fn sized(
                 .collect::<Result<Vec<_>, _>>()?;
             Box::new(StructBuilder::new(fields.clone(), builders))
         }
-        // reason: Schema's closed SCALE mapping produces only the Arrow datatypes listed above.
+        // reason: the schema maps SCALE only to the Arrow datatypes listed above.
         _ => unreachable!("accepted SCALE Arrow mapping"),
     })
 }
@@ -187,7 +185,7 @@ impl<'a, 's, 'm> Visitor<'a, 's, 'm> {
         )]
         let source = match self.source.data_type() {
             DataType::List(source) | DataType::FixedSizeList(source, _) => source,
-            // reason: Schema maps sequences and arrays to these containers.
+            // reason: the schema maps sequences and arrays to these containers.
             _ => unreachable!("accepted source list"),
         };
         let mut fill = |records: &mut Records<'_>, values: &mut dyn ArrayBuilder, field: &Field| {
@@ -229,7 +227,7 @@ fn item<'scale, 'resolver, 's>(
     value: &mut impl DecodeItemIterator<'scale, 'resolver, Resolver<'s>>,
     visitor: Visitor<'_, 's, '_>,
 ) -> Result<(), ReferenceError> {
-    // reason: Schema maps each declared item of a value to one Arrow position, in declaration
+    // reason: the schema maps each declared item of a value to one Arrow position, in declaration
     // order, so every requested item exists.
     value.decode_item(visitor).expect("declared item")
 }
@@ -237,7 +235,7 @@ fn item<'scale, 'resolver, 's>(
 /// The members of a position Schema maps to Struct.
 fn fields(field: &Field) -> &Fields {
     let DataType::Struct(fields) = field.data_type() else {
-        // reason: Schema maps every nonempty payload and every populated enum below a root
+        // reason: the schema maps every nonempty payload and every populated enum below a root
         // Option to Struct, and an enum's variants to its second Struct member.
         unreachable!("accepted Struct mapping")
     };
@@ -272,7 +270,7 @@ impl<'s> visitor::Visitor for Visitor<'_, 's, '_> {
     ) -> DecodeAsTypeResult<Self, Result<(), ReferenceError>> {
         let result = types.checked(|| {
             if self.field.data_type() == &DataType::Null {
-                decode_with_visitor(
+                visitor::decode_with_visitor(
                     input,
                     id,
                     types,
@@ -290,7 +288,7 @@ impl<'s> visitor::Visitor for Visitor<'_, 's, '_> {
                         ) =>
                 {
                     let start = *input;
-                    decode_with_visitor(
+                    visitor::decode_with_visitor(
                         input,
                         id,
                         types,
@@ -315,7 +313,7 @@ impl<'s> visitor::Visitor for Visitor<'_, 's, '_> {
                         .resolve(id)
                         .is_some_and(|ty| matches!(ty.type_def, scale_info::TypeDef::Composite(_)))
                     {
-                        decode_with_visitor(
+                        visitor::decode_with_visitor(
                             input,
                             id,
                             types,
@@ -752,7 +750,7 @@ pub(crate) fn opaque(
                     .append_value(schema.identity())
                     .expect("the identity column holds 32 bytes");
             }
-            // reason: Schema maps an opaque value to these members.
+            // reason: the schema maps an opaque value to these members.
             _ => unreachable!("opaque value member"),
         }
     }
@@ -833,7 +831,7 @@ pub(crate) fn null(
                 builder.append_nulls(count);
             }
         }
-        // reason: Schema's closed SCALE mapping produces only the Arrow datatypes listed above.
+        // reason: the schema maps SCALE only to the Arrow datatypes listed above.
         _ => unreachable!("accepted null mapping"),
     }
     Ok(())

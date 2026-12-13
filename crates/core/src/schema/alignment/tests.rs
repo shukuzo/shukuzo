@@ -1,36 +1,40 @@
-use super::{AlignmentError, Declaration, Domain};
-use crate::decode::program::Program;
-use crate::memory::{Budget, Charge, MemoryError};
-use crate::schema::Schema;
-use crate::schema::tests::metadata;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayRef, BooleanArray, FixedSizeBinaryArray, StringArray, StructArray, UInt8Array,
     UInt16Array, UInt32Array,
 };
 use arrow::datatypes::DataType;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parity_scale_codec::{Compact, Encode as _};
 use scale_info::build::Variants;
-use scale_info::{Path, PortableRegistry, PortableType, Registry, Type, TypeInfo, meta_type};
-use std::sync::Arc;
+use scale_info::{Path, PortableRegistry, PortableType, Registry, Type, TypeInfo};
+
+use crate::decode::program::Program;
+use crate::memory::{Budget, Charge, MemoryError};
+use crate::schema::alignment::{AlignmentError, Declaration, Domain};
+use crate::schema::{Schema, tests};
+
+/// Memory budget for compiling and aligning declarations.
+const MAX_BYTES: usize = 1 << 20;
 
 fn shape<T: TypeInfo + 'static>(identity: u8, offset: bool) -> Schema {
     let mut registry = Registry::new();
     if offset {
-        let _ = registry.register_type(&meta_type::<[i8; 4]>());
+        let _ = registry.register_type(&scale_info::meta_type::<[i8; 4]>());
     }
-    let id = registry.register_type(&meta_type::<T>()).id;
-    Schema::new(metadata(registry.into()), &[identity; 32], &[("value", id)]).unwrap()
+    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
+    Schema::try_new(tests::metadata(registry.into()), &[identity; 32], &[("value", id)]).unwrap()
 }
 
 fn declare<T: TypeInfo + 'static>(identity: u8, offset: bool) -> Declaration {
-    Declaration::new(Arc::new(shape::<T>(identity, offset)), 0).unwrap()
+    Declaration::try_new(&shape::<T>(identity, offset), 0).unwrap()
 }
 
 #[test]
 fn compact_and_plain_occurrences_share_the_plain_literal_key() {
     let domains = [declare::<u16>(1, false), declare::<Compact<u16>>(2, true)];
-    let domain = Domain::new(&domains).unwrap();
+    let domain = Domain::try_new(&domains).unwrap();
     assert_eq!(domain.field().data_type(), &DataType::UInt16);
     let mut charge = Charge::default();
     let compact = Compact(7_u16).encode();
@@ -40,17 +44,17 @@ fn compact_and_plain_occurrences_share_the_plain_literal_key() {
     assert_eq!(domain.literal(&literal, 0, &mut charge).unwrap(), Some(vec![7, 0]));
     assert!(matches!(
         domain.occurrence(0, &[7, 0, 0], &mut charge),
-        Err(AlignmentError::TrailingBytes)
+        Err(AlignmentError::UnexpectedTrailingBytes)
     ));
     assert!(matches!(domain.occurrence(1, &[], &mut charge), Err(AlignmentError::Decode(_))));
 }
 
 #[test]
 fn widening_preserves_values_and_detects_values_outside_the_narrow_domain() {
-    let old = Domain::new(&[declare::<u16>(1, false)]).unwrap();
-    let same = Domain::new(&[declare::<u16>(2, true)]).unwrap();
-    let newer = Domain::new(&[declare::<u32>(3, true)]).unwrap();
-    let common = Domain::new(&[declare::<u16>(1, false), declare::<u32>(3, true)]).unwrap();
+    let old = Domain::try_new(&[declare::<u16>(1, false)]).unwrap();
+    let same = Domain::try_new(&[declare::<u16>(2, true)]).unwrap();
+    let newer = Domain::try_new(&[declare::<u32>(3, true)]).unwrap();
+    let common = Domain::try_new(&[declare::<u16>(1, false), declare::<u32>(3, true)]).unwrap();
     let mut charge = Charge::default();
     assert!(old.same_encoding(&same));
     assert!(!old.same_encoding(&newer));
@@ -81,10 +85,10 @@ enum New {
 
 #[test]
 fn enum_indices_change_the_key_encoding_even_for_an_unaffected_arm() {
-    let old = Domain::new(&[declare::<Old>(1, false)]).unwrap();
-    let same = Domain::new(&[declare::<Old>(2, true)]).unwrap();
-    let newer = Domain::new(&[declare::<New>(3, true)]).unwrap();
-    let common = Domain::new(&[declare::<Old>(1, false), declare::<New>(3, true)]).unwrap();
+    let old = Domain::try_new(&[declare::<Old>(1, false)]).unwrap();
+    let same = Domain::try_new(&[declare::<Old>(2, true)]).unwrap();
+    let newer = Domain::try_new(&[declare::<New>(3, true)]).unwrap();
+    let common = Domain::try_new(&[declare::<Old>(1, false), declare::<New>(3, true)]).unwrap();
     let mut charge = Charge::default();
     assert!(old.same_encoding(&same));
     assert!(!old.same_encoding(&newer));
@@ -130,7 +134,8 @@ struct Second {
 
 #[test]
 fn missing_named_members_do_not_encode_as_zero() {
-    let common = Domain::new(&[declare::<First>(1, false), declare::<Second>(2, true)]).unwrap();
+    let common =
+        Domain::try_new(&[declare::<First>(1, false), declare::<Second>(2, true)]).unwrap();
     let mut charge = Charge::default();
     let missing = common.occurrence(0, &[7, 0], &mut charge).unwrap();
     let zero = common.occurrence(1, &[0, 7, 0, 0, 0], &mut charge).unwrap();
@@ -150,23 +155,25 @@ fn missing_named_members_do_not_encode_as_zero() {
     );
     assert_eq!(common.literal(&literal, 0, &mut charge).unwrap().unwrap(), missing.as_ref());
     assert_eq!(common.literal(&literal, 1, &mut charge).unwrap().unwrap(), zero.as_ref());
-    let old = Domain::new(&[declare::<First>(1, false)]).unwrap();
+    let old = Domain::try_new(&[declare::<First>(1, false)]).unwrap();
     assert_eq!(old.literal(&literal, 0, &mut charge).unwrap(), Some(vec![7, 0]));
     assert_eq!(old.literal(&literal, 1, &mut charge).unwrap(), None);
 }
 
 #[test]
 fn aligned_lists_preserve_option_depth_and_widen_present_values() {
-    let common =
-        Domain::new(&[declare::<Vec<Option<u16>>>(1, false), declare::<Vec<Option<u32>>>(2, true)])
-            .unwrap();
+    let common = Domain::try_new(&[
+        declare::<Vec<Option<u16>>>(1, false),
+        declare::<Vec<Option<u32>>>(2, true),
+    ])
+    .unwrap();
     let mut charge = Charge::default();
     let left = vec![None, Some(7_u16)].encode();
     let right = vec![None, Some(7_u32)].encode();
     assert_eq!(common.occurrence(0, &left, &mut charge).unwrap().as_ref(), right);
     assert_eq!(common.occurrence(1, &right, &mut charge).unwrap().as_ref(), right);
     assert!(matches!(
-        Domain::new(&[declare::<Option<u16>>(1, false), declare::<u16>(2, false)]),
+        Domain::try_new(&[declare::<Option<u16>>(1, false), declare::<u16>(2, false)]),
         Err(AlignmentError::Incompatible)
     ));
 }
@@ -175,12 +182,12 @@ fn aligned_lists_preserve_option_depth_and_widen_present_values() {
 fn account_types_do_not_align_with_undistinguished_bytes() {
     let account = declare::<sp_core::crypto::AccountId32>(1, false);
     let bytes = declare::<[u8; 32]>(2, true);
-    assert!(matches!(Domain::new(&[account, bytes]), Err(AlignmentError::Incompatible)));
+    assert!(matches!(Domain::try_new(&[account, bytes]), Err(AlignmentError::Incompatible)));
 }
 
 #[test]
 fn wide_literals_use_external_order_and_keys_keep_native_order() {
-    let domain = Domain::new(&[declare::<sp_core::U256>(1, false)]).unwrap();
+    let domain = Domain::try_new(&[declare::<sp_core::U256>(1, false)]).unwrap();
     let mut charge = Charge::default();
     let native = sp_core::U256::from(0x0102_u32).encode();
     let mut external = native.clone();
@@ -193,7 +200,6 @@ fn wide_literals_use_external_order_and_keys_keep_native_order() {
 
 #[test]
 fn declaration_admits_cold_compilation_and_shares_warm_programs() {
-    const MAX_BYTES: usize = 1 << 20;
     let base = shape::<Vec<Option<First>>>(1, false);
     let id = base.columns()[0].0;
     let largest = Arc::new(AtomicUsize::new(0));
@@ -235,18 +241,18 @@ fn declaration_admits_cold_compilation_and_shares_warm_programs() {
     let same = base.select_charged("member", id, &mut cache_charge).unwrap();
     let before = cache.remaining();
     // Either public constructor uses this schema's memo budget for its first fill.
-    let another = Declaration::new(Arc::new(same.clone()), 0).unwrap();
+    let another = Declaration::try_new(&same.clone(), 0).unwrap();
     assert_eq!(before - cache.remaining(), layout);
     let before = cache.remaining();
     let warm = Declaration::new_charged(&same, 0, &mut caller).unwrap();
     assert_eq!(cache.remaining(), before);
     assert_eq!(MAX_BYTES - 7 - pool.remaining(), recipe);
-    let witnesses = [Domain::new(&[another]).unwrap(), Domain::new(&[warm]).unwrap()];
+    let witnesses = [Domain::try_new(&[another]).unwrap(), Domain::try_new(&[warm]).unwrap()];
     assert!(witnesses[0].same_encoding(&witnesses[1]));
     drop((same, witnesses));
     assert_eq!(pool.remaining(), MAX_BYTES - 7);
 
-    let codec = Program::new(&guarded, 0).unwrap();
+    let codec = Program::try_new(&guarded, 0).unwrap();
     drop(guarded);
     assert!(cache.remaining() < MAX_BYTES);
     drop(codec);
@@ -256,20 +262,19 @@ fn declaration_admits_cold_compilation_and_shares_warm_programs() {
 
 #[test]
 fn portable_type_projection_keeps_cold_mappings_local() {
-    const MAX_BYTES: usize = 1 << 20;
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<Vec<Option<Second>>>()).id;
-    let base = Schema::new(metadata(registry.into()), &[7; 32], &[]).unwrap();
+    let id = registry.register_type(&scale_info::meta_type::<Vec<Option<Second>>>()).id;
+    let base = Schema::try_new(tests::metadata(registry.into()), &[7; 32], &[]).unwrap();
     let memory = Arc::new(Budget::new(MAX_BYTES).unwrap());
     let mut caller = memory.charge(0).unwrap();
     assert!(base.mapped(id).is_none());
-    let local = Declaration::from_type_charged(&base, "member", id, &mut caller).unwrap();
+    let local = Declaration::try_from_type_charged(&base, "member", id, &mut caller).unwrap();
     assert!(base.mapped(id).is_none());
     assert!(memory.remaining() < MAX_BYTES);
     let legacy = base.select(&[("member", id)]).unwrap();
-    let legacy = Declaration::new(Arc::new(legacy), 0).unwrap();
+    let legacy = Declaration::try_new(&legacy, 0).unwrap();
     assert!(base.mapped(id).is_some());
-    let domains = [Domain::new(&[local]).unwrap(), Domain::new(&[legacy]).unwrap()];
+    let domains = [Domain::try_new(&[local]).unwrap(), Domain::try_new(&[legacy]).unwrap()];
     assert_eq!(domains[0].field(), domains[1].field());
     assert!(domains[0].same_encoding(&domains[1]));
     drop(domains);
@@ -278,7 +283,6 @@ fn portable_type_projection_keeps_cold_mappings_local() {
 
 #[test]
 fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
-    const MAX_BYTES: usize = 1 << 20;
     let first = Arc::new(AtomicUsize::new(0));
     let record = Arc::clone(&first);
     let last = AtomicUsize::new(0);
@@ -310,7 +314,7 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
     ));
     assert_eq!(small.remaining(), peak - 1);
 
-    let ordinary = Domain::new(&declarations).unwrap();
+    let ordinary = Domain::try_new(&declarations).unwrap();
     assert!(domain.same_encoding(&ordinary));
     assert_eq!(domain.field(), ordinary.field());
     let wire = 7_u16.encode();
@@ -335,7 +339,8 @@ fn enum_declaration(prefix: &str, count: u8, identity: u8) -> Declaration {
     }
     let ty = Type::builder_portable().path(Path::default()).variant(variants);
     let registry = PortableRegistry { types: vec![PortableType { id: 0, ty }] };
-    let schema = Schema::new(metadata(registry), &[identity; 32], &[("value", 0)]).unwrap();
+    let schema =
+        Schema::try_new(tests::metadata(registry), &[identity; 32], &[("value", 0)]).unwrap();
     Declaration::new_charged(&schema, 0, &mut Charge::default()).unwrap()
 }
 
@@ -371,7 +376,7 @@ fn range_positional_projection_aligns_one_position_and_checks_arity() {
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].name(), "_0");
     assert_eq!(fields[0].data_type(), &DataType::UInt32);
-    assert!(matches!(Domain::new(&declarations), Err(AlignmentError::Incompatible)));
+    assert!(matches!(Domain::try_new(&declarations), Err(AlignmentError::Incompatible)));
     let longer = declare::<(u32, bool, u8)>(3, false);
     assert!(matches!(
         Domain::compare_projected(&declarations[0], &longer, &paths, &mut charge),
@@ -393,7 +398,7 @@ struct IndexOnly {
 
 #[test]
 fn range_record_places_earlier_members_in_first_appearance_order() {
-    let aligned = Domain::new(&[
+    let aligned = Domain::try_new(&[
         declare::<First>(1, false),
         declare::<FlagOnly>(2, false),
         declare::<IndexOnly>(3, false),
@@ -404,6 +409,17 @@ fn range_record_places_earlier_members_in_first_appearance_order() {
     let mut charge = Charge::default();
     let key = aligned.occurrence(1, &[7], &mut charge).unwrap();
     assert_eq!(key.as_ref(), &[0, 1, 7, 0]);
+
+    let aligned = Domain::try_new(&[
+        enum_declaration("A", 1, 1),
+        enum_declaration("B", 1, 2),
+        enum_declaration("C", 1, 3),
+    ])
+    .unwrap();
+    let (_, arms) = enum_fields(&aligned);
+    assert!(arms.iter().map(|field| field.name().as_str()).eq(["C0", "A0", "B0"]));
+    assert_eq!(aligned.occurrence(0, &[0], &mut charge).unwrap().as_ref(), &[2]);
+    assert_eq!(aligned.occurrence(1, &[0], &mut charge).unwrap().as_ref(), &[1]);
 }
 
 fn enum_fields(domain: &Domain) -> (&arrow::datatypes::Fields, &arrow::datatypes::Fields) {
@@ -413,24 +429,9 @@ fn enum_fields(domain: &Domain) -> (&arrow::datatypes::Fields, &arrow::datatypes
 }
 
 #[test]
-fn range_enum_places_earlier_arms_in_first_appearance_order() {
-    let aligned = Domain::new(&[
-        enum_declaration("A", 1, 1),
-        enum_declaration("B", 1, 2),
-        enum_declaration("C", 1, 3),
-    ])
-    .unwrap();
-    let (_, arms) = enum_fields(&aligned);
-    assert!(arms.iter().map(|field| field.name().as_str()).eq(["C0", "A0", "B0"]));
-    let mut charge = Charge::default();
-    assert_eq!(aligned.occurrence(0, &[0], &mut charge).unwrap().as_ref(), &[2]);
-    assert_eq!(aligned.occurrence(1, &[0], &mut charge).unwrap().as_ref(), &[1]);
-}
-
-#[test]
 fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
     let declarations = [enum_declaration("A", 129, 1), enum_declaration("B", 129, 2)];
-    let aligned = Domain::new(&declarations).unwrap();
+    let aligned = Domain::try_new(&declarations).unwrap();
     let (fields, arms) = enum_fields(&aligned);
     assert_eq!(arms.len(), 258);
     let mut charge = Charge::default();
@@ -461,9 +462,9 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
         }
     }
     let same =
-        Domain::new(&[enum_declaration("A", 129, 3), enum_declaration("B", 129, 4)]).unwrap();
+        Domain::try_new(&[enum_declaration("A", 129, 3), enum_declaration("B", 129, 4)]).unwrap();
     let reversed =
-        Domain::new(&[enum_declaration("B", 129, 4), enum_declaration("A", 129, 3)]).unwrap();
+        Domain::try_new(&[enum_declaration("B", 129, 4), enum_declaration("A", 129, 3)]).unwrap();
     assert!(aligned.same_encoding(&same));
     assert!(!aligned.same_encoding(&reversed));
 }
@@ -472,9 +473,10 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
 fn range_registry_local_metadata_requires_a_common_identity() {
     let first = shape::<First>(1, false);
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<First>()).id;
-    let _ = registry.register_type(&meta_type::<bool>());
-    let second = Schema::new(metadata(registry.into()), &[2; 32], &[("value", id)]).unwrap();
+    let id = registry.register_type(&scale_info::meta_type::<First>()).id;
+    let _ = registry.register_type(&scale_info::meta_type::<bool>());
+    let second =
+        Schema::try_new(tests::metadata(registry.into()), &[2; 32], &[("value", id)]).unwrap();
     assert_ne!(first.registry().types.len(), second.registry().types.len());
     assert_eq!(first.columns()[0].0, second.columns()[0].0);
     let declarations = [
@@ -482,9 +484,9 @@ fn range_registry_local_metadata_requires_a_common_identity() {
         Declaration::new_charged(&second, 0, &mut Charge::default()).unwrap(),
     ];
     let domains = [
-        Domain::new(&[declare::<First>(1, false)]).unwrap(),
-        Domain::new(&[declare::<First>(1, false), declare::<First>(1, false)]).unwrap(),
-        Domain::new(&declarations).unwrap(),
+        Domain::try_new(&[declare::<First>(1, false)]).unwrap(),
+        Domain::try_new(&[declare::<First>(1, false), declare::<First>(1, false)]).unwrap(),
+        Domain::try_new(&declarations).unwrap(),
     ];
     for (index, domain) in domains.iter().enumerate() {
         let root = domain.field();

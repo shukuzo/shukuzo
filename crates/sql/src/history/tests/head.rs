@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn key(id: u32) -> Vec<u8> {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("SubtensorModule", "SubnetTAO");
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
     [&prefix[..], &sp_core::hashing::blake2_128(&id.encode()), &id.encode()].concat()
 }
 
@@ -24,7 +24,7 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
             docs: Vec::new(),
         },
         v14::StorageEntryMetadata {
-            name: "SubnetTAO",
+            name: "Map",
             modifier: v14::StorageEntryModifier::Optional,
             ty: v14::StorageEntryType::Map {
                 hashers: vec![v14::StorageHasher::Blake2_128Concat],
@@ -36,7 +36,7 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
         },
     ];
     let metadata = shukuzo_test_support::runtime::pallets_metadata(
-        ["System", "SubtensorModule"]
+        ["Clock", "Ledger"]
             .into_iter()
             .zip(entries)
             .enumerate()
@@ -51,7 +51,7 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
             })
             .collect(),
     );
-    let number = frame_decode::storage::encode_storage_key_prefix("System", "Number").to_vec();
+    let number = frame_decode::storage::encode_storage_key_prefix("Clock", "Number").to_vec();
     let mut state: BTreeMap<_, _> =
         (0..count).map(|id| (key(id), u64::from(id).encode())).collect();
     let _ = state.insert(
@@ -100,24 +100,66 @@ async fn and_entry_at_read_as_a_closed_block() {
         let (_directory, store) = stored(size);
         let mut session = session(&store, 64 << 20).await;
         for (name, head, closed) in [
-            ("Number", r#"SELECT block, hashed, value FROM "System"."Number""#.to_owned(), r#"SELECT block, hashed, value FROM "System"."Number" VERSION AS OF 4094"#.to_owned()),
-            ("SubnetTAO count", r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO""#.to_owned(), r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094"#.to_owned()),
-            ("entry_at", r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4096 ORDER BY key_0"#.to_owned(), r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094 ORDER BY key_0"#.to_owned()),
+            (
+                "Number",
+                r#"SELECT block, hashed, value FROM "Clock"."Number""#.to_owned(),
+                r#"SELECT block, hashed, value FROM "Clock"."Number" VERSION AS OF 4094"#
+                    .to_owned(),
+            ),
+            (
+                "Map count",
+                r#"SELECT count(*) FROM "Ledger"."Map""#.to_owned(),
+                r#"SELECT count(*) FROM "Ledger"."Map" VERSION AS OF 4094"#.to_owned(),
+            ),
+            (
+                "entry_at",
+                r#"SELECT key_0,value FROM "Ledger"."Map" VERSION AS OF 4096 ORDER BY key_0"#
+                    .to_owned(),
+                r#"SELECT key_0,value FROM "Ledger"."Map" VERSION AS OF 4094 ORDER BY key_0"#
+                    .to_owned(),
+            ),
         ] {
             let actual = values(&rows(&mut session, &head).await);
             let expected = values(&rows(&mut session, &closed).await);
             let correct = match name {
-                "Number" => actual.num_rows() == 1 && actual.column_by_name("value").unwrap().as_primitive::<UInt32Type>().value(0) == 43,
-                "SubnetTAO count" => actual.num_rows() == 1 && actual.column(0).as_primitive::<Int64Type>().value(0) == i64::from(size),
-                "entry_at" => actual.num_rows() == size as usize && (0..size as usize).all(|row| actual.column(0).as_primitive::<UInt32Type>().value(row) == row as u32 && actual.column(1).as_primitive::<UInt64Type>().value(row) == if row == 0 { 999 } else { row as u64 }),
+                "Number" => {
+                    actual.num_rows() == 1
+                        && actual
+                            .column_by_name("value")
+                            .unwrap()
+                            .as_primitive::<UInt32Type>()
+                            .value(0)
+                            == 43
+                }
+                "Map count" => {
+                    actual.num_rows() == 1
+                        && actual.column(0).as_primitive::<Int64Type>().value(0) == i64::from(size)
+                }
+                "entry_at" => {
+                    actual.num_rows() == size as usize
+                        && (0..size as usize).all(|row| {
+                            actual.column(0).as_primitive::<UInt32Type>().value(row) == row as u32
+                                && actual.column(1).as_primitive::<UInt64Type>().value(row)
+                                    == if row == 0 { 999 } else { row as u64 }
+                        })
+                }
                 _ => unreachable!(),
             };
             let mut costs = Vec::new();
             for sql in [&head, &closed] {
                 let explained = rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
-                costs.push(["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"].map(|name| counters(&explained, name).into_iter().sum::<f64>()));
+                costs.push(
+                    ["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"]
+                        .map(|name| counters(&explained, name).into_iter().sum::<f64>()),
+                );
             }
-            observations.push((size, name, actual == expected && correct, actual.num_rows(), costs));
+            observations.push((
+                size,
+                name,
+                actual == expected && correct,
+                actual.num_rows(),
+                costs,
+            ));
         }
     }
     assert!(

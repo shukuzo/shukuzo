@@ -448,157 +448,153 @@ fn restart_never_sends_a_third_identical_state_request() {
 #[test]
 fn babe_execution_restarts_inside_a_later_epoch() {
     node::run(async {
-        babe_restart(35, 31).await;
-    });
-}
-
-/// Dropping the last execution owner reports exactly the root-checked work after its saved end.
-#[test]
-fn ordinary_stop_reports_reexecuted_range() {
-    node::run(async {
-        babe_restart(4, 0).await;
-    });
-}
-
-/// Executes the first `stopped` blocks of an Aura then BABE chain from genesis, stops, restarts
-/// from the saved end `recorded` and executes through block 85.
-async fn babe_restart(stopped: u32, recorded: u32) {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    let (store, mut following) = client::start(directory.path(), &document);
-    let mut headers = vec![store.chain().genesis().clone()];
-    let keys: sp_keystore::KeystorePtr = Arc::new(sp_keystore::testing::MemoryKeystore::new());
-    let authority = sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED);
-    assert_eq!(
-        keys.sr25519_generate_new(
-            sp_consensus_babe::KEY_TYPE,
-            Some(&format!("0x{}", hex::encode(generated::SEED)))
-        )
-        .unwrap(),
-        authority.public().into()
-    );
-    for slot in 1..=85 {
-        let parent = headers.last().unwrap();
-        let header = if slot < 3 {
-            crate::sync::aura(parent, slot, Vec::new())
-        } else {
-            let logs = if (slot - 3) % 10 == 0 {
-                vec![DigestItem::Consensus(
-                    sp_consensus_babe::BABE_ENGINE_ID,
-                    sp_consensus_babe::ConsensusLog::NextEpochData(
-                        sp_consensus_babe::digests::NextEpochDescriptor {
-                            authorities: vec![(
-                                sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED)
-                                    .public(),
-                                1,
-                            )],
-                            randomness: [0; 32],
-                        },
+        for (stopped, recorded) in [(4, 0_u32), (35, 31)] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let document = generated::document(&[(generated::genesis().hash(), 0)]);
+            let (store, mut following) = client::start(directory.path(), &document);
+            let mut headers = vec![store.chain().genesis().clone()];
+            let keys: sp_keystore::KeystorePtr =
+                Arc::new(sp_keystore::testing::MemoryKeystore::new());
+            let authority = sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED);
+            assert_eq!(
+                keys.sr25519_generate_new(
+                    sp_consensus_babe::KEY_TYPE,
+                    Some(&format!("0x{}", hex::encode(generated::SEED)))
+                )
+                .unwrap(),
+                authority.public().into()
+            );
+            for slot in 1..=85 {
+                let parent = headers.last().unwrap();
+                let header = if slot < 3 {
+                    crate::sync::aura(parent, slot, Vec::new())
+                } else {
+                    let logs = if (slot - 3) % 10 == 0 {
+                        vec![DigestItem::Consensus(
+                            sp_consensus_babe::BABE_ENGINE_ID,
+                            sp_consensus_babe::ConsensusLog::NextEpochData(
+                                sp_consensus_babe::digests::NextEpochDescriptor {
+                                    authorities: vec![(
+                                        sp_consensus_babe::AuthorityPair::from_seed(
+                                            &generated::SEED,
+                                        )
+                                        .public(),
+                                        1,
+                                    )],
+                                    randomness: [0; 32],
+                                },
+                            )
+                            .encode(),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    let index = (slot - 3) / 10;
+                    let epoch =
+                        sc_consensus_babe::Epoch::from(generated::epoch(index, 3 + index * 10));
+                    let (digest, _) =
+                        sc_consensus_babe::authorship::claim_slot(slot.into(), &epoch, &keys)
+                            .unwrap();
+                    let mut header = crate::sync::babe(parent, slot, logs);
+                    let _ = header.digest.pop();
+                    header.digest.logs[0] =
+                        DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, digest.encode());
+                    header.digest.push(DigestItem::Seal(
+                        sp_consensus_babe::BABE_ENGINE_ID,
+                        authority.sign(header.hash().as_bytes()).encode(),
+                    ));
+                    header
+                };
+                headers.push(header);
+            }
+            let incoming = headers[1..]
+                .iter()
+                .map(|header| sc_consensus::IncomingBlock {
+                    hash: header.hash(),
+                    header: Some(header.clone()),
+                    body: Some(Vec::new()),
+                    indexed_body: None,
+                    justifications: None,
+                    origin: None,
+                    allow_missing_state: false,
+                    skip_execution: false,
+                    import_existing: false,
+                    state: None,
+                })
+                .collect();
+            for (result, hash) in crate::queue::import(
+                &mut following.task_manager,
+                &mut following.parts.import_queue,
+                sp_consensus::BlockOrigin::NetworkInitialSync,
+                incoming,
+            )
+            .await
+            {
+                assert!(result.is_ok(), "{hash:?}: {result:?}");
+            }
+            for number in [31_usize, 63, 85] {
+                let finalized = &headers[number];
+                following
+                    .parts
+                    .client
+                    .finalize_block(
+                        finalized.hash(),
+                        Some((
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            crate::sync::justify(finalized, &generated::SEED, 0),
+                        )),
+                        true,
                     )
-                    .encode(),
-                )]
-            } else {
-                Vec::new()
-            };
-            let index = (slot - 3) / 10;
-            let epoch = sc_consensus_babe::Epoch::from(generated::epoch(index, 3 + index * 10));
-            let (digest, _) =
-                sc_consensus_babe::authorship::claim_slot(slot.into(), &epoch, &keys).unwrap();
-            let mut header = crate::sync::babe(parent, slot, logs);
-            let _ = header.digest.pop();
-            header.digest.logs[0] =
-                DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, digest.encode());
-            header.digest.push(DigestItem::Seal(
-                sp_consensus_babe::BABE_ENGINE_ID,
-                authority.sign(header.hash().as_bytes()).encode(),
-            ));
-            header
-        };
-        headers.push(header);
-    }
-    let incoming = headers[1..]
-        .iter()
-        .map(|header| sc_consensus::IncomingBlock {
-            hash: header.hash(),
-            header: Some(header.clone()),
-            body: Some(Vec::new()),
-            indexed_body: None,
-            justifications: None,
-            origin: None,
-            allow_missing_state: false,
-            skip_execution: false,
-            import_existing: false,
-            state: None,
-        })
-        .collect();
-    for (result, hash) in crate::queue::import(
-        &mut following.task_manager,
-        &mut following.parts.import_queue,
-        sp_consensus::BlockOrigin::NetworkInitialSync,
-        incoming,
-    )
-    .await
-    {
-        assert!(result.is_ok(), "{hash:?}: {result:?}");
-    }
-    for number in [31_usize, 63, 85] {
-        let finalized = &headers[number];
-        following
-            .parts
-            .client
-            .finalize_block(
-                finalized.hash(),
-                Some((
-                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                    crate::sync::justify(finalized, &generated::SEED, 0),
-                )),
-                true,
+                    .unwrap();
+                store.close_all().unwrap();
+            }
+            let before = following.parts.client.info();
+            assert_eq!(before.finalized_number, 85);
+            let (config, _) =
+                node::configuration(&document, directory.path(), &["--sync=full"], 32);
+            let (_, storage) =
+                service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None)
+                    .unwrap();
+            let client_config = service::client_config(&config, store.chain());
+            let backend =
+                shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
+            let recording = execution::Import::new(
+                client_config.clone(),
+                &store,
+                Arc::clone(&backend),
+                service::EXECUTION_CACHE_BYTES,
             )
             .unwrap();
-        store.close_all().unwrap();
-    }
-    let before = following.parts.client.info();
-    assert_eq!(before.finalized_number, 85);
-    let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let (_, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32), None).unwrap();
-    let client_config = service::client_config(&config, store.chain());
-    let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let recording = execution::Import::new(
-        client_config.clone(),
-        &store,
-        Arc::clone(&backend),
-        service::EXECUTION_CACHE_BYTES,
-    )
-    .unwrap();
-    for number in 1..=stopped {
-        assert!(execution::worker::import(&store, &recording, number).unwrap());
-    }
-    assert_eq!(backend.blockchain().info().best_number, stopped);
-    let directory = backend.scratch_directory().unwrap();
-    drop((recording, backend));
-    let saved = shukuzo_store::execution::Backend::stored(&store, 1 << 20)
-        .unwrap()
-        .stored
-        .into_iter()
-        .find(|state| state.directory() == directory)
-        .unwrap();
-    assert_eq!(saved.number(), recorded);
-    let backend = saved.restore().unwrap().backend().unwrap();
-    let recording = execution::Import::new(
-        client_config,
-        &store,
-        Arc::clone(&backend),
-        service::EXECUTION_CACHE_BYTES,
-    )
-    .unwrap();
-    for number in recorded.checked_add(1).unwrap()..=85 {
-        assert!(execution::worker::import(&store, &recording, number).unwrap());
-    }
-    assert_eq!(backend.blockchain().info().best_hash, headers[85].hash());
-    let after = following.parts.client.info();
-    assert_eq!(before.best_hash, after.best_hash);
-    assert_eq!(before.finalized_hash, after.finalized_hash);
+            for number in 1..=stopped {
+                assert!(execution::worker::import(&store, &recording, number).unwrap());
+            }
+            assert_eq!(backend.blockchain().info().best_number, stopped);
+            let directory = backend.scratch_directory().unwrap();
+            drop((recording, backend));
+            let saved = shukuzo_store::execution::Backend::stored(&store, 1 << 20)
+                .unwrap()
+                .stored
+                .into_iter()
+                .find(|state| state.directory() == directory)
+                .unwrap();
+            assert_eq!(saved.number(), recorded);
+            let backend = saved.restore().unwrap().backend().unwrap();
+            let recording = execution::Import::new(
+                client_config,
+                &store,
+                Arc::clone(&backend),
+                service::EXECUTION_CACHE_BYTES,
+            )
+            .unwrap();
+            for number in recorded.checked_add(1).unwrap()..=85 {
+                assert!(execution::worker::import(&store, &recording, number).unwrap());
+            }
+            assert_eq!(backend.blockchain().info().best_hash, headers[85].hash());
+            let after = following.parts.client.info();
+            assert_eq!(before.best_hash, after.best_hash);
+            assert_eq!(before.finalized_hash, after.finalized_hash);
+        }
+    });
 }
 
 #[tokio::test]

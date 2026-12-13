@@ -555,31 +555,6 @@ pub(crate) struct Published {
     pub first_kept: u32,
 }
 
-/// The first block of `blocks` that none of `kept`, ascending and disjoint, holds.
-pub(crate) fn unkept_in(kept: &[RangeInclusive<u32>], blocks: &RangeInclusive<u32>) -> Option<u32> {
-    if blocks.is_empty()
-        || kept.iter().any(|kept| kept.start() <= blocks.start() && blocks.end() <= kept.end())
-    {
-        return None;
-    }
-    Some(match kept.iter().find(|kept| kept.contains(blocks.start())) {
-        Some(kept) => *kept.end() + 1,
-        None => *blocks.start(),
-    })
-}
-
-/// Refuses `blocks` unless one of `kept`, ascending and disjoint, holds every one of them, naming
-/// the first block none holds.
-pub(crate) fn require_kept(
-    kept: &[RangeInclusive<u32>],
-    blocks: &RangeInclusive<u32>,
-) -> Result<(), StoreError> {
-    match unkept_in(kept, blocks) {
-        Some(block) => Err(StoreError::MissingHistory { block }),
-        None => Ok(()),
-    }
-}
-
 impl Published {
     fn empty(
         read: &ReadTransaction,
@@ -667,8 +642,7 @@ impl Published {
             .map(|range| (*range.start()).max(self.first_kept)..=(*range.end()).min(head))
             .filter(|range| !range.is_empty())
             .collect();
-        kept.sort_unstable_by_key(|range| *range.start());
-        kept.dedup_by(merge_adjacent);
+        prune::coalesce(&mut kept);
         kept
     }
 
@@ -690,7 +664,7 @@ impl Published {
         blocks: &RangeInclusive<u32>,
         head: &Finalized,
     ) -> Result<(), StoreError> {
-        require_kept(&self.states(head.header().number), blocks)
+        availability::require_kept(&self.states(head.header().number), blocks)
     }
 
     /// Records `record` at `key` with its identity; the caller holds the files lock.
@@ -712,19 +686,6 @@ impl Published {
             crate::state::index::forget(&mut self.indexes, entry, key.1);
         }
         let _ = self.catalogue.remove_mut(key);
-    }
-}
-
-/// Folds `next` into `previous` and answers true when the two touch or overlap.
-pub(crate) fn merge_adjacent(
-    next: &mut RangeInclusive<u32>,
-    previous: &mut RangeInclusive<u32>,
-) -> bool {
-    if u64::from(*next.start()) <= u64::from(*previous.end()) + 1 {
-        *previous = *previous.start()..=(*previous.end()).max(*next.end());
-        true
-    } else {
-        false
     }
 }
 

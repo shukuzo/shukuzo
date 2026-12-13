@@ -130,34 +130,6 @@ fn warp_never_reports_block_zero() {
     }
 }
 
-/// A warp target no connected peer serves is named once, with its block and hash, while the
-/// warp waits; it is named again only for another wait.
-#[test]
-fn warp_waiting_names_its_target_once() {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test owns the clock its informant's rates read"
-    )]
-    let started = Instant::now();
-    let mut informant = Informant::new(started);
-    let waiting = Warping::Waiting { number: 9_285_380, hash: H256::repeat_byte(7) };
-    let receiving = Warping::Receiving {
-        number: 9_285_380,
-        hash: H256::repeat_byte(7),
-        progress: Progress::default(),
-    };
-    let mut named = 0;
-    for warp in [&waiting, &waiting, &receiving, &waiting] {
-        let written = capture(|| {
-            informant.waited_for_warp(Some(warp));
-        });
-        if written.contains("phase=\"waiting for peers serving the target state\" block=9285380") {
-            named += 1;
-        }
-    }
-    assert_eq!(named, 2);
-}
-
 /// History's first line, at the block it starts from, is at 0 percent of the climb to the target.
 #[test]
 fn history_starts_at_its_first_block() {
@@ -183,25 +155,40 @@ fn warp_unproven_is_named_once_per_wait() {
     )]
     let started = Instant::now();
     let proving = Warping::Proving(WarpSyncPhase::DownloadingWarpProofs);
-    for (checkpoint, start) in [(Some(8), "the checkpoint"), (None, "genesis")] {
-        let mut informant = Informant::new(started);
-        informant.checkpoint = checkpoint;
-        let mut named = 0;
-        for warp in [
-            &Warping::Unproven,
-            &Warping::Unproven,
+    let waiting = Warping::Waiting { number: 9_285_380, hash: H256::repeat_byte(7) };
+    let receiving = Warping::Receiving {
+        number: 9_285_380,
+        hash: H256::repeat_byte(7),
+        progress: Progress::default(),
+    };
+    for (checkpoint, hold, resume, message) in [
+        (
+            Some(8),
             &Warping::Unproven,
             &proving,
+            "waiting for a peer that proves finality from the checkpoint",
+        ),
+        (
+            None,
             &Warping::Unproven,
-        ] {
-            let written = capture(|| {
-                informant.waited_for_warp(Some(warp));
-            });
-            if written.contains(&format!("waiting for a peer that proves finality from {start}")) {
-                named += 1;
-            }
+            &proving,
+            "waiting for a peer that proves finality from genesis",
+        ),
+        (
+            None,
+            &waiting,
+            &receiving,
+            "phase=\"waiting for peers serving the target state\" block=9285380",
+        ),
+    ] {
+        let mut informant = Informant::new(started);
+        informant.checkpoint = checkpoint;
+        for (warp, named) in
+            [(hold, true), (hold, false), (hold, false), (resume, false), (hold, true)]
+        {
+            let written = capture(|| informant.waited_for_warp(Some(warp)));
+            assert_eq!(written.matches(message).count(), usize::from(named), "{written}");
         }
-        assert_eq!(named, 2, "{start}");
     }
 }
 
@@ -216,6 +203,42 @@ fn backfill_waiting_names_its_block_until_served() {
     )]
     let started = Instant::now();
     let (_directory, store, _) = crate::tests::closing_store();
+    for (peers, waiting, reason) in [
+        (0, None, "no connected sync peers"),
+        (1, Some(8_867_447), "waiting for a peer serving block #8867447"),
+    ] {
+        let mut informant = Informant::new(started);
+        let initial = following_tick(
+            &mut informant,
+            &store,
+            started,
+            &following(8_867_448, None, peers),
+            false,
+            waiting,
+        );
+        assert!(!initial.iter().any(|event| event.contains(": Status ")), "{initial:?}");
+        let events = following_tick(
+            &mut informant,
+            &store,
+            started + Duration::from_secs(5),
+            &following(8_867_448, None, peers),
+            false,
+            waiting,
+        );
+        let line = status(&events);
+        assert!(!carries(line, "phase=\"live\""), "{events:?}");
+        assert!(line.contains(&format!("reason={reason:?}")), "{events:?}");
+        let events = following_tick(
+            &mut informant,
+            &store,
+            started + Duration::from_secs(10),
+            &following(8_867_448, Some(8_867_448), 1),
+            false,
+            None,
+        );
+        assert!(carries(status(&events), "phase=\"live\""), "{events:?}");
+    }
+
     let mut informant = Informant::new(started);
     let info = Info::<Block> {
         best_hash: H256::zero(),
@@ -1124,33 +1147,6 @@ fn execution_lines_project_completed_status() {
 }
 
 #[test]
-fn sync_rate_follows_sampled_best_without_import_notifications() {
-    #[expect(clippy::disallowed_methods, reason = "the test owns the sampled progress clock")]
-    let started = Instant::now();
-    let (_directory, store, _) = crate::tests::closing_store();
-    let mut informant = Informant::new(started);
-    let best = 8_868_352;
-    let target = Some(8_874_496);
-    let _ =
-        following_tick(&mut informant, &store, started, &following(best, target, 1), true, None);
-    for (seconds, best, rate) in [(60, best + 70, "1.17"), (120, best + 210, "2.33")] {
-        let events = following_tick(
-            &mut informant,
-            &store,
-            started + Duration::from_secs(seconds),
-            &following(best, target, 1),
-            true,
-            None,
-        );
-        let status = status(&events);
-        assert!(carries(status, "phase=\"sync\""), "{events:?}");
-        assert!(carries(status, &format!("best={best}")), "{events:?}");
-        assert!(carries(status, &format!("finalized={}", best - 2)), "{events:?}");
-        assert!(carries(status, &format!("rate={rate}")), "{events:?}");
-    }
-}
-
-#[test]
 fn sync_heartbeat_rate_includes_blocks_between_ticks() {
     #[expect(clippy::disallowed_methods, reason = "the test owns the sampled progress clock")]
     let started = Instant::now();
@@ -1188,36 +1184,34 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             }
         }
     }
-}
-
-#[test]
-fn sampled_best_progress_prevents_an_import_stall() {
-    #[expect(clippy::disallowed_methods, reason = "the test owns the sampled progress clock")]
-    let started = Instant::now();
-    let (_directory, store, _) = crate::tests::closing_store();
-    let mut informant = Informant::new(started);
-    for (seconds, best, stalled) in [
-        (0, 8_868_352, false),
-        (30, 8_868_387, false),
-        (60, 8_868_422, false),
-        (90, 8_868_457, false),
-        (149, 8_868_457, false),
-        (150, 8_868_457, true),
-        (210, 8_868_457, false),
+    for (best, target, samples) in [
+        (initial, Some(target), &[(60, initial + 70, "1.17"), (120, initial + 210, "2.33")][..]),
+        (100, Some(201), &[(60, 101, "0.02")]),
     ] {
-        let events = following_tick(
+        let mut informant = Informant::new(started);
+        let _ = following_tick(
             &mut informant,
             &store,
-            started + Duration::from_secs(seconds),
-            &following(best, Some(8_874_496), 1),
+            started,
+            &following(best, target, 1),
             true,
             None,
         );
-        assert_eq!(
-            events.iter().any(|event| event.contains(": Stalled ")),
-            stalled,
-            "at {seconds} seconds: {events:?}"
-        );
+        for &(seconds, best, rate) in samples {
+            let events = following_tick(
+                &mut informant,
+                &store,
+                started + Duration::from_secs(seconds),
+                &following(best, target, 1),
+                true,
+                None,
+            );
+            let status = status(&events);
+            assert!(carries(status, "phase=\"sync\""), "{events:?}");
+            assert!(carries(status, &format!("best={best}")), "{events:?}");
+            assert!(carries(status, &format!("finalized={}", best - 2)), "{events:?}");
+            assert!(carries(status, &format!("rate={rate}")), "{events:?}");
+        }
     }
 }
 
@@ -1508,48 +1502,6 @@ fn catchup_summary_starts_at_major_sync() {
     assert!(summary.contains(": Imported blocks=2 block=103 "), "{events:?}");
 }
 
-#[test]
-fn status_names_the_missing_peer_or_unserved_block() {
-    #[expect(clippy::disallowed_methods, reason = "the test owns the peer wait observation clock")]
-    let started = Instant::now();
-    let (_directory, store, _) = crate::tests::closing_store();
-    for (peers, waiting, reason) in [
-        (0, None, "no connected sync peers"),
-        (1, Some(8_867_447), "waiting for a peer serving block #8867447"),
-    ] {
-        let mut informant = Informant::new(started);
-        let initial = following_tick(
-            &mut informant,
-            &store,
-            started,
-            &following(8_867_448, None, peers),
-            false,
-            waiting,
-        );
-        assert!(!initial.iter().any(|event| event.contains(": Status ")), "{initial:?}");
-        let events = following_tick(
-            &mut informant,
-            &store,
-            started + Duration::from_secs(5),
-            &following(8_867_448, None, peers),
-            false,
-            waiting,
-        );
-        let line = status(&events);
-        assert!(!carries(line, "phase=\"live\""), "{events:?}");
-        assert!(line.contains(&format!("reason={reason:?}")), "{events:?}");
-        let events = following_tick(
-            &mut informant,
-            &store,
-            started + Duration::from_secs(10),
-            &following(8_867_448, Some(8_867_448), 1),
-            false,
-            None,
-        );
-        assert!(carries(status(&events), "phase=\"live\""), "{events:?}");
-    }
-}
-
 /// The status line names the store's hold as its reason at every interval, whichever hold it
 /// is, with no separate line for the hold and no stall warning while it stands.
 #[test]
@@ -1627,31 +1579,50 @@ fn sampled_best_progress_rearms_the_stall_warning() {
     #[expect(clippy::disallowed_methods, reason = "the test owns the sampled progress clock")]
     let started = Instant::now();
     let (_directory, store, _) = crate::tests::closing_store();
-    let mut informant = Informant::new(started);
-    for (seconds, best, stalled) in [
-        (0, 10, false),
-        (59, 11, false),
-        (60, 11, false),
-        (118, 11, false),
-        (119, 11, true),
-        (120, 12, false),
-        (179, 12, false),
-        (180, 12, true),
-        (240, 12, false),
-    ] {
-        let events = following_tick(
-            &mut informant,
-            &store,
-            started + Duration::from_secs(seconds),
-            &following(best, None, 1),
-            false,
+    for (target, samples) in [
+        (
             None,
-        );
-        assert_eq!(
-            events.iter().filter(|event| event.contains(": Stalled ")).count(),
-            usize::from(stalled),
-            "at {seconds} seconds: {events:?}"
-        );
+            &[
+                (0, 10, false),
+                (59, 11, false),
+                (60, 11, false),
+                (118, 11, false),
+                (119, 11, true),
+                (120, 12, false),
+                (179, 12, false),
+                (180, 12, true),
+                (240, 12, false),
+            ][..],
+        ),
+        (
+            Some(8_874_496),
+            &[
+                (0, 8_868_352, false),
+                (30, 8_868_387, false),
+                (60, 8_868_422, false),
+                (90, 8_868_457, false),
+                (149, 8_868_457, false),
+                (150, 8_868_457, true),
+                (210, 8_868_457, false),
+            ],
+        ),
+    ] {
+        let mut informant = Informant::new(started);
+        for &(seconds, best, stalled) in samples {
+            let events = following_tick(
+                &mut informant,
+                &store,
+                started + Duration::from_secs(seconds),
+                &following(best, target, 1),
+                target.is_some(),
+                None,
+            );
+            assert_eq!(
+                events.iter().filter(|event| event.contains(": Stalled ")).count(),
+                usize::from(stalled),
+                "at {seconds} seconds: {events:?}"
+            );
+        }
     }
 }
 
@@ -1704,23 +1675,4 @@ fn executing_block_suppresses_stall_and_shows_in_sync_status() {
             }
         }
     }
-}
-
-#[test]
-fn sub_unit_sync_rate_keeps_precision() {
-    let started = Moment::now().instant;
-    let (_directory, store, _) = crate::tests::closing_store();
-    let mut informant = Informant::new(started);
-    let _ =
-        following_tick(&mut informant, &store, started, &following(100, Some(201), 1), true, None);
-    let events = following_tick(
-        &mut informant,
-        &store,
-        started + Duration::from_secs(60),
-        &following(101, Some(201), 1),
-        true,
-        None,
-    );
-    let line = status(&events);
-    assert!(carries(line, "rate=0.02"), "{events:?}");
 }

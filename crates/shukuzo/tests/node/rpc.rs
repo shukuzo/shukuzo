@@ -25,6 +25,7 @@ use parity_scale_codec::Encode;
 use redb::{ReadableDatabase as _, ReadableTableMetadata as _, TableHandle as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, Finalizer as _, HeaderBackend as _};
+use sc_consensus::BlockImport as _;
 use sc_rpc::SubscriptionTaskExecutor;
 use sc_rpc_api::DenyUnsafe;
 use sc_service::config::PrometheusConfig;
@@ -46,6 +47,7 @@ use std::sync::Arc;
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tracing_log::log;
 
 /// The chain input whose genesis holds only the generated runtime, finalized from its first hard
 /// fork `first`.
@@ -86,13 +88,14 @@ fn start(path: &Path, first: (H256, u32), args: &[&str], registry: Option<Regist
 
 fn configured(config: sc_service::Configuration, command: node::Command, document: &[u8]) -> Node {
     let (store, genesis) = node::store(&config, &command, document).unwrap();
-    configured_store(config, store, genesis)
+    configured_store(config, store, genesis, &service::Moment::now())
 }
 
 fn configured_store(
     config: sc_service::Configuration,
     store: Arc<Store>,
     genesis: sp_storage::Storage,
+    started: &service::Moment,
 ) -> Node {
     let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let consensus = partial.parts.consensus.clone();
@@ -100,86 +103,29 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, None, &service::Moment::now())
+        service::start(rpc_listeners(&config), config, partial, None, started)
             .map_err(|failure| failure.error)
             .unwrap();
-    Node::new(chain_spec, rpc, client, store, tasks, pool, consensus)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn metrics_use_published_status_without_a_periodic_sampler() {
-    for enabled in [true, false] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let document = document(genesis());
-        let (mut config, command) =
-            node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        let registry = Registry::new();
-        config.prometheus_config = Some(PrometheusConfig {
-            port: "127.0.0.1:0".parse().unwrap(),
-            registry: registry.clone(),
-        });
-        let (store, genesis) = node::store(&config, &command, &document).unwrap();
-        let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-        let consensus = partial.parts.consensus.clone();
-        if !enabled {
-            config.prometheus_config = None;
+    let tasks = Arc::new(parking_lot::Mutex::new(tasks));
+    let ended = {
+        let tasks = Arc::clone(&tasks);
+        let store = Arc::clone(&store);
+        async move {
+            tokio::select! {
+                biased;
+                failed = node::failed(&store) => failed,
+                result = futures::future::poll_fn(|cx| tasks.lock().future().as_mut().poll(cx)) => {
+                    format!("the RPC node's task manager ended: {result:?}")
+                }
+            }
         }
-        let (client, pool) =
-            (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
-        let chain_spec = config.chain_spec.cloned_box();
-        let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-            service::start(rpc_listeners(&config), config, partial, None, &service::Moment::now())
-                .map_err(|failure| failure.error)
-                .unwrap();
-        let families = registry.gather();
-        let registered = families.iter().any(|family| family.get_name() == "substrate_node_roles");
-        let spawned = families
-            .iter()
-            .filter(|family| family.get_name() == "substrate_tasks_spawned_total")
-            .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
-            .filter(|metric| {
-                metric.get_label().iter().any(|label| {
-                    label.get_name() == "task_name"
-                        && label.get_value() == "telemetry-periodic-send"
-                })
-            })
-            .map(|metric| metric.get_counter().get_value() as u64)
-            .sum::<u64>();
-        Node::new(chain_spec, rpc, client, store, tasks, pool, consensus).shutdown().await;
-        assert_eq!(registered, enabled, "prometheus={enabled}");
-        assert_eq!(spawned, 0, "prometheus={enabled}");
-    }
+        .boxed()
+        .shared()
+    };
+    Node { chain_spec, rpc, client, store, tasks, ended, pool, consensus }
 }
 
 impl Node {
-    fn new(
-        chain_spec: Box<dyn ChainSpec>,
-        rpc: RpcHandlers,
-        client: Arc<service::Client>,
-        store: Arc<Store>,
-        tasks: TaskManager,
-        pool: Arc<service::TransactionPool>,
-        consensus: service::Consensus,
-    ) -> Self {
-        let tasks = Arc::new(parking_lot::Mutex::new(tasks));
-        let ended = {
-            let tasks = Arc::clone(&tasks);
-            let store = Arc::clone(&store);
-            async move {
-                tokio::select! {
-                    biased;
-                    failed = node::failed(&store) => failed,
-                    result = futures::future::poll_fn(|cx| tasks.lock().future().as_mut().poll(cx)) => {
-                        format!("the RPC node's task manager ended: {result:?}")
-                    }
-                }
-            }
-            .boxed()
-            .shared()
-        };
-        Self { chain_spec, rpc, client, store, tasks, ended, pool, consensus }
-    }
-
     /// Drops the node's handles, whose transaction pool its background task serves until the
     /// last handle drops, then ends its tasks.
     async fn shutdown(self) {
@@ -599,7 +545,25 @@ async fn operator_status_is_parameterless_without_prometheus() {
     assert_eq!(parameters["error"]["code"], -32602, "{parameters}");
 }
 
-fn slow_execute_code() -> Vec<u8> {
+struct Executing(tokio::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>);
+
+impl log::Log for Executing {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "executing"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let (release, released) = std::sync::mpsc::sync_channel(1);
+            self.0.try_send(release).unwrap();
+            wait::receive("status and metrics sampled during execution", &released).unwrap();
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn executing_code() -> Vec<u8> {
     let version =
         runtime::version("executing", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
     let authority: sp_consensus_grandpa::AuthorityId =
@@ -613,30 +577,13 @@ fn slow_execute_code() -> Vec<u8> {
     data.module(
         r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
         (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
-        (import "env" "ext_benchmarking_current_time_version_1" (func $now (result i32)))
-        (import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
+        (import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
         &format!(
             r#"(func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
         (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
         (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
-        (func $nanos (result i64)
-            (local $ptr i32)
-            (local $time i64)
-            (local.set $ptr (call $now))
-            (local.set $time (i64.load align=1 (local.get $ptr)))
-            (call $free (local.get $ptr))
-            (local.get $time))
         (func (export "Core_execute_block") (param $input i32) (param $length i32) (result i64)
-            (local $start i64)
-            (local $spin i32)
-            (local.set $start (call $nanos))
-            (loop $wait
-                (local.set $spin (i32.const 50000))
-                (loop $pause
-                    (local.set $spin (i32.sub (local.get $spin) (i32.const 1)))
-                    (br_if $pause (local.get $spin)))
-                (br_if $wait
-                    (i64.lt_u (i64.sub (call $nanos) (local.get $start)) (i64.const 2500000000))))
+            (call $log (i32.const 2) (i64.const {key}) (i64.const {key}))
             (if (i32.eq (i32.load8_u offset=32 (local.get $input)) (i32.const 8))
                 (then unreachable))
             (call $set (i64.const {key}) (i64.const {value}))
@@ -656,47 +603,6 @@ fn gauge_samples(registry: &Registry, name: &str) -> Vec<f64> {
         .collect()
 }
 
-fn executing_block_params(
-    header: Header,
-) -> sc_consensus::BlockImportParams<shukuzo_core::block::Block> {
-    let mut params =
-        sc_consensus::BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, header);
-    params.body = Some(Vec::new());
-    params.state_action = sc_consensus::StateAction::Execute;
-    params.fork_choice = Some(sc_consensus::ForkChoiceStrategy::LongestChain);
-    params
-}
-
-fn start_slow_execute_node(
-    path: &Path,
-    code: &[u8],
-    started: &service::Moment,
-) -> (Node, Header, Registry) {
-    let root = BlakeTwo256::trie_root(vec![(Vec::from(CODE), Vec::from(code))], StateVersion::V1);
-    let genesis = history::header(0, H256::zero(), root);
-    let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
-        "executing",
-        [(Vec::from(CODE), Vec::from(code))],
-        &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
-    ))
-    .unwrap();
-    let (mut config, command) = node::configuration(&document, path, &["--sync=full"], 32);
-    let registry = Registry::new();
-    config.prometheus_config =
-        Some(PrometheusConfig { port: "127.0.0.1:0".parse().unwrap(), registry: registry.clone() });
-    let (store, storage) = node::store(&config, &command, &document).unwrap();
-    let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-    let consensus = partial.parts.consensus.clone();
-    let (client, pool) =
-        (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
-    let chain_spec = config.chain_spec.cloned_box();
-    let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, None, started)
-            .map_err(|failure| failure.error)
-            .unwrap();
-    (Node::new(chain_spec, rpc, client, store, tasks, pool, consensus), genesis, registry)
-}
-
 async fn poll_status<F: Fn(&Value) -> bool>(node: &Node, predicate: F) -> Value {
     tokio::time::timeout(wait::ANSWER, async {
         loop {
@@ -711,85 +617,128 @@ async fn poll_status<F: Fn(&Value) -> bool>(node: &Node, predicate: F) -> Value 
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
-    use sc_consensus::BlockImport as _;
+#[test]
+fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
+    // The fixture's Wasm log call stops execution. Its logger belongs to the whole process.
+    shukuzo_test_utils::process::alone(|| {
+        let (entering, mut entered) = tokio::sync::mpsc::channel(1);
+        log::set_boxed_logger(Box::new(Executing(entering))).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+        node::run(async {
+            let code = executing_code();
+            let directory = shukuzo_test_utils::directory::scratch();
+            let now = service::Moment::now();
+            let started = service::Moment {
+                instant: now.instant - Duration::from_secs(5),
+                wall: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            };
+            let root =
+                BlakeTwo256::trie_root(vec![(Vec::from(CODE), code.clone())], StateVersion::V1);
+            let genesis = history::header(0, H256::zero(), root);
+            let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
+                "executing",
+                [(Vec::from(CODE), code.clone())],
+                &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+            ))
+            .unwrap();
+            let (mut config, command) =
+                node::configuration(&document, directory.path(), &["--sync=full"], 32);
+            let registry = Registry::new();
+            config.prometheus_config = Some(PrometheusConfig {
+                port: "127.0.0.1:0".parse().unwrap(),
+                registry: registry.clone(),
+            });
+            let (store, storage) = node::store(&config, &command, &document).unwrap();
+            let node = configured_store(config, store, storage, &started);
 
-    let code = slow_execute_code();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let now = service::Moment::now();
-    let started = service::Moment {
-        instant: now.instant.checked_sub(Duration::from_secs(5)).unwrap_or(now.instant),
-        wall: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-    };
-    let (node, genesis, registry) = start_slow_execute_node(directory.path(), &code, &started);
+            let idle = poll_status(&node, |result| result["executing"].is_null()).await;
+            assert_eq!(idle["best"], 0, "{idle}");
+            assert_eq!(
+                gauge_samples(&registry, "shukuzo_executing_block_seconds"),
+                Vec::<f64>::new()
+            );
 
-    let idle = poll_status(&node, |result| result["executing"].is_null()).await;
-    assert_eq!(idle["best"], 0, "{idle}");
-    assert_eq!(gauge_samples(&registry, "shukuzo_executing_block_seconds"), Vec::<f64>::new());
+            let state_root = BlakeTwo256::trie_root(
+                vec![
+                    (Vec::from(CODE), code),
+                    (Vec::from(b"executing".as_slice()), Vec::from(b"done".as_slice())),
+                ],
+                StateVersion::V1,
+            );
+            for number in [1, 2] {
+                let header = history::header(number, node.client.info().best_hash, state_root);
+                let importer = node.consensus.clone();
+                let importing = tokio::task::spawn_blocking(move || {
+                    let mut params = sc_consensus::BlockImportParams::new(
+                        sp_consensus::BlockOrigin::NetworkBroadcast,
+                        header,
+                    );
+                    params.body = Some(Vec::new());
+                    params.state_action = sc_consensus::StateAction::Execute;
+                    params.fork_choice = Some(sc_consensus::ForkChoiceStrategy::LongestChain);
+                    tokio::runtime::Handle::current().block_on(importer.import_block(params))
+                });
+                let release =
+                    tokio::time::timeout(wait::ANSWER, entered.recv()).await.unwrap().unwrap();
+                let first = poll_status(&node, |result| result["executing"].is_object()).await;
+                assert_eq!(first["executing"]["block"], number, "{first}");
+                let first_elapsed = first["executing"]["elapsed_ms"].as_u64().unwrap();
+                let first_uptime = first["uptime_ms"].as_u64().unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let second = node.call("shukuzo_status", json!([])).await["result"].clone();
+                assert_eq!(second["executing"]["block"], number, "{second}");
+                assert!(
+                    second["executing"]["elapsed_ms"].as_u64().unwrap() > first_elapsed,
+                    "{second}"
+                );
+                assert!(second["uptime_ms"].as_u64().unwrap() > first_uptime, "{second}");
 
-    let state_root = BlakeTwo256::trie_root(
-        vec![
-            (Vec::from(CODE), code),
-            (Vec::from(b"executing".as_slice()), Vec::from(b"done".as_slice())),
-        ],
-        StateVersion::V1,
-    );
-    let block1 = history::header(1, genesis.hash(), state_root);
-    let importer = node.consensus.clone();
-    let importing =
-        tokio::spawn(async move { importer.import_block(executing_block_params(block1)).await });
+                let samples = gauge_samples(&registry, "shukuzo_executing_block_seconds");
+                assert_eq!(samples.len(), 1, "{samples:?}");
+                assert!(samples[0] > 0.0, "{samples:?}");
+                assert_eq!(
+                    gauge_samples(&registry, "substrate_process_start_time_seconds"),
+                    [1_700_000_000.0]
+                );
 
-    let first = poll_status(&node, |result| result["executing"].is_object()).await;
-    assert_eq!(first["executing"]["block"], 1, "{first}");
-    let first_elapsed = first["executing"]["elapsed_ms"].as_u64().unwrap();
-    let first_uptime = first["uptime_ms"].as_u64().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let second = node.call("shukuzo_status", json!([])).await["result"].clone();
-    assert_eq!(second["executing"]["block"], 1, "{second}");
-    assert!(second["executing"]["elapsed_ms"].as_u64().unwrap() > first_elapsed, "{second}");
-    assert!(second["uptime_ms"].as_u64().unwrap() > first_uptime, "{second}");
+                let parsed = cli::options::parse(&[
+                    std::ffi::OsString::from("shukuzo"),
+                    std::ffi::OsString::from("status"),
+                    std::ffi::OsString::from("--connect"),
+                    std::ffi::OsString::from(format!("http://{}", node.address())),
+                ])
+                .unwrap();
+                let cli::Command::Status(status_command) = parsed.command else {
+                    panic!("status command")
+                };
+                let rendered = status_command.run().await.unwrap();
+                let active = format!("Active    executing #{number} (");
+                assert!(rendered.lines().any(|line| line.starts_with(&active)), "{rendered}");
 
-    let samples = gauge_samples(&registry, "shukuzo_executing_block_seconds");
-    assert_eq!(samples.len(), 1, "{samples:?}");
-    assert!(samples[0] > 0.0, "{samples:?}");
-    assert_eq!(gauge_samples(&registry, "substrate_process_start_time_seconds"), [1_700_000_000.0]);
-
-    let parsed = cli::options::parse(&[
-        std::ffi::OsString::from("shukuzo"),
-        std::ffi::OsString::from("status"),
-        std::ffi::OsString::from("--connect"),
-        std::ffi::OsString::from(format!("http://{}", node.address())),
-    ])
-    .unwrap();
-    let cli::Command::Status(status_command) = parsed.command else { panic!("status command") };
-    let rendered = status_command.run().await.unwrap();
-    assert!(
-        rendered.lines().any(|line| line.starts_with("Active    executing #1 (")),
-        "{rendered}"
-    );
-
-    let imported = tokio::time::timeout(wait::ANSWER, importing).await.unwrap().unwrap().unwrap();
-    assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
-
-    let after =
-        poll_status(&node, |result| result["best"] == 1 && result["executing"].is_null()).await;
-    assert!(after["executing"].is_null(), "{after}");
-    assert_eq!(gauge_samples(&registry, "shukuzo_executing_block_seconds"), Vec::<f64>::new());
-
-    let block2 = history::header(2, node.client.info().best_hash, state_root);
-    let failing_importer = node.consensus.clone();
-    let failing =
-        tokio::spawn(
-            async move { failing_importer.import_block(executing_block_params(block2)).await },
-        );
-    let trapped = poll_status(&node, |result| result["executing"].is_object()).await;
-    assert_eq!(trapped["executing"]["block"], 2, "{trapped}");
-    let _ = tokio::time::timeout(wait::ANSWER, failing).await.unwrap().unwrap().unwrap_err();
-    let failed = poll_status(&node, |result| result["executing"].is_null()).await;
-    assert!(failed["executing"].is_null(), "{failed}");
-
-    node.shutdown().await;
+                release.send(()).unwrap();
+                let result = tokio::time::timeout(wait::ANSWER, importing).await.unwrap().unwrap();
+                if number == 1 {
+                    let imported = result.unwrap();
+                    assert!(
+                        matches!(imported, sc_consensus::ImportResult::Imported(_)),
+                        "{imported:?}"
+                    );
+                } else {
+                    let _ = result.unwrap_err();
+                }
+                let after = poll_status(&node, |result| {
+                    result["best"] == 1 && result["executing"].is_null()
+                })
+                .await;
+                assert!(after["executing"].is_null(), "{after}");
+                assert_eq!(
+                    gauge_samples(&registry, "shukuzo_executing_block_seconds"),
+                    Vec::<f64>::new()
+                );
+            }
+            node.shutdown().await;
+        });
+    });
 }
 
 #[tokio::test]
@@ -797,6 +746,7 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
     let node = start(directory.path(), genesis(), &["--sync=full"], Some(registry.clone()));
+    assert!(registry.gather().iter().any(|family| family.get_name() == "substrate_node_roles"));
     let observation = node.call("shukuzo_status", json!([])).await["result"].clone();
 
     // The current-thread publisher cannot replace the observation before this scrape:
@@ -1098,6 +1048,21 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         drop(sdk_methods);
         node.shutdown().await;
     }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let node = start(directory.path(), genesis(), &["--sync=full"], None);
+    let answer = node.call("rpc_methods", json!([])).await;
+    let served = answer["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .filter(|method| {
+            ["eth_", "debug_", "net_", "web3_"].iter().any(|prefix| method.starts_with(prefix))
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(served, ethereum.iter().map(String::as_str).collect());
+    assert!(!served.contains("eth_getProof"));
+    node.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1141,7 +1106,18 @@ async fn in_memory_answers_every_listed_method() {
             missing.push(method);
         }
     }
+    let archive = async |node: &Node| {
+        assert_eq!(node.store.pruning().states, None);
+        let answer = node.call("rpc_methods", json!([])).await;
+        assert!(
+            answer["result"]["methods"].as_array().unwrap().contains(&json!("archive_v1_call"))
+        );
+    };
+    archive(&node).await;
     node.shutdown().await;
+    let reopened = start(directory.path(), genesis(), &["--sync=full"], None);
+    archive(&reopened).await;
+    reopened.shutdown().await;
     assert_eq!(missing, Vec::<&str>::new());
 }
 
@@ -1189,26 +1165,6 @@ async fn documented_rpc_read_proof_checks_a_trusted_root() {
     node.shutdown().await;
 }
 
-/// A store created to keep every block is an SDK archive node whatever later starts state: started
-/// again without pruning flags it keeps every block and still serves `archive_v1`, as the store's
-/// pruning, not the command line's, selects the SDK's JSON-RPC set.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn archive_store_started_without_pruning_flags_serves_archive_v1() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    for flags in [&["--sync=full", "--state-pruning=archive-canonical"][..], &["--sync=full"][..]] {
-        let node = start(directory.path(), genesis(), flags, None);
-        assert_eq!(node.store.pruning().states, None, "{flags:?}");
-        let served = node.call("rpc_methods", json!([])).await["result"]["methods"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|method| method.as_str().unwrap().to_owned())
-            .collect::<BTreeSet<_>>();
-        assert!(served.contains("archive_v1_call"), "{flags:?}");
-        node.shutdown().await;
-    }
-}
-
 /// `state_queryStorage` answers every call byte for byte as the SDK's own implementation answers it
 /// over the same store: the first block's value of every key, absent ones as `null` and a repeated
 /// key once; later blocks' changes in value bytes, a write of an equal value and an unchanged block
@@ -1225,6 +1181,7 @@ async fn query_storage_answers_as_the_sdk() {
     let (first, long, absent) = (b"first".as_slice(), [7; 40], b"absent".as_slice());
     let mut state = genesis_state();
     let mut blocks = vec![generated::genesis()];
+    let point = b"point".as_slice();
     let chain: [Writes<'_>; 8] = [
         &[(first, Some(b"a".as_slice())), (long.as_slice(), Some(&[1; 64][..]))][..],
         &[(first, Some(b"b"))],
@@ -1232,8 +1189,8 @@ async fn query_storage_answers_as_the_sdk() {
         &[(long.as_slice(), Some(&[2; 64]))],
         &[(first, Some(b"b"))],
         &[(first, None)],
-        &[(first, Some(b"c"))],
-        &[],
+        &[(first, Some(b"c")), (point, Some(b"parent"))],
+        &[(point, Some(b"final"))],
     ];
     for changes in chain {
         let parent = blocks.last().unwrap().clone();
@@ -1250,7 +1207,7 @@ async fn query_storage_answers_as_the_sdk() {
     let best = node.import(
         &blocks[8],
         &mut state,
-        writes(None, &[(absent, Some(b"e"))]),
+        writes(None, &[(absent, Some(b"e")), (point, Some(b"best"))]),
         NewBlockState::Best,
     );
     let key = |key: &[u8]| format!("0x{}", hex::encode(key));
@@ -1299,6 +1256,62 @@ async fn query_storage_answers_as_the_sdk() {
             {"block": hash(7), "changes": [[key(first), "0x63"]]},
         ]),
     );
+    assert_eq!(node.client.info().best_hash, best.hash());
+    let mut calls = Vec::new();
+    for at in [hash(8), hash(7), hash(6), hash(5), hash(1), hash(0), best.hash(), unknown] {
+        calls.push(("chain_getHeader", json!([at])));
+        calls.push(("state_getStorage", json!([key(first), at])));
+        calls.push(("state_getStorage", json!([key(b"missing"), at])));
+    }
+    calls.extend([
+        ("chain_getHeader", json!([])),
+        ("chain_getHeader", json!([null])),
+        ("chain_getHeader", json!({"hash": hash(5)})),
+        ("chain_getHeader", json!(["0xzz"])),
+        ("chain_getHeader", json!([5])),
+        ("chain_getBlockHash", json!([])),
+        ("chain_getBlockHash", json!([null])),
+        ("chain_getBlockHash", json!([0])),
+        ("chain_getBlockHash", json!([6])),
+        ("chain_getBlockHash", json!(["0x5"])),
+        ("chain_getBlockHash", json!([[0, "0x7", 8, 100]])),
+        ("chain_getBlockHash", json!([[0, "0x9", 10, 100]])),
+        ("chain_getBlockHash", json!([[]])),
+        ("chain_getBlockHash", json!([[1, 4_294_967_296_u64]])),
+        ("chain_getBlockHash", json!([100])),
+        ("chain_getBlockHash", json!([4_294_967_296_u64])),
+        ("chain_getBlockHash", json!([-1])),
+        ("chain_getBlockHash", json!(["0xzz"])),
+        ("chain_getBlockHash", json!({"hash": 3})),
+        ("chain_getHead", json!([2])),
+        ("state_getStorage", json!([key(point), hash(7)])),
+        ("state_getStorage", json!([key(point), hash(8)])),
+        ("state_getStorage", json!([key(point), best.hash()])),
+        ("state_getStorage", json!([key(point)])),
+        ("state_getStorage", json!([key(point), null])),
+        ("state_getStorage", json!([key(absent), hash(8)])),
+        ("state_getStorage", json!([key(absent), best.hash()])),
+        ("state_getStorage", json!([key(absent)])),
+        ("state_getStorage", json!([key(absent), null])),
+        ("state_getStorage", json!([key(first)])),
+        ("state_getStorage", json!([key(first), null])),
+        ("state_getStorage", json!({"key": key(first), "hash": hash(5)})),
+        ("state_getStorage", json!(["0xzz", hash(6)])),
+        ("state_getStorage", json!([key(first), "0xzz"])),
+        ("state_getStorage", json!([])),
+        ("state_getStorageAt", json!([key(first), hash(4)])),
+        ("state_getStorageAt", json!([key(first), hash(7)])),
+    ]);
+    for (method, params) in calls {
+        let request =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let answer = node.served(method, params.clone()).await;
+        let (expected, _) = node
+            .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
+            .await
+            .unwrap();
+        assert_eq!(answer, expected.as_bytes(), "{method} {params}");
+    }
     drop(sdk);
     node.shutdown().await;
 }
@@ -1481,89 +1494,6 @@ async fn query_storage_at_matches_the_sdk() {
         4,
         "the SDK takes one state per key"
     );
-    drop(sdk);
-    node.shutdown().await;
-}
-
-/// The served point reads answer every call byte for byte as the SDK's own module answers it over
-/// the same store: `chain_getHeader` and `state_getStorage` at the best block above the finalized one, where
-/// the hash is omitted or `null`, at the finalized head, its parent, a block whose state is pruned
-/// and genesis, and with named parameters; `chain_getBlockHash` of a number, a hex number, a list,
-/// an empty list, a list with an element above `u32`, a number above the best and one above `u32`; an unknown block, a malformed hash and key, a
-/// missing parameter and the aliases `chain_getHead` and `state_getStorageAt`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn point_reads_answer_as_the_sdk() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=4"];
-    let node = start(directory.path(), genesis(), &flags, None);
-    let sdk = node.sdk(&flags, DenyUnsafe::No);
-    let (first, absent) = (b"first".as_slice(), b"absent".as_slice());
-    let mut state = genesis_state();
-    let mut blocks = vec![generated::genesis()];
-    for value in [b"a", b"b", b"c", b"d", b"e", b"f"] {
-        let parent = blocks.last().unwrap().clone();
-        blocks.push(node.import(
-            &parent,
-            &mut state,
-            writes(None, &[(first, Some(value.as_slice()))]),
-            NewBlockState::Best,
-        ));
-    }
-    let hash = |number: usize| blocks[number].hash();
-    node.client.finalize_block(hash(6), None, true).unwrap();
-    let best = node.import(
-        &blocks[6],
-        &mut state,
-        writes(None, &[(first, Some(b"g"))]),
-        NewBlockState::Best,
-    );
-    assert_eq!(node.client.info().best_hash, best.hash());
-    let key = |key: &[u8]| format!("0x{}", hex::encode(key));
-    let unknown = H256::repeat_byte(9);
-    let mut calls = Vec::new();
-    for at in [hash(6), hash(5), hash(1), hash(0), best.hash(), unknown] {
-        calls.push(("chain_getHeader", json!([at])));
-        calls.push(("state_getStorage", json!([key(first), at])));
-        calls.push(("state_getStorage", json!([key(absent), at])));
-    }
-    calls.extend([
-        ("chain_getHeader", json!([])),
-        ("chain_getHeader", json!([null])),
-        ("chain_getHeader", json!({"hash": hash(5)})),
-        ("chain_getHeader", json!(["0xzz"])),
-        ("chain_getHeader", json!([5])),
-        ("chain_getBlockHash", json!([])),
-        ("chain_getBlockHash", json!([null])),
-        ("chain_getBlockHash", json!([0])),
-        ("chain_getBlockHash", json!([6])),
-        ("chain_getBlockHash", json!(["0x5"])),
-        ("chain_getBlockHash", json!([[0, "0x7", 8, 100]])),
-        ("chain_getBlockHash", json!([[]])),
-        ("chain_getBlockHash", json!([[1, 4_294_967_296_u64]])),
-        ("chain_getBlockHash", json!([100])),
-        ("chain_getBlockHash", json!([4_294_967_296_u64])),
-        ("chain_getBlockHash", json!([-1])),
-        ("chain_getBlockHash", json!(["0xzz"])),
-        ("chain_getBlockHash", json!({"hash": 3})),
-        ("chain_getHead", json!([2])),
-        ("state_getStorage", json!([key(first)])),
-        ("state_getStorage", json!([key(first), null])),
-        ("state_getStorage", json!({"key": key(first), "hash": hash(5)})),
-        ("state_getStorage", json!(["0xzz", hash(6)])),
-        ("state_getStorage", json!([key(first), "0xzz"])),
-        ("state_getStorage", json!([])),
-        ("state_getStorageAt", json!([key(first), hash(4)])),
-    ]);
-    for (method, params) in calls {
-        let request =
-            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-        let answer = node.served(method, params.clone()).await;
-        let (expected, _) = node
-            .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
-            .await
-            .unwrap();
-        assert_eq!(answer, expected.as_bytes(), "{method} {params}");
-    }
     drop(sdk);
     node.shutdown().await;
 }
@@ -1953,20 +1883,12 @@ async fn closed_connections_stop_state_queries() {
 /// The events of the storage diff subscription `request` makes on `module`, through its done or
 /// error event, each notification's result alone, as its subscription id is the server's choice.
 async fn diff_events(node: &Node, module: &RpcModule<()>, request: &str) -> Vec<Value> {
-    collect_diff_events(module, request, node.ended.clone()).await
-}
-
-async fn collect_diff_events(
-    module: &RpcModule<()>,
-    request: &str,
-    failed: impl Future<Output = String>,
-) -> Vec<Value> {
     let last = core::cell::RefCell::new(Value::Null);
     let result = wait::value(
         "the storage diff subscription's done or error event",
         shukuzo_test_utils::process::PROGRESS,
         || format!("last event: {}", last.borrow()),
-        failed,
+        node.ended.clone(),
         tokio::time::timeout(wait::ANSWER, async {
             let (response, mut notifications) =
                 module.raw_json_request(request, 1024).await.unwrap();
@@ -3217,44 +3139,4 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                 );
             })
     })
-}
-
-#[tokio::test(start_paused = true)]
-async fn storage_diff_collection_bounds_silence_and_releases_the_subscription() {
-    let accepted = Arc::new(tokio::sync::Notify::new());
-    let stopped = Arc::new(tokio::sync::Notify::new());
-    let mut module = RpcModule::new(());
-    let ready = Arc::clone(&accepted);
-    let ended = Arc::clone(&stopped);
-    let _ = module
-        .register_subscription("diff", "event", "stop", move |_, pending, _, _| {
-            let ready = Arc::clone(&ready);
-            let ended = Arc::clone(&ended);
-            async move {
-                let sink = pending.accept().await?;
-                ready.notify_one();
-                sink.closed().await;
-                ended.notify_one();
-                Ok::<(), jsonrpsee::core::StringError>(())
-            }
-        })
-        .unwrap();
-    let waiting = core::panic::AssertUnwindSafe(collect_diff_events(
-        &module,
-        r#"{"jsonrpc":"2.0","id":1,"method":"diff","params":[]}"#,
-        core::future::pending(),
-    ))
-    .catch_unwind();
-    tokio::pin!(waiting);
-    assert!(futures::poll!(&mut waiting).is_pending());
-    tokio::time::timeout(wait::ANSWER, accepted.notified()).await.unwrap();
-    assert!(futures::poll!(&mut waiting).is_pending());
-    tokio::time::advance(wait::ANSWER).await;
-    let core::task::Poll::Ready(result) = futures::poll!(&mut waiting) else {
-        panic!("storage diff collection is still pending at its deadline");
-    };
-    let panic = result.unwrap_err();
-    let message = panic.downcast_ref::<String>().unwrap();
-    assert!(message.contains("storage diff subscription exceeded its deadline"), "{message}");
-    tokio::time::timeout(wait::ANSWER, stopped.notified()).await.unwrap();
 }

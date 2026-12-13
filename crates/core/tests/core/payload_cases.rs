@@ -1,10 +1,11 @@
 //! The widths and batch sizes of the byte string and map payloads.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, BinaryArray, ListArray, StructArray, UInt32Array, UInt64Array};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 pub(crate) const MAX_ROWS: usize = 256;
 pub(crate) const BATCHES: [usize; 3] = [1, 16, MAX_ROWS];

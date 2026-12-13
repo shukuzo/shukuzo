@@ -54,7 +54,8 @@ pub(crate) fn runtime(spec: u32, system_version: u8, call: MetaType) -> Vec<u8> 
 
 pub(crate) fn mapping(code: &[u8]) -> (Arc<Table>, String) {
     let metadata = Code::new(code, &executor()).unwrap().metadata().unwrap();
-    let table = Table::new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
+    let table =
+        Table::try_new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
     (Arc::new(table), hex::encode(sp_crypto_hashing::blake2_256(&metadata.original().encode())))
 }
 

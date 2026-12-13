@@ -44,7 +44,6 @@ impl Preparation {
         query: Option<Arc<shukuzo_core::memory::Budget>>,
         blocks: Option<Arc<shukuzo_store::import::Blocks>>,
     ) -> Result<Self, StoreError> {
-        crate::probe::count(crate::probe::Site::Captured, 1);
         let source = Arc::new(view.code_history(
             head,
             states.clone(),
@@ -176,13 +175,5 @@ pub(crate) mod tests {
         ) -> Result<Self, StoreError> {
             Self::within(store.read_view(), head, states, query, None)
         }
-    }
-
-    std::thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the count of captures is read and written by the one test thread"
-        )]
-        pub(crate) static CAPTURES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 }

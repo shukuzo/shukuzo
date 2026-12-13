@@ -75,27 +75,6 @@ fn expected(method: &str, bytes: &[u8]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn payment_fee_details_require_the_runtime_tip_bytes() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let encoded = signed(7).encode();
-    let (rpc, api, message) = METHODS[1];
-    let raw = None::<(u64, u64, u64)>.encode();
-    let code = generated::runtime_calls(
-        &[("TransactionPaymentApi", 4)],
-        &[(api, arguments(&encoded), raw.clone())],
-    );
-    let node = start_code(directory.path(), code);
-    let error = sp_api::ApiError::FailedToDecodeReturnValue {
-        function: api,
-        error: u64::decode(&mut &[][..]).unwrap_err().chain("Could not decode `FeeDetails.tip`"),
-        raw,
-    };
-    let answer = node.call(rpc, json!([format!("0x{}", hex::encode(encoded))])).await;
-    node.shutdown().await;
-    assert_eq!(answer["error"], json!({"code":1, "message":message, "data":error.to_string()}),);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payment_queries_match_runtime_answers_and_parameter_forms() {
     let directory = shukuzo_test_utils::directory::scratch();
     let extrinsics = extrinsics();
@@ -140,42 +119,11 @@ async fn payment_queries_match_runtime_answers_and_parameter_forms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn payment_queries_use_the_named_historical_state() {
+async fn payment_queries_preserve_decode_and_runtime_errors() {
     let directory = shukuzo_test_utils::directory::scratch();
     let extrinsics = extrinsics();
     let original = code(&extrinsics, 7);
     let node = start_code(directory.path(), original.clone());
-    let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
-    let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), original)]),
-        StateVersion::V1,
-    ));
-    let next = code(&extrinsics, 29);
-    let head = node.import(
-        &genesis,
-        &mut state,
-        writes(None, &[(CODE, Some(&next))]),
-        NewBlockState::Best,
-    );
-    assert_eq!(node.client.info().best_hash, head.hash());
-    let encoded = &extrinsics[0];
-    let hex = format!("0x{}", hex::encode(encoded));
-    for (rpc, api, _) in METHODS {
-        let earlier = expected(api, &runtime(&node, api, encoded, genesis.hash()));
-        let later = expected(api, &runtime(&node, api, encoded, head.hash()));
-        assert_ne!(earlier, later);
-        assert_eq!(node.call(rpc, json!([hex, genesis.hash()])).await["result"], earlier);
-        assert_eq!(node.call(rpc, json!([hex, head.hash()])).await["result"], later);
-        assert_eq!(node.call(rpc, json!([hex])).await["result"], later);
-    }
-    node.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn payment_queries_preserve_decode_and_runtime_errors() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let extrinsics = extrinsics();
-    let node = start_code(directory.path(), code(&extrinsics, 7));
     let best = node.client.info().best_hash;
     for (rpc, api, message) in METHODS {
         for malformed in [vec![], vec![0xFF], vec![0x10, 0x84]] {
@@ -204,5 +152,44 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
             );
         }
     }
+    let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
+    let mut state = InMemoryBackend::<BlakeTwo256>::from((
+        BTreeMap::from([(CODE.to_vec(), original)]),
+        StateVersion::V1,
+    ));
+    let next = code(&extrinsics, 29);
+    let head = node.import(
+        &genesis,
+        &mut state,
+        writes(None, &[(CODE, Some(&next))]),
+        NewBlockState::Best,
+    );
+    assert_eq!(node.client.info().best_hash, head.hash());
+    let encoded = &extrinsics[0];
+    let hex = format!("0x{}", hex::encode(encoded));
+    for (rpc, api, _) in METHODS {
+        let earlier = expected(api, &runtime(&node, api, encoded, genesis.hash()));
+        let later = expected(api, &runtime(&node, api, encoded, head.hash()));
+        assert_ne!(earlier, later);
+        assert_eq!(node.call(rpc, json!([hex, genesis.hash()])).await["result"], earlier);
+        assert_eq!(node.call(rpc, json!([hex, head.hash()])).await["result"], later);
+        assert_eq!(node.call(rpc, json!([hex])).await["result"], later);
+    }
     node.shutdown().await;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (rpc, api, message) = METHODS[1];
+    let raw = None::<(u64, u64, u64)>.encode();
+    let code = generated::runtime_calls(
+        &[("TransactionPaymentApi", 4)],
+        &[(api, arguments(encoded), raw.clone())],
+    );
+    let node = start_code(directory.path(), code);
+    let error = sp_api::ApiError::FailedToDecodeReturnValue {
+        function: api,
+        error: u64::decode(&mut &[][..]).unwrap_err().chain("Could not decode `FeeDetails.tip`"),
+        raw,
+    };
+    let answer = node.call(rpc, json!([hex])).await;
+    node.shutdown().await;
+    assert_eq!(answer["error"], json!({"code":1, "message":message, "data":error.to_string()}),);
 }

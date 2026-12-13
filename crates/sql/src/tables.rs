@@ -30,7 +30,7 @@ use shukuzo_core::extrinsic::table::Table;
 use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Requested};
-use shukuzo_store::{ReadView, Store, StoreError, code, schema};
+use shukuzo_store::{ReadView, Store, availability, code, schema};
 use sp_core::storage::well_known_keys::CODE;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -352,8 +352,7 @@ impl Tables {
                 if blocks.is_empty() {
                     return Ok(None);
                 }
-                shukuzo_store::availability::requested(blocks, &self.head)
-                    .map_err(external("blocks"))?;
+                availability::requested(blocks, &self.head).map_err(external("blocks"))?;
                 let entries = if columns.uses("body") {
                     BTreeSet::from([Entry::Extrinsics])
                 } else {
@@ -613,7 +612,7 @@ fn request(
             bounds.storage(&columns, &latest)?;
             let blocks = bounds.select(statement, from..=to, "block")?;
             let held = statement.view.write_ranges(&statement.tables.head);
-            require_held(&blocks, &held).map_err(external("table_changes"))?;
+            availability::require_kept(&held, &blocks).map_err(external("table_changes"))?;
             let runs = declared.runs(&entry_name, &blocks)?;
             Call::Changes { name: entry_name, chain, runs, blocks, keys: Vec::from(keys), columns }
         }
@@ -686,27 +685,6 @@ fn runtime_request(
         columns,
         layout_block,
     })
-}
-
-/// Refuses `blocks` unless the ascending intervals of `held` cover each of them, naming the first
-/// block none holds.
-fn require_held(
-    blocks: &RangeInclusive<u32>,
-    held: &[RangeInclusive<u32>],
-) -> Result<(), StoreError> {
-    if blocks.is_empty() {
-        return Ok(());
-    }
-    let mut missing = *blocks.start();
-    for available in held {
-        if available.contains(&missing) {
-            if available.end() >= blocks.end() {
-                return Ok(());
-            }
-            missing = available.end() + 1;
-        }
-    }
-    Err(StoreError::MissingHistory { block: missing })
 }
 
 /// The text of a non-null string constant.
@@ -886,10 +864,8 @@ impl Statement {
                     .fields();
             return Ok(ViewTable::new(table::empty(table::views(&fields))?, None));
         }
-        let captured = self.captured();
-        let intervals: Vec<_> =
-            captured.writes().iter().filter(|range| !range.is_empty()).cloned().collect();
-        require_held(&blocks, &intervals).map_err(external("table_changes"))?;
+        availability::require_kept(self.captured().writes(), &blocks)
+            .map_err(external("table_changes"))?;
         let aligned = storage::align(self, name, &blocks, chain, &runs, columns)?;
         history::changes(self, name, runs, blocks, keys, &aligned)
     }
@@ -918,7 +894,7 @@ impl Statement {
             captured.kept_from(*visible.start()).map_err(external("extrinsics"))?;
             captured.kept(&entry, visible).map_err(external("extrinsics"))?
         };
-        require_held(&blocks, &held).map_err(external("extrinsics"))?;
+        availability::require_kept(&held, &blocks).map_err(external("extrinsics"))?;
         let aligned = if reads_body_layout(columns) || columns.alias_count() > FIXED_COLUMNS {
             Some(self.extrinsic_shape(&blocks, columns)?)
         } else {
@@ -1519,11 +1495,11 @@ pub(crate) mod tests {
     fn body_coverage_refuses_the_first_block_inside_a_held_gap() {
         let held = [1..=10, 11..=14, 17..=19];
         assert_matches!(
-            require_held(&(7..=19), &held),
-            Err(StoreError::MissingHistory { block: 15 })
+            availability::require_kept(&held, &(7..=19)),
+            Err(shukuzo_store::StoreError::MissingHistory { block: 15 })
         );
-        assert_matches!(require_held(&(11..=14), &held), Ok(()));
-        assert_matches!(require_held(&(17..=19), &held), Ok(()));
+        assert_matches!(availability::require_kept(&held, &(11..=14)), Ok(()));
+        assert_matches!(availability::require_kept(&held, &(17..=19)), Ok(()));
     }
 
     impl Statement {

@@ -1,18 +1,16 @@
 //! Every documented Finney statement answers the same rows over the committed slice whether or
 //! not joins push their dynamic filters into the history scans, and decodes no more blocks with
 //! them: a scan only skips blocks its filters reject and the parent applies every filter.
-use crate::session::{Head, Session};
 use core::sync::atomic::Ordering;
-use core::time::Duration;
+use std::sync::Arc;
+
 use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
-use parity_scale_codec::DecodeAll as _;
-use std::sync::Arc;
 
-#[path = "../../../tests/sql/slice.rs"]
-mod slice;
+use crate::history::tests::slice;
+use crate::session::{Head, Session};
 
 /// The slice at 32 blocks per file. One build serves every check, which only reads it, and its
 /// directory goes with the test.
@@ -55,59 +53,23 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 "{error}"
             );
         } else {
-            let expected: Vec<_> = [
-                "Active",
-                "Consensus",
-                "Dividends",
-                "Emission",
-                "Incentive",
-                "Keys",
-                "LastUpdate",
-                "TotalHotkeyAlpha",
-                "ValidatorPermit",
-                "ValidatorTrust",
-            ]
-            .map(|name| serde_json::json!({"table_name": name}).to_string())
-            .into();
+            let metadata = &session.tables().code.as_ref().unwrap().metadata.original().1;
+            let pallets = shukuzo_store::schema::pallets(metadata).unwrap().unwrap();
+            let mut names = discovery.split('\'').skip(1).step_by(2);
+            let schema = names.next().unwrap();
+            let pallet = pallets.iter().find(|pallet| pallet.name() == schema).unwrap();
+            let mut expected: Vec<_> = names
+                .map(|name| {
+                    assert!(pallet.entries().any(|(member, _, _)| member == name), "{name}");
+                    serde_json::json!({"table_name": name}).to_string()
+                })
+                .collect();
+            expected.sort_unstable();
             assert_eq!(tables, expected);
             let _ = prepared.unwrap();
             let (rows, _) = answer(&session, sql).await;
             if number == last.header().number {
                 assert_ne!(rows, Vec::<String>::new());
-                let document = include_str!("../../../../../docs/QUERYING.md");
-                let point = document
-                    .split("\n## Read state at a block\n")
-                    .nth(1)
-                    .unwrap()
-                    .split("```sql\n")
-                    .nth(1)
-                    .unwrap()
-                    .split("\n```")
-                    .next()
-                    .unwrap()
-                    .replace("BLOCK", &number.to_string());
-                let (rows, _) = answer(&session, &point).await;
-                let key = [
-                    frame_decode::storage::encode_storage_key_prefix(
-                        "SubtensorModule",
-                        "SubnetTAO",
-                    )
-                    .as_slice(),
-                    &5_u16.to_le_bytes(),
-                ]
-                .concat();
-                let slice = shukuzo_test_support::slice::slice();
-                let changes = slice.changes.last().unwrap();
-                let (_, bytes) =
-                    changes[&None].iter().find(|(changed, _)| changed == &key).unwrap();
-                let bytes = bytes.as_ref().unwrap();
-                assert_eq!(
-                    rows,
-                    [serde_json::json!({
-                        "subnet_tao": u64::decode_all(&mut bytes.as_slice()).unwrap(),
-                    })
-                    .to_string()]
-                );
             }
         }
     }
@@ -161,8 +123,14 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
         std::fs::read_dir(&examples).unwrap().map(|entry| entry.unwrap().path()).collect();
     paths.sort();
     assert_eq!(paths.len(), 7);
-    let planning =
-        Session::new(&Head::new(Arc::clone(&built.store)), head.clone(), 64 << 20).unwrap();
+    let source = Head::new(Arc::clone(&built.store));
+    let planning = Session::new(&source, head.clone(), 64 << 20).unwrap();
+    let sessions = ["true", "false"].map(|pushdown| {
+        let mut session = Session::new(&source, head.clone(), 64 << 20).unwrap();
+        let options = session.state_mut().config_mut().options_mut();
+        options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
+        session
+    });
     for path in &paths {
         let sql = std::fs::read_to_string(path).unwrap();
         let order: &[(&str, bool)] = match path.file_name().unwrap().to_str().unwrap() {
@@ -194,25 +162,21 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             path.display()
         );
         let mut answers = Vec::new();
-        for pushdown in ["true", "false"] {
-            let mut session =
-                Session::new(&Head::new(Arc::clone(&built.store)), head.clone(), 64 << 20).unwrap();
-            let options = session.state_mut().config_mut().options_mut();
-            options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
-            let ordered = answer(&session, &sql).await;
+        for session in &sessions {
+            let ordered = answer(session, &sql).await;
             assert_ordered(&ordered.0, order);
             if path.file_name().unwrap() == "storage_upgrades.sql" {
                 assert!(ordered.0.len() > 1);
                 let descending = sql.replace("ORDER BY block", "ORDER BY block DESC");
                 assert_ne!(descending, sql);
-                let (reversed, _) = answer(&session, &descending).await;
+                let (reversed, _) = answer(session, &descending).await;
                 assert_ordered(&reversed, &[("block", true)]);
                 let expected: Vec<_> = ordered.0.iter().rev().cloned().collect();
                 assert_eq!(reversed, expected);
             }
             if path.file_name().unwrap() == "extrinsic_outcome.sql" {
                 // A join's final sort can hide a backwards input; read its source directly too.
-                assert_extrinsic_source_order(&session).await;
+                assert_extrinsic_source_order(session).await;
             }
             answers.push(ordered);
         }
@@ -220,12 +184,53 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             answers.try_into().unwrap();
         assert!(!unfiltered.is_empty(), "{}", path.display());
         if path.file_name().unwrap() == "storage_upgrades.sql" {
-            let key = [
-                frame_decode::storage::encode_storage_key_prefix("SubtensorModule", "SubnetTAO")
-                    .as_slice(),
-                &5_u16.to_le_bytes(),
-            ]
-            .concat();
+            let (pallet, member) = sql
+                .split_once("table_changes('")
+                .unwrap()
+                .1
+                .split_once('\'')
+                .unwrap()
+                .0
+                .split_once('.')
+                .unwrap();
+            let id = sql
+                .split_once("WHERE key_0 = ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let name = datafusion::common::TableReference::partial(pallet, member);
+            let number = head.header().number;
+            let declaration = crate::storage::Declared::read(
+                &built.store.read_view(),
+                &built.store,
+                &name,
+                number,
+            )
+            .unwrap()
+            .at(&name, number)
+            .unwrap()
+            .unwrap();
+            let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
+            let storage = &declaration.storage;
+            let array = crate::arguments::key_array(
+                &datafusion::common::ScalarValue::UInt32(Some(id)),
+                storage.fields().field(0),
+            )
+            .unwrap();
+            let suffix = shukuzo_core::storage::key(
+                storage.hashers()[0],
+                storage.types(),
+                0,
+                array.as_ref(),
+            )
+            .unwrap()
+            .row(0)
+            .unwrap();
+            let key = [prefix.bytes(), suffix.as_slice()].concat();
             let slice = shukuzo_test_support::slice::slice();
             let mut expected = Vec::new();
             for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
@@ -233,13 +238,41 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                     if changed == &key {
                         let mut row = serde_json::json!({"block": block.header.number});
                         if let Some(value) = value {
-                            row["subnet_tao"] =
-                                u64::decode_all(&mut value.as_slice()).unwrap().into();
+                            let mut charge = shukuzo_core::memory::Charge::default();
+                            let (decoder, rest) = storage
+                                .value()
+                                .decoder(1, value.len(), &mut charge)
+                                .unwrap()
+                                .append(value, &mut charge)
+                                .unwrap();
+                            assert_eq!(rest, b"", "{}", block.header.number);
+                            let decoded = decoder.finish(&mut charge).unwrap();
+                            let text =
+                                arrow::util::display::array_value_to_string(decoded.value(), 0)
+                                    .unwrap();
+                            row["subnet_tao"] = serde_json::from_str(&text).unwrap();
                         }
-                        expected.push(row.to_string());
+                        expected.push(row);
                     }
                 }
             }
+            let last = expected.last().unwrap();
+            assert_eq!(last["block"], number);
+            let document = include_str!("../../../../../docs/QUERYING.md");
+            let point = document
+                .split("\n## Read state at a block\n")
+                .nth(1)
+                .unwrap()
+                .split("```sql\n")
+                .nth(1)
+                .unwrap()
+                .split("\n```")
+                .next()
+                .unwrap()
+                .replace("BLOCK", &number.to_string());
+            let (rows, _) = answer(&planning, &point).await;
+            assert_eq!(rows, [serde_json::json!({"subnet_tao": last["subnet_tao"]}).to_string()]);
+            let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
             assert_eq!(unfiltered, expected);
         }
         assert_eq!(filtered, unfiltered, "{}", path.display());
@@ -259,6 +292,10 @@ pub(crate) async fn partitions(session: &Session, sql: &str) -> Vec<(String, usi
         .map(|(plan, _)| plan)
         .unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
+    nodes(&plan)
+}
+
+fn nodes(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, usize)> {
     let mut nodes = Vec::new();
     let _ = plan
         .apply(|node| {
@@ -296,9 +333,9 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         (&history, "History"),
         (&lists, "History"),
     ] {
-        let plan = partitions(&session, sql).await;
+        let (rows, physical) = observed(&session, sql).await;
+        let plan = nodes(&physical);
         assert!(plan.contains(&(String::from(source), 1)), "{plan:?}");
-        let (rows, _) = answer(&session, sql).await;
         assert_ne!(rows.len(), 0);
         if sql == &wide {
             assert!(
@@ -352,12 +389,12 @@ async fn ordered_body_projections(session: &Session, body: &str) {
         let sql = format!(
             "SELECT index AS ordinal, block AS height{value} {body} ORDER BY height {block}, ordinal {index}"
         );
-        let plan = partitions(session, &sql).await;
+        let (rows, physical) = observed(session, &sql).await;
+        let plan = nodes(&physical);
         assert!(plan.contains(&(String::from("History"), 1)));
         let sorts =
             plan.iter().any(|(node, _)| matches!(node.as_str(), "SortExec" | "PartialSortExec"));
         assert_eq!(sorts, by_block || by_index, "{sql}: {plan:?}");
-        let (rows, _) = answer(session, &sql).await;
         assert_ordered(&rows, &[("height", by_block), ("ordinal", by_index)]);
     }
 }
@@ -371,8 +408,8 @@ async fn ordered_limit_sources(session: &Session, body: &str) {
         ("block, index", "block DESC, index DESC", 2048),
     ] {
         let sql = format!("SELECT {columns} {body} ORDER BY {order} LIMIT {fetch} OFFSET 2");
-        assert!(partitions(session, &sql).await.contains(&(String::from("History"), 1)));
-        let (rows, _) = answer(session, &sql).await;
+        let (rows, physical) = observed(session, &sql).await;
+        assert!(nodes(&physical).contains(&(String::from("History"), 1)));
         assert_eq!(rows.len(), fetch);
     }
 }
@@ -390,25 +427,13 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     );
     let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while observed.starts.load(Ordering::SeqCst) < 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let starts = observed.starts.load(Ordering::SeqCst);
+    assert!(starts > 0);
     drop(stream);
     assert!(pool.reserved() > 0 && batch.num_rows() > 0);
     drop(batch);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.reserved() > 0
-            || observed.completions.load(Ordering::SeqCst) != observed.starts.load(Ordering::SeqCst)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(observed.completions.load(Ordering::SeqCst), starts);
 }
 
 fn assert_ordered(rows: &[String], columns: &[(&str, bool)]) {
