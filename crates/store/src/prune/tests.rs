@@ -2079,35 +2079,18 @@ fn a_history_keeps_only_its_selected_native_files() {
     assert!(!selected.exists());
 }
 
-/// A body a reader leases stays below the count of bodies and leaves once the lease drops, and a
-/// body of a block validation has yet to execute stays whatever the count.
+/// A leased body stays below the body count until its reader releases it.
 #[test]
 fn held_bodies_stay_below_their_count() {
     let pruning = Pruning { states: None, blocks: recent(101) };
     let directory = tempfile::tempdir().unwrap();
-    let store = keeping(directory.path(), pruning.clone());
+    let store = keeping(directory.path(), pruning);
     let lease = store.core().lease(4050);
     assert_eq!(store.prune().unwrap(), Some(0));
     assert!(has(&store, &bodies(), 4000), "a lease at 4050 keeps the body file holding it");
     drop(lease);
     assert_eq!(store.prune().unwrap(), Some(0));
     assert!(!has(&store, &bodies(), 4000));
-    drop(store);
-
-    // reason: with its history head at 4050, validation has yet to execute the blocks through
-    // 4049, whose bodies the first range's file holds.
-    let directory = tempfile::tempdir().unwrap();
-    let store = keeping(directory.path(), pruning);
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write
-        .open_table(crate::store::METADATA)
-        .unwrap()
-        .insert(crate::store::HISTORY_HEAD, 4050)
-        .unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
-    assert_eq!(store.core().published.load().published.unvalidated, Some(0..=4049));
-    assert_eq!(store.prune().unwrap(), Some(0));
-    assert!(has(&store, &bodies(), 4000), "unexecuted blocks keep their bodies");
 }
 
 /// Typed ranges join where they overlap or touch and stay apart across a gap.

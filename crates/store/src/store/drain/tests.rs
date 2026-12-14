@@ -780,16 +780,8 @@ fn segment_scratch(keys: u32) -> usize {
         &mut shukuzo_core::memory::Charge::default(),
     )
     .unwrap();
-    let (written, peak) = crate::tests::allocated(|| {
-        crate::close::segment::write(
-            &store,
-            directory.path(),
-            crate::close::Flush::Unflushed,
-            &blocks,
-            &parent,
-        )
-        .unwrap()
-    });
+    let (written, peak) =
+        crate::tests::allocated(|| crate::close::segment::write(&store, &blocks, &parent).unwrap());
     let retained = usize::try_from(crate::tests::live()).unwrap();
     assert_eq!(written.len(), 3);
     drop(written);
@@ -1457,4 +1449,81 @@ fn closing_twice_writes_equal_identities() {
     eprintln!(
         "file bytes by kind over the {blocks_per_file} blocks from {blocks_per_file}: {bytes:?}"
     );
+}
+
+/// A reproducible mix of inserts, overwrites and removals in main and two child keyspaces.
+#[test]
+fn head_matches_sdk_across_seeded_random_history() {
+    let mut history = History::new(32, Vec::new());
+    let children = [ChildInfo::new_default(b"space"), ChildInfo::new_default(b"alias")];
+    let mut random = 0x06F3_7CB9_u32;
+    for block in 0_u8..96 {
+        let version = if block < 16 { StateVersion::V0 } else { StateVersion::V1 };
+        let [main, child, alias] = core::array::from_fn(|space| {
+            let mut changes = BTreeMap::new();
+            for _ in 0_u8..12 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let slot = u8::try_from(random >> 27_u32).unwrap();
+                let path = if space == 0 { b"space".as_slice() } else { &[] };
+                let key = [path, &[slot]].concat();
+                let length = if random & 8 == 0 { 8 } else { 64 };
+                let value = if random & 3 == 0 { None } else { Some(vec![slot ^ block; length]) };
+                let _ = changes.insert(key, value);
+            }
+            changes
+        });
+        let main = main.into_iter().collect::<Vec<_>>();
+        let children_rows = [
+            (children[0].clone(), child.into_iter().collect::<Vec<_>>()),
+            (children[1].clone(), alias.into_iter().collect()),
+        ];
+        history.sdk.insert(
+            core::iter::once((None, main.clone())).chain(
+                children_rows.iter().map(|(child, rows)| (Some(child.clone()), rows.clone())),
+            ),
+            version,
+        );
+        let parent = &history.states.last().unwrap().0;
+        let header = shukuzo_test_support::history::child(parent, *history.sdk.root());
+        let proof = history.chain.justify(&header);
+        let _import = history.store.import_lock().write();
+        let materialized = crate::Materialized::new(
+            &history.store.state().unwrap(),
+            crate::Unfinalized::new(
+                header.clone(),
+                main,
+                children_rows
+                    .into_iter()
+                    .map(|(child, rows)| (child.storage_key().to_vec(), rows))
+                    .collect(),
+                version,
+            ),
+        )
+        .unwrap();
+        history
+            .store
+            .commit(materialized, shukuzo_test_support::history::empty_body(), Some(&proof))
+            .unwrap();
+        drop(_import);
+        history.store.close_all().unwrap();
+        let disk = sc_client_api::backend::Backend::state_at(
+            &*history.store,
+            header.hash(),
+            sc_client_api::backend::TrieCacheContext::Untrusted,
+        )
+        .unwrap();
+        let oracle = &history.sdk;
+        assert_eq!(disk.merkle().unwrap().root(), *oracle.root(), "block {block}");
+        history.states.push((header, oracle.clone()));
+        for slot in 0..32_u8 {
+            let key = [b"space".as_slice(), &[slot]].concat();
+            assert_eq!(disk.storage(&key).unwrap(), oracle.storage(&key).unwrap());
+            for info in &children {
+                assert_eq!(
+                    disk.child_storage(info, &[slot]).unwrap(),
+                    oracle.child_storage(info, &[slot]).unwrap()
+                );
+            }
+        }
+    }
 }

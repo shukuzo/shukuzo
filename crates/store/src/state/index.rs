@@ -81,7 +81,7 @@ impl Index {
         };
         let _ = self.entries.remove_mut(entry);
         each_place(blocks, keys, |key, place| match map.get_mut(key) {
-            Some(held) => placed(held, &place),
+            Some(held) => held.push_back_mut(place),
             None => map.insert_mut(Box::<[u8]>::from(key), VectorSync::new_sync().push_back(place)),
         })?;
         self.entries.insert_mut(entry.clone(), map);
@@ -153,20 +153,6 @@ pub(crate) fn holds(indexes: &Indexes, entry: &Entry, key: &[u8], block: u32) ->
         .rev()
         .filter(|(first, _)| **first <= block)
         .any(|(_, index)| index.place(entry, key, block).is_some())
-}
-
-/// Adds `place` to `held` in first-block order, which `latest` searches: an execution's range
-/// file joins after the segments of its range that it does not replace.
-fn placed(held: &mut VectorSync<KeyLocation>, place: &KeyLocation) {
-    if held.last().is_some_and(|last| last.first > place.first) {
-        let mut ordered: Vec<_> = held.iter().copied().collect();
-        let at = ordered.partition_point(|earlier| earlier.first <= place.first);
-        #[expect(clippy::disallowed_methods, reason = "a partition point is at most the length")]
-        ordered.insert(at, *place);
-        *held = ordered.into_iter().collect();
-    } else {
-        held.push_back_mut(*place);
-    }
 }
 
 /// The greatest of `places` whose first block is at or before `block`.
@@ -245,9 +231,7 @@ pub(crate) fn forget(indexes: &mut Indexes, entry: &Entry, position: u32) {
     }
 }
 
-/// Whether a kept changes file of `range` holds versions of an unapplied file range, which its
-/// range's key index names: a segment, or a changes file of a range after `applied` that an
-/// execution recorded before the range's close applied it.
+/// A segment or a changes file still ahead of the applied state needs an index.
 pub(crate) fn indexed(range: &Range, applied: u32) -> bool {
     match range {
         Range::Segment(_) => true,
@@ -318,7 +302,7 @@ pub(crate) fn rebuild(
 
 #[cfg(test)]
 mod tests {
-    use crate::state::index::{KeyLocation, latest, placed};
+    use crate::state::index::{KeyLocation, latest};
     use rpds::VectorSync;
 
     #[test]
@@ -374,16 +358,5 @@ mod tests {
         assert_eq!(latest(&places, 35), Some(&place(10, 20)));
         assert_eq!(latest(&places, 40), Some(&place(40, 45)));
         assert_eq!(latest(&places, 1000), Some(&place(70, 90)));
-    }
-
-    /// An executed range file's place joins a key's places in first-block order after a later
-    /// segment it does not replace, so the latest place at the range's end is the later one.
-    #[test]
-    fn execution_place_joins_in_first_block_order() {
-        let mut joined = VectorSync::new_sync().push_back(place(180, 180));
-        placed(&mut joined, &place(140, 140));
-        assert_eq!(joined.iter().copied().collect::<Vec<_>>(), [place(140, 140), place(180, 180)]);
-        assert_eq!(latest(&joined, 191), Some(&place(180, 180)));
-        assert_eq!(latest(&joined, 170), Some(&place(140, 140)));
     }
 }

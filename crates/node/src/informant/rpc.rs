@@ -67,9 +67,7 @@ pub(crate) struct Response {
     executing: Option<Executing>,
     drained: u32,
     applied: u32,
-    validated: Option<u32>,
     history: Option<History>,
-    refused: Option<u32>,
 }
 
 fn warp_progress(warp: &Warping) -> Option<Warp> {
@@ -91,6 +89,31 @@ fn warp_progress(warp: &Warping) -> Option<Warp> {
 }
 
 impl Response {
+    pub(crate) fn render(&self, uri: &url::Url) -> String {
+        format!(
+            "{} {}  running {}  observed {} ago\n\n\
+             Chain     best #{}  finalized #{}  {}\n\
+             Store     drained #{}  applied #{}\n\
+             {}\
+             {}\n\
+             {}\
+             Serving   RPC {}\n",
+            self.name.escape_debug(),
+            self.version.escape_debug(),
+            duration(self.uptime_ms),
+            duration(self.age_ms),
+            grouped(self.best),
+            grouped(self.finalized),
+            counted(u64::from(self.peers), "peer"),
+            grouped(self.drained),
+            grouped(self.applied),
+            self.history(),
+            self.progress(),
+            self.activity(),
+            uri,
+        )
+    }
+
     fn capture(status: &Status, at: Instant) -> Self {
         let info = &status.store.info;
         let target = status.target();
@@ -118,20 +141,14 @@ impl Response {
                 .map(|(block, since)| Executing { block, elapsed_ms: millis(at, since) }),
             drained: status.store.drained,
             applied: status.store.applied,
-            validated: status.store.validated,
             history: status.store.history.map(|history| History {
                 from: history.from,
                 to: history.to,
                 gap: history.gap,
             }),
-            refused: status
-                .execution
-                .as_ref()
-                .and_then(|status| status.slots.refused.iter().map(|refusal| refusal.block).min()),
         }
     }
 
-    /// The history line and a refused execution's, each present only with its fact.
     fn history(&self) -> String {
         let mut lines = String::new();
         if let Some(History { from, to, gap }) = self.history {
@@ -142,10 +159,6 @@ impl Response {
                 None => writeln!(lines, "complete"),
             }
             .expect("a String accepts every write");
-        }
-        if let Some(block) = self.refused {
-            writeln!(lines, "Refused   execution at #{}; a restart retries it", grouped(block))
-                .expect("a String accepts every write");
         }
         lines
     }
@@ -198,39 +211,6 @@ impl Response {
             write!(progress, "  {}", reason.escape_debug()).expect("a String accepts every write");
         }
         progress
-    }
-
-    pub(crate) fn render(&self, uri: &url::Url) -> String {
-        let mut store = format!(
-            "Store     drained #{}  applied #{}",
-            grouped(self.drained),
-            grouped(self.applied)
-        );
-        if let Some(validated) = self.validated {
-            write!(store, "  validated #{}", grouped(validated))
-                .expect("a String accepts every write");
-        }
-        format!(
-            "{} {}  running {}  observed {} ago\n\n\
-             Chain     best #{}  finalized #{}  {}\n\
-             {}\n\
-             {}\
-             {}\n\
-             {}\
-             Serving   RPC {}\n",
-            self.name.escape_debug(),
-            self.version.escape_debug(),
-            duration(self.uptime_ms),
-            duration(self.age_ms),
-            grouped(self.best),
-            grouped(self.finalized),
-            counted(u64::from(self.peers), "peer"),
-            store,
-            self.history(),
-            self.progress(),
-            self.activity(),
-            uri,
-        )
     }
 }
 
@@ -287,7 +267,6 @@ mod tests {
             warp,
             waiting: None,
             counts: crate::backfill::Counts::default(),
-            execution: None,
             executing: None,
             announced: None,
             disconnects: (0, None),
@@ -443,7 +422,6 @@ mod tests {
         };
         status.announced = Some(100);
         status.rate = Some(0.25);
-        status.store.validated = Some(42);
         status.executing = Some((1, started.instant + Duration::from_secs(8)));
         status.store.held =
             Some(shukuzo_store::ImportHold::Branch(shukuzo_store::BelowCommitted {
@@ -459,7 +437,8 @@ mod tests {
         assert_eq!(value["phase"], "sync");
         assert_eq!(value["rate"], 0.25);
         assert_eq!(value.get("eta_ms"), None);
-        assert_eq!(value["validated"], 42);
+        assert_eq!(value.get("validated"), None);
+        assert_eq!(value.get("refused"), None);
         assert_eq!(value["executing"], serde_json::json!({ "block": 1, "elapsed_ms": 5_000 }));
         assert!(
             value["reason"].as_str().unwrap().contains("#9 branches at #8 below committed #10")
@@ -467,7 +446,7 @@ mod tests {
         let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
         let rendered = response.render(&uri);
         assert!(
-            rendered.lines().any(|line| line == "Store     drained #0  applied #0  validated #42"),
+            rendered.lines().any(|line| line == "Store     drained #0  applied #0"),
             "{rendered}"
         );
         assert!(
@@ -489,7 +468,6 @@ mod tests {
             .insert(String::from("future_field"), serde_json::json!(123));
         let decoded: Response = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.uptime_ms, 13_000);
-        assert_eq!(decoded.validated, Some(42));
     }
 
     #[test]

@@ -31,7 +31,6 @@ pub(crate) fn configured(
     let config = crate::cli::configuration(
         &run,
         crate::cli::chain_spec(document).unwrap(),
-        core::num::NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();

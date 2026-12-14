@@ -91,29 +91,13 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                 )])
             })
             .collect();
-        // reason: the receiver's only state is at 6, the state after the last file's blocks.
-        let last: Vec<_> = states[4]
-            .iter()
-            .map(|(key, StorageBytes { hashed: _, bytes })| (key.clone(), bytes.clone()))
-            .collect();
-        let storage = if child {
-            sp_storage::Storage {
-                top: BTreeMap::new(),
-                children_default: std::collections::HashMap::from([(
-                    child_info.storage_key().to_vec(),
-                    sp_storage::StorageChild {
-                        data: last.into_iter().collect(),
-                        child_info: child_info.clone(),
-                    },
-                )]),
-            }
-        } else {
-            sp_storage::Storage {
-                top: last.into_iter().collect(),
-                children_default: Default::default(),
-            }
-        };
-        let receiver = crate::store::tests::warped(directory.path(), 6, storage);
+        let (receiver, storage) =
+            crate::store::tests::history::generated_store(directory.path(), None);
+        crate::store::tests::history::bootstrap(&receiver, storage);
+        crate::store::tests::history::extend(&receiver, receiver.chain().genesis().clone(), 6);
+        while receiver.core().facts().drained() < 6 {
+            crate::store::tests::drain(&receiver);
+        }
         let import = |kind: Kind, range: crate::file::Range, rows: &[crate::file::Row]| {
             let accepted = record(&receiver, &kind, range.clone(), rows);
             assert_eq!(accepted.range(), range.blocks());
@@ -197,6 +181,8 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
             crate::file::Range::Snapshot(3),
             &snapshot(&states[2], 3),
         );
+        // Reported writes start at 4. The predecessor snapshot at 3 supplies the base.
+        receiver.record_first_kept_test(4).unwrap();
         for block in [2, 3, 4, 5] {
             for (index, key) in keys.iter().enumerate() {
                 for _ in 0..2 {

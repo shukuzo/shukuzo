@@ -137,7 +137,6 @@ pub struct Service {
 pub struct Parts {
     pub client: Arc<Client>,
     pub backend: Arc<Store>,
-    pub genesis: Arc<Storage>,
     pub keystore_container: KeystoreContainer,
     pub import_queue: BasicQueue<Block>,
     pub transaction_pool: Arc<TransactionPool>,
@@ -237,7 +236,6 @@ pub const HEAP_PAGES: u32 = 60_000;
 /// spans its proof and entry files.
 pub const CACHE_BYTES: u64 = 256 << 20;
 
-pub const EXECUTION_CACHE_BYTES: usize = 4 << 20;
 pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
@@ -284,7 +282,7 @@ fn phase(config: &Configuration, phase: &str) -> Result<Option<HistogramTimer>, 
 }
 
 /// Shukuzo's executor for sc-cli's runtime settings, with `HEAP_PAGES`: `max_runtime_instances`
-/// calls at once (`execution::instances`) and `runtime_cache_size` runtimes kept.
+/// calls at once and `runtime_cache_size` runtimes kept.
 fn executor(
     config: &ExecutorConfiguration,
     cache_path: Option<&Path>,
@@ -615,7 +613,7 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
 
 struct Genesis {
     store: Arc<Store>,
-    storage: Arc<Storage>,
+    storage: Storage,
     commit: bool,
 }
 
@@ -626,7 +624,7 @@ impl BuildGenesisBlock<Block> for Genesis {
         let chain = self.store.chain();
         let mut operation = self.store.begin_operation()?;
         let root = operation.set_genesis_state(
-            Arc::unwrap_or_clone(self.storage),
+            self.storage,
             self.commit,
             chain.code().version().state_version(),
         )?;
@@ -720,18 +718,13 @@ pub fn new_partial(
     let mut task_manager =
         TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())?;
     let startup = Startup::new(&mut task_manager);
-    let genesis = Arc::new(genesis);
     let start = crate::history::start(config.network.sync_mode, &store, &config.data_path)
         .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let client = client(
         config,
         &store,
         Arc::clone(&store),
-        Genesis {
-            store: Arc::clone(&store),
-            storage: Arc::clone(&genesis),
-            commit: start.genesis(),
-        },
+        Genesis { store: Arc::clone(&store), storage: genesis, commit: start.genesis() },
         Box::new(startup.clone()),
     )?;
     let select_chain = LongestChain::new(Arc::clone(&store));
@@ -766,7 +759,6 @@ pub fn new_partial(
         parts: Parts {
             client,
             backend: store,
-            genesis,
             keystore_container,
             import_queue,
             transaction_pool,
@@ -845,7 +837,7 @@ fn build_pool(
 /// `rpc` replacing `state_queryStorage` and `state_queryStorageAt`, and
 /// `substrate-frame-rpc-system` merged, as Subtensor's `create_full` merges it
 /// (`node/src/rpc.rs:143`), under `config.rpc`'s servers, limits and unsafe-method policy; then
-/// GRANDPA's voter without a keystore. The closing, warp, history-execution, block-backfill and informant
+/// GRANDPA's voter without a keystore. The closing, warp, block-backfill and informant
 /// tasks end the store with their errors (`Store::end`). The store's pruning selects the SDK's JSON-RPC set.
 #[expect(
     clippy::result_large_err,
@@ -860,13 +852,11 @@ fn new_full(
     config: Configuration,
     parts: Parts,
     task_manager: &mut TaskManager,
-    history_executions: Option<core::num::NonZeroUsize>,
     process_start: &Moment,
 ) -> Result<(Arc<dyn NetworkService>, RpcHandlers, Shutdown), sc_service::Error> {
     let Parts {
         client,
         backend: store,
-        genesis,
         keystore_container,
         import_queue,
         transaction_pool,
@@ -931,7 +921,7 @@ fn new_full(
         peer_places,
     );
     // reason: one request-count database serves SDK block sync, the startup warp and every
-    // historical reception and backfill request.
+    // state reception and backfill request.
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(Arc::clone(&store), STATE_REQUEST_CACHE_BYTES)
             .map_err(|error| sc_service::Error::Application(Box::new(error)))?,
@@ -1122,7 +1112,7 @@ fn new_full(
             handle: warp_handle,
             announce: block_announce_protocol.clone(),
             service: Arc::clone(&network),
-            state: state_protocol.clone(),
+            state: state_protocol,
             parallel,
             requests: Arc::clone(&requests),
             blocks: Arc::clone(&downloader),
@@ -1151,37 +1141,6 @@ fn new_full(
                     warp_network,
                     (start, config.data_path.clone()),
                     warp_status,
-                ),
-            )
-            .boxed(),
-        );
-    }
-    let (executing, execution) = tokio::sync::watch::channel(None);
-    if let Some(slots) = history_executions {
-        let protocol = state_protocol;
-        spawn.spawn(
-            "history-executions",
-            Some("networking"),
-            supervised(
-                Arc::downgrade(&store),
-                "history-executions",
-                crate::execution::worker(
-                    Arc::clone(&store),
-                    crate::execution::worker::Setup {
-                        slots,
-                        genesis,
-                        sync: Arc::clone(&sync_service),
-                        clock: tokio::time::interval(Duration::from_secs(1)),
-                        config: client_config(&config, store.chain()),
-                    },
-                    crate::execution::worker::Wire {
-                        network: Arc::clone(&network),
-                        protocol,
-                        parallel,
-                        requests: Arc::clone(&requests),
-                    },
-                    sync_service.event_stream("history-executions"),
-                    executing,
                 ),
             )
             .boxed(),
@@ -1246,7 +1205,6 @@ fn new_full(
                 waiting,
                 counts,
                 warped,
-                execution,
                 head_executing,
             }),
         )
@@ -1381,12 +1339,10 @@ pub fn start(
     listeners: Listeners,
     config: Configuration,
     service: Service,
-    history_executions: Option<core::num::NonZeroUsize>,
     process_start: &Moment,
 ) -> Result<Started, StartFailure> {
     let Service { mut task_manager, parts } = service;
-    let started =
-        new_full(listeners, config, parts, &mut task_manager, history_executions, process_start);
+    let started = new_full(listeners, config, parts, &mut task_manager, process_start);
     match started {
         Ok((network, rpc, shutdown)) => Ok(Started { task_manager, network, rpc, shutdown }),
         Err(error) => Err(StartFailure { error, task_manager }),

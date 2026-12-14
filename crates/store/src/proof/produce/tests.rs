@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use either::Either;
 use parity_scale_codec::Encode as _;
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
+use sc_client_api::backend::{
+    Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
+};
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
+use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
 
 use crate::file;
@@ -239,87 +242,53 @@ fn an_interval_across_the_drained_block_derives_every_block() {
     }
 }
 
-/// An interval from an executed block below the warp target, whose Merkle file is a snapshot
-/// there, to the block above it commits to what each block's own values give, with that block
-/// first in the journals and then drained into its segment.
+/// The received snapshot and the first changed state give the same verified commitments
+/// with the change in the journals and in its drained segment.
 #[test]
 fn an_interval_across_a_snapshot_merkle_file_derives_every_block() {
-    use sp_storage::StateVersion;
-    use sp_trie::TrieConfiguration as _;
-
     let (key, written, later): (&[u8], _, _) = (b"joined", [5_u8; 40], [6_u8; 40]);
-    let (_directory, store, execution, headers, mut storage) =
-        crate::execution::tests::warped_window_with(None, Some((key, &written)));
-    let mut run = crate::execution::Run::new(std::sync::Arc::clone(&execution), 1 << 20).unwrap();
-    run.apply_raw(
-        headers[3].hash(),
-        crate::execution::tests::written_changes(&execution, &headers[2], key, &written),
-        StateVersion::V1,
-    )
-    .unwrap();
-    run.record().unwrap();
-    assert_eq!(store.validated().unwrap(), Some(3));
+    let (_directory, store, headers, mut storage) =
+        crate::store::tests::history::warped_window_with(None, Some((key, &written)));
     let _ = storage.top.insert(key.to_vec(), later.to_vec());
-    let root = sp_trie::LayoutV1::<sp_runtime::traits::BlakeTwo256>::trie_root(storage.top.clone());
+    let root = <sp_trie::LayoutV1<sp_runtime::traits::BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root(storage.top);
     let header = shukuzo_test_support::history::child(&headers[4], root);
     let signer =
         sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
     let proof = shukuzo_test_support::justification::justification(&header, &[signer], 1, 0);
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, headers[4].hash()).unwrap();
-    operation.update_storage(vec![(key.to_vec(), Some(later.to_vec()))], Vec::new()).unwrap();
-    operation
-        .set_block_data(
-            header.clone(),
-            Some(Vec::new()),
-            None,
-            Some(sp_runtime::Justifications::from((
-                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                proof.encode(),
-            ))),
-            sc_client_api::backend::NewBlockState::Final,
-        )
-        .unwrap();
-    store.commit_operation(operation).unwrap();
-    store.close_all().unwrap();
-    let ranges = || -> Vec<_> {
-        let merkle = file::Kind::Chain(file::Chain::Merkle);
-        let published = store.core().published.load_full();
-        published
-            .published
-            .catalogue
-            .range(&merkle, ..)
-            .map(|(_, kept)| kept.record().range.clone())
-            .collect()
-    };
-    let filed = ranges();
-    assert!(filed.contains(&file::Range::Snapshot(4)), "the warp target's file: {filed:?}");
-    assert!(store.core().facts().drained() < 5, "the last block lies in the journals");
-    assert!(
-        filed.iter().any(|range| *range != file::Range::Snapshot(4) && range.blocks().contains(&3)),
-        "the executed block's own file: {filed:?}"
+    crate::store::tests::history::replay(
+        &store,
+        &header,
+        vec![(key.to_vec(), Some(later.to_vec()))],
+        Some(&proof.encode()),
     );
-    let expected: Vec<_> = [&headers[3], &headers[4], &header]
+    store.close_all().unwrap();
+    let merkle = file::Kind::Chain(file::Chain::Merkle);
+    assert_eq!(
+        store.core().facts().catalogue.get(&(merkle.clone(), 4)).unwrap().record().range,
+        file::Range::Snapshot(4)
+    );
+    assert!(store.core().facts().drained() < 5, "the last block lies in the journals");
+    let expected = [&headers[4], &header]
         .into_iter()
         .map(|header| {
             let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-            assert_eq!(state.merkle().unwrap().root(), header.state_root);
-            state.merkle().unwrap().clone()
+            let values = state.merkle().unwrap();
+            assert_eq!(values.root(), header.state_root);
+            values.clone()
         })
-        .collect();
-    assert_ne!(expected[1], expected[2]);
+        .collect::<Vec<_>>();
+    assert_ne!(expected[0], expected[1]);
     let entries = BTreeSet::from([Entry::Main(Entry::of(key).into_owned())]);
-    proves(&store, 3..=5, &entries, &expected);
+    proves(&store, 4..=5, &entries, &expected);
     while store.core().facts().drained() < 5 {
         crate::store::tests::drain(&store);
     }
     store.close_all().unwrap();
-    let drained = ranges();
-    assert!(
-        drained.contains(&file::Range::Segment(5..=5)),
-        "the block above the warp target in its segment: {drained:?}"
+    assert_eq!(
+        store.core().facts().catalogue.get(&(merkle, 5)).unwrap().record().range,
+        file::Range::Segment(5..=5)
     );
-    proves(&store, 3..=5, &entries, &expected);
+    proves(&store, 4..=5, &entries, &expected);
 }
 
 /// `merkle` holds the first of `expected` and changes that derive each later one in turn.
@@ -787,4 +756,41 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     assert!(!files.contains(&file));
     assert!(files.contains(&replacement));
     assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
+}
+
+/// A state proof's finality path ends at a justified block at or above the proven one: a store
+/// whose finalized head carries no justification refuses to prove that head, and proves the
+/// justified block below it.
+#[test]
+fn a_proof_of_an_unjustified_head_refuses() {
+    let mut history = History::new(32, Vec::new());
+    let _ = history.commit(Vec::new(), Vec::new());
+    let store = &history.store;
+    let justified = store.info().finalized_number;
+    let head = store.header(store.info().finalized_hash).unwrap().unwrap();
+    let child = shukuzo_test_support::history::child(&head, head.state_root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, head.hash()).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(child.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    store.close_all().unwrap();
+    let keys = BTreeSet::from([sp_core::storage::well_known_keys::CODE.to_vec()]);
+    let refused = crate::proof::produce::point(store, child.number, None, &keys, None)
+        .expect_err("a proof whose finality path ends at an unjustified block");
+    assert!(
+        matches!(refused, crate::StoreError::UnknownJustification { block } if block == child.number),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.kind(),
+        crate::ErrorKind::Unavailable,
+        "the node holds no justification for the block yet"
+    );
+    let _ = crate::proof::produce::point(store, justified, None, &keys, None)
+        .unwrap()
+        .verify(store.chain(), &crate::store::tests::budget())
+        .unwrap();
 }

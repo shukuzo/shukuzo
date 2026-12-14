@@ -93,8 +93,6 @@ pub enum WarpError {
     /// The received state refused to read the target's `:code`; its message is attached, the
     /// only form the state's backend gives it in.
     ReadCode(String),
-    /// Receiving the target's state failed; the inner error says why.
-    Reception(Box<crate::execution::ExecutionError>),
     /// The hash files do not record block `number` as the block above it names it.
     Records {
         /// The block's number.
@@ -136,7 +134,6 @@ impl fmt::Display for WarpError {
                  proved; start again once they follow the chain past it"
             ),
             Self::ReadCode(message) => write!(f, "state read failed: {message}"),
-            Self::Reception(source) => fmt::Display::fmt(source, f),
             Self::Records { number } => {
                 write!(f, "the hash files do not record block #{number} as its child names it")
             }
@@ -157,7 +154,6 @@ impl error::Error for WarpError {
             Self::Fetch(source) => error::Error::source(source),
             Self::History(source) => Some(source),
             Self::Import { number: _, hash: _, source } => Some(&**source),
-            Self::Reception(source) => error::Error::source(&**source),
             Self::Store(source) => error::Error::source(&**source),
             Self::Task(source) => Some(source),
             Self::Foreign { path: _ }
@@ -170,12 +166,6 @@ impl error::Error for WarpError {
             | Self::Unrecorded { number: _ }
             | Self::Untargeted => None,
         }
-    }
-}
-
-impl From<Box<crate::execution::ExecutionError>> for WarpError {
-    fn from(source: Box<crate::execution::ExecutionError>) -> Self {
-        Self::Reception(source)
     }
 }
 
@@ -1157,12 +1147,7 @@ pub(crate) async fn receive(
                 hash,
                 progress: *shown.borrow(),
             }));
-            if reception
-                .run(&network.requests, &mut peers, &mut woken, &|| false)
-                .await
-                .map_err(Box::new)?
-                == Ran::Complete
-            {
+            if reception.run(&network.requests, &mut peers, &mut woken).await? == Ran::Complete {
                 return Ok::<_, WarpError>(());
             }
             let _ = status.send_replace(Some(Warping::Waiting { number, hash }));

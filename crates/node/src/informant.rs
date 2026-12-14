@@ -147,7 +147,6 @@ pub(crate) struct Status {
     warp: Option<Warping>,
     waiting: Option<u32>,
     counts: crate::backfill::Counts,
-    execution: Option<Arc<crate::execution::worker::Status>>,
     /// The head block currently executing and when execution started, absent when idle.
     executing: Option<(u32, Instant)>,
     /// The highest block a peer announced, whether or not the store holds it.
@@ -241,8 +240,6 @@ pub(crate) struct Params {
     pub counts: tokio::sync::watch::Receiver<crate::backfill::Counts>,
     /// The warp under way.
     pub warped: tokio::sync::watch::Receiver<Option<Warping>>,
-    /// The execution worker's status.
-    pub execution: tokio::sync::watch::Receiver<Option<Arc<crate::execution::worker::Status>>>,
     /// The head block currently executing and when execution started.
     pub head_executing: crate::prepared::HeadExecuting,
 }
@@ -264,7 +261,6 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
         waiting,
         counts,
         warped,
-        execution,
         head_executing,
     } = params;
     let mut imports = client.import_notification_stream().fuse();
@@ -298,7 +294,6 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     warp: warped.borrow().clone(),
                     waiting: *waiting.borrow(),
                     counts: *counts.borrow(),
-                    execution: execution.borrow().clone(),
                     executing: *head_executing.borrow(),
                     announced: announced.borrow().map(|(_, height)| height),
                     disconnects: disconnects.borrow().clone(),
@@ -366,7 +361,6 @@ struct Informant {
     stated: Instant,
     backfill: Option<(Instant, u32)>,
     counts: Option<(Instant, crate::backfill::Counts)>,
-    execution: Option<Arc<crate::execution::worker::Status>>,
     disconnects: u64,
     /// The block backfill waits for a peer to serve, and since when.
     waiting: Option<(u32, Instant)>,
@@ -396,7 +390,6 @@ impl Informant {
             stated: started,
             backfill: None,
             counts: None,
-            execution: None,
             disconnects: 0,
             waiting: None,
             warp_waiting: None,
@@ -447,7 +440,6 @@ impl Informant {
         addresses: impl FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>),
     ) {
         self.disconnected(status);
-        self.execution(status.execution.as_ref());
         let Moment { instant: at, wall } = status.at;
         let stage = status.stage();
         let phase = stage.phase();
@@ -706,26 +698,6 @@ impl Informant {
             .emit();
             self.counts = Some((at, *counts));
         }
-    }
-
-    fn execution(&mut self, status: Option<&Arc<crate::execution::worker::Status>>) {
-        let Some(status) = status else {
-            self.execution = None;
-            return;
-        };
-        if self.execution.as_deref() == Some(status.as_ref()) {
-            return;
-        }
-        event::Execution::Status {
-            validated: status.validated,
-            trust: status.trust,
-            paused: status.paused,
-            receiving: status.slots.receiving,
-            running: status.slots.running,
-            waiting: status.slots.waiting,
-        }
-        .emit();
-        self.execution = Some(Arc::clone(status));
     }
 
     /// Authenticated block progress behind the warp target, independent of head growth.

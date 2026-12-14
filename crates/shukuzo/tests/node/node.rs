@@ -1,6 +1,6 @@
 //! The binary's configuration and store of an in-process node.
 
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 use core::pin::Pin;
 use std::ffi::OsString;
 use std::path::Path;
@@ -21,9 +21,6 @@ pub(crate) fn run<Test: Future<Output = ()>>(test: Test) {
         .unwrap()
         .block_on(shukuzo_test_utils::wait::completed("the node test completes", test));
 }
-
-/// The parallelism an in-process node's configuration is derived for.
-const PARALLELISM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// A service command line as the binary parses it, and the file range length of its store.
 pub(crate) struct Command {
@@ -72,13 +69,8 @@ pub(crate) fn configuration(
     let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("service command")
     };
-    let mut config = cli::configuration(
-        &run,
-        cli::chain_spec(document).unwrap(),
-        PARALLELISM,
-        Handle::current(),
-    )
-    .unwrap();
+    let mut config =
+        cli::configuration(&run, cli::chain_spec(document).unwrap(), Handle::current()).unwrap();
     config.network.boot_nodes = run.bootnodes.clone();
     config.network.min_peers_to_start_warp_sync = Some(1);
     let blocks_per_file = NonZeroU32::new(blocks_per_file).unwrap();
@@ -187,7 +179,6 @@ impl Running {
             crate::rpc::rpc_listeners(&config),
             config,
             service,
-            None,
             &service::Moment::now(),
         )
         .map_err(|failure| failure.error)

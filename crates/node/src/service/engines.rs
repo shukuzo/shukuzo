@@ -538,4 +538,12 @@ fn aura_verifier(client: &Arc<Client>) -> Arc<dyn Verifier<Block>> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub(crate) mod tests {
+    /// The BABE engines `engines` built, and whether they selected the live chain's.
+    pub(crate) fn constructions(engines: &crate::service::engines::Engines) -> (usize, bool) {
+        (
+            engines.counts.counted(crate::probe::Site::BabeBuilt),
+            engines.counts.counted(crate::probe::Site::BabeChained) > 0,
+        )
+    }
+}

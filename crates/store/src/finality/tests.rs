@@ -451,8 +451,7 @@ fn count(store: &Store) -> u64 {
     store.core().db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap()
 }
 
-/// A chain file's range lies inside one file range; historical execution records a range that
-/// ends where its execution stopped, so the range need not reach the file range's end.
+/// A chain file may end inside its file range but cannot cross its boundary.
 #[test]
 fn chain_files_lie_inside_one_file_range() {
     let (forks, _) = history(4095);

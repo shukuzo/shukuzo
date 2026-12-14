@@ -108,7 +108,7 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, None, started)
+        service::start(rpc_listeners(&config), config, partial, started)
             .map_err(|failure| failure.error)
             .unwrap();
     let tasks = Arc::new(parking_lot::Mutex::new(tasks));
@@ -2926,7 +2926,10 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
             )
             .await;
         assert!(
-            response["error"]["message"].as_str().unwrap().contains("State not yet validated"),
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("State already discarded for {:?}", header.hash())),
             "{response}"
         );
     }

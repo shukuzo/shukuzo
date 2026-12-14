@@ -1,16 +1,17 @@
-use crate::file::{self, Kind};
-use crate::pruning::Pruning;
-use crate::store::{FILES, REPLAY_FILES};
-use crate::{Store, StoreError, code};
-use redb::{ReadableDatabase as _, ReadableTable};
-
 use core::ops::{Bound, RangeInclusive};
-use shukuzo_core::merkle::Entry;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
+
+use redb::{ReadableDatabase as _, ReadableTable as _};
+use shukuzo_core::merkle::Entry;
+use sp_storage::well_known_keys;
+
+use crate::file::{self, Kind};
+use crate::pruning::Pruning;
+use crate::store::{FILES, REPLAY_FILES};
+use crate::{Store, StoreError, code};
 
 const PRUNE_SELECTIONS: usize = 2;
 
@@ -54,18 +55,6 @@ fn first_body(store: &Store, published: &crate::store::Published) -> u32 {
         Some(leased) => bodies.min(leased),
         None => bodies,
     }
-}
-
-/// The blocks from `start`, the window's first, that validation has yet to execute, as the range
-/// whose changes files [`unrequired`] keeps: execution reads their bodies, whatever the count of
-/// bodies.
-fn unexecuted(published: &crate::store::Published, start: u32) -> Option<RangeInclusive<u32>> {
-    let hidden = published.unvalidated.as_ref()?;
-    let first = (*hidden.start()).max(start);
-    if first > *hidden.end() {
-        return None;
-    }
-    Some(first.saturating_sub(1)..=*hidden.end())
 }
 
 /// `window` from the lowest block the SDK client pins, where that is lower.
@@ -128,9 +117,6 @@ type Runs = Vec<(
 
 /// The block ranges of each index entry.
 type Ranges = BTreeMap<Entry, Vec<RangeInclusive<u32>>>;
-
-/// The waiting records of the pending table, each with its key.
-type Waiting = Vec<((Kind, u32), file::Record)>;
 
 /// A file the selection removes from the catalogue.
 struct Removal {
@@ -197,10 +183,9 @@ fn require_sources(
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
     occurrence: crate::import::index::identity::Occurrence,
 ) {
-    let code = Entry::Main(Entry::of(CODE).into_owned());
-    let children = Entry::Main(
-        Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
-    );
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
+    let children =
+        Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned());
     let child_roots = sources.keys().any(|entry| matches!(entry, Entry::Child(_)))
         && !sources.contains_key(&children);
     for range in ranges {
@@ -275,18 +260,6 @@ fn retains(
             unreachable!("the kind seek skips Block and Open before visiting candidates")
         }
     }
-}
-
-/// Whether an abandoned execution has waiting records below `start`. They leave even when the
-/// catalogue loses no row, so the selection proceeds to its transaction for them alone.
-fn has_abandoned(store: &Store, start: u32) -> Result<bool, StoreError> {
-    let current = store.core().db.begin_read()?;
-    Ok(!abandoned(
-        &current.open_table(crate::store::PENDING)?,
-        &current.open_table(crate::execution::EXECUTED)?,
-        start,
-    )?
-    .is_empty())
 }
 
 /// The derivation of each removed changes file of a main or child entry, and `None` for the
@@ -423,7 +396,7 @@ fn replay_floors(
         };
         // A key transition compares two declarations. The private parent state uses the
         // code that executed it, which comes from the state before that parent.
-        let at = if matches!(entry, Entry::Main(key) if key.bytes() == CODE) {
+        let at = if matches!(entry, Entry::Main(key) if key.bytes() == well_known_keys::CODE) {
             last.min(parent.saturating_sub(1))
         } else {
             last
@@ -559,7 +532,6 @@ fn selected(
         return settled(store, revision, start);
     }
     let bodies = first_body(store, &published.published);
-    let unexecuted = unexecuted(&published.published, start);
     let read = &published.read;
     let closing = crate::close::start_at(
         read,
@@ -579,13 +551,13 @@ fn selected(
     // reason: code prerequisites, the SDK `RuntimeCode` pair `:code` and `:heappages`, keep their
     // sources and code history for every kept block and its execution parent, never merkle files
     // solely for themselves.
-    let runtime_code = [CODE, HEAP_PAGES].map(|key| Entry::Main(Entry::of(key).into_owned()));
+    let runtime_code = [well_known_keys::CODE, well_known_keys::HEAP_PAGES]
+        .map(|key| Entry::Main(Entry::of(key).into_owned()));
     let floors = snapshot_floors(store, &published, start, bodies, closing, head)?;
     let (mut remove, indices) = removals(&files, start, bodies, &floors, &runtime_code, closing);
     crate::probe::reach(crate::probe::Site::PruneSelected(crate::probe::Seen(store)));
-    let abandons = has_abandoned(store, start)?;
     // Dependencies are prepared before excluding file readers; the revision is checked below.
-    if remove.is_empty() && !abandons {
+    if remove.is_empty() {
         return settled(store, revision, start);
     }
     let (mut required, merged) = typed_requirements(store, &indices, prepared)?;
@@ -602,9 +574,6 @@ fn selected(
         ranges.push(code..=head);
         coalesce(ranges);
     }
-    if let Some(unexecuted) = unexecuted {
-        required.entry(Entry::Extrinsics).or_insert(Vec::new()).push(unexecuted);
-    }
     let merkle = merkle_ranges(&files, &mut required, merged, &runtime_code);
 
     remove.retain(|removal| unrequired(removal, &required, &merkle));
@@ -618,7 +587,7 @@ fn selected(
     if store.core().published.load().published.revision != revision {
         return retired(store, &files_guard).map(|()| None);
     }
-    if remove.is_empty() && !abandons && replay.hidden.is_empty() {
+    if remove.is_empty() && replay.hidden.is_empty() {
         return retired(store, &files_guard).map(|()| Some(start));
     }
     // reason: the captured catalogue owns the selected identities, which retire only once the
@@ -770,7 +739,7 @@ fn commit_removal(
     let write = store.core().db.begin_write()?;
     let mut catalogue_revision = write.open_table(crate::store::CATALOGUE_REVISION)?;
     crate::store::catalogue_changed(&mut catalogue_revision)?;
-    // reason: a pass removing only waiting records or bodies leaves the state floor in place.
+    // reason: removing only bodies leaves the state floor in place.
     // A later pass can select below the recorded floor under a lease.
     if let Some(floor) = floor {
         let _ =
@@ -791,14 +760,13 @@ fn commit_removal(
             next.catalogue.get(&key).is_some_and(|row| row.record().file.hash().0 == hash)
         })?;
     }
-    let abandoned = prune_code_history(store, &write, &next, remove, start)?;
+    prune_code_history(store, &write, &next, remove)?;
     drop(catalogue_revision);
     store.commit_flushed(write, next)?;
     drop((claim, writing));
     for identity in retiring {
         identity.retire();
     }
-    unlink(store, abandoned)?;
     retired(store, files_guard)?;
     Ok(Some(start))
 }
@@ -895,31 +863,18 @@ fn record_retirements(
     Ok(())
 }
 
-/// Removes the waiting records below `start` and the code identities and heap pages that no
-/// kept file, waiting record or removal names, and returns the hashes of the removed records.
+/// Retire code and heap identities when their last source leaves.
 fn prune_code_history(
     store: &Store,
     write: &redb::WriteTransaction,
     next: &crate::store::Published,
     remove: &[Removal],
-    start: u32,
-) -> Result<BTreeSet<sp_core::H256>, StoreError> {
-    let mut pending = write.open_table(crate::store::PENDING)?;
-    let abandoned = abandoned(&pending, &write.open_table(crate::execution::EXECUTED)?, start)?;
-    for (key, _) in &abandoned {
-        let _ = pending.remove(key)?;
-    }
-    let mut waiting = Vec::new();
-    for row in pending.iter()? {
-        let (key, record) = row?;
-        waiting.push((key.value().0, record.value().range));
-    }
-    drop(pending);
+) -> Result<(), StoreError> {
+    let removed = remove.iter().map(|removal| (&removal.kind, &removal.range));
     let forgotten = code::history::prune::<code::history::CodeHash>(
         &mut write.open_table(code::history::IDENTITIES)?,
         &next.catalogue,
-        &waiting,
-        removed(remove, &abandoned),
+        removed.clone(),
     )?;
     // reason: facts of code run before a block recorded it go unused with no identity deleted.
     crate::runtime::follow_code(write, store)?;
@@ -929,10 +884,9 @@ fn prune_code_history(
     let _ = code::history::prune::<code::history::HeapPages>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,
         &next.catalogue,
-        &waiting,
-        removed(remove, &abandoned),
+        removed,
     )?;
-    Ok(abandoned.into_iter().map(|(_, record)| record.file.hash()).collect())
+    Ok(())
 }
 
 /// Whether no kept history reads `removal`: neither the `required` ranges of its entry nor the
@@ -997,17 +951,6 @@ fn replay_retains(
     }
 }
 
-/// The kind and range of each file and waiting record a pass removes.
-fn removed<'removals>(
-    remove: &'removals [Removal],
-    abandoned: &'removals [((Kind, u32), file::Record)],
-) -> impl Iterator<Item = (&'removals Kind, &'removals file::Range)> {
-    remove
-        .iter()
-        .map(|removal| (&removal.kind, &removal.range))
-        .chain(abandoned.iter().map(|((kind, _), record)| (kind, &record.range)))
-}
-
 /// Removes the content-named files of the store's directory that [`unlink`] finds unreferenced:
 /// those a crash between a recording or removal transaction and its file operations leaves, and
 /// replaced files a pin kept.
@@ -1040,46 +983,7 @@ fn regular(kind: fs::FileType) -> bool {
     !(kind.is_dir() || kind.is_symlink() || special)
 }
 
-/// The waiting records pruning removes: a waiting record is abandoned iff the blocks that the
-/// waiting records and executed ranges join to its own without a gap end below the window's
-/// first block `start`. An execution's waiting records form one such interval, based at its
-/// starting state and joined by the ranges it executed, so they leave all together, once
-/// validation, which starts at the window, can no longer join any of them; while any reaches the
-/// window every one stays, since a later record reads the unchanged entries of the earlier ones,
-/// and once they join, the view's pruning keeps what the window reads.
-fn abandoned(
-    pending: &impl ReadableTable<(Kind, u32), file::Record>,
-    executed: &impl ReadableTable<u32, u32>,
-    start: u32,
-) -> Result<Waiting, StoreError> {
-    let mut rows = Vec::new();
-    for row in pending.iter()? {
-        let (key, record) = row?;
-        rows.push((key.value(), record.value()));
-    }
-    let mut joined: Vec<_> = rows
-        .iter()
-        .map(|(_, record)| record.range.blocks())
-        .chain(
-            crate::execution::validation::ranges(executed)?
-                .into_iter()
-                .map(|(first, end)| first..=end),
-        )
-        .collect();
-    coalesce(&mut joined);
-    Ok(rows.into_iter().filter(|(_, record)| ends_below(&joined, record, start)).collect())
-}
-
-/// Whether the run of `joined` that holds `record`'s first block ends below `start`.
-fn ends_below(joined: &[RangeInclusive<u32>], record: &file::Record, start: u32) -> bool {
-    let first = *record.range.blocks().start();
-    let joining = joined.partition_point(|blocks| *blocks.start() <= first);
-    joining.checked_sub(1).and_then(|at| joined.get(at)).is_some_and(|blocks| *blocks.end() < start)
-}
-
-/// Unlinks each of `files` that no files-table or pending row or pin names: the one rule by which
-/// a kept file leaves the directory, whether pruning abandoned a pending record, its identity
-/// retired or a crash left it unreferenced. A packed file holds
+/// Unlinks files that no catalogue row or pin names. A packed file holds
 /// the regions of several rows, so it leaves only with the last row naming it. Only a removal
 /// changes the directory's names, so only a removal syncs it. No files, no read.
 pub(crate) fn unlink(
@@ -1092,11 +996,9 @@ pub(crate) fn unlink(
     }
     let read = store.core().db.begin_read()?;
     let mut referenced = BTreeSet::new();
-    for table in [FILES, crate::store::PENDING] {
-        for row in read.open_table(table)?.iter()? {
-            let (_, file) = row?;
-            let _ = referenced.insert(file.value().file.hash());
-        }
+    for row in read.open_table(FILES)?.iter()? {
+        let (_, file) = row?;
+        let _ = referenced.insert(file.value().file.hash());
     }
     drop(read);
     {

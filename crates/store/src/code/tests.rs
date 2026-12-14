@@ -702,10 +702,8 @@ fn code_identity_reads_code_history_only() {
         shukuzo_core::memory::Charge::default(),
     )
     .unwrap();
-    let (sources, _charge) =
-        crate::code::history::sources(&store, 4092..=4092, Some(&proof), None).unwrap();
     assert_eq!(
-        sources[0].1.as_ref().unwrap().value.hash(),
+        crate::code::history::tests::resolved_hash(&store, 4092, &proof),
         crate::code::history::hash(&codes[1]),
         "a caller proof does not replace a held state's code identity"
     );
@@ -1627,16 +1625,14 @@ fn historical_storage_hash_refuses_a_missing_code_identity() {
     assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
 }
 
-/// Equal starting snapshots published in block order and a differing one joining between them
-/// keep the upper snapshot's row, so the states it bounds keep its value: equal values across
-/// unjoined history are not continuity.
+/// A code recorded between two equal snapshots preserves the later snapshot's value.
 #[test]
-fn code_snapshots_bound_unjoined_history() {
-    bound_unjoined::<CodeHash>(Some(H256::repeat_byte(1)), Some(H256::repeat_byte(2)));
-    bound_unjoined::<HeapPages>(None, Some(1024));
+fn code_snapshots_bound_intervening_changes() {
+    bound_changes::<CodeHash>(Some(H256::repeat_byte(1)), Some(H256::repeat_byte(2)));
+    bound_changes::<HeapPages>(None, Some(1024));
 }
 
-fn bound_unjoined<F: Family>(outer: Option<F::Identity>, middle: Option<F::Identity>)
+fn bound_changes<F: Family>(outer: Option<F::Identity>, middle: Option<F::Identity>)
 where
     F::Identity: core::fmt::Debug,
 {

@@ -91,11 +91,7 @@ pub(crate) struct WarpHistory {
 pub(crate) const OPEN: u8 = 2;
 /// `metadata` key of the first history point, set by bootstrap or state import.
 pub(crate) const FIRST: u8 = 3;
-/// `metadata` key of the first block whose state the store keeps in full: genesis or the block
-/// whose state it imported, written in the transaction importing that state, and lowered when
-/// backfill has closed the warp target's file range to the first block from which the held files
-/// hold every entry the merkle values name through the target. Range publication alone supplies
-/// no committed starting state.
+/// First block of the complete state history, recorded at bootstrap or state import.
 pub(crate) const COMPLETE: u8 = 4;
 /// Contiguous authenticated ancestry below the warp target; only ancestry admission lowers it.
 pub(crate) const LOWEST: u8 = 5;
@@ -109,10 +105,8 @@ pub(crate) const SNAPSHOT: u8 = 7;
 pub(crate) const IMPORT_HEAD: u8 = 8;
 /// Lowest block whose justification backfill can settle from the authenticated warp fold.
 pub(crate) const JUSTIFICATION_FLOOR: u8 = 9;
-/// Starting state of the live head. Historical executions cannot make higher independent
-/// ranges visible until their executed prefix joins from the history start.
+/// Starting state of the live head.
 pub(crate) const HISTORY_HEAD: u8 = 10;
-pub(crate) const VALIDATED: u8 = 11;
 /// `metadata` key of the count of commits that appended proofs to finalized blocks. Each such
 /// proof records the count its commit advanced to, and a capture selects the proofs at or below the
 /// count it captured; drains and closings never advance it, so a proof's record depends on the
@@ -133,11 +127,6 @@ pub(crate) const FILES: TableDefinition<'_, (Kind, u32), Record> = TableDefiniti
 /// Retired catalogue identities, held for the private predecessor or awaiting catalogue deletion.
 pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; HASH_LEN]> =
     TableDefinition::new("replay_files");
-/// An execution's records below the warp target whose last block is above the validated prefix:
-/// their history is not yet continuous with the store's, so no publication names them. The transaction that advances
-/// the validated prefix through a record's last block moves it to [`FILES`].
-pub(crate) const PENDING: TableDefinition<'_, (Kind, u32), Record> =
-    TableDefinition::new("pending");
 /// The store's two heads by [`COMMITTED`] and [`FINALIZED`], each a number and hash: the
 /// finalized head is at or below the committed one, and absent while GRANDPA's fold stands at its
 /// first hard fork.
@@ -464,7 +453,7 @@ impl FinalHead {
 }
 
 /// The last block whose data the store committed, at or above the [`FinalHead`]: the extent
-/// closing, execution and import work over.
+/// closing and import work over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommittedHead {
     number: u32,
@@ -526,26 +515,49 @@ pub(crate) struct Published {
     /// The state database's snapshot after its last applied range, which only a close's record
     /// replaces.
     pub view: Arc<view::View>,
-    /// The last block of the contiguous validated execution prefix.
-    pub validated: Option<u32>,
-    /// The blocks below the history head that validation has not reached.
-    pub unvalidated: Option<RangeInclusive<u32>>,
     /// The first block whose state the store keeps in full.
     pub complete: Option<u32>,
     /// The lowest authenticated block recorded by this commit.
     pub lowest: Option<u32>,
-    /// The pruning window through the committed head, before the SDK client's pins lower it.
-    pub window: Option<RangeInclusive<u32>>,
     /// The first block the requested window reaches, before pins or [`Self::first_kept`] bound it.
     pub requested_first: Option<u32>,
     /// The recorded lower bound of [`Self::states`], the commit's metadata row [`FIRST_KEPT`].
     /// A removal or an open narrowing the window raises it, so reopening never restores history
-    /// below it. The recorded components of [`Self::states`] decide which blocks are kept;
+    /// below it. The interval of [`Self::states`] decides which blocks are kept;
     /// pins and leases affect removal, without changing this publication's readable blocks.
     pub first_kept: u32,
 }
 
 impl Published {
+    /// The complete state history through the requested head, clipped by recorded removals.
+    pub(crate) fn states(&self, head: u32) -> Option<RangeInclusive<u32>> {
+        let start = self.complete?.max(self.first_kept);
+        let end = head.min(self.committed?.number());
+        if start > end {
+            return None;
+        }
+        Some(start..=end)
+    }
+
+    /// The imported state has no transition into it. Genesis records its initial writes.
+    pub(crate) fn first_write(&self) -> u32 {
+        let first = match self.complete {
+            Some(base) if base != 0 => base.saturating_add(1),
+            Some(_) | None => 0,
+        };
+        self.first_kept.max(first)
+    }
+
+    /// The retained writes, excluding a non-genesis starting state.
+    pub(crate) fn writes(&self, head: u32) -> Option<RangeInclusive<u32>> {
+        let end = *self.states(head)?.end();
+        let first = self.first_write();
+        if first > end {
+            return None;
+        }
+        Some(first..=end)
+    }
+
     fn empty(
         read: &ReadTransaction,
         chain: &Chain,
@@ -571,11 +583,8 @@ impl Published {
             catalogue: Catalogue::new_sync(),
             indexes: crate::state::index::Indexes::new(),
             view,
-            validated: None,
-            unvalidated: None,
             complete: None,
             lowest: None,
-            window: None,
             requested_first: None,
             first_kept: 0,
         })
@@ -618,35 +627,6 @@ impl Published {
         Ok(())
     }
 
-    /// The complete-state interval and the validated component, bounded below by
-    /// [`Self::first_kept`] and above by `head`, ascending and disjoint. Every storage entry is kept
-    /// at each of them; one holding no value there is absent.
-    pub(crate) fn states(&self, head: u32) -> Vec<RangeInclusive<u32>> {
-        let validated = self
-            .validated
-            .and_then(|end| crate::state::kept::start(self, end).map(|start| start..=end));
-        let complete = self.complete.map(|start| start..=head);
-        let mut kept: Vec<_> = [validated, complete]
-            .into_iter()
-            .flatten()
-            .map(|range| (*range.start()).max(self.first_kept)..=(*range.end()).min(head))
-            .filter(|range| !range.is_empty())
-            .collect();
-        prune::coalesce(&mut kept);
-        kept
-    }
-
-    /// The first retained write in the connected component that serves `block`.
-    pub(crate) fn first_write(&self, block: u32) -> u32 {
-        let base = crate::state::kept::base(self, block)
-            .or_else(|| crate::state::kept::history(&self.catalogue, block));
-        let first = match base {
-            Some(base) if base != 0 => base.saturating_add(1),
-            Some(_) | None => 0,
-        };
-        self.first_kept.max(first)
-    }
-
     /// Refuses `blocks` unless [`Self::states`] through the finalized `head` holds every one of
     /// them.
     pub(crate) fn require_states(
@@ -654,7 +634,7 @@ impl Published {
         blocks: &RangeInclusive<u32>,
         head: &Finalized,
     ) -> Result<(), StoreError> {
-        availability::require_kept(&self.states(head.header().number), blocks)
+        availability::require_kept(self.states(head.header().number).as_slice(), blocks)
     }
 
     /// Records `record` at `key` with its identity; the caller holds the files lock.
@@ -1303,7 +1283,7 @@ pub(crate) struct Core {
     pub directory: PathBuf,
     /// After Store.closing and before Core.writing. Shared while capturing readers' facts and
     /// leases and while a drain mints its file's identity; exclusive while
-    /// closing, pruning or execution recording record or remove files. States and per-call
+    /// closing and pruning record or remove files. States and per-call
     /// readers never take it: their publications own the identities they read.
     pub files: RwLock<()>,
     /// The last installed publication. A failed commit installs nothing, so reads go through the
@@ -1646,14 +1626,14 @@ impl Core {
         metadata: &impl ReadableTable<u8, u32>,
     ) -> Result<(), StoreError> {
         published.appended = self::metadata(metadata, APPENDED)?;
-        published.validated = metadata.get(VALIDATED)?.map(|row| row.value());
-        published.unvalidated = unvalidated(metadata, published.validated)?;
         published.complete = metadata_row(metadata, COMPLETE)?;
+        if published.complete.is_some() {
+            let _ = self::metadata(metadata, HISTORY_HEAD)?;
+        }
         published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
         published.requested_first =
             published.finalized().map(|head| prune::first(&head, self.pruning.states, 0));
         published.first_kept = self::metadata(metadata, FIRST_KEPT)?;
-        published.window = prune::committed(published, self.pruning.states);
         Ok(())
     }
 
@@ -1680,10 +1660,7 @@ impl Core {
         Ok(())
     }
 
-    /// `published` with an execution's own pending records, which only that execution reads:
-    /// its index derivation reads its parent state, which those records hold, through it. It is
-    /// never installed, and drops with the recording that made it. The caller holds the files
-    /// lock, so a fresh read of the chain database holds `published`'s catalogue.
+    /// A private publication for bootstrap or recovery, never installed for readers.
     pub(crate) fn executing(&self, published: Published) -> Result<Arc<Committed>, StoreError> {
         let commit = self.identifier()?;
         Ok(Arc::new(self.publication(published, commit, self.db.begin_read()?)?))
@@ -1752,7 +1729,6 @@ pub struct Store {
         reason = "the tree lowers the pin and the store reads it, on different threads"
     )]
     lowest_pin: Arc<AtomicU64>,
-    validation: arc_swap::ArcSwapOption<crate::execution::validation::Check>,
     /// The histograms of the registry the store opened with, none without one.
     metrics: Option<Metrics>,
 }
@@ -1822,11 +1798,9 @@ macro_rules! chain_tables {
         $required($transaction, PRUNING)?;
         $required($transaction, CHAIN)?;
         $required($transaction, CATALOGUE_REVISION)?;
-        $required($transaction, crate::execution::EXECUTED)?;
         $required($transaction, DRAINED)?;
         $required($transaction, FILES)?;
         $required($transaction, REPLAY_FILES)?;
-        $required($transaction, PENDING)?;
         $required($transaction, RESUME)?;
         $required($transaction, KEY_LOOKUP)?;
         $required($transaction, crate::ethereum::OCCURRENCES)?;
@@ -2022,6 +1996,9 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
         open_required(held, runtime::DURATIONS)?;
     }
     open_required(held, code::declared::DECLARATIONS)?;
+    // Unmigrated stores may still contain these tables until the format freeze.
+    let retired = ["executed", "pending"];
+    held.names.extend(retired.map(String::from));
     undeclared(
         read,
         &inventory.names,
@@ -2187,7 +2164,6 @@ type RawRecord = Stored<StoredRecord>;
 type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
 
 const RAW_FILES: RawCatalogue = TableDefinition::new("files");
-const RAW_PENDING: RawCatalogue = TableDefinition::new("pending");
 /// [`REPLAY_FILES`] with its kinds in their stored representation.
 const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; HASH_LEN]> =
     TableDefinition::new("replay_files");
@@ -2286,7 +2262,6 @@ fn open_database(
 ) -> Result<Opened, StoreError> {
     let staged = matches!(admitted, Admitted::Staged(_));
     let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
-    // reason: the execution discards each damaged checkpoint when it starts.
     let admission::Existing {
         db: inspected,
         state: inspected_state,
@@ -2295,7 +2270,6 @@ fn open_database(
         chain: identity,
         pruning: stored,
         files,
-        damaged: _,
     } = *admitted;
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
     drop((read, inspected, inspected_state));
@@ -2345,17 +2319,8 @@ fn reading(
     admitted: admission::Existing,
     request: crate::chain::Request,
 ) -> Result<Opened, StoreError> {
-    // reason: a reader runs no execution; the node's discards each damaged checkpoint.
-    let admission::Existing {
-        db,
-        state,
-        read,
-        version,
-        chain: identity,
-        pruning: stored,
-        files,
-        damaged: _,
-    } = admitted;
+    let admission::Existing { db, state, read, version, chain: identity, pruning: stored, files } =
+        admitted;
     if version < crate::format::STORE {
         return Err(StoreError::UpgradePending { found: version });
     }
@@ -2685,23 +2650,6 @@ pub(crate) fn write_metadata(
     Ok(())
 }
 
-/// The blocks below the history head in `table` after the validated prefix ending at `validated`.
-fn unvalidated(
-    table: &impl ReadableTable<u8, u32>,
-    validated: Option<u32>,
-) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-    let head = match table.get(HISTORY_HEAD)?.map(|row| row.value()) {
-        Some(head) => head,
-        None if table.get(COMPLETE)?.is_none() => return Ok(None),
-        None => return Err(StoreError::MissingRecord),
-    };
-    let after = match validated {
-        Some(validated) => validated.checked_add(1),
-        None => Some(0),
-    };
-    Ok(after.filter(|after| *after < head).map(|after| after..=head - 1))
-}
-
 /// Records the history, complete-state, ancestry and justification points of a state import.
 pub(crate) fn begin(
     metadata: &mut Table<'_, u8, u32>,
@@ -2713,7 +2661,6 @@ pub(crate) fn begin(
     let _ = metadata.insert(COMPLETE, number)?;
     let _ = metadata.insert(HISTORY_HEAD, number)?;
     let _ = metadata.insert(block_times::CRC, 0)?;
-    let _ = metadata.remove(VALIDATED)?;
     let _ = metadata.insert(LOWEST, number)?;
     let _ = metadata.insert(SNAPSHOT, number)?;
     write_metadata(metadata, JUSTIFICATION_FLOOR, floor)
@@ -3245,8 +3192,6 @@ pub enum Settling {
     Recovering,
     /// Finishing the closing of these blocks, which the last run began.
     Closing(RangeInclusive<u32>),
-    /// Joining executed ranges to the validated prefix.
-    Validating,
 }
 
 /// An admitted store whose open accepted its inputs; [`Accepted::open`] opens it once the caller
@@ -3278,7 +3223,6 @@ pub struct Work<'open>(Piece<'open>);
 enum Piece<'open> {
     Recovering(Box<Accepted<'open>>),
     Closing { store: Arc<Store>, range: RangeInclusive<u32>, registry: Option<&'open Registry> },
-    Validating { store: Arc<Store>, registry: Option<&'open Registry> },
 }
 
 impl fmt::Debug for Work<'_> {
@@ -3293,7 +3237,6 @@ impl<'open> Work<'open> {
         match &self.0 {
             Piece::Recovering(_) => Settling::Recovering,
             Piece::Closing { store: _, range, registry: _ } => Settling::Closing(range.clone()),
-            Piece::Validating { store: _, registry: _ } => Settling::Validating,
         }
     }
 
@@ -3307,13 +3250,6 @@ impl<'open> Work<'open> {
             Piece::Recovering(accepted) => accepted.load(),
             Piece::Closing { store, range: _, registry } => {
                 let _ = store.close()?;
-                store.validating(registry)
-            }
-            Piece::Validating { store, registry } => {
-                {
-                    let _closing_guard = store.closing.lock();
-                    while close::validate(&store, None)? {}
-                }
                 store.ready(registry)
             }
         }
@@ -3494,9 +3430,6 @@ struct Opened {
 pub struct Checked {
     /// Whether the databases passed unchanged; false where redb repaired damage.
     pub intact: bool,
-    /// The damaged execution checkpoints, each a [`StoreError::MalformedCheckpoint`], which the
-    /// next start discards and recomputes.
-    pub damaged: Vec<StoreError>,
 }
 
 #[expect(
@@ -3524,7 +3457,6 @@ impl Store {
             chain: _,
             pruning: _,
             files: _,
-            damaged,
         } = *admitted;
         drop((inspected, inspected_db, inspected_state));
         let mut intact = true;
@@ -3541,7 +3473,7 @@ impl Store {
                 drop(crate::state::tries::dense(&read)?);
             }
         }
-        Ok(Checked { intact, damaged })
+        Ok(Checked { intact })
     }
 
     /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files.
@@ -3637,6 +3569,15 @@ impl Store {
         let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
         let creating = Some(creating);
         Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
+    }
+
+    pub(crate) fn pin_floor(&self) -> Option<u32> {
+        let pinned = self.lowest_pin();
+        if pinned != u64::MAX {
+            Some(u32::try_from(pinned).expect("SDK pin is a u32 block"))
+        } else {
+            None
+        }
     }
 
     /// [`Self::bootstrap`] at the block whose state `completed` received, with its `body`.
@@ -3833,7 +3774,6 @@ impl Store {
                 sets: arc_swap::ArcSwapOption::empty(),
                 holding: Holding::default(),
                 lowest_pin,
-                validation: arc_swap::ArcSwapOption::empty(),
                 metrics: histograms,
             }
         })
@@ -4031,7 +3971,7 @@ impl Store {
             Some(range) => {
                 Ok(Opening::Work(Work(Piece::Closing { store: Arc::clone(self), range, registry })))
             }
-            None => self.validating(registry),
+            None => self.ready(registry),
         }
     }
 
@@ -4045,9 +3985,7 @@ impl Store {
             .filter(|range| *range.end() <= applied))
     }
 
-    /// The store a reader opened, serving the state the last run left: the reader refuses a close
-    /// that run stopped inside, which only the node finishes, and leaves executed ranges waiting
-    /// to join, since the view names only the validated prefix.
+    /// A reader refuses an unfinished close, which only the node can finish.
     fn reading<'open>(self: &Arc<Self>) -> Result<Opening<'open>, StoreError> {
         let unfinished = self.unfinished()?;
         match unfinished {
@@ -4056,31 +3994,6 @@ impl Store {
             }
             None => Ok(Opening::Ready(Arc::clone(self))),
         }
-    }
-
-    /// The open's work after closing, from joining executed ranges to the validated prefix.
-    fn validating<'open>(
-        self: &Arc<Self>,
-        registry: Option<&'open Registry>,
-    ) -> Result<Opening<'open>, StoreError> {
-        // reason: an execution's ranges join the validated prefix one transaction each, so a
-        // crash between two of them leaves records waiting whose prefix the executed ranges
-        // already reach; they join before the store serves. A changed window can change the
-        // validated prefix even with no records waiting. With no executed ranges or waiting
-        // records there is no execution prefix to validate. A closing joins executed ranges,
-        // so this is known only once it is done.
-        let validating = {
-            let pending_read = self.core.db.begin_read()?;
-            !pending_read.open_table(PENDING)?.is_empty()?
-                || !pending_read.open_table(crate::execution::EXECUTED)?.is_empty()?
-        };
-        if validating {
-            return Ok(Opening::Work(Work(Piece::Validating {
-                store: Arc::clone(self),
-                registry,
-            })));
-        }
-        self.ready(registry)
     }
 
     /// The store, serving once it forgets what no record holds and registers its metrics.
@@ -5137,7 +5050,6 @@ impl Store {
                 crate::block::FINALIZED,
             )?;
             record_committed(resume, &CommittedHead::new(header.number, &finalized.hash()))?;
-            write.open_table(crate::execution::EXECUTED)?.retain(|_, _| false)?;
             begin(metadata, header.number, floor)?;
             (proven, head)
         };
@@ -5512,11 +5424,6 @@ impl Store {
         &self.tree
     }
 
-    /// Each commit and the store's end.
-    pub(crate) const fn progress(&self) -> &Arc<progress::Progress> {
-        &self.progress
-    }
-
     /// The node cache.
     pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
         &self.nodes
@@ -5532,13 +5439,6 @@ impl Store {
         // reason: the pin floor is stored with Release when the SDK pin moves, so this load sees
         // the pin that was published with it.
         self.lowest_pin.load(Ordering::Acquire)
-    }
-
-    /// The check that validates executed ranges, where one is set.
-    pub(crate) const fn validation(
-        &self,
-    ) -> &arc_swap::ArcSwapOption<crate::execution::validation::Check> {
-        &self.validation
     }
 
     /// A scratch directory under the store's `pending` directory, which the process holding the
@@ -5816,7 +5716,7 @@ impl Store {
         close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
     }
 
-    /// The length of the head's state database, which a historical execution's seed copies.
+    /// The length of the head's state database.
     pub fn state_bytes(&self) -> Result<u64, StoreError> {
         let path = self.core.directory.join(view::FILE);
         Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())

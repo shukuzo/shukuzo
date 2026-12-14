@@ -45,14 +45,7 @@ impl Holding<'_> {
         if self.block > head {
             return None;
         }
-        if let Some(start) = published.complete.filter(|start| *start <= self.block) {
-            return Some(start);
-        }
-        published
-            .validated
-            .filter(|end| self.block <= *end)
-            .and_then(|end| start(published, end))
-            .filter(|start| *start <= self.block)
+        published.complete.filter(|start| *start <= self.block)
     }
 
     /// The first block covered by the authenticated source of this body.
@@ -140,7 +133,7 @@ impl<'catalogue> HistoryAnchor<'catalogue> {
 }
 
 /// The latest snapshot of the entry within the block's interval, or its empty base.
-/// No read composes history across the blocks validation has not reached.
+/// Only a snapshot from this history can supply a value at its start.
 pub(crate) fn source<'catalogue>(
     published: &Published,
     catalogue: &'catalogue crate::store::Catalogue,
@@ -178,11 +171,11 @@ pub(crate) fn bounded<'catalogue>(
     block: u32,
 ) -> HistoryAnchor<'catalogue> {
     if let Some(snapshot) = latest
-        && base(published, block).is_none_or(|base| snapshot.key.1 >= base)
+        && published.complete.is_none_or(|start| snapshot.key.1 >= start)
     {
         return HistoryAnchor::Snapshot(snapshot);
     }
-    match start(published, block) {
+    match published.complete.filter(|start| *start <= block) {
         Some(first) => HistoryAnchor::Absent(first),
         None => HistoryAnchor::Unbounded,
     }
@@ -218,38 +211,4 @@ pub(crate) fn merkle_file(published: &Published, at: u32) -> Option<&crate::pin:
 
 pub(crate) fn flat_available(published: &Published, block: u32) -> bool {
     published.committed.is_some_and(|head| published.drained() <= block && block <= head.number())
-}
-
-/// The block from which a store keeping every entry keeps every entry's history at `block`: W
-/// while validation has not reached it, else the history start, the earliest kept `:code`
-/// snapshot, which pruning keeps before every kept changes file of an entry it holds no snapshot
-/// of; `None` where it keeps none at or before `block`. A reconstruction reads an entry without a
-/// snapshot as empty from here and an admission admits no earlier block, so the two
-/// cannot disagree.
-pub(crate) fn start(published: &Published, block: u32) -> Option<u32> {
-    base(published, block).or_else(|| history(&published.catalogue, block))
-}
-
-/// W where `block` lies in its interval while validation has not reached it ([`warp`]); `None`
-/// where the block's interval reaches down to the history start.
-pub(crate) fn base(published: &Published, block: u32) -> Option<u32> {
-    warp(published).filter(|target| *target <= block)
-}
-
-/// W while validation has not reached it: the published history then holds two intervals, the
-/// validated prefix and the blocks from W, and W's imported state is complete for every entry its
-/// interval keeps, an entry without a row in W's snapshot being empty there. The two merge in the
-/// one join that advances validation to W.
-pub(crate) fn warp(published: &Published) -> Option<u32> {
-    published
-        .complete
-        .filter(|target| published.validated.is_none_or(|validated| validated < *target))
-}
-
-/// The history start at or before `block`: the earliest kept `:code` snapshot, which pruning
-/// keeps before every kept changes file of an entry it holds no snapshot of.
-pub(crate) fn history(catalogue: &crate::store::Catalogue, block: u32) -> Option<u32> {
-    let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
-    let start = Kind::Storage(file::Storage::Snapshot(code));
-    catalogue.nearest(&start, ..=block, Direction::Forward).map(|((_, at), _)| *at)
 }

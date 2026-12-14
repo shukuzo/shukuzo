@@ -301,12 +301,5 @@ impl ReadView {
 }
 
 pub(crate) fn retained_writes(published: &Committed, head: &Finalized) -> Vec<RangeInclusive<u32>> {
-    let facts = &published.published;
-    let mut ranges = facts.states(head.header().number);
-    for range in &mut ranges {
-        let first = facts.first_write(*range.end()).max(*range.start());
-        *range = first..=*range.end();
-    }
-    ranges.retain(|range| !range.is_empty());
-    ranges
+    published.published.writes(head.header().number).into_iter().collect()
 }

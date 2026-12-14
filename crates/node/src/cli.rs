@@ -106,8 +106,8 @@ const KADEMLIA_REPLICATION: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 /// The SDK's database cache, in MiB, which the configuration states and the store does not read.
 const SDK_DATABASE_CACHE: usize = 1024;
 
-/// The runtimes the executor keeps, sc-cli's default (`DEFAULT_RUNTIME_CACHE_SIZE`): each importer
-/// runs the runtime it ran last again without the cache, so slots add none.
+/// The SDK's limit for concurrent calls of one runtime and its default runtime cache size.
+const HEAD_INSTANCES: usize = 64;
 const RUNTIME_CACHE: u8 = 2;
 
 /// The data directory's names for the peer key and the keystore, as the SDK's node names them.
@@ -591,17 +591,15 @@ pub fn base_path(base: Option<&PathBuf>) -> BasePath {
     }
 }
 
-/// The node's configuration of `run` over the chain `spec` on a machine of `parallelism`.
+/// The node's configuration of `run` over the chain `spec`.
 ///
 /// Every value the command line does not state is the node's own: the SDK's peer slots and
 /// transport without mDNS, warp sync for a live chain and full sync for a local or development
 /// one (`service::new_full` follows in full over a store holding finalized state), the JSON-RPC limits of `RPC_MAX_CONNECTIONS` with the
-/// largest answer the shared answer allowance holds on any machine, the executor's instances for
-/// `parallelism` slots, and the SDK's runtime cache.
+/// largest answer the shared answer allowance holds, and the SDK's runtime limits.
 pub fn configuration(
     run: &Run,
     spec: Box<dyn ChainSpec>,
-    parallelism: NonZeroUsize,
     handle: tokio::runtime::Handle,
 ) -> Result<Configuration, ConfigurationError> {
     let base_path = match &run.base {
@@ -643,7 +641,7 @@ pub fn configuration(
                 instantiation_strategy: WasmtimeInstantiationStrategy::PoolingCopyOnWrite,
             },
             default_heap_pages: None,
-            max_runtime_instances: crate::execution::instances(parallelism),
+            max_runtime_instances: HEAD_INSTANCES,
             runtime_cache_size: RUNTIME_CACHE,
         },
         wasm_runtime_overrides: None,

@@ -554,14 +554,12 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert_eq!(budget.remaining(), remaining);
 }
 
-/// Over a store bootstrapped at block 4091 above the unvalidated blocks 0..=4090, lookups
-/// reaching below the bootstrap refuse as unavailable at a block the store names.
 #[test]
-fn lookups_over_unvalidated_blocks_refuse_as_unavailable() {
+fn lookups_before_the_start_refuse_as_unavailable() {
     let code = crate::import::tests::kept::runtime(false);
     let (_directory, store, _) =
         crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
-    assert_eq!(store.core().published.load().published.unvalidated, Some(0..=4090));
+    assert_eq!(store.core().published.load().published.complete, Some(4091));
     let head = store.finalized(None).unwrap().unwrap();
     let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
     let lookups = [

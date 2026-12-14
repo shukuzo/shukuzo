@@ -689,49 +689,27 @@ fn rehead<K: redb::Key + 'static>(
     Ok(true)
 }
 
-/// Writes `key`'s grave again with the ranges `change` derives from it, or from no grave;
-/// `change` answering `None` leaves it as it is. A grave left with no range is removed.
-fn regrave<K: redb::Key + 'static>(
-    graves: &mut redb::Table<'_, K, History<'static>>,
-    key: &K::SelfType<'_>,
-    change: impl FnOnce(Option<&History<'_>>) -> Option<(u32, Ranges)>,
-) -> Result<(), StoreError> {
-    let changed = {
-        let guard = graves.get(key)?;
-        change(guard.as_ref().map(redb::AccessGuard::value).as_ref())
-    };
-    let Some((block, ranges)) = changed else { return Ok(()) };
-    if ranges.is_empty() {
-        let _ = graves.remove(key)?;
-    } else {
-        let _ = graves.insert(key, History::new(block, &ranges))?;
-    }
-    Ok(())
-}
-
-/// Joins file range `range`, where history the drain never applied wrote `key`, to the key's
-/// ranges. A key with neither row gains a grave at `block`, the imported state's block, so a
-/// read below it takes the key's ranges and a read from it on finds the key absent.
-pub(crate) fn join<K: redb::Key + 'static>(
+/// Revises only the range list of an existing row. A grave without ranges has no history left.
+fn update_ranges<K: redb::Key + 'static, F: Fn(&History<'_>) -> Option<Ranges>>(
     trie: &mut Trie<'_, K>,
     key: &K::SelfType<'_>,
-    block: u32,
-    range: u32,
+    change: F,
 ) -> Result<(), StoreError> {
-    let joined = |history: &History<'_>| {
-        if history.latest(range) == Some(range) {
-            None
-        } else {
-            Some(Ranges::with(Some(history), range))
-        }
-    };
-    if rehead(&mut trie.head, key, joined)? {
+    if rehead(&mut trie.head, key, &change)? {
         return Ok(());
     }
-    regrave(&mut trie.graves, key, |grave| match grave {
-        Some(grave) => joined(grave).map(|ranges| (grave.block, ranges)),
-        None => Some((block, Ranges::with(None, range))),
-    })
+    let (block, ranges) = {
+        let Some(row) = trie.graves.get(key)? else { return Ok(()) };
+        let grave = row.value();
+        let Some(ranges) = change(&grave) else { return Ok(()) };
+        (grave.block, ranges)
+    };
+    if ranges.is_empty() {
+        let _ = trie.graves.remove(key)?;
+    } else {
+        let _ = trie.graves.insert(key, History::new(block, &ranges))?;
+    }
+    Ok(())
 }
 
 /// Drops file range `range`, whose kept files no longer hold `key`, from the key's ranges. A
@@ -743,18 +721,17 @@ pub(crate) fn forget<K: redb::Key + 'static>(
     key: &K::SelfType<'_>,
     range: u32,
 ) -> Result<(), StoreError> {
-    let held = |history: &History<'_>| history.runs().any(|run| run.contains(&range));
-    let forgotten = |history: &History<'_>| {
-        if held(history) { Some(Ranges::without(history, range)) } else { None }
-    };
-    if rehead(&mut trie.head, key, forgotten)? {
-        return Ok(());
-    }
-    regrave(&mut trie.graves, key, |grave| {
-        let grave = grave.filter(|grave| held(grave))?;
-        Some((grave.block, Ranges::without(grave, range)))
+    update_ranges(trie, key, |history| {
+        if history.runs().any(|run| run.contains(&range)) {
+            Some(Ranges::without(history, range))
+        } else {
+            None
+        }
     })
 }
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod testing;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -940,6 +917,34 @@ pub(crate) mod tests {
         });
         let _ = short.pop();
         assert!(matches!(super::admitted(&short), Err(crate::StoreError::MalformedRecord)));
+    }
+
+    #[test]
+    fn older_fixture_ranges_preserve_the_head_until_the_last_grave_range_is_pruned() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        let mut trie = Trie::open(&write, &crate::state::flat::MAIN).unwrap();
+        let key = b"key".as_slice();
+        let value = StorageBytes { hashed: false, bytes: b"new".as_slice() };
+        assert!(!crate::state::flat::write(&mut trie, &key, Some(&value), 64, 2).unwrap());
+        crate::state::flat::testing::remember(&mut trie, &key, 0).unwrap();
+        {
+            let row = trie.head.get(key).unwrap().unwrap();
+            assert_eq!(row.value().payload(), value.bytes);
+            assert_eq!(row.value().history, History::new(64, &Ranges::ascending([0, 2])));
+        }
+        assert!(crate::state::flat::write(&mut trie, &key, None, 65, 2).unwrap());
+        crate::state::flat::testing::remember(&mut trie, &key, 1).unwrap();
+        for range in [0, 1] {
+            crate::state::flat::forget(&mut trie, &key, range).unwrap();
+        }
+        assert_eq!(
+            trie.graves.get(key).unwrap().unwrap().value(),
+            History::new(65, &Ranges::ascending([2]))
+        );
+        crate::state::flat::forget(&mut trie, &key, 2).unwrap();
+        assert!(trie.graves.get(key).unwrap().is_none());
     }
 
     #[test]

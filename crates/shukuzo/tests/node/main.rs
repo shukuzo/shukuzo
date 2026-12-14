@@ -12,7 +12,6 @@ mod support;
 mod binary;
 mod client;
 mod committed;
-mod execution;
 mod flight;
 mod genesis;
 mod proof;

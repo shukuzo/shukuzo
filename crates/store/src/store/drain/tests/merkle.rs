@@ -221,15 +221,8 @@ fn drain_merkle_rows_and_files_match_native_successors() {
             expected = expected.apply(block.merkle_delta(), |key, _| key.len() * 2).unwrap();
             assert_eq!(expected.root(), header.state_root);
         }
-        let reference = shukuzo_test_utils::directory::scratch();
-        let written = crate::close::segment::write(
-            &history.store,
-            reference.path(),
-            crate::close::Flush::Unflushed,
-            &blocks,
-            &parent,
-        )
-        .unwrap();
+        let reference = History::new(32, initial_writes(case, &child, &keys));
+        let written = crate::close::segment::write(&reference.store, &blocks, &parent).unwrap();
         {
             let closing = history.store.closing.lock();
             assert!(history.store.drain(&closing, None).unwrap());

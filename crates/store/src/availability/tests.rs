@@ -78,7 +78,7 @@ fn read(
         store.core(),
         published,
         &blocks,
-        &published.published.states(head),
+        published.published.states(head).as_slice(),
         requested,
         (head, origin),
         None,
@@ -759,12 +759,10 @@ fn block_capture_ignores_unrelated_state_inventory() {
     drop(blocks);
 }
 
-/// State reads and proofs serve blocks below a risen window until removal records a higher
-/// first kept block; the gap between validated execution and the warp state remains unavailable.
 #[test]
-fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
-    let (_directory, store, execution, headers, _storage) =
-        crate::execution::tests::warped_window();
+fn state_reads_and_proofs_begin_at_the_imported_state() {
+    let (_directory, store, headers, _storage) =
+        crate::store::tests::history::warped_window_with(None, None);
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let missing = Entry::Main(Entry::of(b"never written").into_owned());
     let requested = BTreeSet::from([code.clone(), missing.clone()]);
@@ -772,8 +770,6 @@ fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
         let published = store.core().published.load_full();
         read(&store, &published, blocks, store.head().unwrap().0, &requested).unwrap()
     };
-    let upper = crate::execution::tests::unjoined(&store, &execution);
-    assert_eq!(store.validated().unwrap(), None);
     let rows = read(1..=4);
     for block in 1..=3 {
         assert!(!has(&rows, block, &code), "block {block}");
@@ -801,18 +797,7 @@ fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
                 None,
             ))
     };
-    assert!(refused(3), "proofs of an unjoined block");
-    drop(upper);
-    let _run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-    assert_eq!(store.validated().unwrap(), Some(2));
-    let rows = read(1..=4);
-    assert!(!has(&rows, 1, &code), "below the window");
-    assert!(!has(&rows, 1, &missing), "below the window");
-    for block in [2, 4] {
-        assert!(has(&rows, block, &code), "block {block}");
-        assert!(has(&rows, block, &missing), "block {block}");
-        assert!(at(&rows, block).absent.contains(&missing), "block {block}");
-    }
+    assert!(refused(3), "proofs below the start");
     let head = store.finalized(None).unwrap().unwrap();
     assert!(1 < store.window().start);
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
@@ -823,7 +808,8 @@ fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
         "execution before its recorded starting state is not kept"
     );
     assert_eq!(store.require_point(&head, &code, 1).unwrap_err().kind(), ErrorKind::Unavailable);
-    for number in [2, 4] {
+    let number = 4;
+    {
         let state =
             store.state_at(headers[number as usize].hash(), TrieCacheContext::Untrusted).unwrap();
         let expected: Vec<_> =
@@ -862,26 +848,22 @@ fn state_reads_serve_kept_blocks_and_refuse_unjoined_execution() {
             )]
         );
     }
-    let _ = crate::proof::produce::interval(&store, 2..=2, &BTreeSet::from([code.clone()]), None)
+    let _ = crate::proof::produce::interval(&store, 4..=4, &BTreeSet::from([code.clone()]), None)
         .unwrap()
         .verify(store.chain(), &budget)
         .unwrap();
     let first = crate::metrics::Status::capture(&store).first_state.unwrap();
     let published = store.core().published.load();
     let states = published.published.states(head.header().number);
-    assert_eq!(f64::from(first), f64::from(*states.first().unwrap().start()));
-    let missing_block = crate::availability::unkept_in(&states, &(3..=3)).unwrap();
+    assert_eq!(f64::from(first), f64::from(*states.as_ref().unwrap().start()));
+    let missing_block = crate::availability::unkept_in(states.as_slice(), &(3..=3)).unwrap();
     assert_eq!(missing_block, 3);
     let error = store.require_point(&head, &code, missing_block).err().unwrap();
     assert!(matches!(error, StoreError::MissingHistory { block: 3 }), "{error:?}");
     drop(published);
-    assert!(refused(3), "proofs between the validated prefix and W");
-    assert!(!has(&rows, 3, &code), "between the validated prefix and W");
-    assert!(!has(&rows, 3, &missing), "between the validated prefix and W");
 }
 
-/// Generated starting states and execution components answer exactly the blocks their
-/// intervals name, through history points and the SDK backend, including gaps and empty sets.
+/// Generated intervals answer exactly the held blocks through history points and the SDK.
 #[test]
 fn generated_state_intervals_answer_as_the_sdk_backend() {
     use shukuzo_test_support::{generated, history, justification};
@@ -899,9 +881,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let start = if case % 7 == 0 { 0 } else { 1 + next() % 4 };
         let complete = start + 2 + next() % 4;
         let head = complete + next() % 4;
-        let validated = if start == 0 { 0 } else { start + next() % (head - start + 1) };
         let first_kept = next() % (head + 3);
-        let recorded = case % 4 != 0;
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, lower) = crate::chain::Request::new(
             &generated::document(&[(generated::genesis().hash(), 0)]),
@@ -910,7 +890,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             None,
         )
         .unwrap();
-        let mut upper = lower.clone();
+        let mut upper = lower;
         let value = vec![complete as u8; 64];
         let _ = upper.top.insert(b"upper".to_vec(), value.clone());
         let root = LayoutV1::<BlakeTwo256>::trie_root(&upper.top);
@@ -987,45 +967,13 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             store.commit_operation(operation).unwrap();
         }
         assert_eq!(store.window().start, start);
-        if recorded {
-            let boundary = &headers[usize::try_from(start).unwrap()];
-            let execution = crate::execution::tests::seeded_execution(&store, &lower, boundary);
-            let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-            for number in start + 1..=validated {
-                let parent = &headers[(number - 1) as usize];
-                let changes = if number == complete {
-                    crate::execution::tests::written_changes(&execution, parent, b"upper", &value)
-                } else {
-                    crate::execution::tests::empty_changes(&execution, parent)
-                };
-                run.apply_raw(headers[number as usize].hash(), changes, StateVersion::V1).unwrap();
-            }
-            run.record().unwrap();
-            assert_eq!(store.validated().unwrap(), Some(validated));
-        } else {
-            assert_eq!(store.validated().unwrap(), None);
-        }
         store.record_first_kept_test(first_kept).unwrap();
         let finalized = store.finalized(None).unwrap().unwrap();
         let published = store.core().published.load_full();
         let intervals = published.published.states(head);
-        let parameters = (
-            first_kept,
-            start,
-            if recorded { Some(validated) } else { None },
-            published.published.complete,
-            head,
-        );
-        assert!(
-            intervals
-                .windows(2)
-                .all(|pair| u64::from(*pair[0].end()) + 1 < u64::from(*pair[1].start())),
-            "{parameters:?}: {intervals:?}"
-        );
+        let parameters = (first_kept, start, published.published.complete, head);
         for number in 0..=head + 1 {
-            let expected = first_kept <= number
-                && number <= head
-                && (complete <= number || recorded && start <= number && number <= validated);
+            let expected = first_kept.max(complete) <= number && number <= head;
             assert_eq!(
                 intervals.iter().any(|range| range.contains(&number)),
                 expected,
@@ -1054,7 +1002,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                     );
                     continue;
                 }
-                let oracle = if number < complete { &lower.top } else { &upper.top };
+                let oracle = &upper.top;
                 let sdk = state.as_ref().unwrap().storage(key).unwrap();
                 assert!(
                     sdk.as_ref() == oracle.get(key),
@@ -1081,8 +1029,8 @@ pub(crate) fn assert_intervals(store: &Store) {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let entries = BTreeSet::from([code]);
-    let closed = super::closed(store.chain(), &published).unwrap();
-    for span in published.published.states(head) {
+    let closed = crate::availability::closed(store.chain(), &published).unwrap();
+    if let Some(span) = published.published.states(head) {
         for number in span {
             if published.published.complete.is_some_and(|first| first <= number) {
                 let _ = values_forming_root(store, number);
@@ -1101,7 +1049,7 @@ pub(crate) fn assert_intervals(store: &Store) {
 /// Whether `store`'s current publication records the transition into block `number`.
 pub(crate) fn transition_into(store: &Store, number: u32) -> bool {
     let published = store.core().published.load_full();
-    super::transitions(&published, &(number..=number), &|| false).unwrap()
+    crate::availability::transitions(&published, &(number..=number), &|| false)
         == ControlFlow::Continue(true)
 }
 

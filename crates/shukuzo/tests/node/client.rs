@@ -23,6 +23,7 @@ use sc_client_api::{
 };
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_rpc_api::state::StateApiServer as _;
+use sc_rpc_spec_v2::archive::{Archive, ArchiveApiServer as _};
 use sc_service::TaskManager;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
@@ -37,7 +38,7 @@ use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::runtime::Code;
 use shukuzo_test_support::{generated, history, runtime, spec};
 use shukuzo_test_utils::{vectors, wait};
-use sp_api::{ApiExt as _, Core as _, ProvideRuntimeApi as _};
+use sp_api::{Core as _, ProvideRuntimeApi as _};
 use sp_consensus_aura::AuraApi as _;
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
@@ -49,79 +50,6 @@ use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::{node, support};
-
-/// Exercises the SDK client and isolated provider, independently of the historical worker.
-pub(crate) fn execute_client(
-    client: &service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor>,
-    backend: &shukuzo_store::execution::Backend,
-    mut block: sc_consensus::BlockImportParams<Block>,
-) -> Result<(), Box<sp_blockchain::Error>> {
-    let hash = block.post_header().hash();
-    if block.post_hash.is_some_and(|cached| cached != hash) {
-        return Err(Box::new(sp_blockchain::Error::UnknownBlock(
-            "historical post-header differs from post_hash".to_owned(),
-        )));
-    }
-    let parent = block.header.parent_hash;
-    let body = block
-        .body
-        .take()
-        .ok_or_else(|| sp_blockchain::Error::Backend("test block body".to_owned()))?;
-    let mut api = client.runtime_api();
-    api.set_call_context(CallContext::Onchain);
-    api.execute_block(parent, Block { header: block.header, extrinsics: body })
-        .map_err(|error| Box::new(sp_blockchain::Error::from(error)))?;
-    let state = backend.state_at(parent, sc_client_api::TrieCacheContext::Untrusted)?;
-    let changes =
-        api.into_storage_changes(&state, parent).map_err(sp_blockchain::Error::Storage)?;
-    drop(state);
-    backend
-        .commit_seeded(&hash, &changes.transaction_storage_root, changes.transaction)
-        .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
-}
-
-/// An SDK client whose backend owns only the execution `backend`'s unfinished state, under the
-/// node's `client_config`.
-pub(crate) fn execution_client(
-    client_config: &sc_service::ClientConfig<Block>,
-    store: &Store,
-    backend: Arc<shukuzo_store::execution::Backend>,
-    spawn: Box<dyn sp_core::traits::SpawnNamed>,
-) -> Arc<service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor>> {
-    let executor = store.chain().executor().importing();
-    let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
-        sp_storage::Storage::default(),
-        false,
-        Arc::clone(&backend),
-        executor.clone(),
-    )
-    .unwrap();
-    let extensions = sc_client_api::execution_extensions::ExecutionExtensions::new(
-        None,
-        Arc::new(executor.clone()),
-    );
-    let call = sc_service::client::LocalCallExecutor::new(
-        Arc::clone(&backend),
-        executor,
-        client_config.clone(),
-        extensions,
-    )
-    .unwrap();
-    Arc::new(
-        sc_service::client::Client::new(
-            backend,
-            call,
-            spawn,
-            genesis,
-            store.chain().fork_blocks().clone(),
-            store.chain().bad_blocks().clone(),
-            None,
-            None,
-            client_config.clone(),
-        )
-        .unwrap(),
-    )
-}
 
 /// An empty store at `path` over the chain spec `document` and the node's service over it.
 pub(crate) fn start(path: &Path, document: &[u8]) -> (Arc<Store>, Service) {
@@ -452,7 +380,6 @@ async fn check_cell(
             service::Parts {
                 client,
                 backend: _,
-                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -463,8 +390,7 @@ async fn check_cell(
             },
     } = service::new_partial(&config, Arc::clone(&store), history.genesis_storage.clone()).unwrap();
     if !recorded {
-        // Unjoined imported rows are no longer execution parents. The joined-range regression
-        // exercises native parents after execution joins.
+        // Copied rows below the received state cannot supply an execution parent.
         let _ = client.state_at(parent.hash()).unwrap_err();
         drop((client, store));
         shukuzo_test_support::service::shutdown(task_manager).await;
@@ -653,9 +579,8 @@ async fn historical_execution_roots_100() {
     }
 }
 
-/// The hidden parent executes, and auxiliary changes follow the block's root-checked commit.
 #[test]
-fn hidden_execution_parent_is_executable() {
+fn an_imported_state_cannot_execute_an_earlier_block() {
     node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let marker = b"executed";
@@ -736,96 +661,10 @@ fn hidden_execution_parent_is_executable() {
         .unwrap();
         let mut service =
             service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
-        let mut wrong_genesis = storage.clone();
-        let _ = wrong_genesis.top.insert(b"unbound".to_vec(), b"value".to_vec());
-        assert!(matches!(
-            shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &wrong_genesis)
-                .map_err(sp_blockchain::Error::from),
-            Err(sp_blockchain::Error::InvalidStateRoot)
-        ));
-        let backend =
-            shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let execution = execution_client(
-            &service::client_config(&config, store.chain()),
-            &store,
-            Arc::clone(&backend),
-            Box::new(service.task_manager.spawn_handle()),
-        );
-        assert_eq!(
-            backend.blockchain().status(genesis.hash()).unwrap(),
-            sp_blockchain::BlockStatus::InChain
-        );
-        assert!(
-            sc_client_api::backend::AuxStore::insert_aux(
-                &*backend,
-                &[(&b"execution"[..], &b"aux"[..])],
-                &[],
-            )
-            .is_err()
-        );
-        assert!(
-            sc_client_api::backend::AuxStore::get_aux(&*store, b"execution").unwrap().is_none()
-        );
-        assert!(
-            sc_client_api::backend::AuxStore::insert_aux(&*backend, &[], &[&b"execution"[..]])
-                .is_err()
-        );
-        assert_eq!(
-            sc_client_api::backend::AuxStore::get_aux(&*execution, b"execution").unwrap(),
-            None
-        );
-        assert!(
-            sc_client_api::backend::AuxStore::insert_aux(
-                &*execution,
-                &[(&b"unused"[..], &b"write"[..])],
-                &[]
-            )
-            .is_err()
-        );
-        assert!(matches!(backend.pin_block(genesis.hash()), Err(sp_blockchain::Error::Backend(_))));
-        backend.unpin_block(genesis.hash());
-        for header in &headers[..2] {
-            execute_client(&execution, &backend, {
-                let mut block = sc_consensus::BlockImportParams::new(
-                    sp_consensus::BlockOrigin::File,
-                    header.clone(),
-                );
-                block.body = Some(Vec::new());
-                block
-            })
-            .unwrap();
-            assert!(backend.have_state_at(header.hash(), header.number));
+        for header in &headers {
             assert!(!store.have_state_at(header.hash(), header.number));
             let _ = service.parts.client.state_at(header.hash()).unwrap_err();
         }
-        let state = backend
-            .state_at(headers[1].hash(), sc_client_api::TrieCacheContext::Untrusted)
-            .unwrap();
-        assert_eq!(
-            sp_state_machine::Backend::storage(&state, marker).unwrap(),
-            Some(b"yes".to_vec())
-        );
-        assert_eq!(
-            sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
-            Some(codes[1].clone())
-        );
-        drop(state);
-        let error = execute_client(&execution, &backend, {
-            let mut block = sc_consensus::BlockImportParams::new(
-                sp_consensus::BlockOrigin::File,
-                headers[2].clone(),
-            );
-            block.body = Some(Vec::new());
-            block
-        })
-        .unwrap_err();
-        assert!(error.to_string().to_ascii_lowercase().contains("state root"), "{error}");
-        assert!(!backend.have_state_at(headers[2].hash(), headers[2].number));
-        let parent = execution.state_at(headers[1].hash()).unwrap();
-        assert_eq!(
-            sp_state_machine::Backend::storage(&parent, marker).unwrap(),
-            Some(b"yes".to_vec())
-        );
         let head_state = service.parts.client.state_at(target.hash()).unwrap();
         assert_eq!(
             sp_state_machine::Backend::storage(&head_state, well_known_keys::CODE).unwrap(),
@@ -852,43 +691,7 @@ fn hidden_execution_parent_is_executable() {
             sc_consensus::ImportResult::MissingState
         ));
         assert!(!store.have_state_at(headers[0].hash(), headers[0].number));
-        let boundary =
-            shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let boundary_client = execution_client(
-            &service::client_config(&config, store.chain()),
-            &store,
-            Arc::clone(&boundary),
-            Box::new(service.task_manager.spawn_handle()),
-        );
-        assert_eq!(store.status(headers[0].hash()).unwrap(), sp_blockchain::BlockStatus::InChain);
-        assert_eq!(
-            boundary.blockchain().status(headers[0].hash()).unwrap(),
-            sp_blockchain::BlockStatus::Unknown
-        );
-        execute_client(&boundary_client, &boundary, {
-            let mut block = sc_consensus::BlockImportParams::new(
-                sp_consensus::BlockOrigin::File,
-                headers[0].clone(),
-            );
-            block.body = Some(Vec::new());
-            block
-        })
-        .unwrap();
-        assert!(boundary.have_state_at(headers[0].hash(), headers[0].number));
-        let _ = backend
-            .state_at(genesis.hash(), sc_client_api::TrieCacheContext::Untrusted)
-            .unwrap_err();
-        assert!(
-            sc_client_api::backend::AuxStore::get_aux(&*store, b"execution").unwrap().is_none()
-        );
-        let _ = backend.begin_operation().unwrap_err();
-        assert!(backend.finalize_block(headers[1].hash(), None).is_err());
-        assert_eq!(backend.blockchain().info().best_hash, headers[1].hash());
-        assert_eq!(backend.blockchain().info().finalized_hash, headers[1].hash());
-        assert_eq!(
-            backend.blockchain().status(headers[2].hash()).unwrap(),
-            sp_blockchain::BlockStatus::Unknown
-        );
+        assert_eq!(store.head(), head);
     });
 }
 
@@ -987,7 +790,6 @@ fn upgrade(
             service::Parts {
                 client,
                 backend: _,
-                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -1133,7 +935,6 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
             service::Parts {
                 client,
                 backend: _,
-                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -1459,7 +1260,6 @@ async fn calls_pin_their_block() {
             service::Parts {
                 client,
                 backend: _,
-                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -1987,11 +1787,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RuntimeEvents {
     }
 }
 
-/// Four independent execution clients each hold the runtime module they ran last and run it again
-/// however many modules readers prepare past the cache's two places, and all five run a call at
-/// once: each call waits inside the runtime until every caller has reached it.
 #[test]
-fn execution_clients_share_runtimes() {
+fn runtime_calls_share_the_head_cache_across_upgrades() {
     node::run(async {
         shukuzo_test_support::levels::levels();
         let mut codes = vec![generated::aura_counting(7, 6000, "execution_runtime", None)];
@@ -2019,12 +1816,10 @@ fn execution_clients_share_runtimes() {
             &[spec::fork(0, (genesis.hash(), 0))],
         ))
         .unwrap();
-        // reason: the in-process node's configuration is derived for four threads, so four
-        // execution slots.
         let (config, command) =
             node::configuration(&document, directory.path(), &["--sync=full"], 32);
         assert_eq!(config.executor.runtime_cache_size, 2);
-        assert_eq!(config.executor.max_runtime_instances, 68);
+        assert_eq!(config.executor.max_runtime_instances, 64);
         let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut service =
             service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
@@ -2056,45 +1851,6 @@ fn execution_clients_share_runtimes() {
             .unwrap();
             headers.push(header);
         }
-        let executions = (0..4)
-            .map(|_| {
-                let backend =
-                    shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage)
-                        .unwrap();
-                let client = execution_client(
-                    &service::client_config(&config, store.chain()),
-                    &store,
-                    Arc::clone(&backend),
-                    Box::new(service.task_manager.spawn_handle()),
-                );
-                (backend, client)
-            })
-            .collect::<Vec<_>>();
-        for (index, (backend, client)) in executions.iter().enumerate() {
-            for header in &headers[1..=index + 1] {
-                execute_client(client, backend, {
-                    let mut block = sc_consensus::BlockImportParams::new(
-                        sp_consensus::BlockOrigin::File,
-                        header.clone(),
-                    );
-                    block.body = Some(Vec::new());
-                    block
-                })
-                .unwrap();
-            }
-        }
-        // The live head and four execution parents exercise five codes; one further block warms six.
-        let (backend, client) = &executions[3];
-        execute_client(client, backend, {
-            let mut block = sc_consensus::BlockImportParams::new(
-                sp_consensus::BlockOrigin::File,
-                headers[5].clone(),
-            );
-            block.body = Some(Vec::new());
-            block
-        })
-        .unwrap();
-        let _ = client.runtime_api().version(headers[5].hash()).unwrap();
         let probe = |code: &[u8]| {
             let _ = sp_core::traits::CodeExecutor::call(
                 store.chain().executor(),
@@ -2117,59 +1873,33 @@ fn execution_clients_share_runtimes() {
             .with(events.clone());
         let dispatch = tracing::Dispatch::new(subscriber);
         let tracing = shukuzo_test_support::capture::register(&dispatch);
-        let executed = || {
-            for (backend, client) in &executions {
-                let _ =
-                    client.runtime_api().version(backend.blockchain().info().best_hash).unwrap();
-            }
-        };
-        // The executions hold four modules; readers then fill the cache's two places with others.
-        executed();
+        let client = &service.parts.client;
+        let version = |at: usize| client.runtime_api().version(headers[at].hash()).unwrap();
+        let _ = version(5);
+        let _ = version(6);
+        let preparations = || events.prepared.load(core::sync::atomic::Ordering::Relaxed);
+        let before = preparations();
+        for _ in 0..3 {
+            let _ = version(5);
+            let _ = version(6);
+        }
+        assert_eq!(preparations(), before);
         for code in &codes[..6] {
             probe(code);
         }
         for version in [8, 9] {
             probe(&generated::aura_counting(version, 6000, "execution_runtime", None));
         }
-        let preparations = || events.prepared.load(core::sync::atomic::Ordering::Relaxed);
         let before = preparations();
-        for _ in 0..3 {
-            executed();
-        }
-        assert_eq!(preparations(), before, "no execution prepared its held module again");
         probe(&codes[1]);
-        assert_eq!(preparations() - before, 1, "a reader finds only the cache's modules");
+        assert_eq!(preparations() - before, 1, "evicted code must be prepared again");
         let before = preparations();
-        execute_client(client, backend, {
-            let mut block = sc_consensus::BlockImportParams::new(
-                sp_consensus::BlockOrigin::File,
-                headers[6].clone(),
-            );
-            block.body = Some(Vec::new());
-            block
-        })
-        .unwrap();
-        assert_eq!(preparations(), before, "the parent's module is held");
-        let _ = client.runtime_api().version(headers[6].hash()).unwrap();
-        probe(&codes[6]);
-        assert_eq!(preparations() - before, 1, "the new module is prepared once");
-        for (backend, client) in &executions[..3] {
-            let first = backend.blockchain().info().best_number as usize;
-            for header in &headers[first + 1..] {
-                execute_client(client, backend, {
-                    let mut block = sc_consensus::BlockImportParams::new(
-                        sp_consensus::BlockOrigin::File,
-                        header.clone(),
-                    );
-                    block.body = Some(Vec::new());
-                    block
-                })
-                .unwrap();
-            }
-        }
+        let _ = version(6);
+        let _ = version(6);
+        assert_eq!(preparations() - before, 1, "the upgraded module is prepared once");
         assert_eq!(service.parts.client.info().best_hash, headers[6].hash());
         drop(tracing);
-        let callers = executions.len() + 1;
+        let callers = 5;
         events
             .inside
             .set(wait::Barrier::new("every runtime call has entered execution", callers))
@@ -2179,14 +1909,10 @@ fn execution_clients_share_runtimes() {
             let hash = headers[6].hash();
             let head = &service.parts.client;
             let dispatch = &dispatch;
-            scope.spawn(move |_| {
-                let _tracing = shukuzo_test_support::capture::register(dispatch);
-                assert_eq!(head.runtime_api().slot_duration(hash).unwrap().as_millis(), 6000);
-            });
-            for (_, client) in &executions {
+            for _ in 0..callers {
                 scope.spawn(move |_| {
                     let _tracing = shukuzo_test_support::capture::register(dispatch);
-                    assert_eq!(client.runtime_api().slot_duration(hash).unwrap().as_millis(), 6000);
+                    assert_eq!(head.runtime_api().slot_duration(hash).unwrap().as_millis(), 6000);
                 });
             }
         });
@@ -2194,9 +1920,9 @@ fn execution_clients_share_runtimes() {
     });
 }
 
-/// Authenticated bodies stay readable while their state awaits historical execution.
+/// Authenticated bodies are available below the starting state.
 #[test]
-fn authenticated_bodies_precede_validated_state() {
+fn authenticated_bodies_precede_the_starting_state() {
     node::run(async {
         let history = generated_history_from(StateVersion::V1, &replay(2, StateVersion::V1));
         let (_source_directory, source) = commit_source(&history);
@@ -2242,7 +1968,88 @@ fn authenticated_bodies_precede_validated_state() {
                 .state_at(header.hash(), sc_client_api::TrieCacheContext::Untrusted)
                 .unwrap_err();
         }
-        crate::execution::joined_ranges().await;
+        let probe = &history.target;
+        let storage = &history.genesis_storage;
+        for (held, store, directory) in
+            [(false, &store, &directory), (true, &source, &_source_directory)]
+        {
+            let config = history.config(directory.path());
+            let service =
+                service::new_partial(&config, Arc::clone(store), storage.clone()).unwrap();
+            let module = Archive::new(
+                Arc::clone(&service.parts.client),
+                Arc::clone(store),
+                store.chain().genesis_hash(),
+                Arc::new(service.task_manager.spawn_handle()),
+            )
+            .into_rpc();
+            let state = service.parts.client.state_at(probe.hash());
+            assert_eq!(state.is_ok(), held);
+            if let Ok(state) = state {
+                assert_eq!(
+                    sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
+                    Some(history.code.clone())
+                );
+            }
+            let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storage","params":[probe.hash(),[{"key":"0x3a636f6465","type":"value"}]]}).to_string();
+            let (response, mut events) = wait::completed(
+                "the JSON-RPC request returns",
+                module.raw_json_request(&request, 4),
+            )
+            .await
+            .unwrap();
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"].is_number(),
+                "{response}"
+            );
+            let mut error = false;
+            let mut value = None;
+            wait::completed("the storage subscription sends its done or error event", async {
+                while let Some(event) = events.recv().await {
+                    let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                    let result = &event["params"]["result"];
+                    match result["event"].as_str() {
+                        Some("storageError") => {
+                            error = true;
+                            break;
+                        }
+                        Some("storageDone") => break,
+                        _ => {
+                            if result["value"].is_string() {
+                                value = result["value"].as_str().map(str::to_owned);
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+            assert_eq!(error, !held);
+            if held {
+                assert_eq!(value, Some(format!("0x{}", hex::encode(&history.code))));
+            }
+            let head = store.finalized(None).unwrap().unwrap();
+            let entry = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
+            let read = store.require_point(&head, &entry, probe.number);
+            if held {
+                let (row, _) = read.unwrap().row(
+                    well_known_keys::CODE,
+                    shukuzo_store::availability::Provenance::Reported,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
+                let row = row.unwrap().unwrap();
+                assert_eq!(
+                    shukuzo_store::file::storage(row.payload()).unwrap().unwrap().bytes,
+                    history.code
+                );
+            } else {
+                let error = read.err().unwrap();
+                assert_eq!(error.kind(), shukuzo_store::ErrorKind::Unavailable);
+                assert!(
+                    matches!(error, shukuzo_store::StoreError::MissingHistory { block } if block == probe.number),
+                    "{error:?}"
+                );
+            }
+        }
     });
 }
 
@@ -2834,7 +2641,7 @@ async fn call_series_names_a_changed_result_declaration() {
 }
 
 #[tokio::test]
-async fn call_series_refuses_an_interior_state_gap_before_execution() {
+async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let code =
         series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
@@ -2895,30 +2702,17 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     let unavailable = shukuzo_core::error::report(&unavailable);
     assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
 
-    let lower = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let _lower = shukuzo_store::execution::Run::new(lower, 1 << 20).unwrap();
-    assert_eq!(store.validated().unwrap(), Some(0));
-    assert!(store.have_state_at(headers[0].hash(), 0));
+    assert!(!store.have_state_at(headers[0].hash(), 0));
     assert!(!store.have_state_at(headers[1].hash(), 1));
     assert!(store.have_state_at(target.hash(), 2));
 
     assert_eq!(store.head(), head_before);
-    assert!(store.revision() > revision_before);
-    let reader = session().await.execute(point, ParamValues::List(Vec::new())).await.unwrap();
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(text(&row, 0), "0");
-    assert_eq!(text(&row, 1), "7");
-
-    let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
+    assert_eq!(store.revision(), revision_before);
+    let before = shukuzo_store::sync::testing::counts(&store).states(&target.hash());
     let error = session()
         .await
         .execute(
-            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) WHERE value = 0",
+            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 1) WHERE value = 0",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2926,7 +2720,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
         .unwrap();
     let error = shukuzo_core::error::report(&error);
     assert!(error.contains("no history is kept at block 1"), "{error}");
-    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
     let reader = session()
@@ -2968,26 +2762,6 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "7");
 
-    let reader = session()
-        .await
-        .execute(
-            "SELECT a.block, b.block FROM \
-             runtime_call('Example', 'read', block_start => 0) AS a CROSS JOIN \
-             runtime_call('Example', 'read', block_start => 0) AS b \
-             WHERE a.block = 0 AND b.block = 2",
-            ParamValues::List(Vec::new()),
-        )
-        .await
-        .unwrap();
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
-    assert_eq!(text(&row, 0), "0");
-    assert_eq!(text(&row, 1), "2");
-
     let before = (
         shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
         shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
@@ -3013,4 +2787,72 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
         ),
         before
     );
+
+    let third = history::child(target, root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, target.hash()).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation.set_block_data(third, Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
+    store.commit_operation(operation).unwrap();
+    let reader = Session::new(&head, store.finalized(None).unwrap().unwrap(), 64 << 20)
+        .unwrap()
+        .with_executor(executor)
+        .execute(
+            "SELECT a.block, b.block FROM \
+             runtime_call('Example', 'read', block_start => 0) AS a CROSS JOIN \
+             runtime_call('Example', 'read', block_start => 0) AS b \
+             WHERE a.block = 2 AND b.block = 3",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "2");
+    assert_eq!(text(&row, 1), "3");
+}
+
+#[tokio::test]
+async fn a_root_mismatch_refuses_the_block_without_recording_changes() {
+    let code = generated::copying(b"input", b"output");
+    let top = vec![(well_known_keys::CODE.to_vec(), code), (b"input".to_vec(), vec![1, 2, 3, 4])];
+    let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
+    let genesis = history::header(0, H256::zero(), root);
+    let document = serde_json::to_vec(&spec::document(
+        "historical",
+        top.clone(),
+        &[spec::fork(0, (genesis.hash(), 0))],
+    ))
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, service) = start(directory.path(), &document);
+    let header = history::child(&genesis, root);
+    let head = store.head();
+    let captured = store.capture().unwrap();
+    let before = service.parts.client.info();
+    let mut block = sc_consensus::BlockImportParams::new(sp_consensus::BlockOrigin::File, header);
+    block.body = Some(Vec::new());
+    block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(true));
+    let client = &*service.parts.client;
+    let error = sc_consensus::BlockImport::import_block(&client, block).await.unwrap_err();
+    assert!(
+        matches!(&error, sp_consensus::Error::ClientImport(text) if *text == sp_blockchain::Error::InvalidStateRoot.to_string()),
+        "{error:?}"
+    );
+    let after = client.info();
+    assert_eq!((after.best_number, after.best_hash), (before.best_number, before.best_hash));
+    let state = store.state_at(genesis.hash(), sc_client_api::TrieCacheContext::Untrusted).unwrap();
+    assert_eq!(
+        sp_state_machine::Backend::pairs(&state, Default::default())
+            .unwrap()
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .unwrap(),
+        top.into_iter().collect()
+    );
+    assert_eq!(store.head(), head);
+    assert!(store.capture().unwrap().records().eq(captured.records()));
 }

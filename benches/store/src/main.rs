@@ -7,7 +7,6 @@ mod backend;
 mod block;
 mod body;
 mod bootstrap;
-mod close_execution;
 mod closing;
 mod diffs;
 mod drain;
@@ -53,7 +52,6 @@ fn main() -> std::process::ExitCode {
             ("walk", walk::run),
             ("body", body::run),
             ("drain", drain::run),
-            ("close_execution", close_execution::run),
             ("storage_diff", storage_diff::run),
             ("warp", warp::run),
             ("state_proof", state_proof::run),

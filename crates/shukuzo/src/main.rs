@@ -7,7 +7,6 @@ mod output;
 mod shell;
 
 use core::net::SocketAddr;
-use core::num::NonZeroUsize;
 use core::time::Duration;
 use core::{error, fmt};
 use std::ffi::{OsStr, OsString};
@@ -412,17 +411,12 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
         event::Opening::Decided { options: &named.join(", ") }.emit();
     }
     service::global_pool()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "main reads the process's parallelism once and passes it down"
-    )]
-    let parallelism = std::thread::available_parallelism()?;
     Ok(match &cli.command {
         Command::Run(run) => {
             if run.pruning.archive() {
                 event::Opening::Archive.emit();
             }
-            service(run, &Startup::new(started, rpc_clock, &draw_entropy()), parallelism)?
+            service(run, &Startup::new(started, rpc_clock, &draw_entropy()))?
         }
         Command::Query(query) => output(async |_| {
             let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
@@ -432,18 +426,18 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
             }
         })?,
         Command::Prove(prove) => output(async |handle| {
-            let (config, document) = located(&prove.location, parallelism, handle)?;
+            let (config, document) = located(&prove.location, handle)?;
             let store = open_existing(&config, &document, hasher(&draw_entropy())).await?;
             Ok(prove.run(store, shukuzo_store::proof::VERIFY_BYTES).await?)
         })?,
         Command::Verify(verify) => output(async |handle| {
             let location = cli::Location { chain: verify.chain.clone(), base: None };
-            let (config, document) = located(&location, parallelism, handle)?;
+            let (config, document) = located(&location, handle)?;
             let (chain, _) = service::chain(&config, &document, None, None, None)?;
             Ok(verify.run(&chain, stdout)?)
         })?,
         Command::CheckStore(location) => {
-            output(async |handle| check_store(location, parallelism, handle, stdout).await)?
+            output(async |handle| check_store(location, handle, stdout).await)?
         }
         Command::Status(status) => output(async |_| {
             let text = status.run().await?;
@@ -480,23 +474,18 @@ fn command_line(
     Ok(Ok(cli))
 }
 
-/// `check-store` over the stopped store at `location`: a warning for each damaged execution
-/// checkpoint, its integrity line, and the exit status that says whether redb repaired it.
+/// Report the stopped store's integrity and whether redb repaired it.
 async fn check_store(
     location: &cli::Location,
-    parallelism: NonZeroUsize,
     handle: tokio::runtime::Handle,
     stdout: &mut Stdout,
 ) -> Result<ExitCode, CommandError> {
-    let (config, _) = located(location, parallelism, handle)?;
+    let (config, _) = located(location, handle)?;
     let path = service::store_directory(&config.data_path);
     let checked = blocking::run(move || {
         Store::check(&path, service::CACHE_BYTES, shukuzo_store::sync::issue)
     })
     .await??;
-    for damaged in &checked.damaged {
-        event::Warning::Damaged { error: &shukuzo_core::error::report(damaged) }.emit();
-    }
     let integrity = if checked.intact { cli::Integrity::Passed } else { cli::Integrity::Repaired };
     let (word, status) = integrity.report();
     writeln!(stdout, "Store integrity: {word}")?;
@@ -506,12 +495,11 @@ async fn check_store(
 /// The configuration of a command over the stopped store at `location`, and its chain's raw spec.
 fn located(
     location: &cli::Location,
-    parallelism: NonZeroUsize,
     handle: tokio::runtime::Handle,
 ) -> Result<(Configuration, Vec<u8>), CommandError> {
     let run = location.run();
     let document = run.chain.document()?;
-    let config = cli::configuration(&run, cli::chain_spec(&document)?, parallelism, handle)?;
+    let config = cli::configuration(&run, cli::chain_spec(&document)?, handle)?;
     Ok((config, document))
 }
 
@@ -522,18 +510,14 @@ fn located(
 /// of an opened store then waits for its database close, naming what may hold it past the bound.
 /// An interrupted start instead shuts the runtime down in the background, so store opening cannot
 /// delay the exit.
-fn service(
-    run: &cli::Run,
-    startup: &Startup,
-    parallelism: NonZeroUsize,
-) -> Result<ExitCode, CommandError> {
+fn service(run: &cli::Run, startup: &Startup) -> Result<ExitCode, CommandError> {
     // reason: a stop hands the runtime to `stop::teardown`; task owners declared below drop
     // before the temporary base path is removed.
     let runtime = cli::runtime()?;
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
     let document = run.chain.document()?;
     let spec = cli::chain_spec(&document)?;
-    let config = cli::configuration(run, spec, parallelism, runtime.handle().clone())?;
+    let config = cli::configuration(run, spec, runtime.handle().clone())?;
     let (mut opened, mut tasks) = (None, None);
     let mut start = Box::pin(serve(config, run, document, &mut opened, &mut tasks, startup));
     let served = runtime.block_on(async {
@@ -732,7 +716,7 @@ async fn serve(
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, None, &startup.started) {
+        match service::start(listeners, configured, partial, &startup.started) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -1191,12 +1175,9 @@ mod tests {
             panic!("the service command")
         };
         let document = run.chain.document().unwrap();
-        // reason: `configuration` sizes the executor's instances for the history slots of the
-        // process's parallelism, as `main` passes it.
         let config = cli::configuration(
             &run,
             cli::chain_spec(&document).unwrap(),
-            std::thread::available_parallelism().unwrap(),
             tokio::runtime::Handle::current(),
         )
         .unwrap();

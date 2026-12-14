@@ -302,22 +302,8 @@ fn access_database_classifies_layout_and_storage_failures() {
     }
 }
 
-/// A damaged execution checkpoint reports its fact and recomputation at the next start rather than
-/// resyncing the whole store, while non-recomputable artifacts keep their store-level remedies.
 #[test]
-fn damaged_checkpoint_names_recomputation_not_resync() {
-    let newer_checkpoint = StoreError::UnsupportedArtifactVersion {
-        artifact: crate::VersionedArtifact::ExecutionCheckpoint,
-        found: Some(3),
-        expected: 2,
-    };
-    assert_eq!(newer_checkpoint.kind(), ErrorKind::Newer);
-    assert_eq!(
-        newer_checkpoint.to_string(),
-        "execution checkpoint version 3 is not version 2, the one this binary opens; \
-         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
-    );
-
+fn an_older_request_ledger_requires_a_new_base_path() {
     let older_ledger = StoreError::UnsupportedArtifactVersion {
         artifact: crate::VersionedArtifact::RequestLedger,
         found: Some(0),
@@ -329,22 +315,4 @@ fn damaged_checkpoint_names_recomputation_not_resync() {
         "request ledger version 0 is not version 1, the one this binary opens; \
          keep it and sync into a new base path"
     );
-
-    let layout = StoreError::from(redb::TableError::TableTypeMismatch {
-        table: String::from("metadata"),
-        key: redb::TypeName::new("u64"),
-        value: redb::TypeName::new("u64"),
-    });
-    let checkpoint = StoreError::MalformedCheckpoint {
-        path: std::path::PathBuf::from("/x/executions/0/state.redb"),
-        cause: std::sync::Arc::new(layout),
-    };
-    assert_eq!(checkpoint.kind(), ErrorKind::Backend);
-    assert!(core::error::Error::source(&checkpoint).unwrap().is::<redb::Error>());
-    let summary = "execution checkpoint /x/executions/0/state.redb is damaged: \
-         database table has another store layout; the next start discards and recomputes it";
-    assert_eq!(checkpoint.to_string(), summary);
-    let reported = shukuzo_core::error::report(&checkpoint);
-    assert!(reported.starts_with(&format!("{summary}: ")), "{reported}");
-    assert!(!reported.contains("sync into a new base path"), "{reported}");
 }

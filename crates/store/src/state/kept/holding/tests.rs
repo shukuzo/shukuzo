@@ -191,14 +191,12 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
         "the selected physical file must have no published catalogue alias"
     );
     let read = history.store.core().db.begin_read().unwrap();
-    for table in [crate::store::FILES, crate::store::PENDING] {
-        for row in read.open_table(table).unwrap().iter().unwrap() {
-            assert_ne!(
-                row.unwrap().1.value().file,
-                file,
-                "the selected file has a durable catalogue alias"
-            );
-        }
+    for row in read.open_table(crate::store::FILES).unwrap().iter().unwrap() {
+        assert_ne!(
+            row.unwrap().1.value().file,
+            file,
+            "the selected file has a durable catalogue alias"
+        );
     }
     drop(read);
     let path = history.store.core().directory.join(file.name());

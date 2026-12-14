@@ -74,11 +74,27 @@ impl Pending {
         if !removed.matches(&transaction.open_table(crate::store::FILES)?)? {
             return Err(StoreError::CatalogueMismatch);
         }
-        let output =
-            crate::close::Written::pending(store.core(), (kind.clone(), from), record.clone())?;
+        let points = match &kind {
+            Kind::Storage(storage @ file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) => {
+                let row = crate::pin::open_row(
+                    store.core(),
+                    &store.chain().genesis_hash(),
+                    &kind,
+                    from,
+                    &record,
+                )?;
+                crate::point::derive(row.into_sized()?, storage, from, None)?
+            }
+            Kind::Storage(_) | Kind::Chain(_) => None,
+        };
+        let output = crate::close::Written {
+            kind: kind.clone(),
+            record: record.clone(),
+            blocks: crate::close::snapshot::Counts::new(),
+            points,
+        };
         publish_identity::<crate::code::history::CodeHash>(&transaction, &pin)?;
         publish_identity::<crate::code::history::HeapPages>(&transaction, &pin)?;
-        let current = store.core().published.load_full();
         crate::close::record(
             &store,
             transaction,
@@ -86,18 +102,11 @@ impl Pending {
             vec![removed],
             None,
             |_, next, _, metadata| {
-                let snapshots = crate::close::gap::Snapshots::capture(
-                    &store,
-                    &current.published,
-                    next,
-                    crate::store::metadata_row(metadata, crate::store::COMPLETE)?,
-                );
                 lowered_first(metadata, from)?;
                 if let Some(view) = apply_fixture(&store, &pin, metadata)? {
                     next.view = view;
                 }
                 released_index(next, &record.range, store.chain().blocks_per_file());
-                snapshots.record(metadata)?;
                 Ok(Vec::new())
             },
         )?;
@@ -112,10 +121,9 @@ fn persisted(
     record: &file::Record,
 ) -> Result<(), StoreError> {
     let file = record.file;
-    let _ = crate::close::persist_at(
+    let result = crate::close::persist_at(
         &store.core().directory,
         &store.core().writes,
-        crate::close::Flush::Flushed,
         |destination| {
             let _ = std::io::copy(
                 &mut temporary.reopen().map_err(crate::error::access(temporary.path()))?,
@@ -125,8 +133,9 @@ fn persisted(
             Ok(Some((file::raw::Claim { file, footer_crc: record.crc }, ())))
         },
         |_, ()| Ok(()),
-    )?;
-    Ok(())
+    );
+    crate::close::synced(&store.core().directory, &store.core().writes);
+    result.map(drop)
 }
 
 /// Whether the store already holds a wider body range closed from the same committed blocks.
@@ -158,7 +167,7 @@ fn lowered_first(metadata: &mut redb::Table<'_, u8, u32>, start: u32) -> Result<
     Ok(())
 }
 
-/// The new view after seeding a synthetic fixture above the executed history.
+/// The new view after seeding a fixture above the history head.
 fn apply_fixture(
     store: &Store,
     pin: &crate::pin::Pin<'_>,
@@ -444,9 +453,7 @@ pub(crate) fn sourced<F: crate::code::history::Family>(
 }
 
 /// Records a kept source's identities: each version, and a snapshot's value at its block,
-/// absence included. Every source names its own rows, so equal values across history no
-/// execution has joined never stand for continuity, and sources published in any order record
-/// the same rows.
+/// absence included. Sources published in any order record the same rows.
 pub(crate) fn publish<F: crate::code::history::Family>(
     table: &mut crate::code::history::Table<'_, F>,
     sourced: Sourced<F::Identity>,
@@ -555,7 +562,9 @@ fn apply<K: redb::Key + 'static>(
         None => trie.graves.get(key)?.map(|grave| grave.value().block),
     };
     match (changes, held, value) {
-        (true, Some(held), _) if held >= block => crate::state::flat::join(trie, key, block, range),
+        (true, Some(held), _) if held >= block => {
+            crate::state::flat::testing::remember(trie, key, range)
+        }
         (true, _, value) => {
             crate::state::flat::write(trie, key, value.as_ref(), block, range).map(drop)
         }

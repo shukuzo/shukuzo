@@ -364,8 +364,7 @@ fn unknown_block_names_the_block() {
     let _ = history(4092..=4095).unwrap();
     let _ = history(4091..=4095).unwrap();
     let published = store.core().published.load();
-    assert_eq!(published.published.states(4095), core::iter::once(4091..=4095).collect::<Vec<_>>());
-    assert_eq!(published.published.unvalidated, Some(0..=4090));
+    assert_eq!(published.published.states(4095), Some(4091..=4095));
     drop(published);
     let bootstrap =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4091))).unwrap().unwrap();
@@ -420,18 +419,10 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
         chain.headers.push(header);
         store.close_all().unwrap();
     }
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write
-        .open_table(crate::store::METADATA)
-        .unwrap()
-        .insert(crate::store::VALIDATED, 63)
-        .unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
     let head = store.finalized(None).unwrap().unwrap();
     let published = store.core().published.load_full();
     assert_eq!(published.published.complete, Some(1));
-    assert_eq!(published.published.validated, Some(63));
-    assert_eq!(published.published.states(63), vec![1..=63]);
+    assert_eq!(published.published.states(63), Some(1..=63));
     assert_eq!(published.published.drained(), 63);
     assert_eq!(published.published.first_kept, 0);
     assert!(published.published.catalogue.keys().any(|(kind, from)| {

@@ -58,18 +58,6 @@ impl Decoded {
     reason = "the SDK's blockchain reads are one concern, kept in the file that adapts them"
 )]
 impl Store {
-    /// The execution owner has already captured a block lease, independently of the read window.
-    pub(crate) fn leased_body(
-        &self,
-        number: u32,
-    ) -> Result<Option<Vec<OpaqueExtrinsic>>, StoreError> {
-        let files = self.core.files.read();
-        let committed = self.core.published.load_full();
-        Read::new(self, files).body_at(&committed, number, None, |encoded, _| {
-            Ok(shukuzo_core::scale::decode_all(encoded)?)
-        })
-    }
-
     /// Each extrinsic of block `hash`'s kept body through `each`, in order, given its SCALE
     /// encoding as a slice of the body the network encoded, without decoding it; `None` where the
     /// store keeps no body for `hash`.

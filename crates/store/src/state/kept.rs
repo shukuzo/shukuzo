@@ -14,12 +14,9 @@ use sp_storage::ChildInfo;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-mod holding;
+pub(crate) mod holding;
 
-pub(crate) use holding::{
-    FiledBody, HistoryAnchor, Holding, MerkleSource, base, bounded, flat_available, floor, history,
-    latest, merkle_source, source, start,
-};
+pub(crate) use holding::{FiledBody, HistoryAnchor, Holding, MerkleSource};
 
 pub(crate) mod reads;
 
@@ -1025,7 +1022,7 @@ pub(crate) fn value_of<T>(
         {
             return receive(None);
         }
-        let flat = flat_available(&published.published, block);
+        let flat = holding::flat_available(&published.published, block);
         let indexed = flat
             && !published.published.indexes.is_empty()
             && indexes_hold(publication, published, block, target)?;
@@ -1227,8 +1224,8 @@ impl Selection {
         key_bytes: usize,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
-        let latest = latest(&published.published.catalogue, entry, block);
-        let sources = bounded(&published.published, latest, block);
+        let latest = holding::latest(&published.published.catalogue, entry, block);
+        let sources = holding::bounded(&published.published, latest, block);
         let mut charge = crate::import::charge(budget, 0)?;
         let snapshot = match sources.snapshot() {
             Some(Catalogued { key: row, held: kept }) => {
@@ -1473,7 +1470,7 @@ pub(crate) fn merkle(
     let published = publication.at(at)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let mut values = Vec::new();
-    let Some(source) = merkle_source(&published.published, at) else {
+    let Some(source) = holding::merkle_source(&published.published, at) else {
         return Err(StoreError::MissingHistory { block: at });
     };
     if let MerkleSource::File(record) = source {

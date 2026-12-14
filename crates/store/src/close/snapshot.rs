@@ -80,39 +80,6 @@ fn stored(
     file::raw::storage(&key, number, Some(value.as_slice()), allowance)
 }
 
-pub(crate) fn trie_rows<
-    'input,
-    B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>
-        + sp_state_machine::backend::AsTrieBackend<sp_runtime::traits::BlakeTwo256>,
->(
-    state: &'input B,
-    entry: &'input Entry,
-    number: u32,
-    allowance: usize,
-) -> Result<Box<dyn Iterator<Item = Result<file::raw::Row, StoreError>> + 'input>, StoreError> {
-    let (child, prefix) = match entry {
-        Entry::Main(key) => (None, key.bytes()),
-        Entry::Child(child) => (Some(ChildInfo::new_default(child)), &[][..]),
-        Entry::Extrinsics | Entry::Index(_) => {
-            unreachable!("the caller closes trie snapshots of storage entries only")
-        }
-    };
-    let mut rows = crate::execution::trie::rows(state, child, prefix)?;
-    Ok(Box::new(core::iter::from_fn(move || {
-        loop {
-            let crate::nodes::stored::StoredRow { key, value } = match rows.next()? {
-                Ok(row) => row,
-                Err(error) => return Some(Err(error)),
-            };
-            if matches!(entry, Entry::Main(wanted) if Entry::of(&key) != *wanted) {
-                continue;
-            }
-            let value = Some(value.as_slice());
-            return Some(file::raw::storage(&key, number, value, allowance));
-        }
-    })))
-}
-
 /// Logical writes and changes files intersecting the interval after the base snapshot.
 fn rows_after(
     chain: &sp_core::H256,
@@ -171,14 +138,6 @@ fn kept_rows(
     Ok(rows)
 }
 
-/// Where the snapshot rule reads an entry's live count at the closing's end.
-pub(crate) enum Live<'counts> {
-    /// An execution run's counts.
-    Counted(&'counts BTreeMap<Entry, u64>),
-    /// The state database's counts after the closing range, which its close applied.
-    Applied(&'counts crate::store::view::View),
-}
-
 /// The logical writes of the files this closing wrote that intersect the interval after `since`,
 /// with their number.
 fn written_rows(
@@ -215,20 +174,17 @@ fn written_rows(
 }
 
 /// The live keys `entry` holds at the closing's end.
-fn live_count(live: &Live<'_>, entry: &Entry) -> Result<u64, StoreError> {
+fn live_count(view: &crate::store::view::View, entry: &Entry) -> Result<u64, StoreError> {
     let encoded = entry.encode();
     #[expect(
         clippy::disallowed_methods,
         reason = "counts::add removes zero counts, so an entry without one holds no live key."
     )]
-    let count = match live {
-        Live::Counted(counts) => counts.get(entry).copied().unwrap_or(0),
-        Live::Applied(view) => view
-            .read
-            .open_table(crate::store::counts::LIVE)?
-            .get(encoded.as_slice())?
-            .map_or(0, |count| count.value()),
-    };
+    let count = view
+        .read
+        .open_table(crate::store::counts::LIVE)?
+        .get(encoded.as_slice())?
+        .map_or(0, |count| count.value());
     Ok(count)
 }
 
@@ -252,11 +208,10 @@ fn latest(
     boundary: u32,
 ) -> (Option<u32>, bool) {
     let blocks_per_file = settings.blocks_per_file;
-    // reason: a snapshot below the base of the closing's interval misses the changes of the
-    // blocks validation has not joined between them.
-    let latest = crate::state::kept::source(published, &published.catalogue, entry, boundary)
-        .snapshot()
-        .map(|crate::import::history::point::Catalogued { key, held: _ }| key.1);
+    let latest =
+        crate::state::kept::holding::source(published, &published.catalogue, entry, boundary)
+            .snapshot()
+            .map(|crate::import::history::point::Catalogued { key, held: _ }| key.1);
     let floor = match entry {
         Entry::Index(_) => start
             .and_then(|start| start.checked_sub(1))
@@ -298,7 +253,7 @@ fn changed(
 pub(crate) fn select_storage<'entries>(
     settings: &Selecting,
     published: &crate::store::Published,
-    live: &Live<'_>,
+    view: &crate::store::view::View,
     entries: impl IntoIterator<Item = &'entries Entry>,
     starts: &BTreeMap<Entry, u32>,
     current: &BTreeMap<(Kind, u32), Current>,
@@ -317,7 +272,7 @@ pub(crate) fn select_storage<'entries>(
         let Some(since) = latest else { continue };
         let (written, many_files) =
             changed(settings, &published.catalogue, current, entry, since, boundary)?;
-        let live = live_count(live, entry)?;
+        let live = live_count(view, entry)?;
         if many_files || written > u128::from(SNAPSHOT_MULTIPLE) * u128::from(live) {
             selected.push(entry.clone());
         }
@@ -343,8 +298,7 @@ pub(crate) fn index_due(
 
 #[cfg(test)]
 mod tests {
-    use crate::close::SNAPSHOT_FILES;
-    use crate::close::snapshot::{Counts, Current, Live, Selecting};
+    use crate::close::snapshot::{Counts, Current, Selecting};
     use crate::file::{Kind, LogicalWrites, Range, Storage};
     use crate::store::{RESUME, tests::open};
     use parity_scale_codec::Encode as _;
@@ -457,7 +411,7 @@ mod tests {
             Entry::Index(scale_info::Path { segments: vec!["generated".into(), "Account".into()] });
         install(&store, &storage, Range::Snapshot(0), &[0]);
         install(&store, &index, Range::Snapshot(0), &[0]);
-        let end = SNAPSHOT_FILES as u32 + 1;
+        let end = crate::close::SNAPSHOT_FILES as u32 + 1;
         for number in 1..end {
             install(&store, &storage, Range::Changes(number..=number), &[number]);
             install(&store, &index, Range::Changes(number..=number), &[number]);
@@ -474,7 +428,7 @@ mod tests {
             super::select_storage(
                 &settings,
                 published,
-                &Live::Applied(&published.view),
+                &published.view,
                 [&storage],
                 &BTreeMap::new(),
                 &BTreeMap::new(),
@@ -537,7 +491,7 @@ mod tests {
                     blocks_per_file: store.chain().blocks_per_file(),
                 },
                 &store.core().published.load().published,
-                &Live::Applied(&view),
+                &view,
                 &BTreeSet::from([entry.clone()]),
                 &BTreeMap::new(),
                 &current(&store, &entry, 8192, rows),
@@ -554,7 +508,7 @@ mod tests {
                     blocks_per_file: store.chain().blocks_per_file(),
                 },
                 &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
+                &store.core().published.load().published.view,
                 &BTreeSet::from([absent.clone()]),
                 &BTreeMap::from([(absent.clone(), u32::MAX)]),
                 &BTreeMap::new(),
@@ -581,7 +535,7 @@ mod tests {
                     blocks_per_file: store.chain().blocks_per_file(),
                 },
                 &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
+                &store.core().published.load().published.view,
                 &BTreeSet::from([entry.clone()]),
                 &BTreeMap::new(),
                 &current(&store, &entry, 4096, &(4096..=last).collect::<Vec<_>>()),
@@ -666,7 +620,7 @@ mod tests {
                     blocks_per_file: store.chain().blocks_per_file(),
                 },
                 &store.core().published.load().published,
-                &Live::Applied(&store.core().published.load().published.view),
+                &store.core().published.load().published.view,
                 &BTreeSet::from([entry.clone()]),
                 &BTreeMap::new(),
                 &current(&store, &entry, 4096, &[4096, 4097, 4098, 4099, 4100]),
@@ -710,7 +664,7 @@ mod tests {
                         blocks_per_file: store.chain().blocks_per_file(),
                     },
                     &published.published,
-                    &Live::Applied(&published.published.view),
+                    &published.published.view,
                     &entries,
                     &starts,
                     &current,

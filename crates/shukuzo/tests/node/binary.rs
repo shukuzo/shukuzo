@@ -51,10 +51,9 @@ fn limited(
         &format!("ulimit -n {limit}; exec \"$0\" \"$@\""),
         env!("CARGO_BIN_EXE_shukuzo"),
         // reason: an accept failure is a debug line, as sc-rpc-server's is
-        // (`rpc-servers/src/lib.rs:201`), and so is the execution worker's status; a
-        // descriptor-limited run watches for both.
+        // (`rpc-servers/src/lib.rs:201`).
         "--log",
-        "shukuzo_node::listener=debug,shukuzo::sync=debug",
+        "shukuzo_node::listener=debug",
     ]);
     started(shell, chain, Some(base), &["--no-prometheus"])
 }
@@ -607,6 +606,14 @@ fn usage_errors_exit_two_without_creating_a_store() {
     let base = directory.path().join("base");
     let base_arg = base.to_str().unwrap();
     for (args, expected) in [
+        (
+            &["-d", base_arg, "--history-executions", "1"][..],
+            "unexpected argument '--history-executions' found",
+        ),
+        (
+            &["-d", base_arg, "--history-executions=1"][..],
+            "unexpected argument '--history-executions' found",
+        ),
         (&["-d", base_arg, "--log", "shukuzo=invalid"][..], "invalid value 'shukuzo=invalid'"),
         (
             &["-d", base_arg, "--port", "1", "--listen-addr", "/ip4/127.0.0.1/tcp/0/ws"][..],
@@ -1228,12 +1235,6 @@ fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
     )
 }
 
-#[derive(Clone, Copy)]
-enum ForeignExecution {
-    Ledger,
-    Checkpoint,
-}
-
 /// Relative names of every directory and file, with the contents of each file.
 fn data_image(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut image = BTreeMap::new();
@@ -1256,116 +1257,88 @@ fn data_image(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
-fn check_store_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
-    for artifact in [ForeignExecution::Ledger, ForeignExecution::Checkpoint] {
-        for check in [false, true] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let document = spec::small(&[spec::small_genesis()]);
-            let chain = directory.path().join("chain.json");
-            fs::write(&chain, &document).unwrap();
-            let base = directory.path().join("base");
-            let path = setup::store_directory(&base, &document);
-            let store = setup::store(&path, &document, 32);
-            let closed = store.closed();
-            drop(store);
-            assert!(closed.wait(wait::START));
+fn check_store_refuses_a_dirty_foreign_request_ledger_without_writing() {
+    for check in [false, true] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let document = spec::small(&[spec::small_genesis()]);
+        let chain = directory.path().join("chain.json");
+        fs::write(&chain, &document).unwrap();
+        let base = directory.path().join("base");
+        let path = setup::store_directory(&base, &document);
+        let store = setup::store(&path, &document, 32);
+        let closed = store.closed();
+        drop(store);
+        assert!(closed.wait(wait::START));
 
-            let executions = path.join("executions");
-            let disposable = executions.join("seed-unpublished");
-            fs::create_dir_all(&disposable).unwrap();
-            fs::write(disposable.join("state.redb"), b"unfinished seed").unwrap();
-            let pending = path.join("pending");
-            fs::create_dir_all(&pending).unwrap();
-            fs::write(pending.join("leftover"), b"pending file").unwrap();
-            let (database, name, opened) = match artifact {
-                ForeignExecution::Ledger => (executions.join("requests.redb"), "request ledger", 1),
-                ForeignExecution::Checkpoint => {
-                    let accepted = executions.join("0-1");
-                    fs::create_dir(&accepted).unwrap();
-                    (accepted.join("state.redb"), "execution checkpoint", 2)
-                }
-            };
-            let newer = opened + 1;
-            let db = redb::Database::create(&database).unwrap();
-            let write = db.begin_write().unwrap();
-            match artifact {
-                ForeignExecution::Ledger => {
-                    let version = redb::TableDefinition::<(), u32>::new("version");
-                    let _ = write.open_table(version).unwrap().insert((), newer).unwrap();
-                }
-                ForeignExecution::Checkpoint => {
-                    let metadata = redb::TableDefinition::<(), &[u8]>::new("metadata");
-                    let _ = write
-                        .open_table(metadata)
-                        .unwrap()
-                        .insert((), [newer.to_le_bytes().as_slice(), &[255]].concat().as_slice())
-                        .unwrap();
-                }
-            }
-            write.commit().unwrap();
-            drop(db);
-            let mut dirty = fs::read(&database).unwrap();
-            dirty[9] = (dirty[9] | 2) & !4;
-            fs::write(&database, dirty).unwrap();
-            assert!(matches!(
-                redb::ReadOnlyDatabase::open(&database),
-                Err(redb::DatabaseError::RepairAborted)
-            ));
+        let executions = path.join("executions");
+        let disposable = executions.join("seed-unpublished");
+        fs::create_dir_all(&disposable).unwrap();
+        fs::write(disposable.join("state.redb"), b"unfinished seed").unwrap();
+        let pending = path.join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(pending.join("leftover"), b"pending file").unwrap();
+        let (database, name, opened) = (executions.join("requests.redb"), "request ledger", 1);
+        let newer = opened + 1;
+        let db = redb::Database::create(&database).unwrap();
+        let write = db.begin_write().unwrap();
+        let version = redb::TableDefinition::<(), u32>::new("version");
+        let _ = write.open_table(version).unwrap().insert((), newer).unwrap();
+        write.commit().unwrap();
+        drop(db);
+        let mut dirty = fs::read(&database).unwrap();
+        dirty[9] = (dirty[9] | 2) & !4;
+        fs::write(&database, dirty).unwrap();
+        assert!(matches!(
+            redb::ReadOnlyDatabase::open(&database),
+            Err(redb::DatabaseError::RepairAborted)
+        ));
 
-            let before = data_image(&base);
-            let key = path.join("configured-key");
-            let expected = format!(
-                "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
-            );
-            let admitted =
-                shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
-            let mut cli = if check { command(&["check-store"]) } else { command(&[]) };
+        let before = data_image(&base);
+        let key = path.join("configured-key");
+        let expected = format!(
+            "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+        );
+        let admitted =
+            shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
+        let mut cli = if check { command(&["check-store"]) } else { command(&[]) };
+        let _ =
+            cli.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
+        if !check {
             let _ = cli.args([
-                "--chain",
-                chain.to_str().unwrap(),
-                "--base-path",
-                base.to_str().unwrap(),
+                "--no-prometheus",
+                "--reserved-only",
+                "--state-pruning=archive-canonical",
+                "--listen-addr=/ip4/127.0.0.1/tcp/0",
+                "--rpc-port=0",
+                "--flight-port=0",
+                "--node-key-file",
+                key.to_str().unwrap(),
             ]);
-            if !check {
-                let _ = cli.args([
-                    "--no-prometheus",
-                    "--reserved-only",
-                    "--state-pruning=archive-canonical",
-                    "--listen-addr=/ip4/127.0.0.1/tcp/0",
-                    "--rpc-port=0",
-                    "--flight-port=0",
-                    "--node-key-file",
-                    key.to_str().unwrap(),
-                ]);
-            }
-            let admission_error = admitted.err();
-            let output = collected(&mut cli, None, wait::START);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{stderr}");
-            assert!(stderr.contains(&expected), "{stderr}");
-            assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
-            let admission_error = admission_error.expect("directory admission must refuse");
-            let report = shukuzo_core::error::report(&admission_error);
-            assert!(report.contains(database.to_str().unwrap()), "{report}");
-            let shukuzo_store::StoreError::ExecutionEntry { path, cause } = admission_error else {
-                panic!("{report}");
-            };
-            assert_eq!(path, database);
-            assert_eq!(cause.to_string(), expected);
-            let after = data_image(&base);
-            assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
-            for (path, bytes) in &before {
-                assert!(&after[path] == bytes, "{}", path.display());
-            }
-            assert!(!path.parent().unwrap().join("executor").exists());
-            assert!(!key.exists());
         }
+        let admission_error = admitted.err();
+        let output = collected(&mut cli, None, wait::START);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
+        let admission_error = admission_error.expect("directory admission must refuse");
+        let report = shukuzo_core::error::report(&admission_error);
+        assert!(report.contains(database.to_str().unwrap()), "{report}");
+        let shukuzo_store::StoreError::ExecutionEntry { path, cause } = admission_error else {
+            panic!("{report}");
+        };
+        assert_eq!(path, database);
+        assert_eq!(cause.to_string(), expected);
+        let after = data_image(&base);
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+        for (path, bytes) in &before {
+            assert!(&after[path] == bytes, "{}", path.display());
+        }
+        assert!(!path.parent().unwrap().join("executor").exists());
+        assert!(!key.exists());
     }
 }
 
-/// A stopped store of a small chain with an empty execution checkpoint, which the next start
-/// discards: the scratch directory holding the chain file and the base path, the chain file, the
-/// base path and the checkpoint's directory.
 fn damaged_checkpoint() -> (shukuzo_test_utils::directory::Scratch, PathBuf, PathBuf, PathBuf) {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = spec::small(&[spec::small_genesis()]);
@@ -1383,11 +1356,8 @@ fn damaged_checkpoint() -> (shukuzo_test_utils::directory::Scratch, PathBuf, Pat
     (directory, chain, base, accepted)
 }
 
-/// A damaged execution checkpoint is derived state the node discards: `check-store` warns once
-/// that the next start discards and recomputes it, changes nothing, checks the store's databases
-/// and passes. Standard error is no terminal here, so the warning is the logfmt line.
 #[test]
-fn a_damaged_checkpoint_is_reported_by_check_store() {
+fn check_store_ignores_a_damaged_execution_checkpoint() {
     let (_directory, chain, base, accepted) = damaged_checkpoint();
     let database = accepted.join("state.redb");
 
@@ -1397,25 +1367,11 @@ fn a_damaged_checkpoint_is_reported_by_check_store() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(output.stdout, b"Store integrity: ok\n", "{stderr}");
-    let damaged = format!(
-        "execution checkpoint {} is damaged: database file is empty; \
-         the next start discards and recomputes it",
-        database.display()
-    );
-    let [reported] = stderr.lines().filter(|line| line.contains(&damaged)).collect::<Vec<_>>()[..]
-    else {
-        panic!("{stderr}");
-    };
-    assert!(
-        reported.ends_with(&format!(" WARN shukuzo::store: Checkpoint error=\"{damaged}\"")),
-        "{stderr}"
-    );
+    assert!(!stderr.contains("WARN"), "{stderr}");
     assert!(!stderr.contains("sync into a new base path"), "{stderr}");
-    assert!(database.exists(), "check-store changes nothing");
+    assert_eq!(fs::read(database).unwrap(), b"");
 }
 
-/// A damaged request ledger is no state the node recomputes: `check-store` refuses it with its
-/// remedy and status 1, also beside a checkpoint the next start discards.
 #[test]
 fn check_store_refuses_a_damaged_request_ledger_beside_a_damaged_checkpoint() {
     let (_directory, chain, base, accepted) = damaged_checkpoint();
@@ -1475,20 +1431,24 @@ fn admission_refuses_links_in_execution_paths() {
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(target, &link).unwrap();
 
-        let error =
-            shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES)
-                .expect_err("execution links must be refused");
-        let cause = match &error {
-            shukuzo_store::StoreError::ExecutionEntry { cause, path } => {
-                assert_eq!(*path, link);
-                cause.as_ref()
-            }
-            _ => &error,
-        };
-        assert!(
-            matches!(cause, shukuzo_store::StoreError::MistypedEntry { name: found } if *found == format!("{}", link.display())),
-            "{name}: {error}"
-        );
+        let admission =
+            shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
+        if matches!(name, "executions" | "executions/requests.redb") {
+            let error = admission.expect_err("the ledger and its directory cannot be links");
+            let cause = match &error {
+                shukuzo_store::StoreError::ExecutionEntry { cause, path } => {
+                    assert_eq!(*path, link);
+                    cause.as_ref()
+                }
+                _ => &error,
+            };
+            assert!(
+                matches!(cause, shukuzo_store::StoreError::MistypedEntry { name: found } if *found == format!("{}", link.display())),
+                "{name}: {error}"
+            );
+        } else {
+            drop(admission.unwrap());
+        }
         assert_eq!(fs::read_link(&link).unwrap(), target);
         assert_eq!(fs::read(&target_file).unwrap(), b"outside the store");
         for (database, bytes) in ["store.redb", "state.redb"].into_iter().zip(before) {

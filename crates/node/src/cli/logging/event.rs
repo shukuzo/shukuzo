@@ -1,6 +1,5 @@
 use core::fmt;
 use core::ops::RangeInclusive;
-use shukuzo_store::execution::Trust;
 use std::time::Instant;
 
 /// A block rate formatted to two decimal places for tracing fields.
@@ -99,7 +98,6 @@ impl Opening<'_> {
 pub enum Settling {
     Recovering,
     Finishing { from: u32, to: u32 },
-    Validating,
 }
 
 impl Settling {
@@ -110,7 +108,6 @@ impl Settling {
             shukuzo_store::Settling::Closing(range) => {
                 Self::Finishing { from: *range.start(), to: *range.end() }
             }
-            shukuzo_store::Settling::Validating => Self::Validating,
         }
         .emit();
     }
@@ -123,9 +120,6 @@ impl Settling {
             }
             Self::Finishing { from, to } => {
                 tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Finishing")
-            }
-            Self::Validating => {
-                tracing::info!(target: "shukuzo::store", "Validating")
             }
         }
     }
@@ -503,84 +497,6 @@ impl Backfill {
     }
 }
 
-/// Historical execution.
-#[derive(Debug)]
-pub enum Execution<'text> {
-    /// The history executions' validated block, the finality it rests on, the slots' counts and
-    /// whether they pause while the head syncs.
-    Status {
-        validated: Option<u32>,
-        trust: Trust,
-        paused: bool,
-        receiving: usize,
-        running: usize,
-        waiting: usize,
-    },
-    Retired {
-        at: u32,
-    },
-    Restart {
-        from: u32,
-        to: u32,
-    },
-    /// At a stop, a slot's blocks after its saved state at `at` through `to` were executed but not
-    /// saved; the next start re-executes them from that state.
-    Unsaved {
-        at: u32,
-        to: u32,
-    },
-    Refused {
-        block: u32,
-        from: u32,
-        to: u32,
-        cause: &'text str,
-    },
-}
-
-impl Execution<'_> {
-    /// Sends the event through tracing.
-    pub fn emit(&self) {
-        match self {
-            Self::Status { validated, trust, paused, receiving, running, waiting } => {
-                let (finality, through) = match trust {
-                    Trust::Warp => ("warp", None),
-                    Trust::Fold { through } => ("checked", Some(*through)),
-                };
-                tracing::debug!(
-                    target: "shukuzo::sync",
-                    validated = *validated,
-                    finality = finality,
-                    through = through,
-                    receiving = *receiving,
-                    running = *running,
-                    waiting = *waiting,
-                    paused = *paused,
-                    "Execution"
-                )
-            }
-            Self::Retired { at } => {
-                tracing::debug!(target: "shukuzo::sync", discarded = *at, "Execution")
-            }
-            Self::Restart { from, to } => {
-                tracing::debug!(target: "shukuzo::sync", resumed = *from, to = *to, "Execution")
-            }
-            Self::Unsaved { at, to } => {
-                tracing::debug!(target: "shukuzo::sync", saved = *at, to = *to, "Execution")
-            }
-            Self::Refused { block, from, to, cause } => {
-                tracing::warn!(
-                    target: "shukuzo::sync",
-                    refused = *block,
-                    from = *from,
-                    to = *to,
-                    cause = *cause,
-                    "Execution"
-                )
-            }
-        }
-    }
-}
-
 /// The status line.
 #[derive(Debug)]
 pub enum Status<'text> {
@@ -747,15 +663,6 @@ pub enum Warning<'text> {
     Descriptors {
         error: &'text (dyn core::error::Error + 'static),
     },
-    /// An execution checkpoint failed a check, was discarded and is recomputed.
-    Discarded {
-        path: &'text str,
-        cause: &'text str,
-    },
-    /// `check-store` found an execution checkpoint damaged, which the next start discards.
-    Damaged {
-        error: &'text str,
-    },
     /// A peer spent its duplicate block-request budget.
     Spent {
         peer: &'text str,
@@ -791,18 +698,6 @@ impl Warning<'_> {
             }
             Self::Descriptors { error } => {
                 tracing::warn!(target: "shukuzo::node", error = *error, "Descriptors")
-            }
-            Self::Discarded { path, cause } => {
-                tracing::warn!(
-                    target: "shukuzo::sync",
-                    discarded = *path,
-                    cause = *cause,
-                    recomputing = true,
-                    "Checkpoint"
-                )
-            }
-            Self::Damaged { error } => {
-                tracing::warn!(target: "shukuzo::store", error = *error, "Checkpoint")
             }
             Self::Spent { peer, from, max } => {
                 tracing::warn!(

@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn a_warp_start_leaves_incomplete_coverage_below_its_target() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let (store, storage) = crate::execution::tests::warped_store(directory.path());
+        let (store, storage) = crate::store::tests::history::warped_store(directory.path());
         let mut headers = vec![store.chain().genesis().clone()];
         for _ in 1..=4 {
             headers.push(history::child(headers.last().unwrap(), headers[0].state_root));

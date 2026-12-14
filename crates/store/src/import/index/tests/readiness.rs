@@ -26,6 +26,8 @@ use crate::import::Occurrence;
 use crate::import::index::tests::{self, RuntimeEvent, extraction};
 use crate::{IndexInput, StoreError};
 
+mod recording;
+
 fn event_rows(
     metadata: &crate::runtime::Metadata,
     index: &Entry,
@@ -617,7 +619,7 @@ fn listing(directory: &Path) -> BTreeSet<std::path::PathBuf> {
     found
 }
 
-/// Derives the index files closing wants that the store lacks, as closing a validated range does.
+/// Derives the missing indexes for the closed ranges.
 fn fill(store: &Arc<crate::Store>) -> Result<(), StoreError> {
     let _closing_guard = store.closing().lock();
     crate::import::index::fill::fill(store, &(0..=u32::MAX))
@@ -946,7 +948,7 @@ fn record_version(store: &crate::Store, version: u32) {
     store.commit_flushed(write, store.core().facts()).unwrap();
 }
 
-/// Records `value` under the metadata `key`, as an execution's history head or validated prefix.
+/// Records a metadata row.
 fn record_metadata(store: &crate::Store, key: u8, value: u32) {
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(crate::store::METADATA).unwrap().insert(key, value).unwrap();
@@ -954,26 +956,39 @@ fn record_metadata(store: &crate::Store, key: u8, value: u32) {
 }
 
 #[test]
-fn an_unvalidated_range_is_unavailable_until_validation_reaches_it() {
+fn lookups_require_a_held_range_and_fill_after_import() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
     forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
-    record_metadata(&store, crate::store::HISTORY_HEAD, 33);
-    assert_eq!(store.core().published.load().published.unvalidated, Some(0..=32));
-    let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let head = store.finalized(None).unwrap().unwrap();
+    let before = store
+        .history(
+            &head,
+            &[crate::import::Requested {
+                entries: BTreeSet::from([index.clone()]),
+                blocks: 0..=35,
+            }],
+            None,
+        )
+        .unwrap();
     let waiting = store.revision();
-    let error =
-        lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let error = store
+        .prepare_lookup(
+            Arc::new(before),
+            index.clone(),
+            Occurrence::Events,
+            0..=35,
+            &[&[]],
+            &budget,
+            &|| true,
+        )
+        .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Unavailable, "{error}");
-    fill(&store).unwrap();
     assert_eq!(ready_chunks(&store, &index), []);
     assert_eq!(store.revision(), waiting);
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(crate::execution::EXECUTED).unwrap().insert(0, 32).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
-    store.refresh_validated().unwrap();
-    assert_eq!(store.core().published.load().published.unvalidated, None);
+    let history = chunk_history(&store, &index);
+    fill(&store).unwrap();
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);

@@ -357,8 +357,16 @@ impl LocalBackend<Block> for Backend {}
 
 #[cfg(test)]
 mod tests {
-    use sp_core::H256;
-    use sp_storage::StateVersion;
+    use std::sync::Arc;
+
+    use sc_client_api::backend::{
+        AuxStore, Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
+    };
+    use shukuzo_test_support::{generated, history, justification};
+    use sp_blockchain::HeaderBackend as _;
+    use sp_core::{H256, Pair as _};
+    use sp_state_machine::Backend as _;
+    use sp_storage::{ChildInfo, StateVersion};
 
     use crate::nodes::update::{Key, TrieUpdate};
     use crate::prepare::Results;
@@ -400,7 +408,7 @@ mod tests {
         let (requested, groups) = crate::nodes::update::normalized(main, children);
         let mut ordered = requested.clone();
         for (child, _) in &groups {
-            let joined = sp_storage::ChildInfo::new_default(child).prefixed_storage_key();
+            let joined = ChildInfo::new_default(child).prefixed_storage_key();
             ordered.push((joined.into_inner(), Some(vec![9; 32])));
         }
         crate::unfinalized::normalize(&mut ordered, core::mem::swap);
@@ -435,5 +443,209 @@ mod tests {
             results.cached(&Key::new(&parent, StateVersion::V1), &rows(1), &Vec::new()).is_none()
         );
         assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
+    }
+    #[test]
+    fn preparation_backend_refuses_store_mutations() {
+        let (_directory, store) = crate::store::tests::history::starting();
+        let backend = crate::prepare::Backend::new(Arc::clone(&store));
+        let before =
+            (store.core().writes.database_bytes.get(), store.core().writes.history_bytes.get());
+        let hash = store.chain().genesis_hash();
+        let read_only = |result: sp_blockchain::Result<_>| matches!(result, Err(sp_blockchain::Error::Backend(message)) if message == "preparation backend is read-only");
+        assert!(read_only(backend.begin_operation().map(drop)));
+        let mut operation = store.begin_operation().unwrap();
+        assert!(backend.begin_state_operation(&mut operation, hash).is_err());
+        assert!(backend.commit_operation(operation).is_err());
+        assert!(backend.finalize_block(hash, None).is_err());
+        assert!(backend.append_justification(hash, (*b"TEST", vec![1])).is_err());
+        assert!(
+            AuxStore::insert_aux(backend.as_ref(), &[(b"no".as_slice(), b"write".as_slice())], &[])
+                .is_err()
+        );
+        assert!(read_only(backend.revert(1, false).map(drop)));
+        assert!(backend.remove_leaf_block(hash).is_err());
+        assert!(backend.offchain_storage().is_none());
+        assert_eq!(AuxStore::get_aux(store.as_ref(), b"no").unwrap(), None);
+        assert_eq!(
+            (store.core().writes.database_bytes.get(), store.core().writes.history_bytes.get()),
+            before
+        );
+    }
+
+    enum End {
+        Drop,
+        Finished,
+        Unwind,
+    }
+
+    #[test]
+    fn preparation_scope_drops_results_on_finish_and_unwind() {
+        let (_directory, store) = crate::store::tests::history::starting();
+        let backend = crate::prepare::Backend::new(Arc::clone(&store));
+        let _lock = backend.lock();
+        for ending in [End::Drop, End::Finished, End::Unwind] {
+            let scope = backend.scope();
+            let state = backend
+                .state_at(store.chain().genesis_hash(), TrieCacheContext::Untrusted)
+                .unwrap();
+            let _ = state.full_storage_root(
+                [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
+                core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
+                StateVersion::V1,
+            );
+            assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
+            assert_eq!(crate::sync::testing::counts(&store).active_preparations, 1);
+            match ending {
+                End::Drop => drop(scope),
+                End::Finished => drop(scope.finish().unwrap()),
+                End::Unwind => {
+                    assert!(
+                        std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {
+                            let _scope = scope;
+                            panic!("refuse after checked root request");
+                        }))
+                        .is_err()
+                    );
+                }
+            }
+            // reason: a captured State must see the emptied scope before that State itself drops.
+            assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
+            assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
+            drop(state);
+        }
+    }
+
+    #[test]
+    fn unclaimed_prepared_result_drops_before_import_unlocks() {
+        let (_directory, store) = crate::store::tests::history::starting();
+        let backend = crate::prepare::Backend::new(Arc::clone(&store));
+        let _lock = backend.lock();
+        let scope = backend.scope();
+        let state =
+            backend.state_at(store.chain().genesis_hash(), TrieCacheContext::Untrusted).unwrap();
+        let _ = state.full_storage_root(
+            [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
+            core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
+            StateVersion::V1,
+        );
+        let prepared = scope.finish().unwrap();
+        assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
+        let publication = backend.publish(&H256::repeat_byte(9), prepared);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
+        drop(publication);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
+        assert!(store.core().preparing.is_locked());
+    }
+
+    /// A streamed warp target imports only the completed state its preparation handed over for its
+    /// own hash, through Storage holding exactly that state's `:code`; missing input leaves the
+    /// code-only root the Client refuses, and another hash or code refuses before any write.
+    #[test]
+    fn streamed_target_refuses_missing_or_mismatched_hash() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, storage) =
+            crate::store::tests::history::generated_store(directory.path(), None);
+        // The target's state holds a key beside the code, so its root is not the code-only root.
+        let mut storage = storage;
+        let _ = storage.top.insert(b"kept".to_vec(), vec![7; 64]);
+        let source = sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
+            storage.clone(),
+            StateVersion::V1,
+        ));
+        let mut headers = vec![store.chain().genesis().clone()];
+        for _ in 0..4 {
+            headers.push(history::child(headers.last().unwrap(), *source.root()));
+        }
+        let target = headers[4].clone();
+        let pool = crate::execution::Pool::new(&store, target.clone(), 1 << 20).unwrap();
+        pool.insert(
+            &crate::execution::Response::whole(source.backend_storage(), &target.state_root)
+                .unwrap(),
+        )
+        .unwrap();
+        let completed = Arc::new(pool.complete().unwrap());
+        let code = storage.top[sp_storage::well_known_keys::CODE].clone();
+        let only = |code: Vec<u8>| sp_storage::Storage {
+            top: [(sp_storage::well_known_keys::CODE.to_vec(), code)].into(),
+            children_default: Default::default(),
+        };
+        let preparation = crate::prepare::Backend::new(Arc::clone(&store));
+        // Without a handed state the operation's root is the code-only root, which Client refuses.
+        let mut operation = store.begin_operation().unwrap();
+        assert_ne!(
+            operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap(),
+            target.state_root
+        );
+        drop(operation);
+        // A handoff for another hash refuses; one with other code or other keys refuses, naming what
+        // differed.
+        let received = || crate::prepare::Target::Received(Arc::clone(&completed));
+        {
+            let _handed = preparation.hand_target(&H256::repeat_byte(9), received());
+            let mut operation = store.begin_operation().unwrap();
+            assert!(matches!(
+                operation.reset_storage(only(code.clone()), StateVersion::V1),
+                Err(sp_blockchain::Error::InvalidState)
+            ));
+        }
+        let (block, mut keyed) = (target.number, only(code.clone()));
+        let _ = keyed.top.insert(b"extra".to_vec(), vec![1]);
+        for (storage, refusal) in [
+            (only(vec![0; 8]), crate::StoreError::ImportedCode { block }),
+            (keyed, crate::StoreError::ImportedKeys { block }),
+        ] {
+            let _handed = preparation.hand_target(&target.hash(), received());
+            let mut operation = store.begin_operation().unwrap();
+            let refused = operation.reset_storage(storage, StateVersion::V1).unwrap_err();
+            assert_eq!(refused.to_string(), sp_blockchain::Error::from(refusal).to_string());
+        }
+        // A best header has no proof yet, even if its hash and every state row agree.
+        {
+            let _handed = preparation.hand_target(&target.hash(), received());
+            let mut operation = store.begin_operation().unwrap();
+            let _ = operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap();
+            operation
+                .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+                .unwrap();
+            assert!(store.commit_operation(operation).is_err());
+            assert_eq!(store.info().finalized_state, None);
+        }
+        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+        store
+            .warp(&[crate::finality::WarpSyncFragment {
+                header: target.clone(),
+                justification: justification::justification(&target, &[key], 1, 0),
+            }])
+            .unwrap();
+        let mut fork = target.clone();
+        fork.digest.push(sp_runtime::DigestItem::Other(vec![1]));
+        let mut wrong = target.clone();
+        wrong.state_root = H256::zero();
+        for other in [headers[3].clone(), fork, wrong] {
+            let _handed = preparation.hand_target(&target.hash(), received());
+            let mut operation = store.begin_operation().unwrap();
+            assert_eq!(
+                operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap(),
+                target.state_root
+            );
+            operation
+                .set_block_data(other, Some(Vec::new()), None, None, NewBlockState::Final)
+                .unwrap();
+            assert!(store.commit_operation(operation).is_err());
+        }
+        assert_eq!(store.info().finalized_state, None);
+        let _handed = preparation.hand_target(&target.hash(), received());
+        let mut operation = store.begin_operation().unwrap();
+        let _ = operation.reset_storage(only(code.clone()), StateVersion::V1).unwrap();
+        operation
+            .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+            .unwrap();
+        store.commit_operation(operation).unwrap();
+        let state = store.state_at(target.hash(), TrieCacheContext::Trusted).unwrap();
+        assert_eq!(state.storage(sp_storage::well_known_keys::CODE).unwrap(), Some(code));
+        assert_eq!(
+            state.pairs(Default::default()).unwrap().map(Result::unwrap).collect::<Vec<_>>(),
+            source.pairs(Default::default()).unwrap().map(Result::unwrap).collect::<Vec<_>>()
+        );
     }
 }

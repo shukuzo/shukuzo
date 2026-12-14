@@ -493,6 +493,78 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     write.abort().unwrap();
 }
 
+fn record_code(store: &Store, number: u32, blob: &[u8]) {
+    let hash = BlakeTwo256::hash(blob).0;
+    let code = store.runtimes().code_with(&hash, || Ok(blob), || Ok(None)).unwrap();
+    let transaction = store.core().db.begin_write().unwrap();
+
+    crate::code::history::record::<crate::code::history::CodeHash>(
+        &mut transaction.open_table(crate::code::history::IDENTITIES).unwrap(),
+        number,
+        Some(sp_core::H256::from(hash)),
+    )
+    .unwrap();
+    declared::admit(&transaction, store, number, || Ok(Some(code.blob()))).unwrap();
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn an_earlier_code_changes_the_next_declarations() {
+    let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
+    let first = runtime(
+        1,
+        "Old",
+        &[("Changed", narrow), ("Kept", narrow), ("Later", narrow), ("Removed", narrow)],
+    );
+    let below = runtime(
+        2,
+        "Old",
+        &[("Changed", wide), ("Kept", narrow), ("Later", wide), ("Removed", narrow)],
+    );
+    let above = runtime(3, "Old", &[("Changed", narrow), ("Kept", narrow), ("Later", wide)]);
+    let (first, below, above) = (first.as_slice(), below.as_slice(), above.as_slice());
+    let chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(first.to_vec()))],
+    )]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let imported = chain.headers[0].number;
+    record_code(&store, imported + 8, above);
+    assert_eq!(
+        rows(&store),
+        [
+            selected(imported, first),
+            selected(imported + 8, above),
+            row("Changed", imported, Some(("Old", first)), &[]),
+            row("Kept", imported, Some(("Old", first)), &[]),
+            row("Later", imported, Some(("Old", first)), &[]),
+            row("Later", imported + 8, Some(("Old", above)), &[]),
+            row("Removed", imported, Some(("Old", first)), &[]),
+            row("Removed", imported + 8, None, &["Old"]),
+            envelope(imported, first),
+        ]
+    );
+    record_code(&store, imported + 4, below);
+    assert_eq!(
+        rows(&store),
+        [
+            selected(imported, first),
+            selected(imported + 4, below),
+            selected(imported + 8, above),
+            row("Changed", imported, Some(("Old", first)), &[]),
+            row("Changed", imported + 4, Some(("Old", below)), &[]),
+            row("Changed", imported + 8, Some(("Old", above)), &[]),
+            row("Kept", imported, Some(("Old", first)), &[]),
+            row("Later", imported, Some(("Old", first)), &[]),
+            row("Later", imported + 4, Some(("Old", below)), &[]),
+            row("Removed", imported, Some(("Old", first)), &[]),
+            row("Removed", imported + 8, None, &["Old"]),
+            envelope(imported, first),
+        ]
+    );
+}
+
 fn revision(store: &Arc<Store>) -> u64 {
     store.read_view().declarations_revision().unwrap()
 }

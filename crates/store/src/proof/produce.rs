@@ -202,7 +202,7 @@ fn chosen(
         }
     } else {
         let latest = catalogue.latest(entry, start);
-        let anchor = crate::state::kept::bounded(published, latest, start);
+        let anchor = crate::state::kept::holding::bounded(published, latest, start);
         if let Some(crate::import::history::point::Catalogued { key: (_, origin), held: record }) =
             anchor.snapshot()
         {
@@ -252,16 +252,23 @@ fn follow(
     gathered: &mut Gathered,
 ) -> Result<(), StoreError> {
     let Gathered { files, pending } = gathered;
-    let body = matches!(entry, Entry::Extrinsics);
+    let mut snapshot = None;
     for (file_kind, Record { file, range, crc: _, writes: _ }) in selected {
+        if let file::Range::Snapshot(at) = range {
+            snapshot = Some(at);
+        }
         if files.insert(file.hash(), file).is_some() {
             continue;
         }
         let range = range.blocks();
-        let changes = matches!(file_kind, file::Storage::Changes(_));
-        let point = file_point(entry, first, &file_kind, &range);
-        if changes && !body && !matches!(entry, Entry::Index(_)) {
-            pending.push_back((entry.clone(), point..=point));
+        let mut point = file_point(entry, first, &file_kind, &range);
+        if matches!(file_kind, file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) {
+            // The selected snapshot starts the reconstruction even inside a changes file.
+            if let Some(at) = snapshot.filter(|at| *at >= point) {
+                point = at;
+            } else {
+                pending.push_back((entry.clone(), point..=point));
+            }
         }
         if matches!(entry, Entry::Child(_)) {
             pending.push_back((

@@ -515,11 +515,8 @@ fn read_keys(keys: &crate::TransitionKeys<'_>) -> Result<Vec<Vec<u8>>, crate::St
     }
 }
 
-/// A difference serves both endpoints and the transitions between them. In a store keeping its
-/// last two blocks, the transitions from a State finality has moved the window past are not
-/// known, so a reader compares the two States, which still serve; transition keys of the two
-/// blocks the window keeps stay with the States that captured them. A fresh State at the
-/// lower endpoint refuses once the first kept block passes it.
+/// Finality alone removes no history. Once the store records a higher floor, a new difference
+/// cannot reach an ancestor below it. The states and transitions captured earlier still serve.
 #[test]
 fn transition_keys_below_the_kept_history_refuse() {
     let chain = Signed::new();
@@ -531,7 +528,10 @@ fn transition_keys_below_the_kept_history_refuse() {
     let held_values = values(&passed);
     finalize(&store, &chain, &headers[3..]);
     let (state, previous) = (opened(&store, &headers[3]), opened(&store, &headers[2]));
-    assert_eq!(transition_keys(&state, &passed, headers[1].number).unwrap(), None);
+    assert_eq!(
+        transition_keys(&state, &passed, headers[1].number).unwrap(),
+        Some(vec![key(0), key(2), key(3)])
+    );
     assert_eq!(values(&passed), held_values);
     let expected = Some(vec![key(2)]);
     assert_eq!(transition_keys(&state, &previous, headers[2].number).unwrap(), expected);
@@ -541,6 +541,9 @@ fn transition_keys_below_the_kept_history_refuse() {
         panic!("both endpoints' transitions are known")
     };
     store.record_first_kept_test(headers[2].number).unwrap();
+    let fresh = opened(&store, &headers[3]);
+    assert_eq!(transition_keys(&fresh, &previous, headers[1].number).unwrap(), None);
+    assert_eq!(values(&passed), held_values);
     assert_eq!(Some(read_keys(&keys).unwrap()), expected);
     assert_eq!(transition_keys(&state, &previous, headers[2].number).unwrap(), expected);
     store.record_first_kept_test(headers[3].number).unwrap();

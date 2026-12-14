@@ -19,9 +19,10 @@ use crate::{Row, Store, StoreError};
 
 pub mod persisted;
 
+pub use crate::store::gap::testing::finality_validated;
 pub use crate::store::testing::{
     KeptFile, Reader, RecordEntry, Snapshot, SnapshotRecords, archive_history_complete,
-    close_gap_blocks, finality_validated, of_earlier_inputs, record_ancestry,
+    close_gap_blocks, of_earlier_inputs, record_ancestry,
 };
 
 /// The caller-drawn values of every store a test creates.

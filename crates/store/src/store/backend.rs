@@ -490,18 +490,6 @@ fn head_number(published: &Committed, hash: &H256) -> Option<u32> {
     published.published.committed.filter(|head| head.hash() == *hash).map(|head| head.number())
 }
 
-/// The answer for a state the store cannot construct after block `number`: `sc-client-db`'s
-/// `UnknownBlock` (`substrate/client/db/src/lib.rs:2541-2543`), whose message names a block in
-/// the kept interval that history execution has not yet validated, whose state becomes
-/// readable once validated, and any other block as `sc-client-db` names it.
-fn absent(store: &Store, hash: &H256, number: u32) -> sp_blockchain::Error {
-    let published = store.core.published.load_full();
-    let unvalidated = number >= published.published.first_kept
-        && published.published.unvalidated.as_ref().is_some_and(|range| range.contains(&number));
-    let reason = if unvalidated { "not yet validated" } else { "already discarded" };
-    sp_blockchain::Error::UnknownBlock(format!("State {reason} for {hash:?}"))
-}
-
 /// A held block as its rows keep it, in import order.
 struct Reloaded {
     order: u64,
@@ -627,6 +615,16 @@ fn fold_input(
     reason = "the store's methods are kept by the file of the SDK backend that calls them"
 )]
 impl Store {
+    /// An unknown header has its own SDK error. Only a known block can have discarded state.
+    fn absent(&self, hash: &H256) -> sp_blockchain::Error {
+        match self.header_metadata(*hash) {
+            Ok(_) => {
+                sp_blockchain::Error::UnknownBlock(format!("State already discarded for {hash:?}"))
+            }
+            Err(error) => error,
+        }
+    }
+
     /// Bootstraps the store at genesis from the SDK's pairs, the chain's first hard fork.
     fn bootstrap_genesis(
         &self,
@@ -911,8 +909,7 @@ impl Store {
             if let Some(state) = state {
                 return state.storage(key);
             }
-            let number = self.header_metadata(*hash)?.number;
-            return Err(StoreError::from(absent(self, hash, number)));
+            return Err(StoreError::from(self.absent(hash)));
         }
         let Resolved { lease, number, published, chain: _ } = resolved;
         self.flat_value(&published, hash, number, lease, key)
@@ -936,8 +933,7 @@ impl Store {
         if let Some(state) = read {
             return Ok(state);
         }
-        let number = self.header_metadata(*hash)?.number;
-        Err(StoreError::from(absent(self, hash, number)))
+        Err(StoreError::from(self.absent(hash)))
     }
 
     fn observe_state(&self, hash: &H256) {
@@ -975,8 +971,7 @@ impl Store {
         if let Some(kept) = Self::kept(published, hash, number)? {
             return Ok(kept);
         }
-        let missing = self.header_metadata(*hash)?.number;
-        Err(StoreError::from(absent(self, hash, missing)))
+        Err(StoreError::from(self.absent(hash)))
     }
 
     /// `key`'s value in the finalized state after `hash` under `lease`.
@@ -1170,7 +1165,7 @@ impl Store {
             *self.hasher(),
         );
         tree.share_lowest(Arc::clone(&self.lowest_pin));
-        // reason: validation loads the pin floor with Acquire; the Release store pairs with those
+        // reason: pruning loads the pin floor with Acquire. The Release store pairs with those
         // loads, and the floor is the only value the readers take from this reset.
         self.lowest_pin.store(u64::MAX, core::sync::atomic::Ordering::Release);
         *self.tree.write() = tree;
@@ -2006,10 +2001,8 @@ impl backend::Backend<Block> for Store {
     /// (`substrate/client/db/src/lib.rs:2607-2619`, state-db `lib.rs:458-483`): one whose state the
     /// store pruned or never held, and an unknown one.
     fn pin_block(&self, hash: H256) -> sp_blockchain::Result<()> {
-        // reason: the lease precedes writing, which orders the pin floor against VALIDATED
-        // writers. Writing holds the publication and the tree's finalized blocks still while the
-        // pin resolves, so a block finality moves below the head meanwhile is checked as the
-        // historical block it has become.
+        // reason: the lease precedes writing. Taking the writing lock holds finality still
+        // while the pin resolves, so a block that moved below the head is checked there.
         let (lease, known) = self.lease_of(&hash)?;
         crate::probe::reach(crate::probe::Site::PinLeased);
         let writing = self.core.writing.lock();
@@ -2083,8 +2076,7 @@ impl backend::Backend<Block> for Store {
                 TrieCacheContext::Untrusted => state,
             });
         }
-        let number = self.header_metadata(hash)?.number;
-        Err(absent(self, &hash, number))
+        Err(self.absent(&hash))
     }
 
     /// Reverts unfinalized blocks only, as `sc-client-db` reverts them
@@ -2271,7 +2263,11 @@ pub(crate) mod tests {
             );
             answered.is_ok()
         };
-        assert!(!committed.published.window.as_ref().unwrap().contains(&header.number));
+        assert!(
+            !crate::prune::committed(&committed.published, store.pruning().states)
+                .unwrap()
+                .contains(&header.number)
+        );
         store.pin_block(header.hash()).unwrap();
         assert!(held(&header), "a pin below the committed window answers");
         store.unpin_block(headers[1].hash());

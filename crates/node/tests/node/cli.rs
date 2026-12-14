@@ -1,7 +1,7 @@
 //! The command line: the Finney lines operators already run, the SDK's options, and the pruning
 //! the service command and `import` request.
 
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 use std::ffi::OsString;
 
 use sc_network::config::SyncMode;
@@ -186,11 +186,10 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
             },
         ),
     ];
-    let configure = |run: &cli::Run, document: &[u8], cpus| {
+    let configure = |run: &cli::Run, document: &[u8]| {
         cli::configuration(
             run,
             cli::chain_spec(document).unwrap(),
-            NonZeroUsize::new(cpus).unwrap(),
             tokio::runtime::Handle::current(),
         )
         .unwrap()
@@ -207,7 +206,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         assert_eq!(run.pruning.archive(), expected.states == Some(Mode::Archive), "{name}");
         assert_eq!(run.metrics, Metrics::Served, "{name}");
         assert_eq!(run.bootnodes.len(), 1, "{name}");
-        let config = configure(&run, &document, 8);
+        let config = configure(&run, &document);
         assert_eq!(config.network.sync_mode, expected.sync, "{name}");
         assert_eq!(config.rpc.cors, None, "{name}");
         assert!(config.network.boot_nodes.iter().any(|node| node.to_string() == BOOTNODE));
@@ -241,7 +240,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         if !arguments.is_empty() {
             expected.push(peer.clone());
         }
-        assert_eq!(configure(&run, &input, 2).network.boot_nodes, expected, "{arguments:?}");
+        assert_eq!(configure(&run, &input).network.boot_nodes, expected, "{arguments:?}");
     }
 }
 

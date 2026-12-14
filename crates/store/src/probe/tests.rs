@@ -273,18 +273,6 @@ impl Table {
         let wanted = key(site);
         self.0.lock().hooks.iter().any(|(_, at, _)| *at == Some(wanted))
     }
-
-    /// Whether a hook added by [`Table::once_at`] still waits under `name`.
-    pub(crate) fn waiting_named(&self, name: &str) -> bool {
-        let wanted = named(name);
-        self.0.lock().hooks.iter().any(|(_, at, _)| *at == Some(wanted))
-    }
-
-    /// Removes the hooks added by [`Table::once`] that still wait at `site`.
-    pub(crate) fn forget(&self, site: Site<'_>) {
-        let wanted = key(site);
-        self.remove(|(_, at, _)| *at == Some(wanted));
-    }
 }
 
 /// A hook that runs `run` at the first site `at` accepts, and is done then.
@@ -517,14 +505,4 @@ pub(crate) fn once_at(
 /// Whether a hook added by [`once`] still waits at `site` in the calling thread's table.
 pub(crate) fn waiting(site: Site<'_>) -> bool {
     here().waiting(site)
-}
-
-/// Whether a hook added by [`once_at`] still waits under `name` in the calling thread's table.
-pub(crate) fn waiting_named(name: &str) -> bool {
-    here().waiting_named(name)
-}
-
-/// Removes the hooks added by [`once`] that still wait at `site` in the calling thread's table.
-pub(crate) fn forget(site: Site<'_>) {
-    here().forget(site);
 }

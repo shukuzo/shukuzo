@@ -319,7 +319,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
     assert!(
         matches!(
             Store::check(restored.path(), 8 << 20, crate::sync::issue).unwrap(),
-            crate::Checked { intact: true, damaged } if damaged.is_empty()
+            crate::Checked { intact: true }
         ),
         "check-store at cut {cut}"
     );
@@ -892,8 +892,6 @@ fn history(
         crate::availability::require(&visible, &required).unwrap_err().kind(),
         crate::ErrorKind::Unavailable
     );
-    // Supplied state stays hidden until execution validates it;
-    // history_above_validated_is_unavailable is the twin for the receiver's read boundary.
     let indexed = |store: &Store| {
         rows(store).iter().any(|((kind, from), _)| {
             *from <= end
@@ -1826,7 +1824,7 @@ fn pruning_reads_match_the_sdk_before_retry() {
         let states = store.core.published.load().published.states(head.header().number);
         let entry = Entry::Main(Entry::of(key).into_owned());
         for (number, value) in [(80, b"A".as_slice()), (128, b"B".as_slice())] {
-            let admitted = states.iter().any(|blocks| blocks.contains(&number));
+            let admitted = states.as_ref().is_some_and(|blocks| blocks.contains(&number));
             if number == 128 {
                 assert!(admitted, "cut {cut}: retained state is admitted");
             }
@@ -2041,127 +2039,6 @@ fn state_import_writes_the_state_database_first() {
     }
     assert!(stages.contains_key("rows without state"), "a cut between the two commits: {stages:?}");
     println!("state import cuts by recovered stage: {stages:?}");
-}
-
-/// An execution's record cut at each synchronization: executed history at or below the history
-/// head joins its keys' flat rows in the state database's commit before the chain database
-/// records its changes file. Every image holds the rows and the catalogue as before the record,
-/// as after it, or the rows joined beside the file not yet recorded, never the file recorded
-/// beside rows without its range. An image with the rows joined serves no block of the
-/// unrecorded range and reads the key at the warp target as before; from every image the
-/// re-executed record reaches the fault-free store.
-#[test]
-fn join_writes_the_state_database_first() {
-    use crate::execution::tests::{
-        warped_execution, warped_store, warped_window_with, written_changes,
-    };
-    let key: &[u8] = b"joined";
-    let value = [5_u8; 40];
-    // reason: the execution's starting snapshots record before its range; only the changes
-    // files and the rows tell the join's two commits apart.
-    let project = |store: &Store| {
-        let (rows, files) =
-            pruned(&store.core.state.begin_read().unwrap(), &store.core.db.begin_read().unwrap());
-        let changes =
-            files.into_iter().filter(|file| file.starts_with("(Changes(")).collect::<Vec<_>>();
-        (rows, changes)
-    };
-    let execute =
-        |store: &Arc<Store>, execution: Arc<crate::execution::Backend>, headers: &[Header]| {
-            let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
-            run.apply_raw(
-                headers[3].hash(),
-                written_changes(&execution, &headers[2], key, &value),
-                StateVersion::V1,
-            )
-            .unwrap();
-            run.record().unwrap();
-            assert_eq!(store.validated().unwrap(), Some(3));
-        };
-    let (directory, store, execution, headers, storage) =
-        warped_window_with(None, Some((key, &value)));
-    let before = Arc::new(project(&store));
-    let root = fs::canonicalize(directory.path()).unwrap();
-    let mut power = PowerLoss::new(&root);
-    let images = Arc::new(Mutex::new(Vec::new()));
-    let capture: Observer = {
-        let (disk, images, root) = (Arc::clone(&power.disk), Arc::clone(&images), root.clone());
-        Arc::new(move |_, path, _| {
-            let call = disk.lock().calls + 1;
-            let database = [crate::store::view::FILE, "store.redb"]
-                .into_iter()
-                .find(|name| path == root.join(name));
-            images.lock().push((call, database, image(&disk, 17 * SITE_SEED + call)));
-        })
-    };
-    let capturing = power.before(capture);
-    execute(&store, execution, &headers);
-    drop(capturing);
-    let after = project(&store);
-    assert!(before.0 != after.0 && before.1 != after.1);
-    drop(store);
-    drop(power);
-    let images = core::mem::take(&mut *images.lock());
-    let databases: Vec<_> = images.iter().filter_map(|(_, database, _)| *database).collect();
-    let joining = databases
-        .iter()
-        .position(|database| *database == crate::store::view::FILE)
-        .expect("the join commits the state database");
-    assert_eq!(
-        databases[joining..joining + 4],
-        [crate::store::view::FILE, crate::store::view::FILE, "store.redb", "store.redb"],
-        "the join commits before the record: {databases:?}"
-    );
-    let mut stages = BTreeMap::<&str, u64>::new();
-    for (call, _, image) in &images {
-        let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), image);
-        // reason: an execution scratch a power loss cut is refused until removed, and the
-        // execution reseeds from its start, so every image re-executes from genesis; a cut
-        // before the directory's synchronization holds none.
-        let executions = restored.path().join("executions");
-        if executions.exists() {
-            fs::remove_dir_all(executions).unwrap();
-        }
-        let (recovered, _) = warped_store(restored.path());
-        let held = project(&recovered);
-        let stage = if held == *before {
-            "before"
-        } else if held == after {
-            "after"
-        } else {
-            assert_eq!(
-                (&held.0, &held.1),
-                (&after.0, &before.1),
-                "join sync cut {call}: rows and catalogue from no order of the two commits"
-            );
-            assert_eq!(recovered.validated().unwrap(), Some(2), "join sync cut {call}");
-            assert!(
-                recovered.state_at(headers[3].hash(), TrieCacheContext::Trusted).is_err(),
-                "join sync cut {call}: the unrecorded block is refused"
-            );
-            assert_eq!(
-                recovered
-                    .state_at(headers[4].hash(), TrieCacheContext::Trusted)
-                    .unwrap()
-                    .storage(key)
-                    .unwrap(),
-                Some(value.to_vec()),
-                "join sync cut {call}: the warp target reads its value"
-            );
-            "joined"
-        };
-        *stages.entry(stage).or_insert(0) += 1;
-        let execution = warped_execution(&recovered, &storage, &headers);
-        execute(&recovered, execution, &headers);
-        assert_eq!(
-            project(&recovered),
-            after,
-            "join sync cut {call}: the re-executed record completes the join"
-        );
-    }
-    assert!(stages.contains_key("joined"), "a cut between the two commits: {stages:?}");
-    println!("join cuts by recovered stage: {stages:?}");
 }
 
 mod replay;

@@ -3042,33 +3042,6 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
     }).await.unwrap();
 }
 
-/// The execution's SDK view exposes no gap even while its authenticated ancestry is backfilled.
-#[test]
-fn execution_blockchain_has_no_gap_over_a_warped_store() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let headers = saturated_headers();
-    let store = warped(directory.path(), &headers, None);
-    let head = store.info();
-    // reason: the node backfills the warp ancestry itself, so the SDK view reports no gap even
-    // before backfill fills it.
-    assert_eq!(head.block_gap, None);
-    assert!(head.best_number > 0);
-    let (_, storage) = Request::new(
-        &generated::document(&[(generated::genesis().hash(), 0)]),
-        &shukuzo_test_support::runtime::executor(),
-        core::num::NonZeroU32::new(store.chain().blocks_per_file()),
-        None,
-    )
-    .unwrap();
-    let execution =
-        shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let local = execution.blockchain().info();
-    assert_eq!(local.block_gap, None);
-    assert_eq!(local.best_number, 0);
-    assert_eq!(local.finalized_number, 0);
-    assert_ne!(local.best_hash, head.best_hash);
-}
-
 /// A required proof shares the peers with fetch: it is asked while lower ranges' data requests
 /// are pending, each peer holds one request across both routes, a missing and then an invalid
 /// proof are each asked again of the next peer that frees before any data window, and fetch

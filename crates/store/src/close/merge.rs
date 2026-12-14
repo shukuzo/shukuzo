@@ -84,7 +84,7 @@ struct Indexed<'pin> {
 impl Indexed<'_> {
     /// The next rows, in key and block order; `None` past the last key.
     fn read(&mut self) -> Result<Option<Vec<file::Row>>, StoreError> {
-        let Some(keys) = self.segments.kept_keys(&self.entry) else { return Ok(None) };
+        let Some(keys) = self.segments.index.keys(&self.entry) else { return Ok(None) };
         loop {
             let Some((key, place, version)) = self.at.take() else { return Ok(None) };
             // reason: positions are taken only from the index's own keys.
@@ -329,47 +329,21 @@ impl<'pin> Held<'pin> {
     }
 }
 
-/// A kept publication names its in-memory index; an execution streams its spilled places.
-pub(crate) enum SegmentIndex {
-    Kept(crate::state::index::Index),
-    Spilled(Option<Arc<crate::execution::SpillKeys>>),
-}
-
 /// A file range's segments and their pins by first block, which the indexed places name.
 pub(crate) struct Segments<'pin> {
-    pub index: SegmentIndex,
+    pub index: crate::state::index::Index,
     pub pins: BTreeMap<u32, Pin<'pin>>,
 }
 
 impl Segments<'_> {
-    fn kept_keys(&self, entry: &Entry) -> Option<&crate::state::index::KeyIndex> {
-        match &self.index {
-            SegmentIndex::Kept(index) => index.keys(entry),
-            SegmentIndex::Spilled(_) => None,
-        }
-    }
-
     pub(crate) fn is_empty(&self, entry: &Entry) -> Result<bool, StoreError> {
-        match &self.index {
-            SegmentIndex::Kept(index) => {
-                let keyless = index.keys(entry).is_none_or(rpds::RedBlackTreeMap::is_empty);
-                // reason: the key index names every kept segment's keys; a kept segment it names
-                // none of would write no region and stay in the catalogue.
-                if keyless && !self.pins.is_empty() {
-                    return Err(StoreError::MissingRecord);
-                }
-                Ok(keyless)
-            }
-            SegmentIndex::Spilled(None) => Ok(true),
-            SegmentIndex::Spilled(Some(index)) => {
-                let mut empty = true;
-                index.each(entry, |_, place| {
-                    empty = !self.pins.contains_key(&place.segment);
-                    Ok(empty)
-                })?;
-                Ok(empty)
-            }
+        let keyless = self.index.keys(entry).is_none_or(rpds::RedBlackTreeMap::is_empty);
+        // reason: the key index names every kept segment's keys; a kept segment it names
+        // none of would write no region and stay in the catalogue.
+        if keyless && !self.pins.is_empty() {
+            return Err(StoreError::MissingRecord);
         }
+        Ok(keyless)
     }
 }
 
@@ -504,40 +478,19 @@ impl Merged<'_, '_, '_> {
         merging: &mut raw::paged::Merging<'_, '_>,
     ) -> Result<(), StoreError> {
         let mut readers = Readers::default();
-        match &self.segments.index {
-            SegmentIndex::Kept(index) => {
-                let Some(keys) = index.keys(self.entry) else { return Ok(()) };
-                for (key, places) in keys.iter() {
-                    merging.key(key)?;
-                    for place in places.iter() {
-                        self.place(&mut readers, key, place, merging)?;
-                    }
-                }
+        let Some(keys) = self.segments.index.keys(self.entry) else { return Ok(()) };
+        for (key, places) in keys.iter() {
+            merging.key(key)?;
+            for place in places.iter() {
+                self.place(&mut readers, key, place, merging)?;
             }
-            SegmentIndex::Spilled(Some(index)) => {
-                let mut previous: Option<Vec<u8>> = None;
-                index.each(self.entry, |key, place| {
-                    if !self.segments.pins.contains_key(&place.segment) {
-                        return Ok(true);
-                    }
-                    if previous.as_deref() != Some(key) {
-                        merging.key(key)?;
-                        let previous = previous.get_or_insert_with(Vec::new);
-                        previous.clear();
-                        previous.extend_from_slice(key);
-                    }
-                    self.place(&mut readers, key, place, merging)?;
-                    Ok(true)
-                })?;
-            }
-            SegmentIndex::Spilled(None) => {}
         }
         Ok(())
     }
 
     /// Copies each kept segment's array pages in segment order. A segment's arrays name its
     /// file range segment alone: a kept segment with arrays shares its blocks' segment with no
-    /// other kept segment of its entry, as generations and spills end at segment boundaries.
+    /// other kept segment of its entry, as generations end at segment boundaries.
     pub(crate) fn arrays(
         &self,
         copying: &mut raw::paged::Copying<'_, '_>,
@@ -586,10 +539,8 @@ fn keep_segment<'pin>(
 ) {
     let (segments, covered) = match indexed.entry(index.blocks().0) {
         btree_map::Entry::Occupied(held) => held.into_mut(),
-        btree_map::Entry::Vacant(vacant) => vacant.insert((
-            Segments { index: SegmentIndex::Kept(index.clone()), pins: BTreeMap::new() },
-            blocks.clone(),
-        )),
+        btree_map::Entry::Vacant(vacant) => vacant
+            .insert((Segments { index: index.clone(), pins: BTreeMap::new() }, blocks.clone())),
     };
     *covered = *covered.start()..=*blocks.end();
     let _ = segments.pins.insert(start, pin);
@@ -831,7 +782,8 @@ impl<'pin> Merge<'pin> {
     ) {
         for (segments, covered, allowance) in sized_indexed {
             let at = segments
-                .kept_keys(entry)
+                .index
+                .keys(entry)
                 .and_then(|index| index.keys().next())
                 .map(|key| (key.clone(), 0, 0));
             inputs.push(Input::new(
@@ -1011,8 +963,8 @@ mod tests {
             let allowance = file::READ_BYTES;
             let mut index = crate::state::index::Index::of(32, 32);
             index.extend(&entry, &blocks, &mut pin.raw(allowance).unwrap()).unwrap();
-            let segments = super::Segments {
-                index: super::SegmentIndex::Kept(index),
+            let segments = crate::close::merge::Segments {
+                index,
                 pins: std::collections::BTreeMap::from([(32, pin)]),
             };
             let range = Range::Changes(32..=63);
@@ -1083,8 +1035,8 @@ mod tests {
                 index.extend(&entry, blocks, &mut pin.raw(allowance).unwrap()).unwrap();
             }
             let hashes = pins.iter().map(|(_, pin)| pin.file().hash()).collect::<Vec<_>>();
-            let segments = super::Segments {
-                index: super::SegmentIndex::Kept(index),
+            let segments = crate::close::merge::Segments {
+                index,
                 pins: pins.into_iter().map(|(blocks, pin)| (*blocks.start(), pin)).collect(),
             };
             let merging = || {

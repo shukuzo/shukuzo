@@ -1,4 +1,4 @@
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -38,17 +38,16 @@ async fn status_responder(responders: &mut tokio::task::JoinSet<()>) {
 }
 
 #[tokio::test]
-async fn status_states_the_history_and_a_refused_execution() {
-    for (gap, refused, expected) in [
-        (None, None, "History   states #0 to #4, complete"),
-        (Some(3), None, "History   states #0 to #4, gap from #3"),
-        (Some(2), Some(2), "Refused   execution at #2; a restart retries it"),
+async fn status_states_complete_and_incomplete_history() {
+    for (gap, expected) in [
+        (None, "History   states #0 to #4, complete"),
+        (Some(3), "History   states #0 to #4, gap from #3"),
     ] {
-        status_with_history(gap, refused, expected).await;
+        status_with_history(gap, expected).await;
     }
 }
 
-async fn status_with_history(gap: Option<u32>, refused: Option<u32>, expected: &str) {
+async fn status_with_history(gap: Option<u32>, expected: &str) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut rpc = jsonrpsee::RpcModule::new(Arc::clone(&calls));
     let _ = rpc
@@ -57,7 +56,6 @@ async fn status_with_history(gap: Option<u32>, refused: Option<u32>, expected: &
             let _ = calls.fetch_add(1, Ordering::Relaxed);
             let mut reply = status_result();
             reply["history"]["gap"] = serde_json::json!(gap);
-            reply["refused"] = serde_json::json!(refused);
             reply
         })
         .unwrap();
@@ -114,8 +112,7 @@ fn status_result() -> serde_json::Value {
         "waiting": null,
         "drained": 3,
         "applied": 2,
-        "history": { "from": 0, "to": 4, "gap": null },
-        "refused": null
+        "history": { "from": 0, "to": 4, "gap": null }
     })
 }
 
@@ -338,7 +335,7 @@ fn a_chain_that_is_no_file_names_both_answers() {
 ///
 /// Warp sync is asked for and `service::new_full` takes it only over a store without finalized
 /// state, so the sync mode follows the store; the node's name is set from its peer ID at start;
-/// the executor's instances and runtimes follow the execution slots of the cores; the JSON-RPC
+/// the executor uses the SDK's instance and runtime limits. The JSON-RPC
 /// limits are the node's own, with the rate limiter off; no development seed, offchain worker or
 /// mDNS runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -346,64 +343,40 @@ async fn a_bare_command_line_configures_the_derived_values() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().to_str().unwrap();
     let document = cli::Chain::Finney.document().unwrap();
-    for parallelism in [1, 2, 16, 1024] {
-        let parallelism = NonZeroUsize::new(parallelism).unwrap();
-        let cli::Command::Run(run) = parsed(&["shukuzo", "-d", base]).command else {
-            panic!("the service command")
-        };
-        let spec = cli::chain_spec(&document).unwrap();
-        let config =
-            cli::configuration(&run, spec, parallelism, tokio::runtime::Handle::current()).unwrap();
-        assert_eq!(config.network.sync_mode, SyncMode::Warp);
-        assert_eq!(config.network.node_name, "");
-        assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
-        assert!(matches!(
-            config.network.transport,
-            sc_network::config::TransportConfig::Normal {
-                enable_mdns: false,
-                allow_private_ip: false
-            }
-        ));
-        assert!(!config.network.allow_non_globals_in_dht);
-        assert_eq!(config.executor.max_runtime_instances, crate::execution::instances(parallelism));
-        assert_eq!(config.executor.runtime_cache_size, 2);
-        assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
-        assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
-        assert_eq!(
-            (cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION),
-            (10_000, 10_000)
-        );
-        assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
-        assert!(config.rpc.rate_limit.is_none());
-        assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());
-        assert!(!config.rpc.rate_limit_trust_proxy_headers);
-        assert!(matches!(config.rpc.methods, RpcMethods::Auto));
-        assert!(matches!(
-            &config.keystore,
-            KeystoreConfig::Path { path, password: None }
-                if path == &config.data_path.join("keystore")
-        ));
-        assert_eq!(config.dev_key_seed, None);
-        assert!(!config.offchain_worker.enabled);
-        assert_eq!(config.base_path.path(), directory.path());
-    }
-}
-
-/// Each execution slot keeps one instance beside the head's 64, and the slots that run at once
-/// leave half the free disk free of their seeds.
-#[test]
-fn execution_widths_follow_the_cores_within_the_free_disk() {
-    assert_eq!(crate::execution::instances(NonZeroUsize::MIN), 65);
-    // reason: each seed reaches twice the head state, and half the free space stays free.
-    let fitting = |slots, free, state| {
-        crate::execution::width(NonZeroUsize::new(slots).unwrap(), free, state).get()
+    let cli::Command::Run(run) = parsed(&["shukuzo", "-d", base]).command else {
+        panic!("the service command")
     };
-    let gigabyte = 1 << 30;
-    assert_eq!(fitting(32, 100 * gigabyte, 2 * gigabyte), 12);
-    assert_eq!(fitting(8, 100 * gigabyte, 2 * gigabyte), 8);
-    assert_eq!(fitting(8, 7 * gigabyte, 2 * gigabyte), 1);
-    assert_eq!(fitting(8, 0, 2 * gigabyte), 1);
-    assert_eq!(fitting(8, u64::MAX, 0), 8);
+    let spec = cli::chain_spec(&document).unwrap();
+    let config = cli::configuration(&run, spec, tokio::runtime::Handle::current()).unwrap();
+    assert_eq!(config.network.sync_mode, SyncMode::Warp);
+    assert_eq!(config.network.node_name, "");
+    assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
+    assert!(matches!(
+        config.network.transport,
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: false }
+    ));
+    assert!(!config.network.allow_non_globals_in_dht);
+    assert_eq!(config.executor.max_runtime_instances, 64);
+    assert_eq!(config.executor.runtime_cache_size, 2);
+    assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
+    assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
+    assert_eq!(
+        (cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION),
+        (10_000, 10_000)
+    );
+    assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
+    assert!(config.rpc.rate_limit.is_none());
+    assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());
+    assert!(!config.rpc.rate_limit_trust_proxy_headers);
+    assert!(matches!(config.rpc.methods, RpcMethods::Auto));
+    assert!(matches!(
+        &config.keystore,
+        KeystoreConfig::Path { path, password: None }
+            if path == &config.data_path.join("keystore")
+    ));
+    assert_eq!(config.dev_key_seed, None);
+    assert!(!config.offchain_worker.enabled);
+    assert_eq!(config.base_path.path(), directory.path());
 }
 
 /// `--rpc-external` serves JSON-RPC on every interface for any origin with the safe methods;
@@ -418,8 +391,7 @@ async fn listeners_follow_the_line() {
         let line = [&["shukuzo", "-d", base][..], arguments].concat();
         let cli::Command::Run(run) = parsed(&line).command else { panic!("the service command") };
         let spec = cli::chain_spec(&document).unwrap();
-        cli::configuration(&run, spec, NonZeroUsize::MIN, tokio::runtime::Handle::current())
-            .unwrap()
+        cli::configuration(&run, spec, tokio::runtime::Handle::current()).unwrap()
     };
     let local = configured(&[]);
     let listening = |config: &sc_service::Configuration| {
@@ -521,7 +493,6 @@ async fn listeners_follow_the_line() {
     let error = cli::configuration(
         &run,
         cli::chain_spec(&document).unwrap(),
-        NonZeroUsize::MIN,
         tokio::runtime::Handle::current(),
     )
     .unwrap_err();
@@ -549,7 +520,6 @@ async fn listeners_follow_the_line() {
     let error = cli::configuration(
         &run,
         cli::chain_spec(&document).unwrap(),
-        NonZeroUsize::MIN,
         tokio::runtime::Handle::current(),
     )
     .unwrap_err();

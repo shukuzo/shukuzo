@@ -771,7 +771,6 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "displaced",
             "drained",
             "ethereum/3",
-            "executed",
             "files",
             "finalized_authority_set",
             "grandpa_signals",
@@ -780,7 +779,6 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "key_lookup",
             "leaves",
             "metadata",
-            "pending",
             "pruning",
             "replay_files",
             "resume",
@@ -886,8 +884,8 @@ fn check_store_accepts_an_interrupted_supported_store() {
     fs::write(&main, &interrupted).unwrap();
 
     let check = || Store::check(path, 64 << 20, shukuzo_store::sync::testing::observed);
-    assert!(matches!(check().unwrap(), Checked { intact: true, damaged } if damaged.is_empty()));
-    assert!(matches!(check().unwrap(), Checked { intact: true, damaged } if damaged.is_empty()));
+    assert!(matches!(check().unwrap(), Checked { intact: true }));
+    assert!(matches!(check().unwrap(), Checked { intact: true }));
     drop(open(path).unwrap());
 }
 
@@ -919,7 +917,7 @@ fn check_store_is_exclusive_and_never_creates() {
     drop(store);
     assert!(matches!(
         Store::check(&path, 64 << 20, shukuzo_store::sync::testing::observed).unwrap(),
-        Checked { intact: true, damaged } if damaged.is_empty()
+        Checked { intact: true }
     ));
 }
 
@@ -962,7 +960,7 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
         assert!(matches!(
             Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
                 .unwrap(),
-            Checked { intact: true, damaged } if damaged.is_empty()
+            Checked { intact: true }
         ));
         let path = directory.path().join(damaged);
         let original = fs::read(&path).unwrap();
@@ -992,7 +990,7 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
         assert!(matches!(
             Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
                 .unwrap(),
-            Checked { intact: true, damaged } if damaged.is_empty()
+            Checked { intact: true }
         ));
         fs::write(&path, []).unwrap();
         let error = Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)

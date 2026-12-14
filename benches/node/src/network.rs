@@ -505,13 +505,9 @@ pub(crate) fn configuration(
     let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("the service command")
     };
-    let mut config = cli::configuration(
-        &run,
-        cli::chain_spec(document).unwrap(),
-        core::num::NonZeroUsize::new(4).unwrap(),
-        runtime.handle().clone(),
-    )
-    .unwrap();
+    let mut config =
+        cli::configuration(&run, cli::chain_spec(document).unwrap(), runtime.handle().clone())
+            .unwrap();
     config.network.sync_mode = sc_network::config::SyncMode::Full;
     config
 }

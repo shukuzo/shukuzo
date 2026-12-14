@@ -173,8 +173,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     }
     let service::Service { task_manager, parts: service::Parts { client, .. } } =
         service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
-    // Committed files do not validate their state; historical execution supplies the prefix.
-    // history_above_validated_is_unavailable exercises the joined-state transition path.
+    // Files below the received state do not extend state coverage.
     assert_matches!(
         client.state_at(headers[0].hash()).unwrap_err(),
         sp_blockchain::Error::UnknownBlock(_)

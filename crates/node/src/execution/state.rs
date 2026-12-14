@@ -1,8 +1,8 @@
 //! Starting-state reception: each verified `/state/2` proof is written to the store's reception
 //! database as it arrives, with the key space split across the serving peers.
 use core::cmp::Reverse;
+use core::fmt;
 use core::time::Duration;
-use core::{error, fmt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,17 +15,16 @@ use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
 use sc_network::{PeerId, ProtocolName, ReputationChange, RequestFailure};
 use sc_network_sync::{StateRequest, StateResponse};
 use shukuzo_core::block::Block;
-use shukuzo_store::Store;
-use shukuzo_store::execution::{Backend, Completed, Pool, Requests, Response};
+use shukuzo_store::execution::{Completed, Pool, Requests, Response};
 use smallvec::SmallVec;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV0, MemoryDB};
 
-use crate::execution::{ExecutionError, Reservation, Run};
 use crate::request::rep::{BAD_RESPONSE, REFUSED};
 use crate::request::{Answered, Outgoing, Request};
+use crate::warp::WarpError;
 
 // reason: the pinned SDK owns this state-response reputation change.
 const BAD_STATE: ReputationChange = ReputationChange::new(-(1 << 29), "Bad state");
@@ -128,8 +127,8 @@ impl fmt::Display for ResponseFault {
     }
 }
 
-impl error::Error for ResponseFault {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+impl core::error::Error for ResponseFault {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Message(source) => Some(source),
             Self::Nodes(source) => Some(&**source),
@@ -187,10 +186,10 @@ fn verify(
 fn reply(
     checked: Result<Result<(Reached, Response), shukuzo_store::StoreError>, ResponseFault>,
     size: u64,
-) -> Result<Reply, ExecutionError> {
+) -> Result<Reply, WarpError> {
     match checked {
         Ok(Ok((verified, rows))) => Ok(Reply::Verified((verified, rows, size))),
-        Ok(Err(error)) => Err(ExecutionError::from(error)),
+        Ok(Err(error)) => Err(WarpError::Store(Box::new(error))),
         Err(refusal) => Ok(Reply::Fault(refusal)),
     }
 }
@@ -320,7 +319,7 @@ struct Answer {
     start: Cursor,
     peer: PeerId,
     elapsed: Duration,
-    reply: Result<Reply, ExecutionError>,
+    reply: Result<Reply, WarpError>,
 }
 
 type Reply = Answered<(Reached, Response, u64), ResponseFault>;
@@ -339,7 +338,7 @@ impl Request for StateRequesting {
     type Context = (H256, Cursor);
     type Value = (Reached, Response, u64);
     type Fault = ResponseFault;
-    type Error = ExecutionError;
+    type Error = WarpError;
 
     fn prepare(self) -> (Outgoing, Self::Context) {
         let payload = StateRequest {
@@ -351,7 +350,7 @@ impl Request for StateRequesting {
         (Outgoing::new(&self.peer, self.network, self.protocol, payload), (self.root, self.start))
     }
 
-    async fn verify(context: Self::Context, bytes: Vec<u8>) -> Result<Reply, ExecutionError> {
+    async fn verify(context: Self::Context, bytes: Vec<u8>) -> Result<Reply, WarpError> {
         let (root, cursor) = context;
         let response = match crate::request::state_response(&bytes) {
             Ok(response) => response,
@@ -444,20 +443,17 @@ impl Reception {
 
     /// Requests every interval until the state is covered or no request can be sent with none in
     /// flight; the reception keeps its nodes and cursors for the next run. `wake` changing
-    /// assigns newly eligible peers; `obsolete` or a closed `wake` stops it; dropping it cancels
+    /// assigns newly eligible peers. A closed wake stops reception and dropping it cancels
     /// its requests.
     pub async fn run(
         &mut self,
         requests: &Arc<Requests>,
         peers: &mut Peers<'_>,
         wake: &mut tokio::sync::watch::Receiver<bool>,
-        obsolete: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Ran, ExecutionError> {
+    ) -> Result<Ran, WarpError> {
         let mut answers = FuturesUnordered::new();
+        // Bound: each pass waits for an answer or wake, until complete, stopped or exhausted.
         loop {
-            if obsolete() {
-                return Err(ExecutionError::Stopped);
-            }
             if self.intervals.is_empty() {
                 return Ok(Ran::Complete);
             }
@@ -477,7 +473,8 @@ impl Reception {
                 let reserved = crate::blocking::run(move || {
                     counts.reserve(&peer.to_bytes(), key.0, &key.1, &sent)
                 })
-                .await??;
+                .await?
+                .map_err(Box::new)?;
                 // reason: `assign` returned an interval it holds.
                 let held = self
                     .intervals
@@ -499,8 +496,8 @@ impl Reception {
                 answer = answers.next(), if !answers.is_empty() => answer,
                 () = self.holds.lapsed() => continue,
                 changed = wake.changed() => {
-                    if changed.is_err() || obsolete() {
-                        return Err(ExecutionError::Stopped);
+                    if changed.is_err() {
+                        return Err(WarpError::Stopped);
                     }
                     continue;
                 }
@@ -606,10 +603,10 @@ impl Reception {
         start: Cursor,
         reached: Reached,
         mut rows: Response,
-    ) -> Result<(), ExecutionError> {
-        rows.main.retain(|row| self.unwritten(&row.key));
+    ) -> Result<(), WarpError> {
+        rows.retain_main(|key| self.unwritten(key));
         let pool = Arc::clone(&self.pool);
-        crate::blocking::run(move || pool.insert(&rows)).await??;
+        crate::blocking::run(move || pool.insert(&rows)).await?.map_err(Box::new)?;
         let from = Reached::At(start);
         for interval in self.intervals.values_mut() {
             let frontier = interval.frontier();
@@ -623,11 +620,7 @@ impl Reception {
         Ok(())
     }
 
-    async fn answered(
-        &mut self,
-        answer: Answer,
-        peers: &mut Peers<'_>,
-    ) -> Result<(), ExecutionError> {
+    async fn answered(&mut self, answer: Answer, peers: &mut Peers<'_>) -> Result<(), WarpError> {
         let Answer { interval, start, peer, elapsed, reply } = answer;
         self.release(interval);
         self.holds.remove(&peer);
@@ -685,82 +678,6 @@ impl Reception {
     /// A covered idle interval leaves, whatever its own answer was.
     fn prune(&mut self) {
         self.intervals.retain(|_, interval| interval.peer.is_some() || !interval.finished());
-    }
-}
-
-/// Owns reception until it starts a run, marks the boundary unserved or refuses it.
-/// Cancellation returns the reservation to Waiting. Blocking positioning runs to its end.
-pub async fn receive(
-    store: Arc<Store>,
-    reservation: Reservation,
-    requests: Arc<Requests>,
-    mut stop: tokio::sync::watch::Receiver<bool>,
-    mut peers: Peers<'_>,
-) -> Result<Option<(Run, Arc<Backend>)>, ExecutionError> {
-    let number = reservation.span().parent();
-    let started = tokio::time::Instant::now();
-    let result = async {
-        let leased = crate::blocking::run(move || {
-            let Some(boundary) = Backend::received(store, number)? else { return Ok(None) };
-            let pool = boundary.pool(RECEPTION_CACHE_BYTES)?;
-            Ok::<_, shukuzo_store::StoreError>(Some((boundary, pool)))
-        })
-        .await?
-        .map_err(|source| error(number, source))?;
-        // The window rose above the block before its request: the span reseeds at the window.
-        let Some((boundary, pool)) = leased else { return Err(ExecutionError::Stopped) };
-        let mut reception = Reception::new(pool);
-        loop {
-            let ran = reception
-                .run(&requests, &mut peers, &mut stop, &|| reservation.lease.obsolete())
-                .await?;
-            match ran {
-                Ran::Complete => break,
-                Ran::Unserved => return Ok(None),
-                // Keep the verified nodes and cursors until an eligible peer arrives.
-                Ran::Exhausted if stop.changed().await.is_err() || reservation.lease.obsolete() => {
-                    return Err(ExecutionError::Stopped);
-                }
-                Ran::Exhausted => {}
-            }
-        }
-        crate::blocking::run(move || {
-            let completed = reception.complete()?;
-            boundary.position(completed, crate::service::EXECUTION_CACHE_BYTES)
-        })
-        .await?
-        .map(Some)
-        .map_err(|source| error(number, source))
-    }
-    .await;
-    received(reservation, result, started.elapsed())
-}
-
-/// The starting state at `block` was not received, for the SDK's reason the store reports.
-fn error(block: u32, source: shukuzo_store::StoreError) -> ExecutionError {
-    ExecutionError::State { block, source: Box::new(sp_blockchain::Error::from(source)) }
-}
-
-fn received(
-    reservation: Reservation,
-    result: Result<Option<Arc<Backend>>, ExecutionError>,
-    elapsed: Duration,
-) -> Result<Option<(Run, Arc<Backend>)>, ExecutionError> {
-    match result {
-        Ok(Some(backend)) => Ok(Some((reservation.start(elapsed), backend))),
-        Ok(None) => {
-            reservation.unserved();
-            Ok(None)
-        }
-        Err(ExecutionError::Stopped) => Ok(None),
-        Err(error) => {
-            if let ExecutionError::State { source, block: _ } = &error
-                && matches!(**source, sp_blockchain::Error::InvalidStateRoot)
-            {
-                reservation.refuse(shukuzo_core::error::report(&error));
-            }
-            Err(error)
-        }
     }
 }
 

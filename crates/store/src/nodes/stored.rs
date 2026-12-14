@@ -27,7 +27,7 @@ pub(crate) const CHILDREN: usize = 16;
 
 /// One row of a trie in its stored form: its key and its value with the `hashed` fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredRow {
+pub(crate) struct StoredRow {
     /// The row's key.
     pub key: Vec<u8>,
     /// The row's value, inline or hashed as it was received.

@@ -256,15 +256,10 @@ fn run_with<F: FnOnce() -> network::Serving>(prepare: F, operation: impl FnOnce(
     let partial =
         service::new_partial(&config, Arc::clone(&built.store), built.storage.clone()).unwrap();
     built.client = Arc::clone(&partial.parts.client);
-    let service::Started { task_manager: tasks, network, rpc, shutdown } = service::start(
-        crate::rpc_listeners(&config),
-        config,
-        partial,
-        None,
-        &service::Moment::now(),
-    )
-    .map_err(|failure| failure.error)
-    .unwrap();
+    let service::Started { task_manager: tasks, network, rpc, shutdown } =
+        service::start(crate::rpc_listeners(&config), config, partial, &service::Moment::now())
+            .map_err(|failure| failure.error)
+            .unwrap();
     let address = rpc.listen_addresses()[0].to_string();
     let parts: Vec<_> = address.split('/').collect();
     let [_, "ip4", ip, "tcp", port] = parts[..] else { panic!("{address}") };

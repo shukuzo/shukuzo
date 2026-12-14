@@ -64,7 +64,13 @@ pub struct Run {
 #[derive(Clone)]
 pub struct Source {
     state: u32,
-    header: Header,
+    /// A live reader can retry a missing header after backfill. A fixed reader excludes
+    /// any header missing when it selected its sources.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the kept header is read once when a source is first prepared, from any thread, and a failed read leaves it unset"
+    )]
+    header: Option<OnceLock<H256>>,
     value: history::Release,
     reader: Arc<Reader>,
 }
@@ -81,25 +87,6 @@ impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Source").field("state", &self.state).finish_non_exhaustive()
     }
-}
-
-/// The header a source's state is bound to: the one its proof authenticated, or the kept header,
-/// read when the source is prepared, so a source no read selects opens no block file. A kept
-/// header is held once read. An open reader may retry a missing header after backfill; a fixed
-/// reader excludes any header absent when it selected its sources.
-#[derive(Clone)]
-enum Header {
-    Missing,
-    Proven {
-        header: H256,
-    },
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the kept header is read once when a source is first prepared, from any thread, and a failed read leaves it unset"
-    )]
-    Kept {
-        kept: OnceLock<H256>,
-    },
 }
 
 impl Source {
@@ -152,18 +139,13 @@ impl Source {
     /// absent.
     pub fn prepare(&self, context: CallContext) -> Result<Option<Selection>, StoreError> {
         let Some(content) = self.content(self.reader.charge.budget())? else { return Ok(None) };
-        let header = match &self.header {
-            Header::Missing => return Ok(None),
-            Header::Proven { header } => *header,
-            Header::Kept { kept } => match kept.get() {
-                Some(header) => *header,
-                None => {
-                    let Some(header) = header(&self.reader.core, self.state)? else {
-                        return Ok(None);
-                    };
-                    *kept.get_or_init(|| header)
-                }
-            },
+        let Some(kept) = &self.header else { return Ok(None) };
+        let header = match kept.get() {
+            Some(header) => *header,
+            None => {
+                let Some(header) = header(&self.reader.core, self.state)? else { return Ok(None) };
+                *kept.get_or_init(|| header)
+            }
         };
         let code = content.code(&self.value.hash(), &self.reader.runtimes)?;
         Ok(Some(Selection::new(
@@ -470,7 +452,6 @@ impl Unchecked {
             store,
             current,
             states.clone(),
-            None,
             charge.budget(),
             lease,
             headers,
@@ -684,15 +665,6 @@ impl Kind {
     }
 }
 
-/// The hash of the code that runs for stored `code` at source state `number`, with the block a
-/// chain input's substitute replaces it from: what [`Selection::new`] selects there.
-pub(crate) fn identity(chain: &Chain, number: u32, code: &Code) -> ([u8; HASH_BYTES], Option<u32>) {
-    match replaced(chain, number, code.version().spec_version) {
-        None => (code.hash(), None),
-        Some((from, replacement)) => (replacement.hash(), Some(from)),
-    }
-}
-
 /// The chain input's substitute for stored code of spec version `spec` at source state `number`,
 /// with the block it replaces from; `None` where the stored code runs.
 fn replaced(chain: &Chain, number: u32, spec: u32) -> Option<(u32, &Arc<Code>)> {
@@ -701,37 +673,6 @@ fn replaced(chain: &Chain, number: u32, spec: u32) -> Option<(u32, &Arc<Code>)> 
         .get(&spec)
         .filter(|(from, _)| number >= *from)
         .map(|(from, code)| (*from, code))
-}
-
-/// The code selected at `head` for `context`: Offchain reads the head's own state; Onchain is the
-/// code that executed the head, read at its parent state, and genesis uses its own.
-#[cfg(any(test, feature = "testing"))]
-pub(crate) fn point(
-    store: &Store,
-    head: &Finalized,
-    context: CallContext,
-) -> Result<Selection, StoreError> {
-    let header = head.header();
-    let at = match context {
-        CallContext::Onchain if header.number > 0 => (header.number - 1, header.parent_hash),
-        CallContext::Onchain | CallContext::Offchain => (header.number, header.hash()),
-    };
-    // reason: source resolution and header selection each take the files lock only for their
-    // own call; keeping it across both would block behind a queued writer.
-    let (sources, mut charge) = history::sources(store, at.0..=at.0, None, None)?;
-    let Some(selection) = prepare(
-        sources.iter().map(|(range, source)| (range.clone(), source.as_ref())),
-        context,
-        &mut charge,
-    )?
-    .pop()
-    .and_then(|run| run.selection) else {
-        return Err(StoreError::MissingCode { block: at.0 });
-    };
-    if selection.at() != at {
-        return Err(StoreError::MissingCode { block: at.0 });
-    }
-    Ok(selection)
 }
 
 pub(crate) fn select(

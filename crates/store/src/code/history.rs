@@ -180,13 +180,11 @@ pub(crate) fn written<'kind, F: Family>(
 }
 
 /// Deletes the identities the `removed` sources of `F::KEY` held, keeping each block a kept
-/// source names, in the view or `pending`, whose identities their recording wrote before
-/// validation joins them: a kept snapshot's block, and the blocks inside a kept changes file.
+/// source names, either a kept snapshot's block or a block inside a kept changes file.
 /// Returns whether it deleted any.
 pub(crate) fn prune<'removed, F: Family>(
     table: &mut Table<'_, F>,
     kept: &crate::store::Catalogue,
-    pending: &[(Kind, file::Range)],
     removed: impl Iterator<Item = (&'removed Kind, &'removed file::Range)>,
 ) -> Result<bool, StoreError> {
     let entry = Entry::Main(Entry::of(F::KEY).into_owned());
@@ -201,15 +199,6 @@ pub(crate) fn prune<'removed, F: Family>(
     for ((_, from), _) in kept.range(&snapshot, ..) {
         snapshots.push(*from);
     }
-    for (kind, range) in pending {
-        let file::Domain { first, last } = file::domain(kind, range);
-        if *kind == changes {
-            written.push(first..=last);
-        } else if *kind == snapshot {
-            snapshots.push(first);
-        }
-    }
-    snapshots.sort_unstable();
     let mut deleted = Vec::new();
     for (kind, range) in removed {
         let file::Domain { first, last } = file::domain(kind, range);
@@ -402,20 +391,6 @@ fn release_at(
     Release { hash: *hash, origin }
 }
 
-#[expect(clippy::type_complexity, reason = "source intervals carry their bound runtime directly")]
-pub(crate) fn sources(
-    store: &Store,
-    states: RangeInclusive<u32>,
-    proven: Option<&Proven>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge), StoreError> {
-    let lease = store.core().lease(*states.start());
-    let current = store.core().published.load_full();
-    let (sources, charge, _reader) =
-        leased_sources(store, &current, states, proven, budget, lease, code::Headers::Live)?;
-    Ok((sources, charge))
-}
-
 /// The authenticated source locations under the lease their reader keeps across physical closes.
 #[expect(clippy::type_complexity, reason = "source intervals carry their reader and slot charge")]
 #[expect(clippy::disallowed_types, reason = "a source reads its kept header on first preparation")]
@@ -423,12 +398,11 @@ pub(crate) fn leased_sources(
     store: &Store,
     current: &Arc<crate::store::Committed>,
     states: RangeInclusive<u32>,
-    proven: Option<&Proven>,
     budget: Option<&Arc<Budget>>,
     lease: crate::store::Lease,
     headers: code::Headers,
 ) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge, Arc<code::Reader>), StoreError> {
-    let (resolved, _resolved) = resolve_in(store, current, states, proven, budget)?;
+    let (resolved, _resolved) = resolve_in(store, current, states, None, budget)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let reader = Arc::new(code::Reader {
         core: Arc::clone(store.core()),
@@ -437,22 +411,18 @@ pub(crate) fn leased_sources(
         _lease: lease,
     });
     let mut sources = Vec::new();
-    for Resolved { range, release: value, answer: answered } in resolved {
+    for Resolved { range, release: value, answer: _ } in resolved {
         let Some(value) = value else {
             push(&mut sources, (range, None), &mut charge)?;
             continue;
         };
         let state = *range.start();
-        let header = match (proven, answered) {
-            (Some(proven), Answer::Proof) => {
-                code::Header::Proven { header: proven_hash(proven, state) }
-            }
-            _ if matches!(headers, code::Headers::Captured)
-                && !holds_header(store.chain(), current, state)? =>
-            {
-                code::Header::Missing
-            }
-            _ => code::Header::Kept { kept: OnceLock::default() },
+        let header = if matches!(headers, code::Headers::Captured)
+            && !holds_header(store.chain(), current, state)?
+        {
+            None
+        } else {
+            Some(OnceLock::default())
         };
         let source = Source { state, header, value, reader: Arc::clone(&reader) };
         push(&mut sources, (range, Some(source)), &mut charge)?;
@@ -564,12 +534,7 @@ pub(crate) fn before_ethereum(
     blocks: RangeInclusive<u32>,
 ) -> Result<bool, StoreError> {
     let parents = code::parents(&blocks);
-    if published
-        .published
-        .unvalidated
-        .as_ref()
-        .is_some_and(|hidden| hidden.start() <= parents.end() && parents.start() <= hidden.end())
-    {
+    if published.published.complete.is_none_or(|first| *parents.start() < first) {
         return Ok(false);
     }
     let (resolved, _charge_guard) = resolve_in(store, published, parents, None, None)?;
@@ -700,18 +665,6 @@ impl Blob {
         self.charge.grow(arc_bytes::<Self>())?;
         Ok(Arc::new(self))
     }
-}
-
-/// The header hash `proven` authenticates at state `number`.
-fn proven_hash(proven: &Proven, number: u32) -> H256 {
-    let blocks = proven.blocks();
-    let found = blocks.binary_search_by_key(&number, |header| header.header().number);
-    // reason: a Proven's runs cover only its own headers' ranges.
-    let index = found.expect("a proven run covers only its own headers");
-    let Some(header) = blocks.get(index) else {
-        unreachable!("a binary search returns an index inside the headers");
-    };
-    header.hash()
 }
 
 /// The hash of the kept header at `number`.
@@ -876,6 +829,19 @@ pub(crate) mod tests {
         let read = redb::ReadableDatabase::begin_read(store.core().db.as_ref()).unwrap();
         let table = read.open_table(super::IDENTITIES).unwrap();
         super::identities(&table, states, |_| Ok(())).unwrap()
+    }
+
+    /// The identity resolved from the held state and a caller's proof.
+    pub(crate) fn resolved_hash(
+        store: &crate::Store,
+        state: u32,
+        proof: &crate::verify::Proven,
+    ) -> sp_core::H256 {
+        let current = store.core().published.load_full();
+        let (resolved, _charge) =
+            crate::code::history::resolve_in(store, &current, state..=state, Some(proof), None)
+                .unwrap();
+        resolved[0].release.as_ref().unwrap().hash()
     }
 
     impl Blob {

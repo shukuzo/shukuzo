@@ -4,6 +4,7 @@ use core::task::{Context, Waker};
 use std::sync::{Arc, mpsc};
 
 use futures::{FutureExt as _, StreamExt as _};
+use parity_scale_codec::Encode as _;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
@@ -14,6 +15,10 @@ use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
 use sp_core::Pair as _;
 use sp_core::traits::{SpawnEssentialNamed as _, SpawnNamed as _};
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_state_machine::Backend as _;
+use sp_storage::{StateVersion, well_known_keys};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 /// The SDK sets Queued before pre-commit actions. The private prepared importer returns that
 /// result without execution while the client still owns its import lock.
@@ -729,12 +734,6 @@ async fn an_obstructed_executor_cache_refuses_a_start_before_the_store_is_create
 /// both default and custom `:heappages`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_prepares_the_head_runtime_the_client_runs() {
-    use parity_scale_codec::Encode as _;
-    use sp_runtime::traits::{BlakeTwo256, Hash as _};
-    use sp_storage::StateVersion;
-    use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     #[derive(Clone, Default)]
     struct PreparedCount(Arc<AtomicUsize>);
 
@@ -761,12 +760,16 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
     }
 
     let second = generated::versioned(2, &[]);
-    let first = generated::versioned(1, &[(CODE, &second)]);
+    let first = generated::versioned(1, &[(well_known_keys::CODE, &second)]);
     for heap_pages in [None, Some(1024_u64)] {
         let encoded_pages = heap_pages.map(|pages| pages.encode());
         let state = |code: &[u8]| {
-            core::iter::once((CODE.to_vec(), code.to_vec()))
-                .chain(encoded_pages.as_ref().map(|pages| (HEAP_PAGES.to_vec(), pages.clone())))
+            core::iter::once((well_known_keys::CODE.to_vec(), code.to_vec()))
+                .chain(
+                    encoded_pages
+                        .as_ref()
+                        .map(|pages| (well_known_keys::HEAP_PAGES.to_vec(), pages.clone())),
+                )
                 .collect::<Vec<_>>()
         };
         let genesis = history::header(
@@ -799,7 +802,16 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         )
         .unwrap();
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
-        assert!(partial.parts.genesis.top.contains_key(CODE));
+        assert!(
+            partial
+                .parts
+                .client
+                .state_at(genesis.hash())
+                .unwrap()
+                .storage(well_known_keys::CODE)
+                .unwrap()
+                .is_some()
+        );
 
         let header = history::header(
             1,

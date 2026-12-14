@@ -209,8 +209,7 @@ fn range_replacement_keeps_captured_readers() {
             )]),
         },
     );
-    // reason: the ranges below the warp target are read as history the store executed, not as
-    // received blocks awaiting validation, so the history head names genesis.
+    // The test reads the physical rows of every range directly, including those before 64.
     let write = store.core().db.begin_write().unwrap();
     crate::store::tests::seed_slots(&store, &write, 0..=64);
     write.commit().unwrap();

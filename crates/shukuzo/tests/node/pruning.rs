@@ -62,7 +62,6 @@ async fn block_requests_are_answered_as_a_block_pruned_sdk_node_answers_them() {
                 shukuzo_node::service::Parts {
                     client: ours,
                     backend: _,
-                    genesis: _,
                     keystore_container: _,
                     import_queue: _,
                     transaction_pool: _,

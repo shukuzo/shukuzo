@@ -32,8 +32,8 @@ pub use testing::{ReadFile, read_selected_test, read_test, write_test};
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// The input of a native reader: a writer's or an external import's own descriptor, or a kept or
-/// spilled file's identity, whose one descriptor every reader of the file shares.
+/// The input of a native reader: a writer's or an external import's own descriptor, or a kept
+/// file's identity, whose one descriptor every reader of the file shares.
 pub(crate) enum Input<'pin> {
     Shared(Arc<fs::File>),
     Identity(std::borrow::Cow<'pin, Arc<crate::pin::Identity>>),
@@ -564,8 +564,8 @@ pub enum Range {
     Snapshot(u32),
     /// Changes over a block range.
     Changes(RangeInclusive<u32>),
-    /// A kept segment of a small close or an execution interval, which its range merge
-    /// replaces; its file declares the `Changes` range of the same blocks.
+    /// A drained segment, replaced by its range merge. Its file declares the
+    /// `Changes` range of the same blocks.
     Segment(RangeInclusive<u32>),
 }
 

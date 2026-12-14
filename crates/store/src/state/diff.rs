@@ -77,7 +77,7 @@ impl<'state> TransitionKeys<'state> {
         hold.check(&published.published, lowest)?;
         if first <= u64::from(end) {
             let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
-            let transitions = availability::transitions(published, &blocks, cancelled)?;
+            let transitions = availability::transitions(published, &blocks, cancelled);
             match transitions {
                 ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
                 ControlFlow::Continue(false) => return Ok(ControlFlow::Continue(None)),

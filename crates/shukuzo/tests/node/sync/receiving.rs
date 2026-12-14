@@ -5,28 +5,31 @@
 //! blocks commit only from the archive's file, as the generated runtime's execution writes none,
 //! and the blocks past file range 2, which no archive closes, commit only by execution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_consensus::ImportQueue as _;
 use sc_consensus::import_queue::ImportQueueService;
-use sc_network::service::traits::NetworkService;
+use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
 use sc_network::{
-    DhtEvent, Event, KademliaKey, NetworkDHTProvider as _, NetworkEventStream as _,
-    NetworkStateInfo as _, PeerId,
+    DhtEvent, Event, IfDisconnected, KademliaKey, Litep2pNetworkBackend, NetworkDHTProvider as _,
+    NetworkEventStream as _, NetworkStateInfo as _, PeerId,
 };
 use sc_service::{Configuration, RpcHandlers};
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
+use shukuzo_node::execution::state::{Peers, Ran, Reception};
 use shukuzo_node::service::{self, Client, Service};
+use shukuzo_store::execution::{Pool, Requests};
 use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::{capture, generated, history, justification};
+use shukuzo_test_utils::wait;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
 use sp_core::Pair as _;
@@ -608,5 +611,127 @@ fn only_a_complete_archive_provides_history() {
         assert_eq!(found, BTreeSet::from([archive.peer]));
         late.stop().await;
         archive.stop().await;
+    });
+}
+
+/// A requesting reception restarts while the SDK server and its duplicate-request record stay alive.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test connects its protocol peer before checking restart admission"
+)]
+fn restart_never_sends_a_third_identical_state_request() {
+    node::run(async {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let document = generated::document(&[(generated::genesis().hash(), 0)]);
+        let (store, service) = crate::client::start(directory.path(), &document);
+        let id = sc_network::config::ProtocolId::from("execution-restart-test");
+        let genesis = store.chain().genesis_hash();
+        let (state_requests, configuration) =
+            sc_network_sync::state_request_handler::StateRequestHandler::<Block, _>::new::<
+                Litep2pNetworkBackend,
+            >(&id, None, Arc::clone(&service.parts.client), 8);
+        let protocol = configuration.protocol_name().clone();
+        let server = shukuzo_test_support::network::request_peer(&genesis, &[], configuration);
+        let (incoming, _requests) = async_channel::bounded(1);
+        let configuration = sc_network_sync::state_request_handler::generate_protocol_config::<
+            _,
+            Block,
+            Litep2pNetworkBackend,
+        >(&id, genesis, None, incoming);
+        let timeout = configuration.request_timeout;
+        let receiver =
+            shukuzo_test_support::network::request_peer(&genesis, &[&server], configuration);
+        let mut serving = tokio::spawn(state_requests.run());
+        let failed = async {
+            tokio::select! {
+                biased;
+                error = shukuzo_test_support::network::died(&receiver, [&server]) => error,
+                result = &mut serving => format!("the state request handler ended: {result:?}"),
+            }
+        }
+        .boxed_local()
+        .shared();
+        // An empty target is rejected before the SDK records a duplicate key, and establishes the connection.
+        let _connected = wait::value(
+            "the SDK state server answers the connection request",
+            shukuzo_test_utils::process::PROGRESS,
+            || "the initial state request has no response".to_owned(),
+            failed.clone(),
+            receiver.network().request(
+                server.network().local_peer_id(),
+                protocol.clone(),
+                Vec::new(),
+                None,
+                IfDisconnected::TryConnect,
+            ),
+        )
+        .await;
+        let connected =
+            parking_lot::Mutex::new(BTreeMap::from([(server.network().local_peer_id(), None)]));
+        let mut served = BTreeSet::new();
+        for attempt in 0..3 {
+            let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+            let pool = Pool::new(&store, store.chain().genesis().clone(), 1 << 20).unwrap();
+            let mut reception = Reception::new(pool);
+            let requests = Arc::new(
+                Requests::open(Arc::clone(&store), service::STATE_REQUEST_CACHE_BYTES).unwrap(),
+            );
+            let mut peers = Peers {
+                network: receiver.network(),
+                protocol: (protocol.clone(), timeout),
+                connected: &connected,
+                served: &mut served,
+                parallel: 1,
+            };
+            let result = wait::value(
+                "the SDK peer answers or the cursor exhausts its request budget",
+                shukuzo_test_utils::process::PROGRESS,
+                || format!("attempt {attempt}; {} connected state peers", connected.lock().len()),
+                failed.clone(),
+                reception.run(&requests, &mut peers, &mut stopped),
+            )
+            .await
+            .unwrap();
+            if attempt == 2 {
+                assert_eq!(result, Ran::Exhausted);
+                assert_eq!(
+                    requests
+                        .count(
+                            &server.network().local_peer_id().to_bytes(),
+                            genesis.as_bytes(),
+                            &[]
+                        )
+                        .unwrap(),
+                    2
+                );
+            } else {
+                assert_eq!(result, Ran::Complete);
+                let state = reception.complete().unwrap();
+                assert_eq!(state.header(), store.chain().genesis());
+                assert_eq!(
+                    sp_state_machine::Backend::storage_root(
+                        &state,
+                        core::iter::empty(),
+                        StateVersion::V1
+                    )
+                    .0,
+                    state.header().state_root
+                );
+            }
+            assert_eq!(
+                server.network().peer_reputation(&receiver.network().local_peer_id()),
+                0,
+                "the native SDK server must never receive a third identical request"
+            );
+        }
+        drop(failed);
+        serving.abort();
+        assert!(
+            wait::completed("the state request handler stops", serving)
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
     });
 }

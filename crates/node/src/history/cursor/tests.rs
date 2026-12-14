@@ -10,15 +10,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
 
+use parity_scale_codec::{Compact, Encode as _};
 use sc_network::{PeerId, ProtocolName};
 use sc_network_common::sync::message::Direction;
 use shukuzo_core::block::Header;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::network::Peer;
 use shukuzo_test_support::{generated, history};
-use sp_core::H256;
+use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
+use sp_storage::{StateVersion, well_known_keys};
 
 use crate::backfill::{Handlers, Reporting};
 use crate::fetch::{Delivery, Fetch, Latencies, Window};
@@ -56,10 +57,7 @@ fn chain(value: fn(u32) -> Option<Vec<u8>>) -> Vec<Header> {
         let parent = headers.last().unwrap();
         let root = match value(number) {
             Some(value) => BlakeTwo256::trie_root(
-                vec![
-                    (sp_storage::well_known_keys::CODE.to_vec(), generated::code()),
-                    (KEY.to_vec(), value),
-                ],
+                vec![(well_known_keys::CODE.to_vec(), generated::code()), (KEY.to_vec(), value)],
                 StateVersion::V1,
             ),
             None => parent.state_root,
@@ -67,17 +65,6 @@ fn chain(value: fn(u32) -> Option<Vec<u8>>) -> Vec<Header> {
         headers.push(history::child(parent, root));
     }
     headers
-}
-
-/// The generated chain's description and genesis storage, in file ranges of [`PER_FILE`] blocks.
-fn request() -> (shukuzo_store::chain::Request, sp_storage::Storage) {
-    shukuzo_store::chain::Request::new(
-        &generated::document(&[(generated::genesis().hash(), 0)]),
-        &shukuzo_test_support::runtime::executor(),
-        NonZeroU32::new(PER_FILE),
-        None,
-    )
-    .unwrap()
 }
 
 /// An archive at `directory` that committed blocks 1 to `last` of the chain writing what `value`
@@ -118,13 +105,22 @@ fn id(peer: &Peer) -> PeerId {
 
 /// An empty store under `directory` and the commits over it, at genesis.
 fn receiving(directory: &Path) -> (Arc<Store>, Committing) {
-    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    receiving_chain(directory, &generated::document(&[(generated::genesis().hash(), 0)]))
+}
+
+fn receiving_chain(directory: &Path, document: &[u8]) -> (Arc<Store>, Committing) {
     let path = directory.join("chain.json");
-    fs::write(&path, &document).unwrap();
+    fs::write(&path, document).unwrap();
     let base = directory.to_str().unwrap();
     let arguments = ["--chain", path.to_str().unwrap(), "--base-path", base, "--no-prometheus"];
-    let (_, config) = crate::tests::configured(&document, &arguments);
-    let (chain, storage) = request();
+    let (_, config) = crate::tests::configured(document, &arguments);
+    let (chain, storage) = shukuzo_store::chain::Request::new(
+        document,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(PER_FILE),
+        None,
+    )
+    .unwrap();
     let store = shukuzo_store::testing::open(
         &directory.join("store"),
         chain,
@@ -408,4 +404,100 @@ async fn standing_comes_from_rows_that_commit_a_range_end() {
     assert!(ended.unwrap().is_none());
     files.follow(2, 2, &Latencies::new()).unwrap();
     assert_eq!(files.sending(), 0);
+}
+
+#[tokio::test]
+async fn cursor_executes_the_pre_seal_header() {
+    sealed_header(false).await;
+}
+
+#[tokio::test]
+async fn a_missing_method_fails_execution_without_a_peer_refusal() {
+    sealed_header(true).await;
+}
+
+async fn sealed_header(missing_method: bool) {
+    let version =
+        shukuzo_test_support::runtime::version("pre-seal", 1, 1, &[("Core", 5), ("Metadata", 1)])
+            .encode();
+    let metadata = shukuzo_test_support::runtime::empty_metadata().encode().encode();
+    let bytes = |bytes: &[u8]| bytes.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
+    let digest = (H256::zero(), Compact(1_u32), H256::zero(), H256::zero()).encoded_size();
+    let code = wat::parse_str(format!(
+        r#"(module
+        (memory (export "memory") 2)
+        (global (export "__heap_base") i32 (i32.const 65536))
+        (data (i32.const 0) "{version_bytes}")
+        (data (i32.const {metadata_at}) "{metadata_bytes}")
+        (func (export "Core_version") (param i32 i32) (result i64) i64.const {version_result})
+        (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata_result})
+        (func (export "{execute_method}") (param $input i32) (param i32) (result i64)
+            (if (i32.ne (i32.load8_u offset={digest} (local.get $input)) (i32.const 4))
+                (then unreachable))
+            i64.const 0))"#,
+        execute_method = if missing_method { "unused" } else { "Core_execute_block" },
+        version_bytes = bytes(&version),
+        metadata_at = version.len(),
+        metadata_bytes = bytes(&metadata),
+        version_result = (version.len() as u64) << 32,
+        metadata_result = ((metadata.len() as u64) << 32) | version.len() as u64,
+    ))
+    .unwrap();
+    let root = BlakeTwo256::trie_root(
+        vec![(well_known_keys::CODE.to_vec(), code.clone())],
+        StateVersion::V1,
+    );
+    let genesis = history::header(0, H256::zero(), root);
+    let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
+        "pre-seal",
+        [(well_known_keys::CODE.to_vec(), code)],
+        &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+    ))
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, work) = receiving_chain(directory.path(), &document);
+    let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
+    let mut header = history::child(&genesis, root);
+    header.digest.push(sp_runtime::DigestItem::Seal(
+        sp_consensus_aura::AURA_ENGINE_ID,
+        signer.sign(header.hash().as_bytes()).encode(),
+    ));
+    let head = store.head();
+    let hash = header.hash();
+    let fetched = Fetched { header, body: Vec::new(), justification: None };
+    let (committing, result) = job(work, None, vec![fetched]).await.unwrap();
+    if missing_method {
+        let Err(error @ crate::warp::WarpError::Execution { number: 1, .. }) = result else {
+            panic!("a missing runtime method must fail the climb");
+        };
+        assert!(shukuzo_core::error::report(&error).contains("Core_execute_block"), "{error:?}");
+        assert_eq!(store.head(), head);
+        assert_eq!(counts(&committing), (0, 0, 0));
+    } else {
+        assert!(matches!(
+            result.unwrap(),
+            Done { end: End::Committed, refused: None, replayed: None }
+        ));
+        assert_eq!(store.head(), Some((1, hash)));
+        assert_eq!(counts(&committing), (1, 0, 1));
+    }
+}
+
+#[tokio::test]
+async fn head_preparation_reports_the_unavailable_parent_state() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, work) = receiving(directory.path());
+    let head = store.head();
+    let parent = H256::repeat_byte(3);
+    let mut header = history::child(store.chain().genesis(), H256::zero());
+    header.parent_hash = parent;
+    let result = work.calls.materialize(header, &[], &store.state().unwrap());
+    let Err(failure) = result else { panic!("prepared without a parent state") };
+    let error = crate::prepared::api_error(failure);
+    assert!(
+        matches!(&error,sp_api::ApiError::UnknownBlock(text) if text.contains(&format!("{parent:?}"))),
+        "{error:?}"
+    );
+    assert_eq!(store.head(), head);
+    assert_eq!(counts(&work), (0, 0, 0));
 }

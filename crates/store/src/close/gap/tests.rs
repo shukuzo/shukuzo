@@ -965,12 +965,9 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     let last = headers.last().unwrap();
     let finalized: Vec<_> = headers.iter().skip(2).collect();
     finalize(&store, &finalized, chain.justify(last), Vec::new()).unwrap();
-    let historical = crate::execution::tests::seeded_execution(&store, &chain.storage(), before);
-    let _run = crate::execution::Run::new(historical, 1 << 20).unwrap();
-    assert_eq!(store.validated().unwrap(), Some(before.number));
     let read = store.core().db.begin_read().unwrap();
     let metadata = read.open_table(crate::store::METADATA).unwrap();
-    assert_eq!(crate::import::index::first_point(&metadata).unwrap(), warp.number);
+    assert_eq!(crate::import::index::first_point(&metadata).unwrap(), first.number);
     drop((metadata, read));
 
     let mut closed = Vec::new();
@@ -997,12 +994,8 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     assert_eq!(sp_blockchain::Backend::body(&*store, before.hash()).unwrap(), Some(Vec::new()));
 }
 
-/// A store keeping every entry keeps W's snapshots when history below W is recorded while
-/// validation has not reached W: the files below hold every entry only once execution has
-/// root-checked them. That they stay once validation reaches W is
-/// `execution::tests::pruning_window_reads_its_executed_prefix`.
 #[test]
-fn warp_range_snapshots_wait_for_validation() {
+fn recording_history_preserves_the_warp_snapshots() {
     let chain = Signed::bootstrapped(vec![(
         None,
         vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
@@ -1099,7 +1092,7 @@ fn warp_range_snapshots_wait_for_validation() {
         recorded.get((kind.clone(), root.number)).unwrap().map(|row| row.value().file),
         Some(imported.file())
     );
-    assert_eq!(target.validated().unwrap(), None);
+    assert_eq!(target.core().published.load().published.complete, Some(warp.number));
     assert_eq!(target.first_complete_block(), Some(warp.number));
     assert_eq!(
         crate::store::metadata_row(
@@ -1113,7 +1106,7 @@ fn warp_range_snapshots_wait_for_validation() {
         assert_eq!(
             recorded.get((kind.clone(), at)).unwrap().map(|row| row.value().file),
             Some(file),
-            "warp snapshot {at} stays while validation is below W"
+            "the earlier file does not replace warp snapshot {at}"
         );
     }
     assert_eq!(
@@ -1127,32 +1120,6 @@ fn warp_range_snapshots_wait_for_validation() {
         revision + 1,
         "the recorded history is one catalogue transaction"
     );
-
-    let current = target.core().published.load_full();
-    let snapshots =
-        gap::Snapshots::capture(&target, &current.published, &current.published, Some(warp.number));
-    assert_eq!(snapshots.complete, Some(root.number));
-    assert_eq!(snapshots.awaits, Some(last.number));
-    for (validated, waits, complete) in [
-        (None, true, warp.number),
-        (Some(root.number), true, warp.number),
-        (Some(warp.number), true, warp.number),
-        (Some(last.number), false, root.number),
-    ] {
-        assert_eq!(snapshots.waits(validated), waits, "validated={validated:?}");
-        let write = target.core().db.begin_write().unwrap();
-        let mut metadata = write.open_table(crate::store::METADATA).unwrap();
-        let _ = metadata.remove(crate::store::VALIDATED).unwrap();
-        if let Some(validated) = validated {
-            let _ = metadata.insert(crate::store::VALIDATED, validated).unwrap();
-        }
-        snapshots.record(&mut metadata).unwrap();
-        assert_eq!(
-            crate::store::metadata_row(&metadata, crate::store::COMPLETE).unwrap(),
-            Some(complete),
-            "validated={validated:?}"
-        );
-    }
 }
 
 /// The live store and the reopened store serve the finalized head with the proof appended to it,
@@ -1338,8 +1305,7 @@ fn stale_gap_rows_are_not_recorded() {
             &store,
             vec![written],
             Some(&revisions),
-            None,
-            |transaction, _, files, rows, _, _| {
+            |transaction, _, files, rows, _| {
                 revisions.remove(
                     files,
                     rows,

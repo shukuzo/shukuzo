@@ -13,10 +13,6 @@ use crate::error::VersionedArtifact;
 use crate::store::{FileBackend, Roots};
 use crate::{Store, StoreError};
 
-/// The sends of one identical request a peer accepts; the SDK's
-/// `MAX_NUMBER_OF_SAME_REQUESTS_PER_PEER` bans the peer at the third repeat.
-pub const MAX_SAME_REQUESTS: u8 = 2;
-
 /// The most live duplicate identities the store's request ledger keeps. Every row belongs to
 /// one SDK protocol, peer and request identity; retries of the same tuple reuse its row.
 /// The cap applies across all protocols and across restarts.
@@ -175,7 +171,7 @@ impl Requests {
         match rows.get(RequestKey { protocol: block, peer, request: cursor.as_slice() })? {
             Some(row) => {
                 let (_, count) = row.value();
-                if count > MAX_SAME_REQUESTS {
+                if count > crate::execution::MAX_SAME_REQUESTS {
                     return Err(StoreError::RecordMismatch);
                 }
                 Ok(count)
@@ -235,10 +231,10 @@ impl Requests {
                     0
                 }
             };
-            if count > MAX_SAME_REQUESTS {
+            if count > crate::execution::MAX_SAME_REQUESTS {
                 return Err(StoreError::RecordMismatch);
             }
-            if count == MAX_SAME_REQUESTS {
+            if count == crate::execution::MAX_SAME_REQUESTS {
                 return Ok(false);
             }
             let _ = rows.insert(key, (number, count + 1))?;
@@ -311,27 +307,6 @@ impl Requests {
             let mut rows = write.open_table(REQUESTS)?;
             for row in rows.extract_if(|key, _| {
                 key.protocol == protocol && request.is_none_or(|request| key.request == request)
-            })? {
-                let _ = row?;
-                removed = true;
-            }
-        }
-        if !removed {
-            return Ok(());
-        }
-        crate::sync::commit(write, &self.writes)
-    }
-
-    /// A state boundary strictly below the kept floor or joined prefix cannot be requested again.
-    /// Keep the prefix boundary itself: losing its scratch may require receiving that state.
-    /// Block and warp request retirement follows their own flushed progress.
-    pub fn prune_before(&self, number: u32) -> Result<(), StoreError> {
-        let write = self.db.begin_write()?;
-        let mut removed = false;
-        {
-            let mut counts = write.open_table(REQUESTS)?;
-            for row in counts.extract_if(|key, (at, _)| {
-                key.protocol != BLOCK && key.protocol != WARP && at < number
             })? {
                 let _ = row?;
                 removed = true;

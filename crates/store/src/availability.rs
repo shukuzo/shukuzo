@@ -2,18 +2,14 @@ use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, Key};
 
-use crate::file::Kind;
+use crate::file::{self, Kind};
 use crate::finality::Finalized;
 use crate::import::history::point::Seed;
 use crate::store::{Core, Published};
-use crate::{Store, StoreError, file};
-use shukuzo_core::memory::{Budget, Charge};
-
-/// The most ranges a main or child entry's check refuses: those below its floor and inside the
-/// unvalidated blocks.
-const REFUSED_RANGES: usize = 2;
+use crate::{Store, StoreError};
 
 /// A source boundary and the selected entries that are available or proved absent.
 #[derive(Debug, Clone, PartialEq)]
@@ -435,7 +431,7 @@ pub(crate) fn sources_in(
     let first = selection::held(
         store.chain(),
         &published.published,
-        &states,
+        states.as_slice(),
         origin,
         entry,
         &blocks,
@@ -474,12 +470,12 @@ pub fn require(rows: &Rows, entries: &BTreeSet<Entry>) -> Result<(), StoreError>
 /// State stays available until the publication records its removal. Bodies have their own floor.
 pub(crate) fn window(
     rows: &mut Rows,
-    published: &Published,
+    states: Option<&RangeInclusive<u32>>,
     bodies: u32,
     through: u32,
 ) -> Result<(), StoreError> {
-    let states = published.first_kept;
-    for start in [states, bodies] {
+    let floor = states.map(RangeInclusive::start).copied();
+    for start in floor.into_iter().chain([bodies]) {
         if start <= through {
             split(rows, start)?;
         }
@@ -487,65 +483,22 @@ pub(crate) fn window(
     rows.points.truncate(rows.as_slice().partition_point(|row| row.at <= through));
     let budget = rows.charge.budget();
     for row in &mut rows.points {
-        if row.at >= states.max(bodies) {
+        let state = states.is_some_and(|range| range.contains(&row.at));
+        let body = row.at >= bodies;
+        if state && body {
             break;
         }
-        let at = row.at;
-        row.available = windowed_set(&row.available, at, states, bodies, budget)?;
-        row.absent = windowed_set(&row.absent, at, states, bodies, budget)?;
+        for inventory in [&mut row.available, &mut row.absent] {
+            let kept = inventory.as_slice().iter().filter(|entry| match entry {
+                Entry::Extrinsics => body,
+                Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => state,
+            });
+            let mut working = crate::import::charge(budget, 0)?;
+            *inventory = Arc::new(Inventory::owned(entries(kept, &mut working)?, budget)?);
+        }
     }
     rows.points
         .dedup_by(|next, prior| next.available == prior.available && next.absent == prior.absent);
-    Ok(())
-}
-
-fn windowed_set(
-    inventory: &Arc<Inventory>,
-    at: u32,
-    states: u32,
-    bodies: u32,
-    budget: Option<&Arc<Budget>>,
-) -> Result<Arc<Inventory>, StoreError> {
-    let kept = inventory
-        .as_slice()
-        .iter()
-        .filter(|entry| at >= if matches!(entry, Entry::Extrinsics) { bodies } else { states });
-    let mut working = crate::import::charge(budget, 0)?;
-    Ok(Arc::new(Inventory::owned(entries(kept, &mut working)?, budget)?))
-}
-
-/// Bounds public state history to the validated prefix `published` carries, without discarding
-/// the facts internal reconstruction uses. Headers and bodies are authenticated independently of
-/// historical execution.
-pub(crate) fn bound(
-    rows: &mut Rows,
-    published: &Published,
-    through: u32,
-) -> Result<(), StoreError> {
-    let Some(hidden) = &published.unvalidated else { return Ok(()) };
-    if *hidden.start() > through {
-        return Ok(());
-    }
-    split(rows, *hidden.start())?;
-    let Some(end) = hidden.end().checked_add(1) else {
-        return Err(StoreError::BlockNumberOverflow);
-    };
-    if end <= through {
-        split(rows, end)?;
-    }
-    let empty = Inventory::new(&BTreeSet::new(), rows.charge.budget())?;
-    let bodies = Inventory::new(&BTreeSet::from([Entry::Extrinsics]), rows.charge.budget())?;
-    for Row { at, available, absent } in &mut rows.points {
-        if hidden.contains(at) {
-            *available =
-                Arc::clone(if available.contains(&Entry::Extrinsics) { &bodies } else { &empty });
-            *absent =
-                Arc::clone(if absent.contains(&Entry::Extrinsics) { &bodies } else { &empty });
-        }
-    }
-    rows.points.dedup_by(|next, previous| {
-        next.available == previous.available && next.absent == previous.absent
-    });
     Ok(())
 }
 
@@ -570,7 +523,7 @@ pub(crate) fn split(rows: &mut Rows, at: u32) -> Result<(), StoreError> {
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Clips the projected rows to the publication's validated state and retained bodies.
+/// Clips projected rows to the retained state and body intervals.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn states(
     store: &Store,
@@ -578,9 +531,13 @@ pub(crate) fn states(
     rows: &mut Rows,
     through: u32,
 ) -> Result<(), StoreError> {
-    bound(rows, published, through)?;
     let bodies = published.first_body(store.pruning(), store.pin_floor());
-    window(rows, published, bodies, through)
+    // Physical fixtures also project individual files before a head has been committed.
+    let mut first = published.first_kept;
+    if let Some(start) = published.complete {
+        first = first.max(start);
+    }
+    window(rows, Some(&(first..=through)), bodies, through)
 }
 
 /// Joins `range` to `previous` without moving its start, returning false on a gap.
@@ -624,7 +581,7 @@ pub fn require_kept(
 
 /// Refuses `blocks` unless `published` keeps `entry` at each of them: a storage entry or an
 /// Index where it keeps state ([`crate::store::Published::states`]), bodies from its first kept
-/// block, since headers and bodies are authenticated apart from historical execution.
+/// block, since headers and bodies are authenticated independently of state.
 pub(crate) fn held(
     store: &Store,
     published: &Published,
@@ -647,7 +604,7 @@ pub(crate) fn held(
             }
         }
         Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => {
-            require_kept(&published.states(head), blocks)
+            require_kept(published.states(head).as_slice(), blocks)
         }
     }
 }
@@ -655,8 +612,8 @@ pub(crate) fn held(
 /// Refuses the first block of `blocks` at which `published` keeps no `entry` for the store's own
 /// reconstruction: the rule of [`held`] without the pruning window, whose prerequisites below it
 /// pruning keeps (SHUKUZO 3.13). Commitments name only main and child entries, so the store
-/// holds those from their [`floor`] and at their kept snapshots, outside the blocks validation
-/// has not reached, and bodies and an Index only over their own files ([`filed`]). The closed
+/// holds those from their [`floor`] and at their kept snapshots within the complete history,
+/// and bodies and an Index only over their own files ([`filed`]). The closed
 /// files bound every entry alike: [`closed_through`] checks that end once per proof.
 pub(crate) fn prerequisite(
     store: &Store,
@@ -668,34 +625,22 @@ pub(crate) fn prerequisite(
     let refused = match entry {
         Entry::Main(_) | Entry::Child(_) => {
             let (start, end) = (*blocks.start(), *blocks.end());
-            let mut refused = Vec::with_capacity(REFUSED_RANGES);
-            match floor(store, published, catalogue, entry, start) {
-                Some(floor) if floor <= start => {}
-                Some(floor) => refused.push(start..=(floor - 1).min(end)),
-                None => refused.push(blocks.clone()),
+            let Some(first) = published.published.complete else {
+                return Err(StoreError::MissingHistory { block: start });
+            };
+            if start < first {
+                return Err(StoreError::MissingHistory { block: start });
             }
-            if let Some(hidden) = &published.published.unvalidated {
-                refused.push((*hidden.start()).max(start)..=(*hidden.end()).min(end));
+            let floor = floor(store, &published.published, catalogue, entry, first);
+            if floor <= start {
+                return Ok(());
             }
-            // reason: a kept snapshot holds its entry at its own block outside the blocks
-            // validation has not reached, as the timeline's first rule does.
+            let last = (floor - 1).min(end);
             let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-            let mut snapshots = BTreeSet::new();
-            for (key @ (_, from), row) in catalogue.candidates().range(&snapshot, start..=end) {
-                if published
-                    .published
-                    .unvalidated
-                    .as_ref()
-                    .is_none_or(|hidden| !hidden.contains(from))
-                    && catalogue.permits(key, row)
-                {
-                    let _ = snapshots.insert(*from);
-                }
-            }
-            refused
-                .into_iter()
-                .filter_map(|range| range.into_iter().find(|block| !snapshots.contains(block)))
-                .min()
+            let mut snapshots = catalogue.candidates().range(&snapshot, start..=last);
+            (start..=last).find(|block| {
+                !snapshots.any(|(key, row)| key.1 == *block && catalogue.permits(key, row))
+            })
         }
         Entry::Extrinsics | Entry::Index(_) => filed(catalogue, entry, blocks),
     };
@@ -714,8 +659,9 @@ pub(crate) fn merkle(
 
     let kind = Kind::Chain(file::Chain::Merkle);
     let (mut block, end) = blocks.into_inner();
+    // Bound: each source advances past at least one block of the interval.
     while block <= end {
-        let last = match crate::state::kept::merkle_source(published, block) {
+        let last = match crate::state::kept::holding::merkle_source(published, block) {
             Some(MerkleSource::Flat) => {
                 published.committed.map(|head| head.number()).unwrap_or(end)
             }
@@ -803,27 +749,24 @@ fn closed(
     .map(crate::close::HistoryStart::history))
 }
 
-/// The first block from which `published` keeps `entry`'s history for reconstruction at `block`
+/// The first block from which the store keeps `entry`'s history for reconstruction
 /// in a store keeping every entry: its latest snapshot at or before the pruning window's first
-/// block, whose later changes pruning keeps, else that block, and never before the history start
-/// a reconstruction reads from ([`crate::state::kept::start`]).
+/// block, whose later changes pruning keeps, else that block, and never before the starting state.
 fn floor(
     store: &Store,
-    published: &crate::store::Committed,
+    facts: &Published,
     catalogue: &crate::store::FileCatalogue<'_>,
     entry: &Entry,
-    block: u32,
-) -> Option<u32> {
-    let facts = &published.published;
-    let start = crate::state::kept::start(facts, block)?;
-    let Some(window) = crate::prune::window(store, facts) else { return Some(start) };
+    start: u32,
+) -> u32 {
+    let Some(window) = crate::prune::window(store, facts) else { return start };
     let first = *window.start();
-    let anchor = crate::state::kept::bounded(facts, catalogue.latest(entry, first), first);
+    let anchor = crate::state::kept::holding::bounded(facts, catalogue.latest(entry, first), first);
     let kept = match anchor.snapshot() {
         Some(crate::import::history::point::Catalogued { key: (_, from), held: _ }) => *from,
         None => first,
     };
-    Some(kept.max(start))
+    kept.max(start)
 }
 
 /// The block before the first identity row from `after` that no changes file of `written` holds.
@@ -845,7 +788,7 @@ fn unwritten_before(
 /// The blocks of `states` at which `published` keeps `:code` for the store's runtime
 /// preparation, ascending and disjoint. The store keeps it from each kept
 /// `:code` snapshot up to the first `:code` change its code history records that no kept `:code`
-/// changes file holds, outside the blocks validation has not reached: pruning keeps the changes
+/// changes file holds. Pruning keeps the changes
 /// after each snapshot it keeps and forgets the code history of the files it removes
 /// (SHUKUZO 3.13).
 pub(crate) fn code(
@@ -856,8 +799,12 @@ pub(crate) fn code(
     let entry = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let catalogue = &published.published.catalogue;
     // Earlier snapshots hold blocks this one holds or blocks before it.
-    let floor = crate::state::kept::floor(catalogue, &entry, *states.start());
     let mut kept = Vec::new();
+    let Some(start) = published.published.complete else { return Ok(kept) };
+    let floor = crate::state::kept::holding::floor(catalogue, &entry, *states.start()).max(start);
+    if floor > *states.end() {
+        return Ok(kept);
+    }
     let changes = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut written = Vec::new();
     for (_, record) in catalogue.overlapping(&changes, &(floor..=u32::MAX)) {
@@ -886,51 +833,26 @@ pub(crate) fn code(
         }
         kept.push(range);
     }
-    if let Some(hidden) = &published.published.unvalidated {
-        let mut pieces = Vec::new();
-        for range in kept {
-            let before =
-                (hidden.start().checked_sub(1)).map(|end| *range.start()..=end.min(*range.end()));
-            let after =
-                (hidden.end().checked_add(1)).map(|start| start.max(*range.start())..=*range.end());
-            pieces.extend(before.into_iter().chain(after).filter(|piece| !piece.is_empty()));
-        }
-        kept = pieces;
-    }
     Ok(kept)
 }
 
-/// Whether this publication records every transition into a block of `blocks`: the store
-/// records the transition into each block it executed, whose parent also holds state, and which
-/// is no starting state; W is one until validation reaches it.
+/// A transition requires both its parent and its resulting state.
 pub(crate) fn transitions(
     published: &crate::store::Committed,
     blocks: &RangeInclusive<u32>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<ControlFlow<(), bool>, StoreError> {
+) -> ControlFlow<(), bool> {
     if cancelled() {
-        return Ok(ControlFlow::Break(()));
+        return ControlFlow::Break(());
     }
-    let target = published.metadata()?.get(crate::store::HISTORY_HEAD)?.map(|row| row.value());
     // reason: genesis is a starting state, entered by no transition.
     let Some(parent) = blocks.start().checked_sub(1) else {
-        return Ok(ControlFlow::Continue(false));
+        return ControlFlow::Continue(false);
     };
-    let parents = parent..=*blocks.end();
-    let held =
-        published.published.window.as_ref().is_some_and(|window| {
-            window.contains(parents.start()) && window.contains(parents.end())
-        });
-    let validated = published
-        .published
-        .unvalidated
-        .as_ref()
-        .is_none_or(|hidden| hidden.end() < parents.start() || parents.end() < hidden.start());
-    let executed = target.is_none_or(|target| {
-        !blocks.contains(&target)
-            || published.published.validated.is_some_and(|last| last >= target)
-    });
-    Ok(ControlFlow::Continue(held && validated && executed))
+    let held = published.published.states(*blocks.end());
+    ControlFlow::Continue(
+        held.is_some_and(|range| range.contains(&parent) && range.contains(blocks.end())),
+    )
 }
 
 /// The native body's availability from the captured file records and open table.

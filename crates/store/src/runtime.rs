@@ -599,10 +599,6 @@ impl Prepared {
     }
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the runtime reads of the store live with the runtime facts they serve"
-)]
 impl Store {
     /// The version and metadata identity `runtimes/3` keeps for executed code `hash`, read without
     /// the code's bytes; `None` until a typed reader prepared that code.

@@ -33,6 +33,7 @@ const BLOCKS_PER_FILE: u32 = 32;
 
 mod bodies;
 pub(crate) mod files;
+mod packed;
 mod replacement;
 mod reverse;
 mod vectors;
@@ -233,7 +234,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             continue;
         }
         let merkle = Kind::Chain(file::Chain::Merkle);
-        let recorded = crate::state::kept::flat_available(&published.published, first - 1)
+        let recorded = crate::state::kept::holding::flat_available(&published.published, first - 1)
             || published
                 .published
                 .catalogue
@@ -301,13 +302,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             })
             .collect::<Vec<_>>();
         let blocks = blocks.into_iter().map(Arc::new).collect::<Vec<_>>();
-        let written = close::segment::write(
-            store,
-            &store.core().directory,
-            close::Flush::Synced,
-            &blocks,
-            &parent,
-        )?;
+        let written = close::segment::write(store, &blocks, &parent)?;
         close::synced(&store.core().directory, &store.core().writes);
         let mut removed = Vec::new();
         for file in &written {
@@ -933,8 +928,7 @@ fn pending_directory_recovered() {
     closed(&store);
 }
 
-/// Closing writes in a directory of its own under `pending`, so the binary's archive copy
-/// and a pending range publication there survive it.
+/// Closing leaves the archive copy and other staged files in `pending` alone.
 #[test]
 fn closing_keeps_other_pending_files() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1880,6 +1874,13 @@ fn head_closing_packs_entries_by_kind() {
         let _import = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(29..=31));
     }
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write
+        .open_table(crate::store::METADATA)
+        .unwrap()
+        .insert(crate::store::COMPLETE, 28)
+        .unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
     let entries = 64;
     let keys =
         (0..entries).map(|entry| format!("entry{entry:02}").into_bytes()).collect::<Vec<_>>();
@@ -3303,17 +3304,11 @@ fn closing_merge(sources: u32) -> (usize, u64) {
     let mut file = tempfile::tempfile().unwrap();
     let writing = close::Writing::new(&store).unwrap();
     let published = store.core().published.load_full();
-    let backing = close::Backing {
-        state: &state,
-        inventory: state.merkle().unwrap(),
-        flat: Some(&state),
-        spilled: None,
-    };
     let (written, allocated) = crate::tests::allocated(|| {
         close::Writer::prepare(
             &writing,
             &published,
-            &backing,
+            &state,
             &kind,
             file::Range::Changes(per_file..=2 * per_file - 1),
         )

@@ -6,9 +6,6 @@ use std::sync::Arc;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use parking_lot::Mutex;
 use prost_sdk::Message as _;
-use sc_client_api::backend::{
-    Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
-};
 use sc_client_api::{CompactProof, KeyValueStates, ProofProvider};
 use sc_network::config::ProtocolId;
 use sc_network::request_responses::{IncomingRequest, OutboundFailure, OutgoingResponse};
@@ -29,10 +26,8 @@ use sp_state_machine::{Backend as _, InMemoryBackend, KeyValueStorageLevel, Trie
 use sp_storage::{ChildInfo, StateVersion, Storage};
 use sp_trie::StorageProof;
 
-use crate::execution::Connection;
 use crate::execution::state::{
-    Answer, BAD_RESPONSE, BAD_STATE, Cursor, Interval, Peers, RECEPTION_CACHE_BYTES, Ran, Reached,
-    Reception, Reply, ResponseFault, protocol, received, reply, verify,
+    self, Answer, Cursor, Interval, Peers, Ran, Reached, Reception, Reply, ResponseFault,
 };
 use shukuzo_test_support::network::{Peer, died, request_peer};
 
@@ -49,7 +44,10 @@ fn compact_proof_memory_is_bounded_before_node_verification() {
     drop(decoded);
     let response = StateResponse { entries: Vec::new(), proof };
     assert!(
-        matches!(verify(&H256::zero(), &response, &Cursor::new()), Err(ResponseFault::Proof(_))),
+        matches!(
+            state::verify(&H256::zero(), &response, &Cursor::new()),
+            Err(ResponseFault::Proof(_))
+        ),
         "proof allocation reached trie-node verification"
     );
 }
@@ -75,13 +73,14 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
     let mut served = BTreeSet::new();
     let mut peers = Peers {
         network: receiver.network(),
-        protocol: protocol(&ProtocolId::from("execution-test"), &header.hash(), None),
+        protocol: state::protocol(&ProtocolId::from("execution-test"), &header.hash(), None),
         connected: &connected,
         served: &mut served,
         parallel: 1,
     };
     let timeout = peers.protocol.1;
-    let mut reception = Reception::new(Pool::new(&store, header, RECEPTION_CACHE_BYTES).unwrap());
+    let mut reception =
+        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
     let (interval, selected) = reception.assign(&connected.lock()).unwrap();
     assert_eq!(selected, peer);
     for (failure, elapsed, retry) in [
@@ -110,9 +109,15 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
             tokio::time::resume();
         }
     }
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    drop(stop);
+    assert_matches!(
+        reception.run(&counts, &mut peers, &mut stopped).await,
+        Err(crate::warp::WarpError::Stopped)
+    );
     let (_wake, mut wake) = tokio::sync::watch::channel(false);
     let result = {
-        let mut running = Box::pin(reception.run(&counts, &mut peers, &mut wake, &|| false));
+        let mut running = Box::pin(reception.run(&counts, &mut peers, &mut wake));
         assert!(
             futures::poll!(running.as_mut()).is_pending(),
             "a hold is not an unserved reception"
@@ -134,16 +139,13 @@ async fn a_state_transport_hold_wakes_its_run_without_refunding_spent_sends() {
 
 async fn receive<const N: usize>(
     store: Arc<Store>,
-    reservation: crate::execution::Reservation,
     receiver: &Peer,
     serving: [&Peer; N],
     protocol: ProtocolName,
     connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>,
     served: &mut BTreeSet<PeerId>,
-) -> Result<
-    Option<(crate::execution::Run, Arc<shukuzo_store::execution::Backend>)>,
-    crate::execution::ExecutionError,
-> {
+) -> shukuzo_store::execution::Completed {
+    let header = store.chain().genesis().clone();
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(
             Arc::clone(&store),
@@ -152,28 +154,27 @@ async fn receive<const N: usize>(
         .unwrap(),
     );
     let timeout = config(store.chain().genesis_hash()).0.request_timeout;
-    let (_stop, stopped) = tokio::sync::watch::channel(false);
-    let span = reservation.span();
-    wait::value(
+    let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+    let mut reception =
+        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
+    let mut peers = Peers {
+        network: receiver.network(),
+        protocol: (protocol, timeout),
+        connected,
+        served,
+        parallel: 1,
+    };
+    let result = wait::value(
         "the starting state is received",
         shukuzo_test_utils::process::PROGRESS,
-        || format!("span {span:?}; connected peers: {:?}", connected.lock()),
+        || format!("connected peers: {:?}", connected.lock()),
         died(receiver, serving),
-        crate::execution::state::receive(
-            store,
-            reservation,
-            requests,
-            stopped,
-            Peers {
-                network: receiver.network(),
-                protocol: (protocol, timeout),
-                connected,
-                served,
-                parallel: 1,
-            },
-        ),
+        reception.run(&requests, &mut peers, &mut stopped),
     )
     .await
+    .unwrap();
+    assert_eq!(result, Ran::Complete);
+    reception.complete().unwrap()
 }
 
 type Config = <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::RequestResponseProtocolConfig;
@@ -390,7 +391,7 @@ fn streamed_state_matches_sdk() {
         }
         let root = *source.root();
         let header = shukuzo_test_support::history::header(1, store.chain().genesis_hash(), root);
-        let pool = Pool::new(&store, header.clone(), RECEPTION_CACHE_BYTES).unwrap();
+        let pool = Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
         let mut sync =
             StateSync::<Block, _>::new(Arc::new(Checking), header.clone(), None, None, false);
         let mut cursor = Cursor::new();
@@ -399,7 +400,7 @@ fn streamed_state_matches_sdk() {
             let start = sync.next_request().start;
             assert_eq!(start, cursor.to_vec());
             let response = response(&source, &start, 1);
-            let (verified, rows) = verify(&root, &response, &cursor).unwrap().unwrap();
+            let (verified, rows) = state::verify(&root, &response, &cursor).unwrap().unwrap();
             pool.insert(&rows).unwrap();
             requests += 1;
             assert!(requests < 1000);
@@ -489,13 +490,13 @@ fn streamed_state_matches_sdk() {
 #[test]
 fn local_row_failure_is_not_a_peer_refusal() {
     let local = shukuzo_store::StoreError::Read(std::io::Error::other("injected"));
-    assert!(reply(Ok(Err(local)), 7).is_err());
+    assert!(state::reply(Ok(Err(local)), 7).is_err());
     assert!(matches!(
-        reply(Err(ResponseFault::Stalled), 7),
+        state::reply(Err(ResponseFault::Stalled), 7),
         Ok(Reply::Fault(ResponseFault::Stalled))
     ));
     assert!(matches!(
-        reply(Ok(Ok((Reached::End, Response::default()))), 7),
+        state::reply(Ok(Ok((Reached::End, Response::default()))), 7),
         Ok(Reply::Verified((Reached::End, _, 7)))
     ));
 }
@@ -535,7 +536,8 @@ fn reached_places_follow_the_sdk_traversal() {
 async fn overshoot_is_proven_on_busy_intervals() {
     let (_directory, store, _) = open();
     let header = store.chain().genesis().clone();
-    let mut reception = Reception::new(Pool::new(&store, header, RECEPTION_CACHE_BYTES).unwrap());
+    let mut reception =
+        Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
     let main = |key: u8| Cursor::from_vec(vec![vec![key]]);
     let busy = |cursor: Cursor, end: Option<Vec<u8>>| {
         let mut interval = Interval::new(cursor, end);
@@ -664,14 +666,13 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
         let mut served = BTreeSet::new();
         let before = sp_blockchain::HeaderBackend::info(&*store);
         let head = store.head();
-        let (scheduler, reservation) = scheduled(&store, header.number);
-        let receiving = receive(Arc::clone(&store), reservation, &receiver, [&bad, &honest], protocol, &connected, &mut served);
+        let receiving = receive(Arc::clone(&store), &receiver, [&bad, &honest], protocol, &connected, &mut served);
         tokio::pin!(receiving);
         let mut cursors = Vec::new();
         let mut honest_count = 0;
-        let (run, received) = loop {
+        let received = loop {
             tokio::select! {
-                result = &mut receiving => break result.unwrap().unwrap(),
+                result = &mut receiving => break result,
                 request = bad_requests.recv() => {
                     let request = request.unwrap();
                     let decoded = StateRequest::decode(request.payload.as_slice()).unwrap();
@@ -695,18 +696,15 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
                 }
             }
         };
-        assert_eq!(run.span().parent(), header.number);
-        assert_eq!(scheduler.status().receiving, 0);
-        assert_eq!(scheduler.status().running, 1);
         assert_eq!(cursors.len(), 3);
         assert_eq!(honest_count, 1);
         assert_ne!(cursors[0], cursors[1]);
         assert_eq!(cursors[1], cursors[2]);
         assert!(receiver.network().peer_reputation(&bad.network().local_peer_id()) < -(1 << 28));
         assert_eq!(receiver.network().peer_reputation(&honest.network().local_peer_id()), 0);
-        let state = received.state_at(genesis, TrieCacheContext::Trusted).unwrap();
-        assert_eq!(state.root(), &header.state_root);
-        assert_eq!(state.storage(&42u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
+        assert_eq!(received.header(), &header);
+        assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
+        assert_eq!(received.storage(&42u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
         let after = sp_blockchain::HeaderBackend::info(&*store);
         assert_eq!(before.best_hash, after.best_hash);
         assert_eq!(before.finalized_hash, after.finalized_hash);
@@ -745,14 +743,13 @@ async fn streamed_state_refuses_non_advancing_proof() {
         let connected = Mutex::new(BTreeMap::from([(stalled.network().local_peer_id(), None),
             (honest.network().local_peer_id(), Some(Duration::from_secs(3600)))]));
         let mut served = BTreeSet::new();
-        let (_scheduler, reservation) = scheduled(&store, header.number);
-        let receiving = receive(Arc::clone(&store), reservation, &receiver, [&stalled, &honest], protocol, &connected, &mut served);
+        let receiving = receive(Arc::clone(&store), &receiver, [&stalled, &honest], protocol, &connected, &mut served);
         tokio::pin!(receiving);
         let mut cursors = Vec::new();
         let mut resumed = Vec::new();
-        let (_run, received) = loop {
+        let received = loop {
             tokio::select! {
-                result = &mut receiving => break result.unwrap().unwrap(),
+                result = &mut receiving => break result,
                 request = stalling_requests.recv() => {
                     let request = request.unwrap();
                     let decoded = StateRequest::decode(request.payload.as_slice()).unwrap();
@@ -777,9 +774,9 @@ async fn streamed_state_refuses_non_advancing_proof() {
         assert_eq!(resumed, [cursors[1].clone()]);
         assert!(receiver.network().peer_reputation(&stalled.network().local_peer_id()) < -(1 << 28));
         assert_eq!(receiver.network().peer_reputation(&honest.network().local_peer_id()), 0);
-        let state = received.state_at(genesis, TrieCacheContext::Trusted).unwrap();
-        assert_eq!(state.root(), &header.state_root);
-        assert_eq!(state.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
+        assert_eq!(received.header(), &header);
+        assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
+        assert_eq!(received.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
     }).await.unwrap();
 }
 
@@ -818,7 +815,7 @@ async fn streamed_state_splits_key_space_across_peers() {
         );
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
         let mut reception =
-            Reception::new(Pool::new(&store, header.clone(), RECEPTION_CACHE_BYTES).unwrap());
+            Reception::new(Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap());
         let mut peers = Peers {
             network: receiver.network(),
             protocol: (protocol, config(genesis).0.request_timeout),
@@ -830,7 +827,7 @@ async fn streamed_state_splits_key_space_across_peers() {
         {
             let mut lower_held: Option<(IncomingRequest, Vec<Vec<u8>>)> = None;
             let mut upper_held: Option<(IncomingRequest, Vec<Vec<u8>>)> = None;
-            let receiving = reception.run(&counts, &mut peers, &mut stopped, &|| false);
+            let receiving = reception.run(&counts, &mut peers, &mut stopped);
             tokio::pin!(receiving);
             loop {
                 tokio::select! {
@@ -901,7 +898,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let header = store.chain().genesis().clone();
         let genesis = header.hash();
         let id = ProtocolId::from("execution-test");
-        let protocol = protocol(&id, &genesis, None);
+        let protocol = state::protocol(&id, &genesis, None);
         let peer_config = config(genesis);
         let requests = peer_config.1;
         let peer = request_peer(&genesis, &[], peer_config.0);
@@ -910,7 +907,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
         let mut served = BTreeSet::from([peer.network().local_peer_id()]);
         let mut reception =
-            Reception::new(Pool::new(&store, header, RECEPTION_CACHE_BYTES).unwrap());
+            Reception::new(Pool::new(&store, header, state::RECEPTION_CACHE_BYTES).unwrap());
         let received = {
             let counts = Arc::new(shukuzo_store::execution::Requests::open(Arc::clone(&store), crate::service::STATE_REQUEST_CACHE_BYTES).unwrap());
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
@@ -921,7 +918,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
                 served: &mut served,
                 parallel: 1,
             };
-            let mut receiving = Box::pin(reception.run(&counts, &mut peers, &mut stopped, &|| false));
+            let mut receiving = Box::pin(reception.run(&counts, &mut peers, &mut stopped));
             let mut received = Vec::new();
             loop {
                 tokio::select! {
@@ -938,7 +935,7 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
             assert_eq!(receiving.await.unwrap(), Ran::Exhausted);
             // A later run keeps the cursor and sends no third identical request.
             assert_eq!(
-                reception.run(&counts, &mut peers, &mut stopped, &|| false).await.unwrap(),
+                reception.run(&counts, &mut peers, &mut stopped).await.unwrap(),
                 Ran::Exhausted
             );
             assert_matches!(requests.try_recv(), Err(async_channel::TryRecvError::Empty));
@@ -952,218 +949,6 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
     })
     .await
     .unwrap();
-}
-
-/// A missing authenticated boundary waits without sending a network request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_waits_for_unknown_boundary_before_request() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let (_directory, store, _) = starting();
-        let genesis = store.chain().genesis_hash();
-        let peer_config = config(genesis);
-        let protocol = peer_config.0.protocol_name().clone();
-        let requests = peer_config.1;
-        let peer = request_peer(&genesis, &[], peer_config.0);
-        let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
-        connect(&receiver, &peer, &protocol, &requests).await;
-        let number = store.chain().blocks_per_file() - 1;
-        let (unavailable, reservation) = scheduled(&store, number);
-        let result = receive(Arc::clone(&store), reservation, &receiver, [], protocol.clone(), &Mutex::new(BTreeMap::new()), &mut BTreeSet::new()).await;
-        assert!(result.is_err());
-        assert_eq!(unavailable.status().receiving, 0);
-        assert_eq!(unavailable.status().waiting, 1);
-        assert_eq!(unavailable.status().refused, []);
-        for best in [false, true] {
-            if best {
-                let header = shukuzo_test_support::history::header(number, genesis, store.chain().genesis().state_root);
-                let mut operation = store.begin_operation().unwrap();
-                operation.set_block_data(header.clone(), None, None, None, NewBlockState::Best).unwrap();
-                store.commit_operation(operation).unwrap();
-                assert_eq!(sp_blockchain::HeaderBackend::hash(&*store, number).unwrap(), Some(header.hash()));
-                assert_eq!(sp_blockchain::HeaderBackend::info(&*store).finalized_number, 0);
-            }
-            let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-            let mut served = BTreeSet::new();
-            let (scheduler, reservation) = scheduled(&store, number);
-            let receiving = receive(Arc::clone(&store), reservation, &receiver, [&peer], protocol.clone(), &connected, &mut served);
-            tokio::select! {
-                result = receiving => assert!(matches!(result, Err(crate::execution::ExecutionError::State { block, .. }) if block == number)),
-                request = requests.recv() => panic!("requested unauthenticated state: {}", request.unwrap().payload.len()),
-            }
-            assert_eq!(scheduler.status().waiting, 1);
-            assert_eq!(scheduler.status().receiving, 0);
-            assert_eq!(scheduler.status().refused, []);
-            assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent(), number);
-        }
-    }).await.unwrap();
-}
-
-fn scheduled(
-    store: &Store,
-    parent: u32,
-) -> (crate::execution::Scheduler, crate::execution::Reservation) {
-    let end = if parent == 0 {
-        store.chain().blocks_per_file() - 1
-    } else {
-        parent + store.chain().blocks_per_file()
-    };
-    let scheduler = crate::execution::Scheduler::new(
-        core::num::NonZeroUsize::new(1).unwrap(),
-        crate::execution::Span::new(store.chain(), parent, end).unwrap(),
-        Arc::clone(store.chain()),
-    );
-    let header = shukuzo_test_support::history::header(parent, H256::zero(), H256::zero());
-    let child = shukuzo_test_support::history::child(&header, H256::zero());
-    scheduler.available(&[[header, child]]);
-    let reservation = scheduler.reserve(Connection::Connected).unwrap();
-    (scheduler, reservation)
-}
-
-/// Cancelling a real request returns its boundary to Waiting, with no deterministic refusal.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_cancellation_returns_reservation_to_waiting() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let (_directory, store, _) = starting();
-        let genesis = store.chain().genesis_hash();
-        let peer_config = config(genesis);
-        let protocol = peer_config.0.protocol_name().clone();
-        let requests = peer_config.1;
-        let peer = request_peer(&genesis, &[], peer_config.0);
-        let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
-        connect(&receiver, &peer, &protocol, &requests).await;
-        let (scheduler, reservation) = scheduled(&store, 0);
-        let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-        let mut served = BTreeSet::new();
-        let mut receiving = Box::pin(receive(
-            store,
-            reservation,
-            &receiver,
-            [&peer],
-            protocol,
-            &connected,
-            &mut served,
-        ));
-        let request = tokio::select! {
-            request = requests.recv() => request.unwrap(),
-            _ = &mut receiving => panic!("reception completed before cancellation"),
-        };
-        assert_eq!(scheduler.status().receiving, 1);
-        drop(receiving);
-        drop(request);
-        assert_eq!(scheduler.status().waiting, 1);
-        assert_eq!(scheduler.status().receiving, 0);
-        assert_eq!(scheduler.status().refused, []);
-        let retry = scheduler.reserve(Connection::Connected).unwrap();
-        assert_eq!(retry.span().parent(), 0);
-        assert!(
-            std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {
-                let _reservation = retry;
-                panic!("reception failed");
-            }))
-            .is_err()
-        );
-        assert_eq!(scheduler.status().receiving, 0);
-        assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent(), 0);
-    })
-    .await
-    .unwrap();
-}
-
-/// Only a root mismatch refuses reception; a task failure releases its reservation.
-#[tokio::test]
-async fn receive_completion_distinguishes_root_and_task_errors() {
-    let (_directory, store, _) = open();
-    let task = tokio::spawn(core::future::pending::<()>());
-    task.abort();
-    let task = wait::completed("the reception task ends", task).await.unwrap_err();
-    assert!(task.is_cancelled());
-    for error in [
-        crate::execution::ExecutionError::State {
-            block: 0,
-            source: Box::new(sp_blockchain::Error::InvalidStateRoot),
-        },
-        crate::execution::ExecutionError::Task(task),
-    ] {
-        let root = matches!(
-            &error,
-            crate::execution::ExecutionError::State { source, .. }
-                if matches!(**source, sp_blockchain::Error::InvalidStateRoot)
-        );
-        let (scheduler, reservation) = scheduled(&store, 0);
-        assert!(received(reservation, Err(error), Duration::ZERO).is_err());
-        let status = scheduler.status();
-        assert_eq!(status.receiving, 0);
-        assert_eq!(status.waiting, usize::from(!root));
-        if root {
-            assert_eq!(status.refused[0].block, 0);
-            assert_ne!(status.refused[0].cause, "");
-        } else {
-            assert_eq!(status.refused, []);
-        }
-        assert_eq!(scheduler.reserve(Connection::Connected).is_none(), root);
-    }
-}
-
-/// A floor past the target cancels an in-flight reception without spending another request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn obsolete_reception_stops_at_the_floor_change() {
-    let (_directory, store, _) = starting();
-    let genesis = store.chain().genesis_hash();
-    let (configuration, inbound) = config(genesis);
-    let protocol = configuration.protocol_name().clone();
-    let peer = request_peer(&genesis, &[], configuration);
-    let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
-    connect(&receiver, &peer, &protocol, &inbound).await;
-    let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
-    let mut served = BTreeSet::new();
-    let (scheduler, reservation) = scheduled(&store, 0);
-    let end = reservation.span().end();
-    let counts = Arc::new(
-        shukuzo_store::execution::Requests::open(
-            Arc::clone(&store),
-            crate::service::STATE_REQUEST_CACHE_BYTES,
-        )
-        .unwrap(),
-    );
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let receiving = crate::execution::state::receive(
-        store,
-        reservation,
-        counts,
-        stopped,
-        Peers {
-            network: receiver.network(),
-            protocol: (protocol, config(genesis).0.request_timeout),
-            connected: &connected,
-            served: &mut served,
-            parallel: 1,
-        },
-    );
-    tokio::pin!(receiving);
-    let request = wait::value(
-        "the reception issues the request held by the peer",
-        shukuzo_test_utils::process::PROGRESS,
-        || "no request received".to_owned(),
-        async {
-            tokio::select! {
-                biased;
-                error = died(&receiver, [&peer]) => error,
-                result = receiving.as_mut() => format!(
-                    "reception ended before its response was held: {:?}",
-                    result.map(|received| received.is_some())
-                ),
-            }
-        },
-        inbound.recv(),
-    )
-    .await
-    .unwrap();
-    scheduler.floor(end + 1, end, &[]);
-    let _ = stop.send_replace(false);
-    assert!(matches!(futures::poll!(&mut receiving), core::task::Poll::Ready(Ok(None))));
-    assert_eq!(scheduler.status().receiving, 0);
-    assert_eq!(scheduler.status().waiting, 0);
-    drop(request);
 }
 
 #[test]
@@ -1197,7 +982,7 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
         ("root", response(&other, &[], usize::MAX)),
     ] {
         let cursor = Cursor::from_vec(sync.next_request().start);
-        let refused = verify(&root, &invalid, &cursor);
+        let refused = state::verify(&root, &invalid, &cursor);
         assert!(
             matches!(
                 (case, &refused),
@@ -1226,11 +1011,11 @@ fn state_proof_refusals_match_sdk_without_advancing_the_cursor() {
         .into_compact_proof::<BlakeTwo256>(root)
         .unwrap();
     let invalid = StateResponse { proof: proof.encode(), entries: Vec::new() };
-    assert!(matches!(verify(&root, &invalid, &cursor), Err(ResponseFault::Range(_))));
+    assert!(matches!(state::verify(&root, &invalid, &cursor), Err(ResponseFault::Range(_))));
     assert!(matches!(sync.import(invalid), ImportResult::BadResponse));
     assert_eq!(sync.next_request().start, cursor.to_vec());
     let valid = response(&source, &cursor, usize::MAX);
-    assert!(matches!(verify(&root, &valid, &cursor), Ok(Ok((Reached::End, _)))));
+    assert!(matches!(state::verify(&root, &valid, &cursor), Ok(Ok((Reached::End, _)))));
     assert!(matches!(sync.import(valid), ImportResult::Import(..)));
 }
 
@@ -1263,10 +1048,10 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     for (reply, penalty) in [
         (
             Reply::Fault(ResponseFault::Message(prost_sdk::DecodeError::new("bad response"))),
-            BAD_RESPONSE,
+            state::BAD_RESPONSE,
         ),
-        (Reply::Fault(ResponseFault::Empty), BAD_STATE),
-        (Reply::Fault(ResponseFault::Stalled), BAD_STATE),
+        (Reply::Fault(ResponseFault::Empty), state::BAD_STATE),
+        (Reply::Fault(ResponseFault::Stalled), state::BAD_STATE),
     ] {
         let connected = Mutex::new(BTreeMap::from([(peer, Some(measured)), (honest, None)]));
         let before = receiver.network().peer_reputation(&peer);
@@ -1278,9 +1063,9 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
             served: &mut served,
             parallel: 1,
         };
-        let pool = Pool::new(&store, header.clone(), RECEPTION_CACHE_BYTES).unwrap();
+        let pool = Pool::new(&store, header.clone(), state::RECEPTION_CACHE_BYTES).unwrap();
         let mut reception = Reception::new(pool);
-        let (verified, rows) = verify(&root, &prefix, &Cursor::new()).unwrap().unwrap();
+        let (verified, rows) = state::verify(&root, &prefix, &Cursor::new()).unwrap().unwrap();
         assert!(matches!(&verified, Reached::At(_)));
         reception.intervals.get_mut(&0).unwrap().peer = Some(honest);
         reception

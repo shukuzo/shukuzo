@@ -7,7 +7,7 @@ use substrate_prometheus_endpoint::prometheus::proto::{self, Metric, MetricFamil
 use substrate_prometheus_endpoint::{Gauge, Opts, PrometheusError, Registry, U64};
 use tokio::sync::watch;
 
-const HEIGHT: &str = "The store's blocks by status: drained, changes written to history segments; applied, flat rows applied through this block; first_kept, first served state; validated, the contiguous validated execution prefix";
+const HEIGHT: &str = "The store's blocks by status: drained, changes written to history segments; applied, flat rows applied through this block; first_kept, first served state";
 
 struct Metrics {
     status: watch::Receiver<Option<Arc<Status>>>,
@@ -116,7 +116,6 @@ impl Metrics {
                     ("drained", Some(status.store.drained)),
                     ("applied", Some(status.store.applied)),
                     ("first_kept", status.store.first_state),
-                    ("validated", status.store.validated),
                 ]
                 .into_iter()
                 .filter_map(|(label, value)| value.map(|value| (label, value))),
@@ -272,7 +271,6 @@ mod tests {
             warp: None,
             waiting: None,
             counts: crate::backfill::Counts::default(),
-            execution: None,
             executing: None,
             announced,
             disconnects: (0, None),
@@ -350,6 +348,7 @@ mod tests {
         let captured = metrics.capture();
         let _ = published.send_replace(Some(second));
         let first = metrics.families(captured);
+        assert_eq!(values(&first, "shukuzo_block_height", Some("validated")), Vec::<f64>::new());
         assert_eq!(values(&first, "substrate_block_height", Some("best")), [0.0]);
         assert_eq!(values(&first, "substrate_block_height", Some("finalized")), [0.0]);
         assert_eq!(values(&first, "substrate_block_height", Some("sync_target")), [200.0]);

@@ -1,4 +1,4 @@
-use crate::close::{Flush, Removed, Written};
+use crate::close::{Removed, Written};
 use crate::store::DRAINED;
 use crate::store::blockchain::HASH_LEN;
 use crate::{Store, StoreError};
@@ -40,13 +40,7 @@ impl Store {
                 .generation
                 .payloads()
                 .expect("a frozen generation keeps its payloads until its drain");
-            let segment = crate::close::segment::write(
-                self,
-                &self.core.directory,
-                Flush::Synced,
-                &payloads,
-                &drained,
-            )?;
+            let segment = crate::close::segment::write(self, &payloads, &drained)?;
             crate::probe::count(crate::probe::Site::DrainBlocks, payloads.len());
             crate::probe::count(crate::probe::Site::DrainOutputs, segment.len());
             written.extend(segment);

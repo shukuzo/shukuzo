@@ -1,5 +1,5 @@
 //! A changes file's authenticated Keys, read once to derive what names the file's keys: a kept
-//! segment's key index, and the ranges of the flat rows of executed or pruned history.
+//! segment's key index, and the flat rows whose ranges pruning updates.
 
 use std::sync::Arc;
 

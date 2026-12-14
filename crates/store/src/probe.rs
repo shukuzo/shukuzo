@@ -32,8 +32,6 @@ pub(crate) enum Site<'at> {
     CodeIdentityRead,
     /// A read of the runtime code's value.
     CodeValueRead,
-    /// A validation transaction between reading its floor and committing.
-    Committing,
     /// A trie update that continued the held update of an earlier request.
     ContinuedUpdate,
     /// A derivation's source cursor that finished, with the reads it made.
@@ -60,8 +58,6 @@ pub(crate) enum Site<'at> {
     DrainPreparing,
     /// The generations a drain selected, counted in generations.
     DrainSelected,
-    /// An old value read by a runtime call.
-    ExecutionOldValueRead,
     /// A point of store work where a test runs its fault.
     Fault(crate::store::Site),
     /// A changes file a point read's fence excluded.
@@ -153,8 +149,6 @@ pub(crate) enum Site<'at> {
     RangeRowVisited,
     /// A reader a point read opened.
     ReaderOpen,
-    /// A closing about to record, before it takes its first lock.
-    Recording(Option<Seen<'at, crate::execution::Run>>),
     /// A row of a derivation's merge, by the role of its input.
     RowReplayed(crate::close::merge::Role),
     /// A row a derivation took from a source, by the role of that source.
@@ -173,10 +167,6 @@ pub(crate) enum Site<'at> {
     TablesCaptured,
     /// Bytes of a term written by an index merge, counted in bytes.
     TermBytesWritten,
-    /// An executed range joined into the validated prefix.
-    ValidatedRangeJoined,
-    /// A refresh that validates.
-    ValidationStarted,
     /// A value read.
     ValueRead,
     /// A diff's workspace moved between files.

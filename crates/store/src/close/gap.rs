@@ -1,10 +1,10 @@
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 
-use redb::{ReadableDatabase as _, ReadableTable as _};
+use redb::ReadableDatabase as _;
 use shukuzo_core::merkle::Entry;
 
-use crate::close::{Flush, Replacement, Revisions, holds, persist_at};
+use crate::close::{Replacement, Revisions};
 use crate::file::{self, Kind};
 use crate::store::FILES;
 use crate::{Store, StoreError};
@@ -22,7 +22,11 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
     let published = store.core().published.load_full();
     let read = &published.read;
     let file_rows = read.open_table(FILES)?;
-    if holds(&file_rows, &Kind::Chain(file::Chain::Block), &file::Range::Changes(blocks.clone()))? {
+    if crate::close::holds(
+        &file_rows,
+        &Kind::Chain(file::Chain::Block),
+        &file::Range::Changes(blocks.clone()),
+    )? {
         return Ok(true);
     }
     // reason: authenticated ancestry is contiguous from its lowest block up; below it only
@@ -46,7 +50,7 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
     drop(published);
     drop(capture);
     bodies(store, blocks.clone())?;
-    holds(
+    crate::close::holds(
         &store.core().db.begin_read()?.open_table(FILES)?,
         &Kind::Chain(file::Chain::Block),
         &file::Range::Changes(blocks),
@@ -107,8 +111,7 @@ pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
             store,
             written,
             Some(&revisions),
-            None,
-            |transaction, _next, catalogue, rows, _metadata, _catalogue_revision| {
+            |transaction, _next, catalogue, rows, _metadata| {
                 revisions.remove(
                     catalogue,
                     rows,
@@ -153,7 +156,9 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
         let files = read.open_table(FILES)?;
         let range = widened(&files, &kind, &blocks, store.chain().blocks_per_file(), range)?;
         let covered = match &range {
-            Some(range) => holds(&files, &kind, &file::Range::Changes(range.clone()))?,
+            Some(range) => {
+                crate::close::holds(&files, &kind, &file::Range::Changes(range.clone()))?
+            }
             None => true,
         };
         let header_blocks = header_span(store, &files, &blocks)?;
@@ -175,8 +180,7 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
             store,
             written,
             Some(&revisions),
-            None,
-            |transaction, _next, catalogue, rows, _metadata, _catalogue_revision| {
+            |transaction, _next, catalogue, rows, _metadata| {
                 revisions.remove(
                     catalogue,
                     rows,
@@ -247,10 +251,9 @@ fn rewrite(
     blocks: RangeInclusive<u32>,
 ) -> Result<Option<Replacement>, StoreError> {
     let removed = crate::close::removed(store.core(), &kind, blocks.clone())?;
-    let written = persist_at(
+    let written = crate::close::persist_at(
         &store.core().directory,
         &store.core().writes,
-        Flush::Synced,
         |output| {
             crate::close::write(
                 store,
@@ -280,101 +283,18 @@ fn headers(
         .ok_or(StoreError::MissingAncestry)
 }
 
-/// Once validation reaches the warp target W: lowers the first complete block to the earliest
-/// kept `:code` snapshot's block, or the pruning window's first block if later. W's snapshots
-/// stay: a closing snapshots an unchanged child trie only at a snapshot closing, so a later
-/// pruning window's floor for such an entry is its snapshot at W.
-pub(crate) fn derived(store: &Store, target: u32) -> Result<(), StoreError> {
-    let current = store.core().published.load_full();
-    let snapshots = Snapshots::capture(store, &current.published, &current.published, Some(target));
-    let validated = current.published.validated;
-    drop(current);
-    if snapshots.waits(validated) {
-        return Ok(());
-    }
-    let _ = record(
-        store,
-        Vec::new(),
-        None,
-        Some(snapshots.revision),
-        |_, _, _, _, metadata, catalogue_revision| {
-            crate::store::catalogue_changed(catalogue_revision)?;
-            snapshots.record(metadata)
-        },
-    )?;
-    Ok(())
-}
-
-/// The first complete block a recording lowers, decided against the recording transaction's
-/// validated prefix.
-pub(crate) struct Snapshots {
-    revision: u64,
-    complete: Option<u32>,
-    /// The validated block the recording waits for: every block of the validated prefix was
-    /// executed over its validated parent and its whole change set recorded, so the first
-    /// complete block lowers once that prefix reaches it.
-    awaits: Option<u32>,
-}
-
-impl Snapshots {
-    /// The snapshot frontier `next`, the publication replacing `current`, holds for `target`.
-    pub(crate) fn capture(
-        store: &Store,
-        current: &crate::store::Published,
-        next: &crate::store::Published,
-        target: Option<u32>,
-    ) -> Self {
-        let mut result = Self { revision: current.revision, complete: None, awaits: None };
-        let Some(target) = target else { return result };
-        let point = crate::state::kept::history(&next.catalogue, target);
-        let through = if next.committed.is_some_and(|head| head.number() > target) {
-            target + 1
-        } else {
-            target
-        };
-        let window = crate::prune::window(store, next).map(|window| *window.start());
-        let first = point.map(|point| window.into_iter().fold(point, u32::max));
-        result.complete = first.filter(|first| *first < target);
-        result.awaits = Some(through);
-        result
-    }
-
-    pub(crate) fn matches(&self, revision: u64) -> bool {
-        self.revision == revision
-    }
-
-    /// Whether the recording would record nothing at the validated block `validated`.
-    pub(crate) fn waits(&self, validated: Option<u32>) -> bool {
-        self.awaits.is_some_and(|through| validated.is_none_or(|validated| validated < through))
-            || self.complete.is_none()
-    }
-
-    pub(crate) fn record(&self, metadata: &mut redb::Table<'_, u8, u32>) -> Result<(), StoreError> {
-        let validated = metadata.get(crate::store::VALIDATED)?.map(|row| row.value());
-        if self.waits(validated) {
-            return Ok(());
-        }
-        if let Some(complete) = self.complete {
-            crate::store::write_metadata(metadata, crate::store::COMPLETE, Some(complete))?;
-        }
-        Ok(())
-    }
-}
-
 /// Records native identities and logical counts in one flushed transaction, after one sync of the
 /// directory that names the written files, each of which its writer synced.
 pub(crate) fn record(
     store: &Store,
     mut written: Vec<Replacement>,
     revisions: Option<&Revisions>,
-    catalogue: Option<u64>,
     also: impl FnOnce(
         &redb::WriteTransaction,
         &mut crate::store::Published,
         &mut super::Files<'_>,
         &mut super::Blocks<'_>,
         &mut redb::Table<'_, u8, u32>,
-        &mut redb::Table<'_, (), u64>,
     ) -> Result<(), StoreError>,
 ) -> Result<bool, StoreError> {
     if !written.is_empty() {
@@ -384,11 +304,6 @@ pub(crate) fn record(
     let writing = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
     let mut catalogue_revision = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
-    if let Some(expected) = catalogue
-        && catalogue_revision.get(())?.is_none_or(|actual| actual.value() != expected)
-    {
-        return Ok(false);
-    }
     let mut metadata = transaction.open_table(crate::store::METADATA)?;
     let mut files = transaction.open_table(FILES)?;
     let mut block_rows = transaction.open_table(crate::block::BLOCKS)?;
@@ -404,14 +319,7 @@ pub(crate) fn record(
     }
     let mut next = store.core().facts();
     install(store, &mut written, &mut next, &mut files, &mut catalogue_revision)?;
-    also(
-        &transaction,
-        &mut next,
-        &mut files,
-        &mut block_rows,
-        &mut metadata,
-        &mut catalogue_revision,
-    )?;
+    also(&transaction, &mut next, &mut files, &mut block_rows, &mut metadata)?;
     drop((files, block_rows, metadata));
     drop(catalogue_revision);
     store.commit_flushed(transaction, next)?;
@@ -456,10 +364,9 @@ pub(crate) fn write_rows<I: Iterator<Item = Result<file::raw::Row, StoreError>>>
     };
     let binding = declaration.bytes(store.chain().blocks_per_file());
     let removed = crate::close::removed(store.core(), &kind, blocks.clone())?;
-    let written = persist_at(
+    let written = crate::close::persist_at(
         directory,
         &store.core().writes,
-        Flush::Synced,
         |output| {
             let pending = directory.join("pending");
             let packed =
@@ -524,14 +431,18 @@ pub(crate) fn justifications(
     let appended = advanced_appended(store)?;
     let written = prepare_justifications(store, &store.core().directory, proofs, appended)?;
     let kind = Kind::Chain(file::Chain::Block);
-    let _ = record(store, written, None, None, |transaction, next, files, rows, metadata, _| {
+    let _ = record(store, written, None, |transaction, next, files, rows, metadata| {
         if !proofs.is_empty() {
             let _ = metadata.insert(crate::store::APPENDED, appended)?;
         }
         appended_to_head(next, proofs)?;
         let mut bodies = transaction.open_table(crate::block::BODIES)?;
         for Proved { hash, header, proof } in proofs {
-            if !holds(files, &kind, &file::Range::Changes(header.number..=header.number))? {
+            if !crate::close::holds(
+                files,
+                &kind,
+                &file::Range::Changes(header.number..=header.number),
+            )? {
                 crate::block::insert(
                     rows,
                     &mut bodies,

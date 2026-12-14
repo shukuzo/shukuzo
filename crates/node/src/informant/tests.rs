@@ -19,7 +19,6 @@ use sc_network_sync::{SyncState, SyncStatus, WarpSyncPhase};
 use sc_service::{DefaultSyncingEngineConfig, TaskManager};
 use shukuzo_core::block::Block;
 use shukuzo_store::chain::Request;
-use shukuzo_store::execution::Trust;
 use shukuzo_store::{ErrorKind, Store, StoreError, metrics};
 use shukuzo_test_support::{generated, history, spec};
 use sp_blockchain::{HeaderBackend as _, Info};
@@ -32,7 +31,6 @@ use crate::cli::pruning;
 use crate::cli::pruning::Existence;
 use crate::cli::stop::{Ended, Signals, until};
 use crate::execution::state::Progress;
-use crate::execution::worker;
 use crate::informant::{Informant, Moment, Sample, Status};
 use crate::service;
 use crate::warp::{Climb, Warping};
@@ -493,17 +491,6 @@ async fn terminated_network_backend_ends_the_node() {
     let (returned, result) = futures::channel::oneshot::channel();
     let (published, mut latest) = tokio::sync::watch::channel(None);
     let mut first_status = latest.clone();
-    let (executing, execution) = tokio::sync::watch::channel(Some(Arc::new(worker::Status {
-        validated: Some(7),
-        trust: Trust::Warp,
-        paused: false,
-        slots: crate::execution::Status {
-            receiving: 1,
-            running: 2,
-            waiting: 3,
-            refused: Vec::new(),
-        },
-    })));
     let events = network.event_stream("informant-termination-test");
     let informing_network = Arc::clone(&network);
     let informing_pool = Arc::clone(&node.parts.transaction_pool);
@@ -524,7 +511,6 @@ async fn terminated_network_backend_ends_the_node() {
                 waiting: tokio::sync::watch::channel(None).1,
                 counts: tokio::sync::watch::channel(crate::backfill::Counts::default()).1,
                 warped: tokio::sync::watch::channel(None).1,
-                execution,
                 head_executing: tokio::sync::watch::channel(None).1,
             }));
             tokio::select! {
@@ -544,12 +530,6 @@ async fn terminated_network_backend_ends_the_node() {
     let observed = latest.borrow_and_update().as_ref().unwrap().clone();
     assert_eq!(observed.store.info, info);
     assert_eq!(observed.sync.num_peers, status.num_peers);
-    assert_eq!(observed.execution.as_ref().unwrap().validated, Some(7));
-    assert_eq!(observed.execution.as_ref().unwrap().slots.running, 2);
-    let mut changed = observed.execution.as_ref().unwrap().as_ref().clone();
-    changed.paused = true;
-    let _ = executing.send_replace(Some(Arc::new(changed)));
-    assert!(!observed.execution.as_ref().unwrap().paused);
     let signals = Signals::capture().unwrap();
     let backend_tasks = network_tasks.into_task_registry();
     let returned_error = tokio::time::timeout(ANSWER, result)
@@ -912,7 +892,6 @@ fn observation(
         warp: warp.cloned(),
         waiting,
         counts: crate::backfill::Counts::default(),
-        execution: None,
         executing: None,
         announced: *target,
         disconnects: (0, None),
@@ -974,7 +953,6 @@ fn published_status_keeps_completed_owner_outputs() {
         warp: None,
         waiting: Some(17),
         counts: crate::backfill::Counts::default(),
-        execution: None,
         executing: None,
         announced: Some(200),
         disconnects: (0, None),
@@ -1001,7 +979,6 @@ fn published_status_keeps_completed_owner_outputs() {
         warp: Some(Warping::Unproven),
         waiting: None,
         counts,
-        execution: None,
         executing: None,
         announced: None,
         disconnects: (0, None),
@@ -1033,117 +1010,6 @@ fn published_status_keeps_completed_owner_outputs() {
     assert_eq!(Arc::strong_count(&store), owners);
     drop(published);
     assert_matches!(latest.has_changed(), Err(_));
-}
-
-#[test]
-fn execution_lines_project_completed_status() {
-    #[expect(clippy::disallowed_methods, reason = "the test owns the publication clock")]
-    let started = Instant::now();
-    let (_directory, store, _) = crate::tests::closing_store();
-    let (executing, execution) = tokio::sync::watch::channel(Some(Arc::new(worker::Status {
-        validated: Some(17),
-        trust: Trust::Warp,
-        paused: false,
-        slots: crate::execution::Status {
-            receiving: 1,
-            running: 2,
-            waiting: 3,
-            refused: Vec::new(),
-        },
-    })));
-    let first = Status {
-        at: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        started: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        store: metrics::Status::capture(&store),
-        ready_transactions: 0,
-        sync: following(100, None, 1).sync,
-        network: NetworkStatus {
-            num_connected_peers: 1,
-            total_bytes_inbound: 0,
-            total_bytes_outbound: 0,
-        },
-        warp: None,
-        waiting: None,
-        counts: crate::backfill::Counts::default(),
-        execution: execution.borrow().clone(),
-        executing: None,
-        announced: None,
-        disconnects: (0, None),
-        rate: None,
-    };
-    let mut informant = Informant::new(first.at.instant);
-    let render = |informant: &mut Informant, status: &Status| {
-        capture(|| {
-            informant.execution(status.execution.as_ref());
-        })
-    };
-    assert_eq!(
-        render(&mut informant, &first),
-        "DEBUG shukuzo::sync: Execution validated=17 finality=\"warp\" receiving=1 running=2 \
-         waiting=3 paused=false\n"
-    );
-
-    let next = Arc::new(worker::Status {
-        validated: Some(32),
-        trust: Trust::Fold { through: 32 },
-        paused: true,
-        slots: crate::execution::Status {
-            receiving: 0,
-            running: 1,
-            waiting: 4,
-            refused: vec![Arc::new(crate::execution::Refusal {
-                span: crate::execution::Span::new(
-                    store.chain(),
-                    0,
-                    store.chain().blocks_per_file() - 1,
-                )
-                .unwrap(),
-                block: 19,
-                cause: "state root mismatch".to_owned(),
-            })],
-        },
-    });
-    let _ = executing.send_replace(Some(Arc::clone(&next)));
-    assert_eq!(render(&mut informant, &first), "");
-    assert_eq!(first.execution.as_ref().unwrap().validated, Some(17));
-    let second = Status {
-        at: Moment { instant: started + Duration::from_secs(1), wall: SystemTime::UNIX_EPOCH },
-        started: Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
-        store: metrics::Status::capture(&store),
-        ready_transactions: 0,
-        sync: following(100, None, 1).sync,
-        network: NetworkStatus {
-            num_connected_peers: 1,
-            total_bytes_inbound: 0,
-            total_bytes_outbound: 0,
-        },
-        warp: None,
-        waiting: None,
-        counts: crate::backfill::Counts::default(),
-        execution: execution.borrow().clone(),
-        executing: None,
-        announced: None,
-        disconnects: (0, None),
-        rate: None,
-    };
-    assert_eq!(
-        render(&mut informant, &second),
-        "DEBUG shukuzo::sync: Execution validated=32 finality=\"checked\" through=32 receiving=0 \
-         running=1 waiting=4 paused=true\n"
-    );
-    assert_eq!(second.execution.as_ref().unwrap().slots.refused[0].block, 19);
-    assert_eq!(render(&mut informant, &second), "");
-
-    let mut counts = next.as_ref().clone();
-    counts.slots.running = 0;
-    let counts = Arc::new(counts);
-    assert_eq!(
-        capture(|| {
-            informant.execution(Some(&counts));
-        }),
-        "DEBUG shukuzo::sync: Execution validated=32 finality=\"checked\" through=32 receiving=0 \
-         running=0 waiting=4 paused=true\n"
-    );
 }
 
 #[test]
@@ -1347,7 +1213,6 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         warp: None,
         waiting: None,
         counts: crate::backfill::Counts::default(),
-        execution: None,
         executing: None,
         announced: Some(17),
         disconnects: reports.borrow().clone(),

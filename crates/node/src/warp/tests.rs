@@ -785,6 +785,10 @@ async fn code_this_binary_cannot_prepare_holds_requests_without_a_peer_report() 
     };
     assert_eq!(held.block, 2);
     assert_eq!(held.code.imports(), ["env:ext_probe_missing_version_1"]);
+    assert_eq!(
+        held.to_string(),
+        "block #2 runs code that needs host function env:ext_probe_missing_version_1, which this Shukuzo lacks; a newer Shukuzo runs it"
+    );
     strategy.on_blocks_processed(
         1,
         1,

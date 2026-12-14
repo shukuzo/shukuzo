@@ -43,8 +43,6 @@ pub enum ErrorKind {
 /// A persisted format with a version independent of the main store.
 #[derive(Debug)]
 pub enum VersionedArtifact {
-    /// An accepted historical execution checkpoint.
-    ExecutionCheckpoint,
     /// The ledger of reserved state, block and warp requests.
     RequestLedger,
     /// GRANDPA's SDK auxiliary records.
@@ -58,7 +56,6 @@ pub enum VersionedArtifact {
 impl fmt::Display for VersionedArtifact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ExecutionCheckpoint => "execution checkpoint",
             Self::RequestLedger => "request ledger",
             Self::GrandpaAux => "GRANDPA aux record",
             Self::BabeAux => "BABE aux record",
@@ -231,7 +228,7 @@ pub enum StoreError {
     CountOverflow,
     /// The runtime's code does not compile to an executor.
     CreateRuntime(sc_executor::error::WasmError),
-    /// An execution database file is empty.
+    /// The request ledger file is empty.
     DatabaseEmpty,
     /// SCALE bytes do not decode.
     Decode(parity_scale_codec::Error),
@@ -252,17 +249,12 @@ pub enum StoreError {
         /// The block both substitutes start at.
         block: u32,
     },
-    /// Two execution scratch directories save the same end `block`.
-    DuplicateScratch {
-        /// The shared end block.
-        block: u32,
-    },
     /// More than one runtime is given for spec version `version`.
     DuplicateSpecVersion {
         /// The repeated spec version.
         version: u32,
     },
-    /// An execution entry could not be admitted. Its source gives the reason.
+    /// The request ledger could not be admitted. Its source gives the reason.
     ExecutionEntry {
         /// The entry being inspected.
         path: PathBuf,
@@ -393,13 +385,6 @@ pub enum StoreError {
     },
     /// A block body does not decode.
     MalformedBody,
-    /// An execution checkpoint failed a check; the next start discards and recomputes it.
-    MalformedCheckpoint {
-        /// The checkpoint file being inspected.
-        path: PathBuf,
-        /// The failed check.
-        cause: Arc<Self>,
-    },
     /// The kept file `file` holds bytes other than the store wrote.
     MalformedFile {
         /// The kept file.
@@ -411,8 +396,6 @@ pub enum StoreError {
     MalformedPage,
     /// A database record does not decode or contradicts itself.
     MalformedRecord,
-    /// Execution checkpoint records are missing, malformed or inconsistent.
-    MalformedScratch,
     /// A trie holds a value at an incomplete key, or its depth precedes its node.
     MalformedTrie,
     /// The caller's memory pool refused a reservation; the source gives its reason.
@@ -803,10 +786,7 @@ impl StoreError {
             Self::AccessPath { path: _, source: _ }
             | Self::CatalogueMismatch
             | Self::DatabaseEmpty
-            | Self::DuplicateScratch { block: _ }
-            | Self::MalformedCheckpoint { path: _, cause: _ }
             | Self::MalformedRecord
-            | Self::MalformedScratch
             | Self::MissingNode { hash: _ }
             | Self::MissingSegment { block: _ }
             | Self::MissingVersion { block: _ }
@@ -1122,10 +1102,6 @@ impl StoreError {
             Self::DuplicateCodeSubstitute { block } => {
                 write!(out, "more than one code substitute starts at block {block}")
             }
-            Self::DuplicateScratch { block } => write!(
-                out,
-                "two execution checkpoints record end block {block}"
-            ),
             Self::DuplicateSpecVersion { version } => {
                 write!(out, "more than one runtime has spec_version {version}")
             }
@@ -1202,18 +1178,10 @@ impl StoreError {
             }
             Self::KeyTooLong => out.write_str("key exceeds its encoded length"),
             Self::MalformedBody => out.write_str("block body does not decode"),
-            Self::MalformedCheckpoint { path, cause } => {
-                write!(out, "execution checkpoint {} is damaged: ", path.display())?;
-                cause.fmt_fact(out)?;
-                out.write_str("; the next start discards and recomputes it")
-            }
             Self::MalformedFile { file } => write!(out, "kept file {} holds bytes other than the store wrote", file.name()),
             Self::MalformedFrame => out.write_str("zstd frame header is refused"),
             Self::MalformedPage => out.write_str("kept page or row does not decode"),
             Self::MalformedRecord => out.write_str("database record does not decode"),
-            Self::MalformedScratch => out.write_str(
-                "execution checkpoint records are missing, malformed or inconsistent",
-            ),
             Self::MalformedTrie => out.write_str("trie holds a value at an incomplete key"),
             Self::MissingAdmission => out.write_str("read lacks its memory admission"),
             Self::MissingAncestry => out.write_str("no authenticated ancestry is kept"),
@@ -1468,8 +1436,6 @@ impl error::Error for StoreError {
             Self::ReadMetadata(source) => Some(source),
             Self::RegisterMetrics(source) => Some(source),
             Self::StoreClosed { cause } => Some(cause),
-            // reason: the checkpoint's text carries its cause's fact, without the cause's remedy.
-            Self::MalformedCheckpoint { path: _, cause } => error::Error::source(cause.as_ref()),
             Self::AncestryMismatch
             | Self::Unpreparable(_)
             | Self::Unsupported(_)
@@ -1497,7 +1463,6 @@ impl error::Error for StoreError {
             | Self::DescriptorLimit { files: _, limit: _ }
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
-            | Self::DuplicateScratch { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileLengthMismatch { file: _ }
@@ -1532,7 +1497,6 @@ impl error::Error for StoreError {
             | Self::MalformedFrame
             | Self::MalformedPage
             | Self::MalformedRecord
-            | Self::MalformedScratch
             | Self::MalformedTrie
             | Self::MissingAdmission
             | Self::MissingAncestry

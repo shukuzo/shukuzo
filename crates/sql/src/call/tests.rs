@@ -70,7 +70,7 @@ fn refused_pins_are_unavailable() {
 }
 
 #[test]
-fn call_coverage_stays_at_the_captured_publication_during_backfill() {
+fn call_coverage_stays_at_the_captured_publication_during_import() {
     let top = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, empty_metadata()))]);
     let root = LayoutV1::<BlakeTwo256>::trie_root(&top);
     let headers = history::headers(
@@ -106,7 +106,7 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
     store.warp(&fragments).unwrap();
     let storage = Storage { top, children_default: Default::default() };
     let mut operation = store.begin_operation().unwrap();
-    let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
+    let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
     operation
         .set_block_data(headers[2].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
@@ -136,25 +136,36 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
         function: Function::Api,
         owner: String::from("Core"),
         name: String::from("version"),
-        blocks: 0..=0,
+        blocks: 3..=3,
         inputs: Vec::new(),
     };
 
-    let lower = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let _lower = shukuzo_store::execution::Run::new(lower, 1 << 20).unwrap();
-    assert_eq!(store.head(), at);
-    assert_eq!(store.validated().unwrap(), Some(0));
+    let next = history::child(&headers[2], root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, headers[2].hash()).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    store.close_all().unwrap();
+    assert_eq!(store.head(), Some((3, next.hash())));
     assert!(store.revision() > revision);
-    assert!(store.have_state_at(headers[0].hash(), 0));
-
+    assert!(store.have_state_at(next.hash(), 3));
+    assert_eq!(before.view.head(), at);
+    assert_eq!(before.view.revision(), revision);
     let error =
         Pin::new(&before, &request).err().expect("the old statement cannot use newly held state");
     let report = shukuzo_core::error::report(&error);
-    assert!(report.contains("no history is kept at block 0"), "{report}");
+    assert!(report.contains("no history is kept at block 3"), "{report}");
 
+    let view = store.read_view();
+    let tables = Arc::new(
+        crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()).unwrap(),
+    );
     let after = crate::tables::Statement::capture(&tables, &pool, &inputs);
-    assert_eq!(after.view.head(), at);
+    assert_eq!(after.view.head(), Some((3, next.hash())));
     assert!(after.view.revision() > revision);
     let pin = Pin::new(&after, &request).unwrap();
-    assert_eq!(pin.hash, headers[0].hash());
+    assert_eq!(pin.hash, next.hash());
 }

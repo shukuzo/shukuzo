@@ -18,8 +18,8 @@ use sc_client_api::backend::{
     AuxStore as _, Backend as _, BlockImportOperation as _, NewBlockState,
 };
 use sc_client_api::{
-    BlockBackend, BlockchainEvents, CallExecutor as _, ExecutorProvider as _, HeaderBackend,
-    ProofProvider,
+    BlockBackend, BlockchainEvents, CallExecutor as _, ExecutorProvider as _, Finalizer as _,
+    HeaderBackend, ProofProvider,
 };
 use sc_consensus::{
     BasicQueue, BlockImport as _, BlockImportStatus, ImportQueue as _, IncomingBlock,
@@ -1360,7 +1360,6 @@ fn voter_finalization_commits() {
                     transaction_pool: pool,
                     link,
                     backend: _,
-                    genesis: _,
                     consensus: _,
                     head_executing: _,
                     start: _,
@@ -5069,4 +5068,122 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
     drop((consensus, authorities, client, store));
     node.stop().await;
     held.stop().await;
+}
+
+#[test]
+fn babe_execution_restarts_inside_a_later_epoch() {
+    node::run(async {
+        for stopped in [4_usize, 35] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let document = generated::document(&[(generated::genesis().hash(), 0)]);
+            let (mut store, mut following) = crate::client::start(directory.path(), &document);
+            let mut headers = vec![store.chain().genesis().clone()];
+            let keys: sp_keystore::KeystorePtr =
+                Arc::new(sp_keystore::testing::MemoryKeystore::new());
+            let authority = sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED);
+            assert_eq!(
+                keys.sr25519_generate_new(
+                    sp_consensus_babe::KEY_TYPE,
+                    Some(&format!("0x{}", hex::encode(generated::SEED)))
+                )
+                .unwrap(),
+                authority.public().into()
+            );
+            for slot in 1..=85 {
+                let parent = headers.last().unwrap();
+                let header = if slot < 3 {
+                    aura(parent, slot, Vec::new())
+                } else {
+                    let logs = if (slot - 3) % 10 == 0 {
+                        vec![DigestItem::Consensus(
+                            sp_consensus_babe::BABE_ENGINE_ID,
+                            sp_consensus_babe::ConsensusLog::NextEpochData(NextEpochDescriptor {
+                                authorities: vec![(
+                                    sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED)
+                                        .public(),
+                                    1,
+                                )],
+                                randomness: [0; 32],
+                            })
+                            .encode(),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    let index = (slot - 3) / 10;
+                    let epoch =
+                        sc_consensus_babe::Epoch::from(generated::epoch(index, 3 + index * 10));
+                    let (digest, _) =
+                        sc_consensus_babe::authorship::claim_slot(slot.into(), &epoch, &keys)
+                            .unwrap();
+                    let mut header = babe(parent, slot, logs);
+                    let _ = header.digest.pop();
+                    header.digest.logs[0] =
+                        DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, digest.encode());
+                    header.digest.push(DigestItem::Seal(
+                        sp_consensus_babe::BABE_ENGINE_ID,
+                        authority.sign(header.hash().as_bytes()).encode(),
+                    ));
+                    header
+                };
+                headers.push(header);
+            }
+            let mut first = 1;
+            for number in [stopped, 85] {
+                let incoming = headers[first..=number]
+                    .iter()
+                    .map(|header| IncomingBlock {
+                        hash: header.hash(),
+                        header: Some(header.clone()),
+                        body: Some(Vec::new()),
+                        indexed_body: None,
+                        justifications: None,
+                        origin: None,
+                        allow_missing_state: false,
+                        skip_execution: false,
+                        import_existing: false,
+                        state: None,
+                    })
+                    .collect();
+                for (result, hash) in queue::import(
+                    &mut following.task_manager,
+                    &mut following.parts.import_queue,
+                    BlockOrigin::NetworkInitialSync,
+                    incoming,
+                )
+                .await
+                {
+                    assert!(result.is_ok(), "{hash:?}: {result:?}");
+                }
+                let finalized = &headers[number];
+                following
+                    .parts
+                    .client
+                    .finalize_block(
+                        finalized.hash(),
+                        Some((
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            justify(finalized, &generated::SEED, 0),
+                        )),
+                        true,
+                    )
+                    .unwrap();
+                store.close_all().unwrap();
+                assert_eq!(following.parts.client.info().finalized_hash, finalized.hash());
+                if number == stopped {
+                    let closed = store.closed();
+                    drop((store, following));
+                    assert!(closed.wait(wait::START));
+                    (store, following) = crate::client::start(directory.path(), &document);
+                    assert_eq!(following.parts.client.info().best_hash, finalized.hash());
+                    first = stopped + 1;
+                }
+                let state = store
+                    .state_at(finalized.hash(), sc_client_api::TrieCacheContext::Untrusted)
+                    .unwrap();
+                assert_eq!(*state.root(), finalized.state_root);
+            }
+            assert_eq!(following.parts.client.info().best_hash, headers[85].hash());
+        }
+    });
 }

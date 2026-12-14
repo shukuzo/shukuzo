@@ -203,7 +203,7 @@ impl fmt::Debug for PalletSchema {
 
 impl Tables {
     fn execution_code(view: &ReadView, head: &Finalized) -> Result<Option<HeadCode>> {
-        // reason: bootstrap or an unjoined execution may leave the head's parent unavailable.
+        // reason: the imported state has no retained parent.
         // Untyped relations still exist; typed relations need that parent's captured code.
         let history =
             view.first_history_point().map_err(external("tables"))?..=head.header().number;

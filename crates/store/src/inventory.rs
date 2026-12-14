@@ -356,7 +356,7 @@ fn entry_ranges<'inputs>(
         Entry::Main(_) => {
             catalogue.last_block(&Kind::Chain(Chain::Merkle), from).unwrap_or(from).min(from)
         }
-        Entry::Child(_) => crate::state::kept::latest(catalogue, &roots, from)
+        Entry::Child(_) => crate::state::kept::holding::latest(catalogue, &roots, from)
             .map(|snapshot| snapshot.key.1)
             .unwrap_or(0),
         Entry::Extrinsics | Entry::Index(_) => from,

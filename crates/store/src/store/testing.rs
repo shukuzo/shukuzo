@@ -136,19 +136,6 @@ pub fn close_gap_blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bo
     Ok(true)
 }
 
-/// The required-finality frontier from the first configured hard fork. Ancestry below that
-/// floor authenticates history but derives no earlier authority set.
-pub fn finality_validated(store: &Store) -> Result<Option<u32>, StoreError> {
-    let _files_guard = store.core.files.read();
-    let published = store.core.published.load_full();
-    let floor = published.published.window(store).start;
-    let (result, sets) = store.finality_result_from(&published, floor)?;
-    if let Some(sets) = sets {
-        store.sets.store(Some(sets));
-    }
-    Ok(result)
-}
-
 /// Whether unpruned history keeps every state and transition from genesis.
 pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     if store.pruning().states.is_some() {
@@ -156,7 +143,7 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     }
     let _files_guard = store.core.files.read();
     let published = store.core.published.load_full();
-    if published.published.complete != Some(0) || published.published.unvalidated.is_some() {
+    if published.published.complete != Some(0) {
         return Ok(false);
     }
     let Some(head) = published.published.committed.map(|head| head.number()) else {
@@ -165,7 +152,7 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     if head == 0 {
         return Ok(true);
     }
-    match availability::transitions(&published, &(1..=head), &|| false)? {
+    match availability::transitions(&published, &(1..=head), &|| false) {
         ControlFlow::Continue(complete) => Ok(complete),
         // reason: the predicate above is always false, so the coverage is never cancelled.
         ControlFlow::Break(()) => unreachable!("uncancelled transition coverage"),
@@ -193,7 +180,19 @@ impl Store {
         head: &Finalized,
         context: CallContext,
     ) -> Result<code::Selection, StoreError> {
-        code::point(self, head, context)
+        let header = head.header();
+        let at = match context {
+            CallContext::Onchain if header.number > 0 => (header.number - 1, header.parent_hash),
+            CallContext::Onchain | CallContext::Offchain => (header.number, head.hash()),
+        };
+        let capture = code::capture(self, head, at.0..=at.0, context, None)?.check(self)?;
+        let Some((_, Some(source))) = capture.source(at.0) else {
+            return Err(StoreError::MissingCode { block: at.0 });
+        };
+        source
+            .prepare(context)?
+            .filter(|selection| selection.at() == at)
+            .ok_or(StoreError::MissingCode { block: at.0 })
     }
 
     /// Verifies decoded fragments and folds them for a state import.
@@ -335,7 +334,7 @@ impl Store {
             self.core(),
             &published,
             &blocks,
-            &published.published.states(head),
+            published.published.states(head).as_slice(),
             &names,
             (head, origin),
             None,

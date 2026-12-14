@@ -6,14 +6,18 @@ use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _
 use sp_core::H256;
 
 use crate::StoreError;
-use crate::execution::requests::{BLOCK, REQUESTS, RequestKey, Requests, WARP};
+use crate::execution::requests::{self, RequestKey, Requests};
+use crate::store::Stored;
+
+type Key = Stored<(&'static [u8], &'static [u8], &'static [u8])>;
+type Count = Stored<(u32, u8)>;
 
 type OwnedKey = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// A cancelled send stays spent after the database closes, while a different cursor proceeds.
 #[test]
 fn restart_never_reserves_a_third_identical_state_request() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let peer = b"peer";
     let block = store.chain().genesis_hash().0;
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
@@ -30,35 +34,13 @@ fn restart_never_reserves_a_third_identical_state_request() {
     assert!(!requests.reserve(peer, 0, &block, &[]).unwrap());
 }
 
-/// The joined boundary stays counted until progress or pruning makes it unreachable.
-#[test]
-fn request_counts_keep_the_restart_boundary() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
-    let counts = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    assert!(counts.reserve(b"peer", 0, b"first", &[]).unwrap());
-    assert!(counts.reserve(b"peer", 10, b"later", &[]).unwrap());
-    let io = store.core().writes.database("state_requests");
-    let before = io.database_syncs.get();
-    counts.prune_before(0).unwrap();
-    assert_eq!(io.database_syncs.get(), before);
-    counts.prune_before(5).unwrap();
-    assert_eq!(counts.count(b"peer", b"first", &[]).unwrap(), 0);
-    assert_eq!(counts.count(b"peer", b"later", &[]).unwrap(), 1);
-    counts.prune_before(10).unwrap();
-    drop(counts);
-    let counts = Requests::open(store, 1 << 20).unwrap();
-    assert_eq!(counts.count(b"peer", b"later", &[]).unwrap(), 1);
-    counts.prune_before(11).unwrap();
-    assert_eq!(counts.count(b"peer", b"later", &[]).unwrap(), 0);
-}
-
 #[test]
 fn existing_state_request_counts_are_preserved() {
     type Key<'a> = (&'a [u8], &'a [u8], &'a [u8]);
     const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
         redb::TableDefinition::new("state_requests");
 
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let directory = store.core().directory.join("executions");
     std::fs::create_dir_all(&directory).unwrap();
     let db = redb::Database::create(directory.join("requests.redb")).unwrap();
@@ -97,19 +79,20 @@ fn state_progress_keeps_block_and_warp_request_counts() {
     const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
         redb::TableDefinition::new("state_requests");
 
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    assert!(requests.reserve(b"peer", 10, b"state", &[]).unwrap());
+    let block = store.chain().genesis_hash();
+    assert!(requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
     let begin = H256::repeat_byte(7);
     for _ in 0..2 {
         assert!(requests.reserve_block(b"peer", 10, b"block request").unwrap());
         assert!(requests.reserve_warp(b"peer", 10, &begin).unwrap());
     }
 
-    requests.prune_before(11).unwrap();
+    requests.retire_state(&block).unwrap();
     drop(requests);
     let requests = Requests::open(store, 1 << 20).unwrap();
-    assert_eq!(requests.count(b"peer", b"state", &[]).unwrap(), 0);
+    assert_eq!(requests.count(b"peer", block.as_bytes(), &[]).unwrap(), 0);
     let read = requests.db.begin_read().unwrap();
     let rows = read.open_table(COUNTS).unwrap();
     assert_eq!(rows.len().unwrap(), 2);
@@ -123,7 +106,7 @@ fn state_progress_keeps_block_and_warp_request_counts() {
 
 fn entries(requests: &Requests) -> BTreeMap<OwnedKey, (u32, u8)> {
     let read = requests.db.begin_read().unwrap();
-    let rows = read.open_table(REQUESTS).unwrap();
+    let rows = read.open_table(requests::REQUESTS).unwrap();
     rows.iter()
         .unwrap()
         .map(|row| {
@@ -134,12 +117,13 @@ fn entries(requests: &Requests) -> BTreeMap<OwnedKey, (u32, u8)> {
         .collect()
 }
 
+const CAPACITY: u64 = 8;
+
 /// A stalled download cannot grow the ledger. Restart preserves the cap and the sends
 /// already spent on the SDK's duplicate identity.
 #[test]
 fn stalled_progress_bounds_new_request_identities() {
-    const CAPACITY: u64 = 8;
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let protocol = H256::repeat_byte(9);
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let reserve = |requests: &Requests, identity: u64, at| {
@@ -166,7 +150,7 @@ fn stalled_progress_bounds_new_request_identities() {
 
 #[test]
 fn a_durably_completed_state_retires_every_cursor_and_peer() {
-    let (_directory, store, backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let block = store.chain().genesis_hash();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     for key in 0u32..128 {
@@ -176,10 +160,8 @@ fn a_durably_completed_state_retires_every_cursor_and_peer() {
         }
     }
     assert_eq!(entries(&requests).len(), 256);
-    let run = crate::execution::Run::new(backend, 1 << 20).unwrap();
     requests.retire_state(&block).unwrap();
     assert!(entries(&requests).is_empty());
-    drop(run);
     drop(requests);
 
     let requests = Requests::open(store, 1 << 20).unwrap();
@@ -188,7 +170,7 @@ fn a_durably_completed_state_retires_every_cursor_and_peer() {
 
 #[test]
 fn block_and_warp_reservations_survive_lost_responses_and_restart() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let begin = H256::repeat_byte(7);
     for _ in 0..2 {
         let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
@@ -207,7 +189,7 @@ fn block_and_warp_reservations_survive_lost_responses_and_restart() {
 
 #[test]
 fn block_retirement_is_one_commit_and_preserves_failed_checks() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let begin = H256::repeat_byte(7);
     for peer in [b"first".as_slice(), b"second".as_slice()] {
@@ -261,7 +243,7 @@ fn block_retirement_is_one_commit_and_preserves_failed_checks() {
 
 #[test]
 fn retirement_removes_only_the_unreachable_request_for_every_peer() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let begin = H256::repeat_byte(7);
     for peer in [b"first".as_slice(), b"second".as_slice()] {
@@ -271,7 +253,8 @@ fn retirement_removes_only_the_unreachable_request_for_every_peer() {
             assert!(requests.reserve_warp(peer, 10, &begin).unwrap());
         }
     }
-    let rows = || requests.db.begin_read().unwrap().open_table(REQUESTS).unwrap().len().unwrap();
+    let rows =
+        || requests.db.begin_read().unwrap().open_table(requests::REQUESTS).unwrap().len().unwrap();
     assert_eq!(rows(), 6);
     requests.retire_block(b"first").unwrap();
     assert_eq!(rows(), 4);
@@ -291,33 +274,39 @@ fn retirement_removes_only_the_unreachable_request_for_every_peer() {
     drop(requests);
 
     let requests = Requests::open(store, 1 << 20).unwrap();
-    assert_eq!(requests.db.begin_read().unwrap().open_table(REQUESTS).unwrap().len().unwrap(), 0);
+    assert_eq!(
+        requests.db.begin_read().unwrap().open_table(requests::REQUESTS).unwrap().len().unwrap(),
+        0
+    );
 }
 
 #[test]
-fn all_cursors_survive_restart_until_the_boundary_is_unreachable() {
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+fn all_cursors_survive_restart_until_state_import() {
+    let (_directory, store) = crate::store::tests::history::starting();
+    let block = store.chain().genesis_hash();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let cursors = (0u32..128).map(|key| vec![key.to_be_bytes().to_vec()]).collect::<Vec<_>>();
     for cursor in &cursors {
-        assert!(requests.reserve(b"peer", 10, b"block", cursor).unwrap());
-        assert!(requests.reserve(b"peer", 10, b"block", cursor).unwrap());
+        assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
+        assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
     }
     assert_eq!(
-        requests.db.begin_read().unwrap().open_table(REQUESTS).unwrap().len().unwrap(),
+        requests.db.begin_read().unwrap().open_table(requests::REQUESTS).unwrap().len().unwrap(),
         cursors.len() as u64
     );
     drop(requests);
 
     let requests = Requests::open(store, 1 << 20).unwrap();
-    requests.prune_before(10).unwrap();
     for cursor in &cursors {
-        assert_eq!(requests.count(b"peer", b"block", cursor).unwrap(), 2);
-        assert!(!requests.reserve(b"peer", 10, b"block", cursor).unwrap());
+        assert_eq!(requests.count(b"peer", block.as_bytes(), cursor).unwrap(), 2);
+        assert!(!requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
     }
-    assert!(requests.reserve(b"another", 10, b"block", &cursors[0]).unwrap());
-    requests.prune_before(11).unwrap();
-    assert_eq!(requests.db.begin_read().unwrap().open_table(REQUESTS).unwrap().len().unwrap(), 0);
+    assert!(requests.reserve(b"another", 0, block.as_bytes(), &cursors[0]).unwrap());
+    requests.retire_state(&block).unwrap();
+    assert_eq!(
+        requests.db.begin_read().unwrap().open_table(requests::REQUESTS).unwrap().len().unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -334,7 +323,7 @@ fn persisted_request_counts_above_the_sdk_limit_are_refused_without_writes() {
     for count in [2_u8, 3, u8::MAX] {
         let requests = Requests::open(Arc::clone(&store), 1 << 16).unwrap();
         let write = requests.db.begin_write().unwrap();
-        let _ = write.open_table(REQUESTS).unwrap().insert(key, (10, count)).unwrap();
+        let _ = write.open_table(requests::REQUESTS).unwrap().insert(key, (10, count)).unwrap();
         crate::sync::commit(write, &requests.writes).unwrap();
         drop(requests);
         let requests = Requests::open(Arc::clone(&store), 1 << 16).unwrap();
@@ -359,8 +348,8 @@ fn persisted_request_counts_above_the_sdk_limit_are_refused_without_writes() {
 #[test]
 fn request_keys_keep_the_tuple_encoding() {
     let keys = [
-        RequestKey { protocol: BLOCK, peer: b"peer", request: b"block request" },
-        RequestKey { protocol: WARP, peer: b"", request: &[7; 32] },
+        RequestKey { protocol: requests::BLOCK, peer: b"peer", request: b"block request" },
+        RequestKey { protocol: requests::WARP, peer: b"", request: &[7; 32] },
         RequestKey { protocol: &[9; 32], peer: b"other", request: b"" },
     ];
     for key in keys {
@@ -387,7 +376,7 @@ fn request_keys_keep_the_tuple_encoding() {
 #[test]
 fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database_bytes() {
     for recovery_required in [false, true] {
-        let (_directory, store, _backend) = crate::execution::tests::starting();
+        let (_directory, store) = crate::store::tests::history::starting();
         let block = store.chain().genesis_hash();
         let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
         for _ in 0..2 {
@@ -445,12 +434,7 @@ fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database
 
 #[test]
 fn request_ledger_preserves_version_one_keys_and_reservations() {
-    use crate::store::Stored;
-
-    type Key = Stored<(&'static [u8], &'static [u8], &'static [u8])>;
-    type Count = Stored<(u32, u8)>;
-
-    let (_directory, store, _backend) = crate::execution::tests::starting();
+    let (_directory, store) = crate::store::tests::history::starting();
     let ledger = Requests::open(store, 1 << 20).unwrap();
     let block = H256::repeat_byte(9);
     let begin = H256::repeat_byte(7);

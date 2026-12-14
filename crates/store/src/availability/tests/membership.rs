@@ -280,7 +280,7 @@ fn merkle_admission_refuses_at_the_first_unheld_block() {
     let published = store.core().published.load_full();
     let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
     let facts = &published.published;
-    let held = |block: &u32| match crate::state::kept::merkle_source(facts, *block) {
+    let held = |block: &u32| match crate::state::kept::holding::merkle_source(facts, *block) {
         Some(MerkleSource::Flat) => true,
         Some(MerkleSource::File(row)) => {
             catalogue.permits(&(merkle.clone(), *row.record().range.blocks().start()), row)

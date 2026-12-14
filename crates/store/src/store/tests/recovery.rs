@@ -1009,12 +1009,7 @@ mod tests {
     fn crash_flush_process(path: std::ffi::OsString) -> ! {
         let point = std::env::var("SHUKUZO_FLUSH_POINT").unwrap();
         let recovery = Recovery::new();
-        let store = recovery
-            .open_pruned(
-                Path::new(&path),
-                if point == "validated" { Some(NonZeroU32::new(1).unwrap()) } else { None },
-            )
-            .unwrap();
+        let store = recovery.open_pruned(Path::new(&path), None).unwrap();
         if point != "creation" {
             recovery.bootstrap(&store).unwrap();
         }
@@ -1044,10 +1039,14 @@ mod tests {
             "requests-create" | "requests-reserve" | "requests-prune" => {
                 let counts = crate::execution::Requests::open(Arc::clone(&store), 1 << 20).unwrap();
                 if point != "requests-create" {
-                    assert!(counts.reserve(b"peer", 61, b"block", &[]).unwrap());
+                    assert!(
+                        counts
+                            .reserve(b"peer", 61, store.head().unwrap().1.as_bytes(), &[])
+                            .unwrap()
+                    );
                 }
                 if point == "requests-prune" {
-                    counts.prune_before(62).unwrap();
+                    counts.retire_state(&store.head().unwrap().1).unwrap();
                 }
                 requests = Some(counts);
             }
@@ -1062,20 +1061,6 @@ mod tests {
                         )
                         .unwrap();
                 }
-            }
-            "validated" => {
-                {
-                    let _writing = store.core.writing.lock();
-                    let write = store.core.db.begin_write().unwrap();
-                    let _ = write
-                        .open_table(crate::execution::EXECUTED)
-                        .unwrap()
-                        .insert(61, 61)
-                        .unwrap();
-                    store.commit_flushed(write, store.core.facts()).unwrap();
-                }
-                store.refresh_validated().unwrap();
-                assert_eq!(store.validated().unwrap(), Some(61));
             }
             "closing" => recovery.import(&store, 0, 2, |_, _| {}),
             _ => panic!("unknown crash point {point}"),
@@ -1134,7 +1119,7 @@ mod tests {
         } else {
             let expected = match point {
                 "creation" => None,
-                "bootstrap" | "validated" | "runtime-preparation" | "runtime-call" => Some(61),
+                "bootstrap" | "runtime-preparation" | "runtime-call" => Some(61),
                 "finality" | "following" | "justification" => Some(62),
                 "closing" => Some(63),
                 _ => unreachable!(),
@@ -1170,14 +1155,6 @@ mod tests {
                         Some(b"justification".as_slice())
                     );
                 }
-                "validated" => assert_eq!(
-                    read.open_table(crate::store::METADATA)
-                        .unwrap()
-                        .get(crate::store::VALIDATED)
-                        .unwrap()
-                        .map(|value| value.value()),
-                    Some(61)
-                ),
                 "following" => assert!(
                     read.open_table(crate::store::blockchain::AUX)
                         .unwrap()
@@ -1308,11 +1285,6 @@ mod tests {
     #[test]
     fn justification_crash_image_opens_without_repair() {
         crash_image("justification");
-    }
-
-    #[test]
-    fn validated_crash_image_opens_without_repair() {
-        crash_image("validated");
     }
 
     #[test]

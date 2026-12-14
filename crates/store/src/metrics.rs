@@ -37,8 +37,6 @@ pub struct Status {
     pub drained: u32,
     /// The block through which closing has applied flat rows.
     pub applied: u32,
-    /// The last block of the contiguous validated execution prefix.
-    pub validated: Option<u32>,
     /// The store's hold on import, none while import admits blocks.
     pub held: Option<crate::ImportHold>,
     /// The states the history keeps, none before the store's first finalized head.
@@ -73,20 +71,19 @@ impl Status {
             commit: published.commit,
             window: published.published.window(store),
             first_state: published.published.committed.and_then(|head| {
-                published.published.states(head.number()).first().map(|range| *range.start())
+                published.published.states(head.number()).map(|range| *range.start())
             }),
             first_complete_block: published.published.complete,
             lowest_block: published.published.lowest,
             drained: published.published.drained(),
             applied: published.published.view.applied,
-            validated: published.published.validated,
             held: store.holding().watch().borrow().clone(),
             history: crate::prune::committed(&published.published, store.pruning().states).map(
                 |kept| History {
                     from: *kept.start(),
                     to: *kept.end(),
                     gap: crate::availability::unkept_in(
-                        &published.published.states(*kept.end()),
+                        published.published.states(*kept.end()).as_slice(),
                         &kept,
                     ),
                 },
@@ -222,7 +219,7 @@ impl Metrics {
         Ok(Self {
             execution: unregistered(
                 "shukuzo_block_execution_seconds",
-                "Time of each Trusted state the client executes a live or historical block over, from `state_at` to its drop: the block's execution, then the root of its changes",
+                "Time of each Trusted state the client executes a block over, from `state_at` to its drop: the block's execution, then the root of its changes",
             )?,
             commit: unregistered(
                 "shukuzo_block_commit_seconds",
@@ -643,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_execution_time_counts_only_trusted_state_lifetimes() {
+    fn execution_time_counts_only_trusted_state_lifetimes() {
         let directory = tempfile::tempdir().unwrap();
         let registry = Registry::new();
         let (chain, storage) = crate::chain::Request::new(
@@ -673,14 +670,12 @@ mod tests {
             .unwrap();
         let _ = store
             .bootstrap(
-                crate::genesis::rows(storage.clone(), sp_storage::StateVersion::V1).map(Ok),
+                crate::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
                 finalized.header(),
                 finalized.justification(),
                 None,
             )
             .unwrap();
-        let execution =
-            crate::execution::Backend::genesis(std::sync::Arc::clone(&store), &storage).unwrap();
         let count = || {
             registry
                 .gather()
@@ -693,14 +688,14 @@ mod tests {
         };
         let hash = store.chain().genesis_hash();
         let initial = count();
-        let state = execution.state_at(hash, TrieCacheContext::Trusted).unwrap();
+        let state = store.state_at(hash, TrieCacheContext::Trusted).unwrap();
         let (root, _) = state.storage_root(core::iter::empty(), sp_storage::StateVersion::V1);
         assert_eq!(root, *state.root());
         assert_eq!(count(), initial);
         drop(state);
         assert_eq!(count(), initial + 1);
 
-        let state = execution.state_at(hash, TrieCacheContext::Untrusted).unwrap();
+        let state = store.state_at(hash, TrieCacheContext::Untrusted).unwrap();
         drop(state);
         assert_eq!(count(), initial + 1);
 
@@ -950,5 +945,35 @@ mod tests {
             .collect();
         assert!(legacy.is_empty(), "{legacy:?}");
         drop(store);
+    }
+    #[test]
+    fn flush_times_follow_database_files() {
+        let (_directory, store) = crate::store::tests::history::starting();
+        let writes = store.core().writes.clone();
+        let registry = Registry::new();
+        writes.register(&registry).unwrap();
+        let head = writes.flush.get_sample_count();
+        let requests =
+            crate::execution::Requests::open(std::sync::Arc::clone(&store), 1 << 20).unwrap();
+        let samples = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.get_name() == "shukuzo_flush_seconds")
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                let file = metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.get_name() == "file")
+                    .expect("flush histogram must name its database");
+                (file.get_value().to_owned(), metric.get_histogram().get_sample_count())
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(samples["database"], head);
+        assert_eq!(samples["state_requests"], 1);
+        assert!(!samples.contains_key("execution"));
+        drop(requests);
     }
 }

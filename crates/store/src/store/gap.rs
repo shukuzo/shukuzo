@@ -319,9 +319,7 @@ impl crate::store::Published {
 }
 
 impl Window {
-    /// The lowest block whose ancestry the history keeps with its body: the first whose state
-    /// or body it keeps. Backfill fetches down to it, and a state it executes reads the bodies
-    /// from its own first block.
+    /// The lowest block whose state or body the history keeps.
     pub fn floor(self) -> u32 {
         self.start.min(self.bodies)
     }
@@ -634,40 +632,6 @@ impl Store {
         Ok(received)
     }
 
-    pub(crate) fn finality_validated_from(
-        &self,
-        published: &crate::store::Committed,
-        floor: u32,
-    ) -> Result<Option<u32>, StoreError> {
-        self.finality_result_from(published, floor).map(|(through, _)| through)
-    }
-
-    pub(crate) fn finality_result_from(
-        &self,
-        published: &crate::store::Committed,
-        floor: u32,
-    ) -> Result<(Option<u32>, Option<Arc<Sets>>), StoreError> {
-        let read = &published.read;
-        let first = self.chain().first_hard_fork().1;
-        if floor > first
-            || crate::store::metadata_row(
-                &read.open_table(crate::store::METADATA)?,
-                crate::store::LOWEST,
-            )?
-            .is_none_or(|lowest| lowest > first)
-        {
-            return Ok((None, None));
-        }
-        match self.derive_sets_from(&std::collections::BTreeMap::new(), published, floor)? {
-            Derived::Complete { sets, kept: _ } => {
-                Ok((crate::store::resume(read)?.committed.map(|head| head.number()), Some(sets)))
-            }
-            Derived::Required { number, kept: _, changes: _ } => {
-                Ok((number.checked_sub(1).filter(|number| *number >= first), None))
-            }
-        }
-    }
-
     /// The authority set changes the store verified itself (`AUTHORITY_SET_CHANGES`), each
     /// `(set id, last block it finalizes)` as GRANDPA's set-change list records them, in
     /// ascending order.
@@ -921,8 +885,7 @@ impl Store {
             self,
             written,
             Some(&revisions),
-            None,
-            |transaction, next, file_rows, rows, metadata, _| {
+            |transaction, next, file_rows, rows, metadata| {
                 if metadata.get(crate::store::LOWEST)?.map(|row| row.value()) != Some(origin.number)
                 {
                     return Err(StoreError::AncestryMismatch);
@@ -973,7 +936,7 @@ impl Store {
         let files = read.open_table(crate::store::FILES)?;
         let written = self.write_body_rows(&files, &ordered, ceiling)?;
         drop((files, read));
-        if !crate::close::gap::record(self, written, None, None, |_, _, _, _, _, _| Ok(()))? {
+        if !crate::close::gap::record(self, written, None, |_, _, _, _, _| Ok(()))? {
             return Err(StoreError::AncestryMismatch);
         }
         self.progress.notify();
@@ -1184,6 +1147,9 @@ fn body_row(
 
 /// The pinned files of a run of blocks, each with the block it starts at.
 type Pins = Vec<(u32, crate::pin::Pin<'static>)>;
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod testing;
 
 #[cfg(test)]
 mod tests {
@@ -1550,18 +1516,7 @@ mod tests {
             headers[..1000].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
         )
         .unwrap();
-        {
-            let write = store.core.db.begin_write().unwrap();
-            let _ = write.open_table(crate::execution::EXECUTED).unwrap().insert(0, 1000).unwrap();
-            store.commit_unfinalized(write).unwrap();
-        }
-        assert_eq!(store.history_trust().unwrap(), crate::execution::Trust::Fold { through: 198 });
-        store.refresh_validated().unwrap();
-        assert_eq!(
-            store.validated().unwrap(),
-            None,
-            "executed history still waits for the enactment proof"
-        );
+        assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(198));
         assert_eq!(
             store
                 .core
@@ -1596,12 +1551,7 @@ mod tests {
         );
         assert_eq!(crate::probe::tests::counted(crate::probe::Site::FinalityPointRead), 5);
         assert_eq!(store.set_changes().unwrap(), [(0, 199)]);
-        store.refresh_validated().unwrap();
-        assert_eq!(
-            store.validated().unwrap(),
-            Some(1000),
-            "the proof releases the recorded prefix without execution"
-        );
+        assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(1000));
 
         drop(store);
         let (store, _) = open();

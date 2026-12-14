@@ -194,7 +194,6 @@ fn every_event_states_its_fields() {
         event::Opening::Archive.emit();
         event::Settling::Recovering.emit();
         event::Settling::Finishing { from: 1023, to: 2047 }.emit();
-        event::Settling::Validating.emit();
         event::Deriving::default()
             .announce(&(4096..=8191), crate::informant::Moment::now().instant);
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
@@ -208,20 +207,7 @@ fn every_event_states_its_fields() {
         event::Warp::State { bytes: 3_435_973_837, ms: 343_000 }.emit();
         event::Blocks::Imported { block: 12, hash: "0x8c1f", finalized: 10 }.emit();
         event::Blocks::Reorg { block: 13, hash: "0x44e1", replaces: "0x90bd", ancestor: 12 }.emit();
-        event::Execution::Restart { from: 1023, to: 2047 }.emit();
-        event::Execution::Unsaved { at: 1023, to: 2047 }.emit();
-        event::Execution::Retired { at: 1023 }.emit();
         event::Warning::Descriptors { error: &error }.emit();
-        event::Warning::Discarded {
-            path: "/data/store/executions/0-1",
-            cause: "database file is empty",
-        }
-        .emit();
-        event::Warning::Damaged {
-            error: "execution checkpoint /data/store/executions/0-1/state.redb is damaged: \
-                    database file is empty; the next start discards and recomputes it",
-        }
-        .emit();
         event::Warning::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
         event::Ending::Waiting { tasks: "closing", closing: Some((1023, 2047)), seconds: 59 }
             .emit();
@@ -240,7 +226,6 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::store: Pruning archive=\"archive-canonical\"",
             " INFO shukuzo::store: Recovering",
             " INFO shukuzo::store: Finishing from=1023 to=2047",
-            " INFO shukuzo::store: Validating",
             " INFO shukuzo::store: Deriving block=4096 to=8191",
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",
@@ -253,12 +238,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::sync: Warp phase=\"state imported\" bytes=3435973837 ms=343000",
             " INFO shukuzo::import: Imported block=12 hash=\"0x8c1f\" finalized=10",
             " INFO shukuzo::import: Reorg block=13 hash=\"0x44e1\" replaces=\"0x90bd\" ancestor=12",
-            "DEBUG shukuzo::sync: Execution resumed=1023 to=2047",
-            "DEBUG shukuzo::sync: Execution saved=1023 to=2047",
-            "DEBUG shukuzo::sync: Execution discarded=1023",
             " WARN shukuzo::node: Descriptors error=setrlimit refused",
-            " WARN shukuzo::sync: Checkpoint discarded=\"/data/store/executions/0-1\" cause=\"database file is empty\" recomputing=true",
-            " WARN shukuzo::store: Checkpoint error=\"execution checkpoint /data/store/executions/0-1/state.redb is damaged: database file is empty; the next start discards and recomputes it\"",
             " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
             " INFO shukuzo::node: Waiting tasks=\"closing\" from=1023 to=2047 seconds=59",
             " WARN shukuzo::node: Waiting held=\"closing\"",

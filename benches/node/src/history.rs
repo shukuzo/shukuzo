@@ -1,34 +1,21 @@
-//! Historical execution through the public importer; its floor prepares the same runtime block
-//! through an SDK client. Import at a file boundary also records its range. Explicit recording
-//! before that boundary is beside direct writes of its output bytes, excluding encoding, catalogue
-//! and scratch transactions. The pre-boundary case has backfilled bodies without state history;
-//! the other cases reuse it.
+//! Prepare authenticated history for serving and backfill.
 use core::num::NonZeroU32;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use shukuzo_core::block::Block;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_node::{execution, service};
+use shukuzo_node::service;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::testing::persisted;
 use shukuzo_test_support::{generated, history, justification, spec};
 use shukuzo_test_utils::bench;
-use sp_api::{ApiExt as _, Core as _, ProvideRuntimeApi as _};
-use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
-use sp_core::traits::CallContext;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
-
-use crate::network;
 
 const LAST: u32 = 130;
 const BLOCKS_PER_FILE: u32 = 64;
@@ -142,7 +129,7 @@ pub(crate) fn run() {
         store.close_all().unwrap();
         prepared.push((store, directory));
     });
-    let (store, directory) = prepared.pop().unwrap();
+    let (store, _directory) = prepared.pop().unwrap();
     drop(prepared);
     let closed = store.closed();
     drop(store);
@@ -191,161 +178,10 @@ pub(crate) fn run() {
         store.close_all().unwrap();
         prepared.push((store, directory));
     });
-    let (store, backfilled) = prepared.pop().unwrap();
+    let (store, _backfilled) = prepared.pop().unwrap();
     drop(prepared);
     assert_eq!(store.lowest_block().unwrap(), Some(headers[0].clone()));
     drop(store);
-    for (place, number, source) in [
-        ("at the first block", 1, directory.path()),
-        ("after 15 blocks", 16, directory.path()),
-        ("before a file boundary", BLOCKS_PER_FILE - 2, backfilled.path()),
-        ("at a file boundary", BLOCKS_PER_FILE - 1, directory.path()),
-        ("at the head", LAST, directory.path()),
-    ] {
-        let mut contexts = Vec::new();
-        bench::bench(&format!("prepare historical parent {place}"), 2, || {
-            let local = shukuzo_test_utils::directory::scratch();
-            shukuzo_test_utils::directory::copy(&source.join("state"), &local.path().join("state"));
-            let store = Store::open(
-                &local.path().join("state"),
-                chain.clone(),
-                Some(Pruning::default()),
-                shukuzo_store::Resources {
-                    hasher: shukuzo_store::SeedableRandomState::fixed(),
-                    effects: shukuzo_store::sync::issue,
-                    budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-                },
-                None,
-                &shukuzo_store::testing::RANDOMNESS,
-            )
-            .unwrap();
-            let config = network::configuration(&document, local.path(), &runtime);
-            let client_config = service::client_config(&config, store.chain());
-            let backend =
-                shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-            let recording = execution::Import::new(
-                client_config.clone(),
-                &store,
-                Arc::clone(&backend),
-                service::EXECUTION_CACHE_BYTES,
-            )
-            .unwrap();
-            for number in 1..number {
-                assert!(execution::worker::import(&store, &recording, number).unwrap());
-            }
-            contexts.push((recording, client_config, backend, store, local));
-        });
-        let mut native = contexts[..2].iter();
-        bench::bench(&format!("execute one historical block {place}"), 1, || {
-            let (recording, _, _, store, _) = native.next().unwrap();
-            assert!(execution::worker::import(store, recording, number).unwrap());
-        });
-        let header = &headers[number as usize];
-        for (_, _, backend, _, _) in &contexts[..2] {
-            assert_eq!(backend.blockchain().info().best_number, number);
-            assert_eq!(backend.blockchain().info().best_hash, header.hash());
-            let state = backend
-                .state_at(header.hash(), sc_client_api::TrieCacheContext::Untrusted)
-                .unwrap();
-            assert_eq!(state.storage(b"executed").unwrap(), Some(number.to_le_bytes().to_vec()),);
-            let (root, _) = state.storage_root(core::iter::empty(), StateVersion::V1);
-            assert_eq!(root, header.state_root);
-        }
-        let (_, client_config, backend, store, _) = &contexts[2];
-        let client = floor(client_config, store, backend);
-        let mut pre_seal = header.clone();
-        let Some(DigestItem::Seal(engine, _)) = pre_seal.digest.pop() else {
-            panic!("an Aura seal");
-        };
-        assert_eq!(engine, sp_consensus_aura::AURA_ENGINE_ID);
-        let block = Block { header: pre_seal, extrinsics: Vec::new() };
-        let state = backend
-            .state_at(header.parent_hash, sc_client_api::TrieCacheContext::Untrusted)
-            .unwrap();
-        let expected = vec![(b"executed".to_vec(), Some(number.to_le_bytes().to_vec()))];
-        bench::bench(&format!("prepare the same runtime block {place}"), 100, || {
-            let mut api = client.runtime_api();
-            api.set_call_context(CallContext::Onchain);
-            api.execute_block(header.parent_hash, block.clone()).unwrap();
-            let changes = api.into_storage_changes(&state, header.parent_hash).unwrap();
-            assert_eq!(changes.main_storage_changes, expected);
-            assert_eq!(changes.transaction_storage_root, header.state_root);
-            changes
-        });
-        if number == BLOCKS_PER_FILE - 2 {
-            let directory = contexts[1].4.path().join("state");
-            let before = persisted::names(&directory);
-            let mut pending = contexts[..2].iter();
-            bench::bench(
-                &format!("record historical range through block {number} and checkpoint"),
-                1,
-                || {
-                    let (recording, _, _, _, _) = pending.next().unwrap();
-                    recording.progress().record().unwrap();
-                },
-            );
-            let files = persisted::produced(&directory, &before);
-            assert_ne!(files, []);
-            let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
-            let directories: Vec<_> = (0..2).map(|_| bench::store_directory()).collect();
-            let mut pending = directories.iter();
-            bench::bench(
-                &format!(
-                    "write the historical range's {} files and {bytes} bytes directly",
-                    files.len()
-                ),
-                1,
-                || persisted::write(pending.next().unwrap().path(), &files),
-            );
-            for directory in &directories {
-                for (name, bytes) in &files {
-                    assert_eq!(std::fs::read(directory.path().join(name)).unwrap(), *bytes);
-                }
-            }
-            for (_, _, backend, _, _) in &contexts[..2] {
-                assert_eq!(backend.blockchain().info().best_hash, header.hash());
-            }
-        }
-    }
-}
-
-/// An SDK client over the execution `backend`, for the floor that runs the runtime alone.
-fn floor(
-    client_config: &sc_service::ClientConfig<Block>,
-    store: &Store,
-    backend: &Arc<shukuzo_store::execution::Backend>,
-) -> service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor> {
-    let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
-        sp_storage::Storage::default(),
-        false,
-        Arc::clone(backend),
-        store.chain().executor().clone(),
-    )
-    .unwrap();
-    let executor = store.chain().executor().clone();
-    let extensions = sc_client_api::execution_extensions::ExecutionExtensions::new(
-        None,
-        Arc::new(executor.clone()),
-    );
-    let call = sc_service::client::LocalCallExecutor::new(
-        Arc::clone(backend),
-        executor,
-        client_config.clone(),
-        extensions,
-    )
-    .unwrap();
-    sc_service::client::Client::new(
-        Arc::clone(backend),
-        call,
-        Box::new(sp_core::testing::TaskExecutor::new()),
-        genesis,
-        store.chain().fork_blocks().clone(),
-        store.chain().bad_blocks().clone(),
-        None,
-        None,
-        client_config.clone(),
-    )
-    .unwrap()
 }
 
 fn code() -> Vec<u8> {

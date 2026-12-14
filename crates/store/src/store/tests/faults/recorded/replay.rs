@@ -512,33 +512,18 @@ fn a_replay_queued_behind_the_removal_claim_reads_the_new_floor() {
 }
 
 #[test]
-fn a_finalized_warp_parent_is_private_only_after_validation_reaches_it() {
+fn only_a_child_above_the_start_has_a_private_predecessor() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (boundary, store) = boundary(directory.path(), ReplayCut::Snapshot);
-    let core = store.core();
-    let write = core.db.begin_write().unwrap();
-    let mut metadata = write.open_table(crate::store::METADATA).unwrap();
-    let _ = metadata.insert(crate::store::FIRST_KEPT, boundary.child.number).unwrap();
-    let _ = metadata.insert(crate::store::COMPLETE, boundary.child.number).unwrap();
-    let _ = metadata.insert(crate::store::VALIDATED, boundary.parent.number - 1).unwrap();
-    drop(metadata);
-    store.commit_flushed(write, core.facts()).unwrap();
-    let published = core.published.load_full();
+    assert!(store.replay_parent(&boundary.chain.headers[0]).unwrap().is_none());
+    store.record_first_kept_test(boundary.child.number).unwrap();
+    assert_eq!(store.prune().unwrap(), Some(boundary.child.number));
+    let published = store.core().published.load_full();
     assert_eq!(
         published.finalized_number(&boundary.parent.hash()).unwrap(),
         Some(boundary.parent.number)
     );
     assert!(published.holding(boundary.child.number).state().is_some());
-    assert!(store.replay_parent(&boundary.child).unwrap().is_none());
-    drop(published);
-    assert_eq!(store.prune().unwrap(), Some(boundary.child.number));
-
-    let write = core.db.begin_write().unwrap();
-    let _ = write
-        .open_table(crate::store::METADATA)
-        .unwrap()
-        .insert(crate::store::VALIDATED, boundary.parent.number)
-        .unwrap();
-    store.commit_flushed(write, core.facts()).unwrap();
+    assert!(published.holding(boundary.parent.number).state().is_none());
     assert_replay_image(&store, &boundary);
 }

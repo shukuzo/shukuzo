@@ -64,7 +64,6 @@ impl Node {
                 crate::rpc::rpc_listeners(&config),
                 config,
                 partial,
-                None,
                 &service::Moment::now(),
             )
             .map_err(|failure| failure.error)

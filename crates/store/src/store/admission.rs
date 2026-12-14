@@ -14,7 +14,6 @@ use sp_core::H256;
 
 use redb::{
     ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableDefinition,
-    TableHandle as _,
 };
 
 use crate::StoreError;
@@ -64,8 +63,6 @@ pub(crate) struct Existing {
     pub chain: Persisted,
     pub pruning: Pruning,
     pub files: Files,
-    /// The damaged execution checkpoints, which the execution discards when it starts.
-    pub damaged: Vec<StoreError>,
 }
 
 const _: () = assert!(
@@ -75,10 +72,9 @@ const _: () = assert!(
             + size_of::<u32>()
             + size_of::<Persisted>()
             + size_of::<Pruning>()
-            + size_of::<Files>()
-            + size_of::<Vec<StoreError>>())
+            + size_of::<Files>())
         .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its two databases, read, version, chain identity, pruning, files and damaged checkpoints",
+    "an admitted store is its two databases, read, version, chain identity, pruning and files",
 );
 
 /// The file catalogue as the one pass of admission over the file tables read it.
@@ -334,8 +330,8 @@ fn existing(
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
-    let damaged = crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { db, state, read, version, chain, pruning, files, damaged })
+    crate::execution::admit_directory(directory, roots)?;
+    Ok(Existing { db, state, read, version, chain, pruning, files })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
@@ -436,49 +432,43 @@ fn kept_files(
         Some(row) => row.value().0,
         None => 0,
     };
-    for table in [store::RAW_FILES, store::RAW_PENDING] {
-        let kept = table.name() == store::RAW_FILES.name();
-        for row in read.open_table(table)?.iter()? {
-            let (key, record) = row?;
-            let (encoded, first) = key.value();
-            let (kind, revision) = catalogue_kind(encoded)?;
-            // reason: no read names an earlier revision's records, which the node's open retires.
-            if revision == Some(LEGACY_INDEX_VERSION) {
-                files.legacy = true;
-                continue;
-            }
-            let file::RecordOf { file, range, crc, writes } =
-                store::catalogue_record(record.value())?;
-            let writes = file::LogicalWrites::decode_all(&mut &*writes)?;
-            if range.blocks().is_empty() {
-                return Err(StoreError::InvalidExtent);
-            }
-            let region = file::domain(&kind, &range);
-            let binding = packed_binding(directory, &mut packed, &file, crc, chain)?;
-            let physical = binding.domain();
-            let covered = physical.first <= region.first && region.last <= physical.last;
-            if binding.kind != file::packed::Kind::of(&kind)
-                || !covered
-                || *range.blocks().start() != first
-            {
-                return Err(StoreError::MalformedFile { file });
-            }
-            let journal = kept && kind == Kind::Chain(file::Chain::Merkle);
-            let unapplied = applied < first && first <= drained;
-            if journal
-                && unapplied
-                && let Range::Segment(blocks) = &range
-            {
-                let _ = journals.insert(first, *blocks.end());
-            }
-            if kept {
-                files.kept.push(Filed {
-                    key: (kind, first),
-                    tag: encoded.first().copied(),
-                    record: file::Record { file, range, crc, writes },
-                });
-            }
+    for row in read.open_table(store::RAW_FILES)?.iter()? {
+        let (key, record) = row?;
+        let (encoded, first) = key.value();
+        let (kind, revision) = catalogue_kind(encoded)?;
+        // reason: no read names an earlier revision's records, which the node's open retires.
+        if revision == Some(LEGACY_INDEX_VERSION) {
+            files.legacy = true;
+            continue;
         }
+        let file::RecordOf { file, range, crc, writes } = store::catalogue_record(record.value())?;
+        let writes = file::LogicalWrites::decode_all(&mut &*writes)?;
+        if range.blocks().is_empty() {
+            return Err(StoreError::InvalidExtent);
+        }
+        let region = file::domain(&kind, &range);
+        let binding = packed_binding(directory, &mut packed, &file, crc, chain)?;
+        let physical = binding.domain();
+        let covered = physical.first <= region.first && region.last <= physical.last;
+        if binding.kind != file::packed::Kind::of(&kind)
+            || !covered
+            || *range.blocks().start() != first
+        {
+            return Err(StoreError::MalformedFile { file });
+        }
+        let journal = kind == Kind::Chain(file::Chain::Merkle);
+        let unapplied = applied < first && first <= drained;
+        if journal
+            && unapplied
+            && let Range::Segment(blocks) = &range
+        {
+            let _ = journals.insert(first, *blocks.end());
+        }
+        files.kept.push(Filed {
+            key: (kind, first),
+            tag: encoded.first().copied(),
+            record: file::Record { file, range, crc, writes },
+        });
     }
     for row in read.open_table(store::RAW_REPLAY_FILES)?.iter()? {
         let (key, hash) = row?;
@@ -595,9 +585,8 @@ pub(crate) fn retire_derived_records(
 ) -> Result<(), StoreError> {
     let write = db.begin_write()?;
     let files = retire_from(&write, store::RAW_FILES)?;
-    let pending = retire_from(&write, store::RAW_PENDING)?;
     let replay = retire_from(&write, store::RAW_REPLAY_FILES)?;
-    if files || pending || replay {
+    if files || replay {
         store::catalogue_changed(&mut write.open_table(store::CATALOGUE_REVISION)?)?;
         crate::sync::commit(write, writes)?;
     }

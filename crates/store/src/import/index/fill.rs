@@ -109,14 +109,11 @@ impl Closed {
         self.indices.get(one.index).ok_or(StoreError::UnknownIndex { block: *one.blocks.start() })
     }
 
-    /// The files closing wants of these blocks that the catalogue lacks, leaving out the blocks
-    /// below the kept history, the changes whose first parent state pruning retired, and the
-    /// blocks validation has not reached.
+    /// Files missing from the retained history, excluding changes whose parent was pruned.
     fn missing(&self, store: &Store) -> Result<Vec<Missing<'_>>, StoreError> {
         let published = store.core().published.load_full();
         let catalogue = &published.published.catalogue;
         let floor = published.published.first_kept;
-        let unvalidated = published.published.unvalidated.as_ref();
         let (first, closed) = self.blocks.clone().into_inner();
         let mut wanted = Vec::new();
         for occurrence in Occurrence::ALL {
@@ -137,7 +134,7 @@ impl Closed {
         }
         let mut missing = Vec::new();
         let point = self.history;
-        if first == point && !unreached(unvalidated, &(point..=point)) {
+        if first == point {
             for (index, sources) in &self.indices {
                 let physical = Occurrence::Keys.entry(index)?;
                 let snapshot = Kind::Storage(file::Storage::Snapshot(physical));
@@ -151,9 +148,7 @@ impl Closed {
         }
         for request in close::missing_indices(wanted, catalogue)? {
             let blocks = request.blocks();
-            if blocks.start().checked_sub(1).is_none_or(|parent| parent >= floor)
-                && !unreached(unvalidated, blocks)
-            {
+            if blocks.start().checked_sub(1).is_none_or(|parent| parent >= floor) {
                 let (index, occurrence) = (request.index(), request.occurrence());
                 missing.push(Missing { index, occurrence, blocks: blocks.clone() });
             }
@@ -179,11 +174,6 @@ fn unit(block: u32, blocks_per_file: u32) -> RangeInclusive<u32> {
     start.max(1)..=start.saturating_add(blocks_per_file - 1)
 }
 
-/// Whether `blocks` meet the blocks validation has not reached.
-fn unreached(unvalidated: Option<&RangeInclusive<u32>>, blocks: &RangeInclusive<u32>) -> bool {
-    unvalidated.is_some_and(|gap| gap.start() <= blocks.end() && blocks.start() <= gap.end())
-}
-
 /// The block where kept history starts in `published`, the first history point or the pruning
 /// floor above it, and the first block closing has not closed, or `None` before a history point.
 fn kept(store: &Store, published: &Committed) -> Result<Option<(u32, u32)>, StoreError> {
@@ -194,7 +184,8 @@ fn kept(store: &Store, published: &Committed) -> Result<Option<(u32, u32)>, Stor
     else {
         return Ok(None);
     };
-    Ok(Some((point.max(published.published.first_kept), origin.changes())))
+    let Some(start) = published.published.complete else { return Ok(None) };
+    Ok(Some((point.max(start).max(published.published.first_kept), origin.changes())))
 }
 
 /// The first block the fill after an upgrade has not reached in `published`, `None` once it has
@@ -453,7 +444,6 @@ fn derived(
         let builders = close::run_builders(&writing, &wanted, &lease)?;
         runs(store, closed, &wanted, &builders, None)?;
         let state = store.state()?;
-        let backing = close::Backing::applied(&state)?;
         let published = store.core().published.load_full();
         // A declaration the typing starts with began before these blocks, as the closing that
         // typed from their parent saw it.
@@ -463,7 +453,7 @@ fn derived(
         let indexing = close::Indexing {
             writing: &writing,
             published: &published,
-            backing: &backing,
+            state: &state,
             range: unit,
             starts: &starts,
             indices: &indices,
@@ -491,7 +481,7 @@ fn publish(store: &Store, written: Vec<close::Replacement>) -> Result<(), StoreE
     if written.is_empty() {
         return Ok(());
     }
-    if !close::gap::record(store, written, None, None, |_, _, _, _, _, _| Ok(()))? {
+    if !close::gap::record(store, written, None, |_, _, _, _, _| Ok(()))? {
         return Err(StoreError::CatalogueMismatch);
     }
     Ok(())
@@ -503,7 +493,7 @@ fn record(
     written: Vec<close::Replacement>,
     unfilled: Option<u32>,
 ) -> Result<(), StoreError> {
-    if !close::gap::record(store, written, None, None, |_, _, _, _, metadata, _| {
+    if !close::gap::record(store, written, None, |_, _, _, _, metadata| {
         crate::store::write_metadata(metadata, crate::store::UNFILLED, unfilled)
     })? {
         return Err(StoreError::CatalogueMismatch);

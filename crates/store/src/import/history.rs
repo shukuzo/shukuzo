@@ -33,9 +33,9 @@ pub struct History {
     origin: Option<close::HistoryStart>,
     /// The blocks through the head whose state the capture's publication keeps
     /// ([`crate::store::Published::states`]): every storage entry is kept at each of them.
-    states: Vec<RangeInclusive<u32>>,
-    /// One write interval per state component. An imported seed can hold only state.
-    writes: Vec<RangeInclusive<u32>>,
+    states: Option<RangeInclusive<u32>>,
+    /// The imported starting state can precede the first retained write.
+    writes: Option<RangeInclusive<u32>>,
     first: Option<u32>,
     rows: parking_lot::Mutex<Option<Arc<Rows>>>,
     body_source: Arc<crate::import::blocks::Blocks>,
@@ -362,7 +362,7 @@ fn keep_input(
 fn finish(
     capture: &Capture<'_>,
     pinned: Pinned,
-    mut charge: shukuzo_core::memory::Charge,
+    charge: shukuzo_core::memory::Charge,
 ) -> Result<History, StoreError> {
     let Capture { view, head, budget, lookups: _ } = *capture;
     let store = view.store();
@@ -371,12 +371,6 @@ fn finish(
         pinned;
     let metadata = published.metadata()?;
     let states = published.published.states(head.header().number);
-    let mut writes = Vec::new();
-    charge.reserve(&mut writes, states.len())?;
-    for range in &states {
-        let first = published.published.first_write(*range.end()).max(*range.start());
-        writes.push(first..=*range.end());
-    }
     // reason: the body source lives as long as the capture and owns its hold.
     let mut body_source =
         crate::import::blocks::capture_view(view, head, blocks.clone(), hold, budget)?;
@@ -402,7 +396,7 @@ fn finish(
         entries,
         origin,
         states,
-        writes,
+        writes: published.published.writes(head.header().number),
         first: first_point,
         rows: parking_lot::Mutex::new(None),
         body_source: Arc::new(body_source),
@@ -415,6 +409,11 @@ fn finish(
 }
 
 impl History {
+    /// The retained write interval, empty where only a starting state is kept.
+    pub fn writes(&self) -> &[RangeInclusive<u32>] {
+        self.writes.as_slice()
+    }
+
     pub(crate) fn core(&self) -> &Arc<crate::store::Core> {
         &self.core
     }
@@ -466,7 +465,7 @@ impl History {
             &self.core,
             &self.sources,
             blocks,
-            &self.states,
+            self.states.as_slice(),
             requested,
             (self.head.header().number, self.origin),
             budget,
@@ -694,7 +693,7 @@ impl History {
         let rows = if matches!(entry, Entry::Extrinsics) {
             self.body_rows(through, budget)?
         } else {
-            availability::require_kept(&self.states, &through)?;
+            availability::require_kept(self.states.as_slice(), &through)?;
             let mut working = crate::import::charge(budget, 0)?;
             let requested = availability::entries([entry], &mut working)?;
             let rows = self.select(&requested, through, &requested, budget)?;
@@ -1013,13 +1012,13 @@ impl History {
         // reason: two cases: within the first block's interval the snapshot of the state before
         // it is the predecessor; at the base of an interval the snapshot taken exactly at the
         // block is the first state.
-        let base = crate::state::kept::base(facts, *blocks.start());
+        let base = facts.complete;
         let selected = blocks
             .start()
             .checked_sub(1)
             .filter(|before| base.is_none_or(|base| base <= *before))
             .and_then(|before| {
-                crate::state::kept::source(facts, catalogue, entry, before)
+                crate::state::kept::holding::source(facts, catalogue, entry, before)
                     .snapshot()
                     .filter(|snapshot| snapshot.key.1 >= lower)
             })
@@ -1171,11 +1170,6 @@ impl History {
         self.sources.published.kept_from(block)
     }
 
-    /// One write interval per state component, empty where only a seed is kept.
-    pub fn writes(&self) -> &[RangeInclusive<u32>] {
-        &self.writes
-    }
-
     /// The blocks of `blocks` at which the capture keeps `entry`, ascending and disjoint:
     /// for a storage entry or an index those whose state the store keeps, for bodies those the
     /// capture holds them at.
@@ -1228,7 +1222,7 @@ impl History {
         availability::selection::held(
             &self.chain,
             &self.sources.published,
-            &self.states,
+            self.states.as_slice(),
             self.origin,
             entry,
             blocks,
@@ -1290,7 +1284,7 @@ impl History {
         let mut rows = self.select(requested, blocks, entries, budget)?;
         availability::window(
             &mut rows,
-            &self.sources.published,
+            self.states.as_ref(),
             self.body_source.body_floor(),
             through,
         )?;

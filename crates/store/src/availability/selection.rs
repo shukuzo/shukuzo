@@ -40,13 +40,13 @@ pub(crate) fn files(
             continue;
         }
         let facts = &published.published;
-        let anchor = kept::bounded(facts, catalogue.latest(entry, from), from);
+        let anchor = kept::holding::bounded(facts, catalogue.latest(entry, from), from);
         let Some(at) = anchor.boundary() else { continue };
         start = start.min(at);
         // Keep an older write seed without widening the statement's visible range.
         if seed < at
             && let Some(previous) =
-                kept::bounded(facts, catalogue.latest(entry, seed), seed).boundary()
+                kept::holding::bounded(facts, catalogue.latest(entry, seed), seed).boundary()
         {
             physical = physical.min(previous);
         }
@@ -107,7 +107,7 @@ impl Input<'_> {
         let mut floor = if contains(states, start) {
             start
         } else {
-            kept::floor(&self.facts.catalogue, self.entry, start)
+            kept::holding::floor(&self.facts.catalogue, self.entry, start)
         };
         for state in states {
             let Some(part) = self.component(state, blocks, Provenance::Applied)? else { continue };
@@ -119,7 +119,6 @@ impl Input<'_> {
             }
             match part.seed {
                 Seed::Empty(base) => {
-                    // Adjacent held ranges can meet before validation reaches the warp state.
                     let from = base.max(*state.start());
                     floor = floor.min(from);
                     if !child {
@@ -303,8 +302,7 @@ pub(crate) fn project(
         rows.push(at, available, absent, available_charge, absent_charge)?;
     }
     let tables = crate::finality::HeaderTables { blocks: published.blocks()?, published: facts };
-    super::add_closed_bodies(&mut rows, tables, through, blocks, requested)?;
-    super::bound(&mut rows, facts, end)?;
+    availability::add_closed_bodies(&mut rows, tables, through, blocks, requested)?;
     Ok(rows)
 }
 
@@ -413,11 +411,11 @@ pub(crate) fn filed_covers(
     blocks: &RangeInclusive<u32>,
 ) -> Result<bool, StoreError> {
     let (first, last) = (*blocks.start(), *blocks.end());
-    let Some(snapshot) = kept::latest(&facts.catalogue, entry, first) else {
+    let Some(snapshot) = kept::holding::latest(&facts.catalogue, entry, first) else {
         return Ok(false);
     };
     let mut through = snapshot.key.1;
-    if facts.unvalidated.as_ref().is_some_and(|gap| *gap.start() <= last && through <= *gap.end()) {
+    if facts.complete.is_none_or(|start| through < start) {
         return Ok(false);
     }
     let changes = Storage::Changes(entry.clone());

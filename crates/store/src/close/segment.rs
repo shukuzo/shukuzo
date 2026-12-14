@@ -1,13 +1,14 @@
-//! Small closes: the kept segments of one drained generation or one execution interval.
+//! Small closes of drained generations.
+
+use std::sync::Arc;
+
+use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
 
 use crate::changes::Changes;
-use crate::close::{Encoded, Flush, Written, snapshot};
+use crate::close::{Encoded, Written, snapshot};
 use crate::file::{self, Chain, Kind, Range, Storage, raw};
 use crate::generation::{self, KeyRef};
 use crate::{Store, StoreError};
-use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
-use std::path::Path;
-use std::sync::Arc;
 
 /// One storage row of a segment: its key within its entry, its block and its value.
 pub(crate) struct Row<'changes> {
@@ -269,14 +270,12 @@ fn region<'packed>(
     Ok((packed, facts, count))
 }
 
-/// Writes the segments of `blocks` into `directory`: one packed Changes file holding a region of
+/// Writes the segments of the blocks into one packed Changes file holding a region of
 /// each entry they write, and one Merkle file whose rows at the block before `blocks` are
 /// `parent`, the preceding block's values, then each block's Merkle changes. Each file reaches
-/// stable storage as `flush` says; none of them is recorded.
+/// stable storage before its caller records it.
 pub(crate) fn write(
     store: &Store,
-    directory: &Path,
-    flush: Flush,
     blocks: &[Arc<Changes>],
     parent: &MerkleValues,
 ) -> Result<Vec<Written>, StoreError> {
@@ -292,10 +291,8 @@ pub(crate) fn write(
     let writing = super::Writing::new(store)?;
     let mut encoded = Vec::new();
     let mut logical = Vec::new();
-    let changes_output = super::write_kind_in(
+    let changes_output = crate::close::write_kind(
         &writing,
-        directory,
-        flush,
         &file::packed::Binding { chain, kind: file::packed::Kind::Changes, range: range.clone() },
         |packed| {
             entries(blocks, packed, |packed, entry, runs| {
@@ -317,10 +314,8 @@ pub(crate) fn write(
     )?;
     let mut written = super::finished(changes_output, encoded)?;
     let mut merkle_encoded = Vec::new();
-    let merkle_output = super::write_kind_in(
+    let merkle_output = crate::close::write_kind(
         &writing,
-        directory,
-        flush,
         &file::packed::Binding { chain, kind: file::packed::Kind::Merkle, range: range.clone() },
         |packed| {
             let kind = Kind::Chain(Chain::Merkle);

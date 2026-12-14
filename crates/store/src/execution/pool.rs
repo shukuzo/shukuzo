@@ -90,9 +90,9 @@ type Stream = Box<dyn Iterator<Item = Result<StoredRow, StoreError>>>;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Response {
     /// The main trie's rows in key order.
-    pub main: Vec<StoredRow>,
+    main: Vec<StoredRow>,
     /// Each child trie's root with its rows in key order.
-    pub children: Vec<(H256, Vec<StoredRow>)>,
+    children: Vec<(H256, Vec<StoredRow>)>,
 }
 
 impl Response {
@@ -135,7 +135,7 @@ impl Response {
         root: &H256,
     ) -> Result<Self, StoreError> {
         let main: Result<Vec<StoredRow>, StoreError> =
-            crate::execution::trie::rows_in(storage, None, &[], root)?.collect();
+            testing::rows_in(storage, None, &[], root)?.collect();
         let main = main?;
         let mut children = Vec::new();
         for row in &main {
@@ -143,13 +143,17 @@ impl Response {
                 let child_trie_root = crate::execution::trie::child_root(&row.value.bytes)?;
                 let child = ChildInfo::new_default(storage_key);
                 let rows: Result<Vec<StoredRow>, StoreError> =
-                    crate::execution::trie::rows_in(storage, Some(child), &[], &child_trie_root)?
-                        .collect();
+                    testing::rows_in(storage, Some(child), &[], &child_trie_root)?.collect();
                 let rows = rows?;
                 children.push((child_trie_root, rows));
             }
         }
         Ok(Self { main, children })
+    }
+
+    /// Keeps the main keys the receiving intervals have not written yet.
+    pub fn retain_main<F: Fn(&[u8]) -> bool>(&mut self, keep: F) {
+        self.main.retain(|row| keep(&row.key));
     }
 }
 
@@ -656,5 +660,7 @@ impl Backend<BlakeTwo256> for Completed {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+mod testing;
 #[cfg(test)]
 pub(crate) mod tests;

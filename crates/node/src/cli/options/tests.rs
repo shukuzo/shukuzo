@@ -328,12 +328,14 @@ fn a_subcommand_comes_first() {
     for option in ["--state-prunning", "--sealing", "--blocks-per-file", "--history-executions"] {
         assert_eq!(misuse(&[option, "1"]), unexpected(option));
     }
+    assert_eq!(misuse(&["--history-executions=1"]), unexpected("--history-executions"));
 }
 
 #[test]
 fn help_and_version_are_answered_by_every_command() {
     let Command::Help(root) = parsed(&["--help"]).unwrap().command else { panic!("root help") };
     assert!(root.contains("Usage: shukuzo [OPTIONS]"), "{root}");
+    assert!(!root.contains("--history-executions"));
     assert!(root.contains("  help         Print this help or a command's"), "{root}");
     assert!(matches!(parsed(&["-h"]).unwrap().command, Command::Help(usage) if usage == root));
     assert!(matches!(parsed(&["help"]).unwrap().command, Command::Help(usage) if usage == root));

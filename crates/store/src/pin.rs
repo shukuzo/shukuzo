@@ -209,33 +209,6 @@ fn dropped(regions: impl IntoIterator<Item = Arc<CheckedRegion>>) {
     }
 }
 
-#[expect(clippy::disallowed_types, reason = "the descriptor cell the identity declares")]
-pub(crate) fn spilled(
-    core: &Arc<Core>,
-    spill: &Arc<crate::execution::Spill>,
-    chain: &H256,
-    kind: &Kind,
-    record: &crate::file::Record,
-) -> Pin<'static> {
-    Pin {
-        identity: Cow::Owned(Arc::new(Identity {
-            file: record.file,
-            blocks_per_file: core.chain.blocks_per_file(),
-            cache: Arc::clone(&core.cache),
-            checked: Arc::clone(&core.checked),
-            input: std::sync::OnceLock::new(),
-            open_files: core.open_files.clone(),
-            location: Location::Spilled(Arc::clone(spill)),
-        })),
-        binding: Cow::Owned(Binding {
-            kind: kind.clone(),
-            range: record.range.clone(),
-            footer_crc: record.crc,
-            chain: *chain,
-        }),
-    }
-}
-
 /// A retired file's identity hash and the files-table key that owned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetiredRow {
@@ -281,7 +254,16 @@ pub struct Identity {
     input: std::sync::OnceLock<fs::File>,
     /// The store's count of open history files, which this identity's descriptor is one of.
     open_files: Gauge<U64>,
-    location: Location,
+    directory: PathBuf,
+    owner: Option<(Kind, u32)>,
+    _lock: Arc<Lock>,
+    pins: Arc<Mutex<Pins>>,
+    retired: Arc<Mutex<Retired>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the retiring thread sets the flag that the drop of the last owner reads"
+    )]
+    retiring: AtomicBool,
 }
 
 impl core::fmt::Debug for Identity {
@@ -290,31 +272,11 @@ impl core::fmt::Debug for Identity {
     }
 }
 
-enum Location {
-    Kept {
-        directory: PathBuf,
-        owner: Box<Option<(Kind, u32)>>,
-        _lock: Arc<Lock>,
-        pins: Arc<Mutex<Pins>>,
-        retired: Arc<Mutex<Retired>>,
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the retiring thread sets the flag that the drop of the last owner reads"
-        )]
-        retiring: AtomicBool,
-    },
-    Spilled(Arc<crate::execution::Spill>),
-}
-
 impl Identity {
     /// Called after the current catalogue no longer references this identity.
     pub(crate) fn retire(&self) {
-        if let Location::Kept { directory: _, owner: _, _lock: _, pins: _, retired: _, retiring } =
-            &self.location
-        {
-            // reason: publishes the catalogue's release of the identity to the drop that loads it.
-            retiring.store(true, Ordering::Release);
-        }
+        // reason: publishes the catalogue's release of the identity to the drop that loads it.
+        self.retiring.store(true, Ordering::Release);
     }
 
     /// This identity's descriptor. The first read opens the file and checks its length once; an
@@ -323,13 +285,7 @@ impl Identity {
         if let Some(input) = self.input.get() {
             return Ok(input);
         }
-        let directory = match &self.location {
-            Location::Kept { directory, owner: _, _lock: _, pins: _, retired: _, retiring: _ } => {
-                directory.as_path()
-            }
-            Location::Spilled(spill) => spill.path(),
-        };
-        let path = directory.join(self.file.name());
+        let path = self.directory.join(self.file.name());
         let (input, metadata) = match regular(&path, rustix::fs::OFlags::RDONLY) {
             Ok(Some(opened)) => opened,
             Ok(None) => return Err(StoreError::MistypedEntry { name: named(&path) }),
@@ -368,13 +324,8 @@ impl Drop for Identity {
             self.open_files.dec();
         }
         let identity = core::ptr::from_ref::<Self>(self);
-        let Location::Kept { owner, pins, retired, retiring, directory: _, _lock: _ } =
-            &mut self.location
-        else {
-            return;
-        };
         {
-            let mut pins = pins.lock();
+            let mut pins = self.pins.lock();
             if pins
                 .get(&self.file.hash())
                 .is_some_and(|entry| core::ptr::eq(entry.as_ptr(), identity))
@@ -383,10 +334,10 @@ impl Drop for Identity {
             }
         }
         // reason: pairs with the Release store of the flag: the owner taken here was set before it.
-        if retiring.load(Ordering::Acquire) {
+        if self.retiring.load(Ordering::Acquire) {
             // reason: kept identity construction supplies exactly one owner for its retirement.
-            let owner = owner.take().expect("a kept identity has an owner");
-            retired.lock().extend([RetiredRow { hash: self.file.hash(), owner }]);
+            let owner = self.owner.take().expect("a kept identity has an owner");
+            self.retired.lock().extend([RetiredRow { hash: self.file.hash(), owner }]);
         }
     }
 }
@@ -926,14 +877,12 @@ pub(crate) fn identity(
         checked: Arc::clone(&core.checked),
         input: std::sync::OnceLock::new(),
         open_files: core.open_files.clone(),
-        location: Location::Kept {
-            directory: core.directory.clone(),
-            owner: Box::new(Some(owner.clone())),
-            _lock: Arc::clone(&core.lock_guard),
-            pins: Arc::clone(&core.pins),
-            retired: Arc::clone(&core.retired),
-            retiring: AtomicBool::new(false),
-        },
+        directory: core.directory.clone(),
+        owner: Some(owner.clone()),
+        _lock: Arc::clone(&core.lock_guard),
+        pins: Arc::clone(&core.pins),
+        retired: Arc::clone(&core.retired),
+        retiring: AtomicBool::new(false),
     });
     let _ = pins.insert(file.hash(), Arc::downgrade(&identity));
     Ok(identity)
@@ -1342,7 +1291,7 @@ pub(crate) mod tests {
             assert_eq!(store.core().retired.lock().as_slice().len(), 1);
             assert!(path.exists());
             let live = identity(store.core(), &key, &file).unwrap();
-            let Location::Kept { retiring, .. } = &live.location else { panic!("kept pin") };
+            let retiring = &live.retiring;
             assert!(!retiring.load(Ordering::Acquire));
             drop(files);
             finish.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1756,68 +1705,5 @@ pub(crate) mod tests {
                 hard + 1
             )
         );
-    }
-
-    /// Spill identities share checked bytes without taking any kept-file retirement slot.
-    #[test]
-    fn spill_pin_drop_leaves_retirement_untouched() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        crate::close::tests::segment_rows(
-            &store,
-            vec![
-                crate::close::tests::change(
-                    crate::generation::KeyRef::Storage { child: None, key: b"key" },
-                    1,
-                    Some(StorageBytes::inline(b"value")),
-                )
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        let key = (Kind::Chain(crate::file::Chain::Merkle), 1);
-        let row =
-            store.core().published.load().published.catalogue.get(&key).unwrap().record().clone();
-        let kept = store.pin(&key.0, key.1).unwrap();
-        let spill =
-            crate::execution::Spill::new(&store.core().directory.join("executions"), 0).unwrap();
-        let path = spill.path().to_path_buf();
-        let _ = fs::copy(store.core().directory.join(row.file.name()), path.join(row.file.name()))
-            .unwrap();
-        for _ in 0..2 {
-            let first = spilled(store.core(), &spill, &store.chain().genesis_hash(), &key.0, &row);
-            let second = spilled(store.core(), &spill, &store.chain().genesis_hash(), &key.0, &row);
-            let _ = first.raw(crate::file::READ_BYTES).unwrap();
-            let _ = second.raw(crate::file::READ_BYTES).unwrap();
-            first.identity().retire();
-            drop((first, second));
-            assert_eq!(store.core().retired.lock().as_slice(), []);
-            assert!(path.join(row.file.name()).exists());
-        }
-        let failed: Result<(), StoreError> = (|| {
-            let pin = spilled(store.core(), &spill, &store.chain().genesis_hash(), &key.0, &row);
-            let _ = pin.raw(crate::file::READ_BYTES)?;
-            Err(StoreError::MalformedPage)
-        })();
-        assert!(failed.is_err());
-        assert_eq!(store.core().retired.lock().as_slice(), []);
-        let pin = spilled(store.core(), &spill, &store.chain().genesis_hash(), &key.0, &row);
-        drop(spill);
-        assert!(path.exists());
-        drop(pin);
-        assert!(!path.exists());
-        let files = store.core().files.write();
-        let write = store.core().db.begin_write().unwrap();
-        let mut next = store.core().facts();
-        next.remove(&key);
-        let _ =
-            crate::store::tests::advance(&write, crate::store::FILES).unwrap().remove(key).unwrap();
-        store.commit_flushed(write, next).unwrap();
-        kept.identity().retire();
-        drop(kept);
-        assert_eq!(store.core().retired.lock().as_slice().len(), 1);
-        crate::prune::retired(&store, &files).unwrap();
-        assert!(!store.core().directory.join(row.file.name()).exists());
-        assert_eq!(store.core().retired.lock().as_slice(), []);
     }
 }

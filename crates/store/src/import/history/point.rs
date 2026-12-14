@@ -43,17 +43,17 @@ impl Seed {
     /// preserves the value but loses the block that wrote it.
     pub(crate) fn at(facts: &Published, block: u32, provenance: Provenance) -> u32 {
         if provenance == Provenance::Reported
-            && !crate::state::kept::flat_available(facts, block)
-            && crate::state::kept::start(facts, block).is_some()
+            && !crate::state::kept::holding::flat_available(facts, block)
+            && facts.complete.is_some_and(|first| first <= block)
         {
-            facts.first_write(block).saturating_sub(1).min(block)
+            facts.first_write().saturating_sub(1).min(block)
         } else {
             block
         }
     }
 
     pub(crate) fn files(facts: &Published, entry: &Entry, at: u32) -> Self {
-        match crate::state::kept::source(facts, &facts.catalogue, entry, at) {
+        match crate::state::kept::holding::source(facts, &facts.catalogue, entry, at) {
             HistoryAnchor::Snapshot(snapshot) => Self::Snapshot(snapshot.key.1),
             HistoryAnchor::Absent(at) => Self::Empty(at),
             HistoryAnchor::Unbounded => Self::Unbounded,
@@ -62,7 +62,7 @@ impl Seed {
 
     /// A State owns the publication whose components its caller already holds.
     fn state(facts: &Published, entry: &Entry, block: u32, provenance: Provenance) -> Self {
-        if crate::state::kept::flat_available(facts, block) {
+        if crate::state::kept::holding::flat_available(facts, block) {
             return Self::Flat;
         }
         let at = Self::at(facts, block, provenance);
@@ -654,7 +654,7 @@ fn open_view<'published, Reserve: FnMut(usize) -> Result<(), StoreError>>(
     let bound_bytes = entry_bytes.checked_mul(4).ok_or(StoreError::SizeOverflow)?;
     reserve(bound_bytes)?;
     let facts = &published.published;
-    let flat = crate::state::kept::flat_available(facts, block);
+    let flat = crate::state::kept::holding::flat_available(facts, block);
     let (boundary, snapshot) = if flat {
         (Some(facts.view.applied), None)
     } else {
@@ -1929,7 +1929,7 @@ pub(crate) fn select<'catalogue, 'selection>(
         ControlFlow::Break(answer) => return Ok(answer),
         ControlFlow::Continue(walked) => walked,
     };
-    reading.by_flat(selection, &mut stats, below, last, before)
+    reading.by_flat(selection, &mut stats, last, before)
 }
 
 /// What a [`select`] looks a version up in: the store, a publication's tables, the catalogue,
@@ -2181,7 +2181,6 @@ impl<'catalogue> Reading<'_, 'catalogue> {
         &mut self,
         mut selection: Option<&'selection mut crate::state::kept::Selection>,
         stats: &mut Option<&mut Reads>,
-        unindexed: u32,
         last: Option<u32>,
         below: u32,
     ) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
@@ -2191,17 +2190,7 @@ impl<'catalogue> Reading<'_, 'catalogue> {
             Some(selection) => selection.flat(self.tables, entry, key, self.admit)?,
             None => flat(self.tables, &self.point, self.admit)?,
         };
-        let Some(row) = row else {
-            // reason: the imported state and every kept block give the keys they hold a row; only a
-            // starting state below the blocks validation has not reached holds keys without one.
-            let starting = self
-                .tables
-                .published
-                .unvalidated
-                .as_ref()
-                .is_some_and(|unvalidated| unindexed < *unvalidated.start());
-            return Ok(self.selected(selection).filter(|_| starting));
-        };
+        let Some(row) = row else { return Ok(None) };
         let held = row.history();
         if held.block <= block {
             // A snapshot at or after a deletion holds the key's absence.
@@ -2592,7 +2581,7 @@ pub(crate) fn exact_in(
             let value = crate::generation::value(branch.changes(place), place.item());
             return flat_row(key, place.number(), value.as_ref(), admit).map(Some);
         }
-        if crate::state::kept::flat_available(facts, block)
+        if crate::state::kept::holding::flat_available(facts, block)
             && !crate::state::index::holds(&facts.indexes, entry, key, block)
         {
             return flat_answer(&published, &point, block, provenance, admit);
@@ -2634,7 +2623,7 @@ fn flat_answer(
     let (wrote, value) = (found.history().block, found.value());
     // reason: a snapshot at or after a deletion holds the key's absence.
     if value.is_none()
-        && crate::state::kept::source(
+        && crate::state::kept::holding::source(
             &published.published,
             &published.published.catalogue,
             entry,
@@ -2691,7 +2680,7 @@ pub(crate) fn select_files(
         // against the held interval before it entered the reader.
         if selected.is_none()
             && boundary.is_none()
-            && !crate::state::kept::flat_available(&published.published, block)
+            && !crate::state::kept::holding::flat_available(&published.published, block)
         {
             return Err(StoreError::MissingHistory { block });
         }
@@ -4877,7 +4866,10 @@ pub(crate) mod tests {
         let (_directory, store, _) =
             crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
         let head = store.core().published.load().published.committed.unwrap().number();
-        assert!(crate::state::kept::flat_available(&store.core().published.load().published, head));
+        assert!(crate::state::kept::holding::flat_available(
+            &store.core().published.load().published,
+            head
+        ));
         let prefix = storage::encode_storage_key_prefix("Kept", "Second");
         let key = [prefix.as_slice(), &[9; 32]].concat();
         let entry = Entry::Main(Entry::of(&key).into_owned());
@@ -4996,7 +4988,8 @@ pub(crate) mod tests {
             published.remove(key);
         }
         assert_eq!(
-            crate::state::kept::source(&published, &published.catalogue, &written, head).boundary(),
+            crate::state::kept::holding::source(&published, &published.catalogue, &written, head)
+                .boundary(),
             Some(4092)
         );
         assert!(published.view.applied > 4092);
@@ -5010,7 +5003,7 @@ pub(crate) mod tests {
     ) {
         let published = history.store.core().published.load_full();
         let head = published.published.committed.unwrap().number();
-        assert!(crate::state::kept::flat_available(&published.published, head));
+        assert!(crate::state::kept::holding::flat_available(&published.published, head));
         let state = history.store.state().unwrap();
         let bounds = (Bound::Included(prefix.as_slice()), Bound::Unbounded);
         let scanned: Vec<_> = state
