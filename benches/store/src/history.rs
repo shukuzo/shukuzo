@@ -7,17 +7,17 @@
 //! the head.
 //! Each read runs with a 64 MiB and a 256 MiB store cache, named on its line.
 
-use crate::{places, slice};
-use core::hint::black_box;
 use core::ops::{ControlFlow, RangeInclusive};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_store::Store;
 use shukuzo_store::file::{Kind, Storage};
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::{places, slice};
 
 /// The keys a point line reads one per call at its block.
 const KEYS: usize = 200;
@@ -83,7 +83,7 @@ fn reads(cache_bytes: u64) {
     for (name, block, beside) in numbers {
         let sources = store.require_point(&head, &entry, beside).unwrap();
         for key in &written {
-            let _ = black_box(
+            let _ = core::hint::black_box(
                 sources
                     .row(
                         key,
@@ -94,7 +94,7 @@ fn reads(cache_bytes: u64) {
                     .unwrap(),
             );
         }
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("require a point of one entry {name} with a {cache_mib} MiB cache"),
             2_000,
             || store.require_point(&head, &entry, block).unwrap(),
@@ -102,7 +102,7 @@ fn reads(cache_bytes: u64) {
         let sources = store.require_point(&head, &entry, block).unwrap();
         let mut keys = written.iter();
         let calls = u32::try_from(written.len() - 1).unwrap();
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("point read of written keys {name} with a {cache_mib} MiB cache"),
             calls,
             || {
@@ -146,14 +146,14 @@ fn reads(cache_bytes: u64) {
         let at = hash(last);
         for length in lengths {
             let blocks = last + 1 - length..=last;
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!(
                     "history of one entry over {length} blocks {name} with a {cache_mib} MiB cache"
                 ),
                 20,
                 || history(store, &entry, blocks.clone()),
             );
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!(
                     "changes of one key over {length} blocks {name} with a {cache_mib} MiB cache"
                 ),

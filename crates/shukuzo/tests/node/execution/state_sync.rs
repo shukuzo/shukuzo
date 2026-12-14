@@ -1,10 +1,12 @@
 //! The execution backend received at a block through one SDK `StateSync`, as the node's state
 //! reception seeds it.
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
+use sc_network_sync::strategy::state_sync::{ImportResult, StateSync, StateSyncProvider as _};
 use shukuzo_core::block::Block;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use std::sync::Arc;
 
 /// The SDK client's range-proof check, keeping each checked proof's nodes for positioning.
 #[derive(Default)]
@@ -74,12 +76,11 @@ impl sc_client_api::ProofProvider<Block> for Proofs {
 
 /// The execution backend received at `number`, seeded through one SDK `StateSync` whose responses
 /// `proof` answers for each request's start keys, positioned on the nodes the checked proofs hold.
-pub(crate) fn seed(
+pub(crate) fn seed<F: Fn(&[Vec<u8>]) -> sc_client_api::CompactProof>(
     store: Arc<shukuzo_store::Store>,
     number: u32,
-    proof: impl Fn(&[Vec<u8>]) -> sc_client_api::CompactProof,
+    proof: F,
 ) -> Arc<shukuzo_store::execution::Backend> {
-    use sc_network_sync::strategy::state_sync::{ImportResult, StateSync, StateSyncProvider as _};
     let boundary = shukuzo_store::execution::Backend::received(store, number)
         .unwrap()
         .expect("a block inside the window");

@@ -1,14 +1,14 @@
-use crate::{calls, network};
-
 use core::ops::ControlFlow;
+
 use jsonrpsee::{Extensions, rpc_params};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use shukuzo_store::BlockTrie;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_state_machine::Backend as _;
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     calls::run(|calls| {
@@ -117,26 +117,39 @@ pub(crate) fn run() {
                         let shape = if changed { "changing" } else { "unchanged" };
                         let shape = format!("{span} blocks and {count} {shape} keys {place}");
                         let iterations = (1_024 / (span * count)).clamp(4, 200);
-                        bench(&format!("state_queryStorage of {shape}"), iterations, || {
-                            calls.call("state_queryStorage", rpc_params![&keys, from, to])
-                        });
-                        bench(&format!("transportless changes of {shape}"), iterations, || {
-                            calls.local(&request)
-                        });
-                        bench(&format!("SDK changes by value walk of {shape}"), iterations, || {
-                            sdk.query_storage(&extensions, keys.clone(), from, Some(to)).unwrap()
-                        });
-                        bench(&format!("read captured states of {shape}"), iterations, || {
-                            read(&states, &keys)
-                        });
-                        bench(
+                        shukuzo_test_utils::bench::bench(
+                            &format!("state_queryStorage of {shape}"),
+                            iterations,
+                            || calls.call("state_queryStorage", rpc_params![&keys, from, to]),
+                        );
+                        shukuzo_test_utils::bench::bench(
+                            &format!("transportless changes of {shape}"),
+                            iterations,
+                            || calls.local(&request),
+                        );
+                        shukuzo_test_utils::bench::bench(
+                            &format!("SDK changes by value walk of {shape}"),
+                            iterations,
+                            || {
+                                sdk.query_storage(&extensions, keys.clone(), from, Some(to))
+                                    .unwrap()
+                            },
+                        );
+                        shukuzo_test_utils::bench::bench(
+                            &format!("read captured states of {shape}"),
+                            iterations,
+                            || read(&states, &keys),
+                        );
+                        shukuzo_test_utils::bench::bench(
                             &format!("collect transition candidates of {shape}"),
                             iterations,
                             || transitions(last, &keys, first + 1, number),
                         );
-                        bench(&format!("encode changes of {shape} as JSON"), iterations, || {
-                            serde_json::to_vec(&expected).unwrap()
-                        });
+                        shukuzo_test_utils::bench::bench(
+                            &format!("encode changes of {shape} as JSON"),
+                            iterations,
+                            || serde_json::to_vec(&expected).unwrap(),
+                        );
                     }
                 }
             }

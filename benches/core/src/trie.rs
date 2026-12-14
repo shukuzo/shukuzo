@@ -1,17 +1,18 @@
 //! Entry insertions, removals and replacements across parent sizes, beside the SDK's delta root
 //! on the same keys and values.
 
-use crate::merkle::{delta, key, sdk_root};
-use core::hint::black_box;
+use core::hint;
+use std::collections::BTreeMap;
+
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::StateVersion;
 use sp_trie::{LayoutV1, MemoryDB};
-use std::collections::BTreeMap;
-use trie_db::{TrieBuilder, TrieLayout, trie_visit};
+use trie_db::{TrieBuilder, TrieLayout};
+
+use crate::merkle;
 
 const WORK: usize = 4096;
 
@@ -25,7 +26,7 @@ fn build<L: TrieLayout<Hash = BlakeTwo256>>(rows: &[RawRow]) -> (H256, MemoryDB<
     let mut nodes = MemoryDB::default();
     let root = {
         let mut builder = TrieBuilder::<L, _>::new(&mut nodes);
-        trie_visit::<L, _, _, _, _>(
+        trie_db::trie_visit::<L, _, _, _, _>(
             rows.iter().map(|row| (&row.key, &row.value.bytes)),
             &mut builder,
         );
@@ -35,11 +36,15 @@ fn build<L: TrieLayout<Hash = BlakeTwo256>>(rows: &[RawRow]) -> (H256, MemoryDB<
 }
 
 fn updates(count: usize) {
-    let trie: BTreeMap<_, _> = (0..count).map(|index| (key(index), vec![1; 8])).collect();
+    let trie: BTreeMap<_, _> = (0..count).map(|index| (merkle::key(index), vec![1; 8])).collect();
     let parent = MerkleValues::new(Vec::new())
         .unwrap()
         .apply(
-            delta(&trie, trie.keys().map(|key| Entry::of(key).into_owned()), StateVersion::V1),
+            merkle::delta(
+                &trie,
+                trie.keys().map(|key| Entry::of(key).into_owned()),
+                StateVersion::V1,
+            ),
             |_, _| 0,
         )
         .unwrap();
@@ -59,7 +64,7 @@ fn updates(count: usize) {
         ("16 removals", 16, 0, true),
     ] {
         let mut changes: Vec<_> = (start..start + changed)
-            .map(|index| (key(index), if !remove { Some(vec![2; 8]) } else { None }))
+            .map(|index| (merkle::key(index), if !remove { Some(vec![2; 8]) } else { None }))
             .collect();
         changes.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let mut next = trie.clone();
@@ -69,7 +74,7 @@ fn updates(count: usize) {
                 None => next.remove(key),
             };
         }
-        let update = delta(
+        let update = merkle::delta(
             &next,
             changes.iter().map(|(key, _)| Entry::of(key).into_owned()),
             StateVersion::V1,
@@ -77,23 +82,29 @@ fn updates(count: usize) {
         let iterations = if changes.is_empty() { WORK as u32 } else { (WORK / count) as u32 };
         let mut batches = vec![update; iterations as usize + 2];
         let mut ours = || parent.apply(batches.pop().unwrap(), |_, _| 0).unwrap().root();
-        let sdk = || sdk_root(&nodes, root, &changes);
+        let sdk = || merkle::sdk_root(&nodes, root, &changes);
         assert_eq!(ours(), sdk());
         let name = format!("root after {operation} among {count} held entries");
-        bench(&name, iterations, ours);
-        bench(&format!("SDK {name}"), iterations, sdk);
+        shukuzo_test_utils::bench::bench(&name, iterations, ours);
+        shukuzo_test_utils::bench::bench(&format!("SDK {name}"), iterations, sdk);
     }
     let clone = parent.clone();
     for (name, values) in
         [("read a cached root", &parent), ("read a cached root through a clone", &clone)]
     {
-        bench(&format!("{name} of {count} entries"), WORK as u32, || black_box(values).root());
-        bench(&format!("{name} of {count} entries by copying H256"), WORK as u32, || {
-            *black_box(&root)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("{name} of {count} entries"),
+            WORK as u32,
+            || hint::black_box(values).root(),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("{name} of {count} entries by copying H256"),
+            WORK as u32,
+            || *hint::black_box(&root),
+        );
     }
     let elements = parent.elements();
-    let absent = key(count + 16)[..32].to_vec();
+    let absent = merkle::key(count + 16)[..32].to_vec();
     for (place, key, expected) in [
         ("first", elements[0].key(), Some(0)),
         ("middle", elements[count / 2].key(), Some(count / 2)),
@@ -102,9 +113,13 @@ fn updates(count: usize) {
     ] {
         assert_eq!(parent.position(key), expected);
         let name = format!("find the {place} merkle entry among {count} entries");
-        bench(&name, WORK as u32, || parent.position(black_box(key)));
-        bench(&format!("{name} with binary search"), WORK as u32, || {
-            elements.binary_search_by(|element| element.key().cmp(black_box(key)))
+        shukuzo_test_utils::bench::bench(&name, WORK as u32, || {
+            parent.position(hint::black_box(key))
         });
+        shukuzo_test_utils::bench::bench(
+            &format!("{name} with binary search"),
+            WORK as u32,
+            || elements.binary_search_by(|element| element.key().cmp(hint::black_box(key))),
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Blocks imported through an SDK import queue, as the SDK's sync imports them.
 
-use crate::node::Mortal as _;
 use core::task::Poll;
+
 use sc_consensus::{
     BasicQueue, BlockImportError, BlockImportStatus, ImportQueue as _, IncomingBlock, Link,
 };
@@ -9,6 +9,8 @@ use sc_service::TaskManager;
 use shukuzo_test_support::spec::Block;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
+
+use crate::node::Mortal as _;
 
 pub(crate) type Processed = Vec<(Result<BlockImportStatus<u32>, BlockImportError>, H256)>;
 

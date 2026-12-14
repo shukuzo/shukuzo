@@ -28,15 +28,13 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::wait;
+use sp_core::Pair as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
-use crate::rpc::differential::wire::{
-    Answer, Connection, Fin, PAUSE, UPGRADE, call, closed, frame, hosted, parse, post,
-};
-use crate::rpc::{Node, configured, document, genesis, genesis_state, writes};
+use crate::rpc::differential::wire::{Answer, Connection, Fin};
+use crate::rpc::{self, Node};
 
 /// Blocks per file of the served store, so the chain's first ranges close.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -103,14 +101,14 @@ impl Pair {
         pinned: &[u32],
     ) -> Self {
         let flags = ["--sync=full"].iter().chain(extra).copied().collect::<Vec<_>>();
-        let document = document(genesis());
+        let document = rpc::document(rpc::genesis());
         let (mut config, command) =
             crate::node::configuration(&document, path, &flags, BLOCKS_PER_FILE);
         limited(&mut config.rpc, batches);
         config.rpc.id_provider = Some(Box::new(Sequence::default()));
         let endpoint = endpoint(&config.rpc);
-        let node = configured(config, command, &document);
-        let mut state = genesis_state();
+        let node = rpc::configured(config, command, &document);
+        let mut state = rpc::genesis_state();
         let mut head: Header = generated::genesis();
         let mut hashes = vec![head.hash()];
         for number in 1..=last {
@@ -131,7 +129,7 @@ impl Pair {
                 .iter()
                 .map(|(key, value)| (key.as_slice(), value.as_deref()))
                 .collect::<Vec<_>>();
-            head = node.import(&head, &mut state, writes(None, &rows), NewBlockState::Best);
+            head = node.import(&head, &mut state, rpc::writes(None, &rows), NewBlockState::Best);
             hashes.push(head.hash());
         }
         for &number in pinned {
@@ -149,7 +147,7 @@ impl Pair {
         let header = self.node.import(
             parent,
             state,
-            writes(None, &[(FIRST, Some(value))]),
+            rpc::writes(None, &[(FIRST, Some(value))]),
             NewBlockState::Best,
         );
         *parent = header;
@@ -248,11 +246,11 @@ fn bound(set: std::io::Result<()>) {
 
 /// What the server at `address` writes when `pieces` are written in turn, `pause` apart, read
 /// until `done` holds of what arrived or the server closes.
-fn exchange(
+fn exchange<F: Fn(&Answer) -> bool>(
     address: SocketAddr,
     pieces: &[&[u8]],
     pause: Duration,
-    done: impl Fn(&Answer) -> bool,
+    done: F,
 ) -> Answer {
     let deadline = deadline();
     let mut stream = connect(address);
@@ -263,24 +261,24 @@ fn exchange(
         }
         bound(stream.set_write_timeout(Some(remaining(deadline))));
         // reason: a server that refuses early may close before the client wrote everything.
-        if stream.write_all(&hosted(piece, &address)).is_err() {
+        if stream.write_all(&wire::hosted(piece, &address)).is_err() {
             break;
         }
     }
     let mut received = Vec::new();
     let mut chunk = [0_u8; 1 << 14];
     loop {
-        let answer = parse(&received, Connection::Open);
+        let answer = wire::parse(&received, Connection::Open);
         if done(&answer) {
             return answer;
         }
         bound(stream.set_read_timeout(Some(remaining(deadline))));
         match stream.read(&mut chunk) {
-            Ok(0) => return parse(&received, Connection::Closed),
+            Ok(0) => return wire::parse(&received, Connection::Closed),
             Ok(read) => received.extend_from_slice(&chunk[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                return parse(&received, Connection::Closed);
+                return wire::parse(&received, Connection::Closed);
             }
             Err(error) => panic!("{address}: {error} after {}", String::from_utf8_lossy(&received)),
         }
@@ -317,7 +315,7 @@ fn chain_reads(hashes: &[sp_core::H256]) -> Vec<(String, String)> {
     calls
         .into_iter()
         .enumerate()
-        .map(|(id, (name, method, params))| (name, call(&json!(id + 1), &method, &params)))
+        .map(|(id, (name, method, params))| (name, wire::call(&json!(id + 1), &method, &params)))
         .collect()
 }
 
@@ -418,7 +416,7 @@ fn points(hashes: &[sp_core::H256]) -> Vec<(String, String)> {
         ("storage at", "state_getStorageAt", json!([hex(&LONG), closed])),
     ];
     for (index, (name, method, params)) in forms.into_iter().enumerate() {
-        requests.push((name, call(&json!(index + 10), method, &params)));
+        requests.push((name, wire::call(&json!(index + 10), method, &params)));
     }
     requests
         .into_iter()
@@ -446,15 +444,15 @@ fn raw(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()
 }
 
-/// The HTTP cases: name and the pieces written in turn, `PAUSE` apart.
+/// The HTTP cases: name and the pieces written in turn, `wire::PAUSE` apart.
 fn http_cases(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Vec<u8>>)> {
     let head = hashes[usize::try_from(HEAD).unwrap()];
-    let one = |body: &str| vec![post(body)];
-    let block = call(&json!(1), "chain_getBlockHash", &json!([1]));
+    let one = |body: &str| vec![wire::post(body)];
+    let block = wire::call(&json!(1), "chain_getBlockHash", &json!([1]));
     let mut cases: Vec<(String, Vec<Vec<u8>>)> = chain_reads(hashes)
         .into_iter()
         .chain(point_bodies(hashes))
-        .map(|(name, request)| (name, vec![post(&request)]))
+        .map(|(name, request)| (name, vec![wire::post(&request)]))
         .collect();
     let oversized = format!(
         r#"{{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":["{}"]}}"#,
@@ -476,9 +474,9 @@ fn http_cases(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Vec<u8>>)> {
         .into_bytes()
     };
     let named: Vec<(&str, Vec<Vec<u8>>)> = vec![
-        ("rpc_methods", one(&call(&json!(1), "rpc_methods", &json!([])))),
-        ("system_health", one(&call(&json!(1), "system_health", &json!([])))),
-        ("large response", one(&call(&json!(1), "state_getStorage", &json!([hex(LARGE), head])))),
+        ("rpc_methods", one(&wire::call(&json!(1), "rpc_methods", &json!([])))),
+        ("system_health", one(&wire::call(&json!(1), "system_health", &json!([])))),
+        ("large response", one(&wire::call(&json!(1), "state_getStorage", &json!([hex(LARGE), head])))),
         ("malformed JSON", one(r#"{"jsonrpc":"2.0","#)),
         ("not JSON", one("x")),
         ("empty body", one("")),
@@ -487,15 +485,15 @@ fn http_cases(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Vec<u8>>)> {
         ("JSON string", one(r#""text""#)),
         ("wrong jsonrpc", one(r#"{"jsonrpc":"1.0","id":1,"method":"chain_getBlockHash","params":[1]}"#)),
         ("missing jsonrpc", one(r#"{"id":1,"method":"chain_getBlockHash","params":[1]}"#)),
-        ("unknown method", one(&call(&json!(1), "chain_nothing", &json!([])))),
-        ("oversized params error", one(&call(&json!(1), "chain_getHeader", &json!("\"".repeat(200_000))))),
-        ("oversized params error in a batch", one(&format!("[{}]", call(&json!(1), "chain_getHeader", &json!("\"".repeat(200_000)))))),
-        ("bad params", one(&call(&json!(1), "chain_getBlockHash", &json!(["x"])))),
-        ("bad params type", one(&call(&json!(1), "state_getStorage", &json!([1])))),
-        ("params object", one(&call(&json!(1), "chain_getBlockHash", &json!({"hash": 1})))),
+        ("unknown method", one(&wire::call(&json!(1), "chain_nothing", &json!([])))),
+        ("oversized params error", one(&wire::call(&json!(1), "chain_getHeader", &json!("\"".repeat(200_000))))),
+        ("oversized params error in a batch", one(&format!("[{}]", wire::call(&json!(1), "chain_getHeader", &json!("\"".repeat(200_000)))))),
+        ("bad params", one(&wire::call(&json!(1), "chain_getBlockHash", &json!(["x"])))),
+        ("bad params type", one(&wire::call(&json!(1), "state_getStorage", &json!([1])))),
+        ("params object", one(&wire::call(&json!(1), "chain_getBlockHash", &json!({"hash": 1})))),
         ("params scalar", one(r#"{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":1}"#)),
-        ("id string", one(&call(&json!("seven"), "chain_getBlockHash", &json!([1])))),
-        ("id null", one(&call(&json!(null), "chain_getBlockHash", &json!([1])))),
+        ("id string", one(&wire::call(&json!("seven"), "chain_getBlockHash", &json!([1])))),
+        ("id null", one(&wire::call(&json!(null), "chain_getBlockHash", &json!([1])))),
         ("id float", one(r#"{"jsonrpc":"2.0","id":1.5,"method":"chain_getBlockHash","params":[1]}"#)),
         ("id negative", one(r#"{"jsonrpc":"2.0","id":-3,"method":"chain_getBlockHash","params":[1]}"#)),
         ("id object", one(r#"{"jsonrpc":"2.0","id":{},"method":"chain_getBlockHash","params":[1]}"#)),
@@ -503,10 +501,10 @@ fn http_cases(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Vec<u8>>)> {
         ("notification", one(notification)),
         ("duplicate field", one(r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"chain_getBlockHash","params":[1]}"#)),
         ("unknown field", one(r#"{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[1],"extra":true}"#)),
-        ("subscription over HTTP", one(&call(&json!(1), "chain_subscribeNewHeads", &json!([])))),
+        ("subscription over HTTP", one(&wire::call(&json!(1), "chain_subscribeNewHeads", &json!([])))),
         ("batch mixed", one(&format!(
             r#"[{block},{notification},{{"foo":1}},{}]"#,
-            call(&json!("u"), "chain_nothing", &json!([]))
+            wire::call(&json!("u"), "chain_nothing", &json!([]))
         ))),
         ("batch with a scalar", one(&format!("[{block}, 5]"))),
         ("batch empty", one("[]")),
@@ -536,15 +534,15 @@ fn http_cases(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Vec<u8>>)> {
                 format!("POST / HTTP/1.0\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{block}", block.len()).into_bytes(),
             ].concat(),
         ]),
-        ("pipelined", vec![[keep_alive(&block), keep_alive(&call(&json!(2), "chain_getHeader", &json!([head]))), post(&call(&json!(3), "rpc_methods", &json!([])))].concat()]),
-        ("pipelined with an error", vec![[keep_alive(&block), keep_alive("x"), post(&block)].concat()]),
-        ("pipelined in pieces", vec![keep_alive(&block), post(&call(&json!(2), "chain_getHeader", &json!([head])))]),
+        ("pipelined", vec![[keep_alive(&block), keep_alive(&wire::call(&json!(2), "chain_getHeader", &json!([head]))), wire::post(&wire::call(&json!(3), "rpc_methods", &json!([])))].concat()]),
+        ("pipelined with an error", vec![[keep_alive(&block), keep_alive("x"), wire::post(&block)].concat()]),
+        ("pipelined in pieces", vec![keep_alive(&block), wire::post(&wire::call(&json!(2), "chain_getHeader", &json!([head])))]),
         ("content-type text", vec![raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{block}", block.len()))]),
         ("content-type missing", vec![raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{block}", block.len()))]),
         ("content-type charset", vec![raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{block}", block.len()))]),
         ("GET /", vec![raw("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")]),
         ("repeated content-type, text first", vec![raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{block}", block.len()))]),
-        ("connection close then another connection field", vec![[raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nConnection: foo\r\n\r\n{block}", block.len())), post(&block)].concat()]),
+        ("connection close then another connection field", vec![[raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nConnection: foo\r\n\r\n{block}", block.len())), wire::post(&block)].concat()]),
         ("chunk size with whitespace", vec![raw(&format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x} \t;a=b\r\n{block}\r\n0\r\n\r\n", block.len()))]),
         ("PUT /", vec![raw("PUT / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]),
         ("POST /other", vec![raw(&format!("POST /other HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{block}", block.len()))]),
@@ -668,7 +666,7 @@ fn asked(request: String) -> [Step; 2] {
 /// The WebSocket sessions: name and the session's steps; every session ends with a client close.
 fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
     let head = hashes[usize::try_from(HEAD).unwrap()];
-    let block = |id: u32| call(&json!(id), "chain_getBlockHash", &json!([1]));
+    let block = |id: u32| wire::call(&json!(id), "chain_getBlockHash", &json!([1]));
     let notification = r#"{"jsonrpc":"2.0","method":"chain_getBlockHash","params":[1]}"#;
     let chain_reads =
         chain_reads(hashes).into_iter().flat_map(|(_, request)| asked(request)).collect();
@@ -679,15 +677,15 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
         "   ".to_owned(),
         format!("  \n {}", block(1)),
         r#"{"jsonrpc":"1.0","id":2,"method":"chain_getBlockHash","params":[1]}"#.to_owned(),
-        call(&json!(3), "chain_nothing", &json!([])),
-        call(&json!(4), "chain_getBlockHash", &json!(["x"])),
-        call(&json!("seven"), "chain_getBlockHash", &json!([1])),
-        call(&json!(null), "chain_getBlockHash", &json!([1])),
-        call(&json!(5), "state_getStorage", &json!([hex(LARGE), head])),
+        wire::call(&json!(3), "chain_nothing", &json!([])),
+        wire::call(&json!(4), "chain_getBlockHash", &json!(["x"])),
+        wire::call(&json!("seven"), "chain_getBlockHash", &json!([1])),
+        wire::call(&json!(null), "chain_getBlockHash", &json!([1])),
+        wire::call(&json!(5), "state_getStorage", &json!([hex(LARGE), head])),
         format!(
             r#"[{},{notification},{{"foo":1}},{}]"#,
             block(6),
-            call(&json!("u"), "chain_nothing", &json!([]))
+            wire::call(&json!("u"), "chain_nothing", &json!([]))
         ),
         format!("[{}, 5]", block(19)),
         "[]".to_owned(),
@@ -713,7 +711,7 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
         ),
         Step::Text(block(17)),
         Step::Next(1),
-        Step::Raw(frame(Fin::Final, 0x2, block(18).as_bytes())),
+        Step::Raw(wire::frame(Fin::Final, 0x2, block(18).as_bytes())),
         Step::Next(1),
     ]);
     let oversized = format!(
@@ -723,15 +721,15 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
     let fragmented = block(2);
     let (part, rest) = fragmented.as_bytes().split_at(9);
     let overlapping = vec![
-        call(&json!(1), "state_getMetadata", &json!([head])),
-        call(&json!(2), "chain_getBlockHash", &json!([1])),
-        call(&json!(3), "state_call", &json!(["Core_version", "0x", head])),
-        call(&json!(4), "state_getStorage", &json!([hex(&LONG), head])),
-        call(&json!(5), "chain_getBlock", &json!([head])),
-        call(&json!(6), "chain_nothing", &json!([])),
+        wire::call(&json!(1), "state_getMetadata", &json!([head])),
+        wire::call(&json!(2), "chain_getBlockHash", &json!([1])),
+        wire::call(&json!(3), "state_call", &json!(["Core_version", "0x", head])),
+        wire::call(&json!(4), "state_getStorage", &json!([hex(&LONG), head])),
+        wire::call(&json!(5), "chain_getBlock", &json!([head])),
+        wire::call(&json!(6), "chain_nothing", &json!([])),
         format!("[{},{}]", block(7), block(8)),
-        call(&json!(9), "state_call", &json!(["Core_version", "0x", head])),
-        call(&json!(10), "chain_getHeader", &json!([head])),
+        wire::call(&json!(9), "state_call", &json!(["Core_version", "0x", head])),
+        wire::call(&json!(10), "chain_getHeader", &json!([head])),
     ];
     let points = point_bodies(hashes).into_iter().flat_map(|(_, request)| asked(request)).collect();
     vec![
@@ -742,42 +740,50 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
         (
             "subscribe, receive, unsubscribe".to_owned(),
             vec![
-                Step::Text(call(&json!(1), "chain_subscribeNewHeads", &json!([]))),
+                Step::Text(wire::call(&json!(1), "chain_subscribeNewHeads", &json!([]))),
                 Step::Next(2),
-                Step::Text(call(&json!(2), "chain_unsubscribeNewHeads", &json!(["{result:1}"]))),
+                Step::Text(wire::call(
+                    &json!(2),
+                    "chain_unsubscribeNewHeads",
+                    &json!(["{result:1}"]),
+                )),
                 Step::Next(1),
-                Step::Text(call(&json!(3), "chain_unsubscribeNewHeads", &json!(["unknown"]))),
+                Step::Text(wire::call(&json!(3), "chain_unsubscribeNewHeads", &json!(["unknown"]))),
                 Step::Next(1),
-                Step::Text(call(&json!(4), "chain_subscribeFinalizedHeads", &json!([]))),
+                Step::Text(wire::call(&json!(4), "chain_subscribeFinalizedHeads", &json!([]))),
                 Step::Next(2),
-                Step::Subscribe(call(&json!(5), "chain_subscribeAllHeads", &json!([]))),
+                Step::Subscribe(wire::call(&json!(5), "chain_subscribeAllHeads", &json!([]))),
                 Step::Next(1),
-                Step::Text(call(&json!(6), "chain_subscribeNewHeads", &json!([]))),
+                Step::Text(wire::call(&json!(6), "chain_subscribeNewHeads", &json!([]))),
                 Step::Next(1),
-                Step::Text(call(
+                Step::Text(wire::call(
                     &json!(7),
                     "chain_unsubscribeFinalizedHeads",
                     &json!(["{result:4}"]),
                 )),
                 Step::Next(1),
-                Step::Subscribe(call(&json!(8), "chain_subscribeNewHeads", &json!([]))),
+                Step::Subscribe(wire::call(&json!(8), "chain_subscribeNewHeads", &json!([]))),
                 Step::Next(1),
             ],
         ),
         (
             "chainHead follow, storage, header, unfollow".to_owned(),
             vec![
-                Step::Text(call(&json!(1), "chainHead_v1_follow", &json!([false]))),
+                Step::Text(wire::call(&json!(1), "chainHead_v1_follow", &json!([false]))),
                 Step::Next(2),
-                Step::Text(call(
+                Step::Text(wire::call(
                     &json!(2),
                     "chainHead_v1_storage",
                     &json!(["{result:1}", head, [{"key": hex(&LONG), "type": "value"}], null]),
                 )),
                 Step::Next(3),
-                Step::Text(call(&json!(3), "chainHead_v1_header", &json!(["{result:1}", head]))),
+                Step::Text(wire::call(
+                    &json!(3),
+                    "chainHead_v1_header",
+                    &json!(["{result:1}", head]),
+                )),
                 Step::Next(1),
-                Step::Text(call(&json!(4), "chainHead_v1_unfollow", &json!(["{result:1}"]))),
+                Step::Text(wire::call(&json!(4), "chainHead_v1_unfollow", &json!(["{result:1}"]))),
                 Step::Next(1),
             ],
         ),
@@ -788,13 +794,13 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
         (
             "fragmented message around a ping".to_owned(),
             vec![
-                Step::Raw(frame(Fin::More, 0x1, part)),
-                Step::Raw(frame(Fin::Final, 0x9, b"between")),
-                Step::Raw(frame(Fin::Final, 0x0, rest)),
+                Step::Raw(wire::frame(Fin::More, 0x1, part)),
+                Step::Raw(wire::frame(Fin::Final, 0x9, b"between")),
+                Step::Raw(wire::frame(Fin::Final, 0x0, rest)),
                 Step::Next(2),
             ],
         ),
-        ("ping".to_owned(), vec![Step::Raw(frame(Fin::Final, 0x9, b"hello")), Step::Next(1)]),
+        ("ping".to_owned(), vec![Step::Raw(wire::frame(Fin::Final, 0x9, b"hello")), Step::Next(1)]),
         ("close".to_owned(), Vec::new()),
     ]
 }
@@ -808,7 +814,7 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
         bound(stream.set_write_timeout(Some(remaining(deadline))));
         stream.write_all(bytes).unwrap();
     };
-    write(&mut stream, &hosted(UPGRADE.as_bytes(), &address));
+    write(&mut stream, &wire::hosted(wire::UPGRADE.as_bytes(), &address));
     let mut received = Vec::new();
     let mut chunk = [0_u8; 1 << 14];
     let mut read = |stream: &mut TcpStream, received: &mut Vec<u8>| {
@@ -822,11 +828,11 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => true,
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
             Err(error) => {
-                panic!("{address}: {error} after {:?}", parse(received, Connection::Open))
+                panic!("{address}: {error} after {:?}", wire::parse(received, Connection::Open))
             }
         }
     };
-    while parse(&received, Connection::Open).responses.is_empty() {
+    while wire::parse(&received, Connection::Open).responses.is_empty() {
         assert!(read(&mut stream, &mut received), "{address}: no upgrade");
     }
     let mut seen = 0;
@@ -837,22 +843,22 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
             Step::Together(texts) => {
                 let frames = texts
                     .iter()
-                    .flat_map(|text| frame(Fin::Final, 0x1, text.as_bytes()))
+                    .flat_map(|text| wire::frame(Fin::Final, 0x1, text.as_bytes()))
                     .collect::<Vec<_>>();
                 write(&mut stream, &frames);
                 paired.push(seen..seen + texts.len());
                 seen += texts.len();
-                while parse(&received, Connection::Open).frames.len() < seen {
+                while wire::parse(&received, Connection::Open).frames.len() < seen {
                     assert!(
                         read(&mut stream, &mut received),
                         "{address}: closed waiting for frame {seen}: {:?}",
-                        parse(&received, Connection::Closed)
+                        wire::parse(&received, Connection::Closed)
                     );
                 }
             }
             Step::Text(text) => {
                 let mut text = text.clone();
-                let answers = parse(&received, Connection::Open).frames;
+                let answers = wire::parse(&received, Connection::Open).frames;
                 while let Some(start) = text.find("{result:") {
                     let end = start + text[start..].find('}').unwrap();
                     let id: u64 = text[start + 8..end].parse().unwrap();
@@ -867,21 +873,21 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
                         .to_owned();
                     text.replace_range(start..=end, &result);
                 }
-                write(&mut stream, &frame(Fin::Final, 0x1, text.as_bytes()));
+                write(&mut stream, &wire::frame(Fin::Final, 0x1, text.as_bytes()));
             }
             Step::Raw(bytes) => write(&mut stream, bytes),
             Step::Subscribe(text) => loop {
-                write(&mut stream, &frame(Fin::Final, 0x1, text.as_bytes()));
+                write(&mut stream, &wire::frame(Fin::Final, 0x1, text.as_bytes()));
                 seen += 1;
-                while parse(&received, Connection::Open).frames.len() < seen {
+                while wire::parse(&received, Connection::Open).frames.len() < seen {
                     assert!(
                         read(&mut stream, &mut received),
                         "{address}: closed waiting for frame {seen}: {:?}",
-                        parse(&received, Connection::Closed)
+                        wire::parse(&received, Connection::Closed)
                     );
                 }
                 let answer: Value = serde_json::from_slice(
-                    &parse(&received, Connection::Open).frames[seen - 1].payload,
+                    &wire::parse(&received, Connection::Open).frames[seen - 1].payload,
                 )
                 .unwrap();
                 if answer["error"]["code"] != -32006 {
@@ -891,19 +897,19 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
             },
             Step::Next(count) => {
                 seen += count;
-                while parse(&received, Connection::Open).frames.len() < seen {
+                while wire::parse(&received, Connection::Open).frames.len() < seen {
                     assert!(
                         read(&mut stream, &mut received),
                         "{address}: closed waiting for frame {seen}: {:?}",
-                        parse(&received, Connection::Closed)
+                        wire::parse(&received, Connection::Closed)
                     );
                 }
             }
         }
     }
-    write(&mut stream, &frame(Fin::Final, 0x8, &1000_u16.to_be_bytes()));
+    write(&mut stream, &wire::frame(Fin::Final, 0x8, &1000_u16.to_be_bytes()));
     while read(&mut stream, &mut received) {}
-    let mut answer = parse(&received, Connection::Closed);
+    let mut answer = wire::parse(&received, Connection::Closed);
     for range in paired {
         answer.frames[range].sort_by_key(|frame| {
             serde_json::from_slice::<Value>(&frame.payload).unwrap()["id"].to_string()
@@ -936,7 +942,12 @@ fn differences(
                     String::from_utf8_lossy(piece).replace("{port}", &port).into_bytes()
                 })
                 .collect::<Vec<_>>();
-            exchange(address, &pieces.iter().map(Vec::as_slice).collect::<Vec<_>>(), PAUSE, closed)
+            exchange(
+                address,
+                &pieces.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                wire::PAUSE,
+                wire::closed,
+            )
         });
         assert!(!sdk.responses.is_empty(), "{name}: the SDK's server answered nothing: {sdk:?}");
         if sdk != node {
@@ -970,12 +981,12 @@ async fn node_server_answers_as_the_sdk_server() {
         let pair = Pair::start_pinned(directory.path(), batches, &[], head, &[]).await;
         let (http, ws) = if disabled {
             assert_eq!(pair.hashes.len(), 2);
-            let block = call(&json!(1), "chain_getBlockHash", &json!([1]));
+            let block = wire::call(&json!(1), "chain_getBlockHash", &json!([1]));
             let batch = format!("[{block}]");
             let http = vec![
-                ("batch".to_owned(), vec![post(&batch)]),
-                ("empty batch".to_owned(), vec![post("[]")]),
-                ("single".to_owned(), vec![post(&block)]),
+                ("batch".to_owned(), vec![wire::post(&batch)]),
+                ("empty batch".to_owned(), vec![wire::post("[]")]),
+                ("single".to_owned(), vec![wire::post(&block)]),
             ];
             let ws = vec![(
                 "batches".to_owned(),
@@ -993,15 +1004,15 @@ async fn node_server_answers_as_the_sdk_server() {
             );
             let mut answered = [false; 257];
             let headers = answered.len() - 1;
-            let mut written = frame(Fin::Final, 0x1, padded.as_bytes());
+            let mut written = wire::frame(Fin::Final, 0x1, padded.as_bytes());
             for id in 1..=headers {
-                written.extend(frame(
+                written.extend(wire::frame(
                     Fin::Final,
                     0x1,
-                    call(&json!(id), "chain_getHeader", &json!([head])).as_bytes(),
+                    wire::call(&json!(id), "chain_getHeader", &json!([head])).as_bytes(),
                 ));
             }
-            written.extend(frame(Fin::Final, 0x9, b"x"));
+            written.extend(wire::frame(Fin::Final, 0x9, b"x"));
             let answer =
                 session(pair.servers()[1].1, &[Step::Raw(written), Step::Next(headers + 2)]);
             let mut pongs = 0;
@@ -1022,7 +1033,7 @@ async fn node_server_answers_as_the_sdk_server() {
         };
         for (name, pieces) in http.iter().filter(|(name, _)| name.contains('@')) {
             let pieces = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let answer = exchange(pair.servers()[0].1, &pieces, PAUSE, closed);
+            let answer = exchange(pair.servers()[0].1, &pieces, wire::PAUSE, wire::closed);
             let body: Value = serde_json::from_slice(&answer.responses[0].body).unwrap();
             assert!(body.get("result").is_some(), "{name}: {body}");
         }
@@ -1062,14 +1073,14 @@ async fn storage_reads_answer_as_the_sdk_server_at_every_state() {
     let calls = points
         .into_iter()
         .enumerate()
-        .map(|(id, params)| call(&json!(id), "state_getStorage", &params))
+        .map(|(id, params)| wire::call(&json!(id), "state_getStorage", &params))
         .collect::<Vec<_>>();
     let batch = format!("[{}]", calls.join(","));
     let http = calls
         .iter()
         .chain([&batch])
         .enumerate()
-        .map(|(index, body)| (format!("storage {index}"), vec![post(body)]))
+        .map(|(index, body)| (format!("storage {index}"), vec![wire::post(body)]))
         .collect::<Vec<_>>();
     let ws = vec![(
         "storage".to_owned(),
@@ -1089,14 +1100,13 @@ impl Pair {
     /// and the SDK's server over its module: the blocks that exist below the warp target before
     /// execution reaches them.
     async fn warped(path: &std::path::Path) -> Self {
-        use sp_core::Pair as _;
-        let document = document(genesis());
+        let document = rpc::document(rpc::genesis());
         let (mut config, command) =
             crate::node::configuration(&document, path, &["--sync=full"], BLOCKS_PER_FILE);
         limited(&mut config.rpc, BATCHES);
         config.rpc.id_provider = Some(Box::new(Sequence::default()));
         let top = std::collections::BTreeMap::from([
-            (CODE.to_vec(), generated::code()),
+            (sp_storage::well_known_keys::CODE.to_vec(), generated::code()),
             (FIRST.to_vec(), b"w".to_vec()),
         ]);
         let state = InMemoryBackend::<BlakeTwo256>::from((top.clone(), StateVersion::V1));
@@ -1142,7 +1152,7 @@ impl Pair {
         ));
         drop(store);
         let endpoint = endpoint(&config.rpc);
-        let node = configured(config, command, &document);
+        let node = rpc::configured(config, command, &document);
         let sdk = sdk(&node, endpoint).await;
         Self { node, sdk, hashes: headers.iter().map(Header::hash).collect(), best: (head, state) }
     }
@@ -1164,7 +1174,7 @@ async fn point_reads_answer_as_the_sdk_server_below_the_warp_target() {
             ("chain_getHeader", json!([hash])),
             ("chain_getBlockHash", json!([number])),
         ] {
-            calls.push(call(&json!(calls.len()), method, &params));
+            calls.push(wire::call(&json!(calls.len()), method, &params));
         }
     }
     let batch = format!("[{}]", calls[..4].join(","));
@@ -1172,7 +1182,7 @@ async fn point_reads_answer_as_the_sdk_server_below_the_warp_target() {
         .iter()
         .chain([&batch])
         .enumerate()
-        .map(|(index, body)| (format!("unexecuted {index}"), vec![post(body)]))
+        .map(|(index, body)| (format!("unexecuted {index}"), vec![wire::post(body)]))
         .collect::<Vec<_>>();
     let ws = vec![(
         "unexecuted".to_owned(),

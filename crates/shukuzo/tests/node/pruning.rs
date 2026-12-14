@@ -176,17 +176,16 @@ async fn block_requests_are_answered_as_a_block_pruned_sdk_node_answers_them() {
 }
 
 /// The SDK's block request handler's answer over `client` to `request`, from a peer of its own.
-pub(crate) async fn answer<C>(
-    client: Arc<C>,
-    request: &sc_network_sync::BlockRequest,
-) -> sc_network_sync::BlockResponse
-where
+pub(crate) async fn answer<
     C: sp_blockchain::HeaderBackend<shukuzo_core::block::Block>
         + sc_client_api::BlockBackend<shukuzo_core::block::Block>
         + Send
         + Sync
         + 'static,
-{
+>(
+    client: Arc<C>,
+    request: &sc_network_sync::BlockRequest,
+) -> sc_network_sync::BlockResponse {
     let handler = sc_network_sync::block_request_handler::BlockRequestHandler::<
         shukuzo_core::block::Block,
         C,

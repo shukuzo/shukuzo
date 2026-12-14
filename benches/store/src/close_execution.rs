@@ -2,18 +2,19 @@
 //! and checked changes are prepared before counting; the call spills its last interval,
 //! writes native history files and records the span through the ordinary execution path.
 
-use crate::generated;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::Store;
 use shukuzo_store::execution::{Backend, Response, Run};
 use shukuzo_store::testing::persisted;
-use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
-use std::sync::Arc;
+
+use crate::generated;
 
 const CALLS: u32 = 2;
 
@@ -21,7 +22,7 @@ pub(crate) fn run() {
     let mut spans: Vec<_> = (0..=CALLS).map(|_| awaiting()).collect();
     let before = persisted::names(spans[1].0.path());
     let mut pending = spans.iter_mut();
-    bench("close a historical span", CALLS, || {
+    shukuzo_test_utils::bench::bench("close a historical span", CALLS, || {
         pending.next().unwrap().2.record_history().unwrap();
     });
     let files = persisted::produced(spans[1].0.path(), &before);

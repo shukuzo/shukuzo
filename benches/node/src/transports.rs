@@ -1,5 +1,3 @@
-use crate::{calls, network};
-
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http1::{Connection, SendRequest};
@@ -8,9 +6,10 @@ use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT as _, Transpor
 use jsonrpsee::rpc_params;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::{Value, json};
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::{StorageData, StorageKey};
 use tokio::net::TcpStream;
+
+use crate::{calls, network};
 
 struct Http {
     sender: SendRequest<Full<Bytes>>,
@@ -102,12 +101,16 @@ pub(crate) fn run() {
                     assert_eq!(calls.call(method, rpc_params![&key, hash]), expected);
                     let local: Value = serde_json::from_str(&calls.local(&request)).unwrap();
                     assert_eq!(local["result"], expected);
-                    bench(&format!("{method} of {bytes} bytes {place}"), 200, || {
-                        calls.call(method, rpc_params![&key, hash])
-                    });
-                    bench(&format!("transportless {method} of {bytes} bytes {place}"), 200, || {
-                        calls.local(&request)
-                    });
+                    shukuzo_test_utils::bench::bench(
+                        &format!("{method} of {bytes} bytes {place}"),
+                        200,
+                        || calls.call(method, rpc_params![&key, hash]),
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("transportless {method} of {bytes} bytes {place}"),
+                        200,
+                        || calls.local(&request),
+                    );
                 }
                 let request = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 1,
                     "method": "state_getStorage", "params": [&key, hash]}))
@@ -126,41 +129,59 @@ pub(crate) fn run() {
                     assert_eq!(answer["id"], 1);
                     assert_eq!(answer["result"], expected);
                 }
-                bench(&format!("HTTP storage of {bytes} bytes {place}"), 200, || {
-                    calls.wait(http.post(calls.authority, body.clone()))
-                });
-                bench(&format!("fresh HTTP storage of {bytes} bytes {place}"), 100, || {
-                    calls.wait(async {
-                        let mut http = Http::open(calls.authority).await;
-                        let answer = http.post(calls.authority, body.clone()).await;
-                        http.close().await;
-                        answer
-                    })
-                });
-                bench(&format!("fresh WebSocket storage of {bytes} bytes {place}"), 100, || {
-                    calls.wait(websocket(calls.authority, Some(&request)))
-                });
-                bench(&format!("SDK storage of {bytes} bytes {place}"), 1_000, || {
-                    state.storage(key.clone(), Some(hash)).unwrap()
-                });
-                bench(&format!("store read of {bytes} bytes {place}"), 1_000, || {
-                    calls.built.store.value(&hash, &key.0).unwrap()
-                });
-                bench(&format!("encode {bytes} storage bytes as JSON {place}"), 1_000, || {
-                    serde_json::to_vec(&value).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("HTTP storage of {bytes} bytes {place}"),
+                    200,
+                    || calls.wait(http.post(calls.authority, body.clone())),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("fresh HTTP storage of {bytes} bytes {place}"),
+                    100,
+                    || {
+                        calls.wait(async {
+                            let mut http = Http::open(calls.authority).await;
+                            let answer = http.post(calls.authority, body.clone()).await;
+                            http.close().await;
+                            answer
+                        })
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("fresh WebSocket storage of {bytes} bytes {place}"),
+                    100,
+                    || calls.wait(websocket(calls.authority, Some(&request))),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK storage of {bytes} bytes {place}"),
+                    1_000,
+                    || state.storage(key.clone(), Some(hash)).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("store read of {bytes} bytes {place}"),
+                    1_000,
+                    || calls.built.store.value(&hash, &key.0).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode {bytes} storage bytes as JSON {place}"),
+                    1_000,
+                    || serde_json::to_vec(&value).unwrap(),
+                );
                 let response =
                     serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": expected}))
                         .unwrap();
-                bench(&format!("decode {bytes} storage bytes from JSON {place}"), 1_000, || {
-                    serde_json::from_slice::<Value>(&response).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("decode {bytes} storage bytes from JSON {place}"),
+                    1_000,
+                    || serde_json::from_slice::<Value>(&response).unwrap(),
+                );
             }
         }
         calls.wait(http.close());
-        bench("open and close an HTTP connection", 100, || {
+        shukuzo_test_utils::bench::bench("open and close an HTTP connection", 100, || {
             calls.wait(async { Http::open(calls.authority).await.close().await })
         });
-        bench("open and close a WebSocket", 100, || calls.wait(websocket(calls.authority, None)));
+        shukuzo_test_utils::bench::bench("open and close a WebSocket", 100, || {
+            calls.wait(websocket(calls.authority, None))
+        });
     });
 }

@@ -2,9 +2,9 @@
 //! their values, as `archive_v1_storageDiff` reads them. The store holds the committed Finney
 //! slice's first state and its blocks through the first justified one.
 
-use crate::generated;
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::merkle::StorageBytes;
@@ -12,10 +12,10 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::slice;
-use shukuzo_test_utils::bench::bench;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
+
+use crate::generated;
 
 pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -40,7 +40,7 @@ pub(crate) fn run() {
     let (first, justification) = &slice.first;
     let finalized =
         authorities.advance(core::slice::from_ref(first), Some(justification)).unwrap().unwrap();
-    let threshold = Code::new(&slice.state[&None][CODE], &executor)
+    let threshold = Code::new(&slice.state[&None][sp_storage::well_known_keys::CODE], &executor)
         .unwrap()
         .version()
         .state_version()
@@ -89,7 +89,7 @@ pub(crate) fn run() {
     let state = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
     let previous = store.state_at(parent.hash(), TrieCacheContext::Untrusted).unwrap();
 
-    bench("storage diff of one block", 10, || {
+    shukuzo_test_utils::bench::bench("storage diff of one block", 10, || {
         let ControlFlow::Continue(Some(keys)) =
             state.transition_keys(&previous, parent.number, &|| false).unwrap()
         else {

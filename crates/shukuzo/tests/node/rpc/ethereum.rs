@@ -1,19 +1,19 @@
-use crate::rpc::system::start_code;
-use crate::rpc::writes;
+use std::collections::BTreeMap;
+
 use jsonrpsee::core::client::SubscriptionClientT as _;
 use parity_scale_codec::Encode as _;
-use sc_client_api::{HeaderBackend as _, backend::NewBlockState};
+use sc_client_api::HeaderBackend as _;
+use sc_client_api::backend::NewBlockState;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
+use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use shukuzo_test_support::generated;
-use sp_core::H256;
+use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
-use sp_runtime::{Digest, DigestItem, traits::BlakeTwo256};
+use sp_runtime::{Digest, DigestItem};
 use sp_state_machine::InMemoryBackend;
-use sp_storage::{StateVersion, well_known_keys::CODE};
-use std::collections::BTreeMap;
+use sp_storage::StateVersion;
 
 /// A node whose best block runs an Ethereum runtime that admits the Finney vector's signed
 /// envelope to the pool, with the vector, that block and its state.
@@ -62,22 +62,22 @@ async fn admitting(
         ],
     );
     let genesis_code = generated::code();
-    let node = start_code(directory, genesis_code.clone());
+    let node = crate::rpc::system::start_code(directory, genesis_code.clone());
     let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), genesis_code)]),
+        BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), genesis_code)]),
         StateVersion::V1,
     ));
     let digest = Digest {
         logs: vec![DigestItem::Consensus(
             *b"fron",
-            (1_u8, H256::repeat_byte(1), Vec::<H256>::new()).encode(),
+            (1_u8, sp_core::H256::repeat_byte(1), Vec::<sp_core::H256>::new()).encode(),
         )],
     };
     let best = node.import_block(
         &genesis,
         &mut state,
-        writes(None, &[(CODE, Some(&code))]),
+        crate::rpc::writes(None, &[(sp_storage::well_known_keys::CODE, Some(&code))]),
         NewBlockState::Best,
         Vec::new(),
         digest,
@@ -204,9 +204,11 @@ async fn hashes_outside_the_kept_history_answer_from_the_pool_or_null() {
         Vec::new(),
         Digest::default(),
     );
-    let unknown = H256::repeat_byte(0xAB);
+    let unknown = sp_core::H256::repeat_byte(0xAB);
     for target in [Target::Block, Target::Transaction] {
-        let found = lookup(&node.store, target, &unknown, Scope::Canonical).unwrap();
+        let found =
+            shukuzo_store::ethereum::lookup(&node.store, target, &unknown, Scope::Canonical)
+                .unwrap();
         assert_eq!(found, Lookup::Incomplete);
     }
     let by_hash = node.call("eth_getTransactionByHash", json!([hash])).await;

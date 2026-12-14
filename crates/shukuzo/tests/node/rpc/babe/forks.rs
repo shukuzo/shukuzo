@@ -4,7 +4,7 @@ use std::sync::Arc;
 use parity_scale_codec::Encode as _;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_consensus_epochs::{ViableEpoch, descendent_query};
+use sc_consensus_epochs::ViableEpoch;
 use sc_rpc_api::DenyUnsafe;
 use sc_service::KeystoreContainer;
 use sc_service::config::KeystoreConfig;
@@ -18,10 +18,9 @@ use sp_core::Pair as _;
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::InMemoryBackend;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
-use crate::rpc::babe::{Sdk, Started, code};
+use crate::rpc::babe::{Sdk, Started};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
@@ -46,9 +45,9 @@ async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
             .await;
         assert!(answer.get("error").is_none(), "{answer}");
     }
-    let original = code(&started.configuration, 3);
+    let original = crate::rpc::babe::code(&started.configuration, 3);
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), original)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), original)]),
         StateVersion::V1,
     ));
     let mut state_a = state.clone();
@@ -100,7 +99,7 @@ async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
         link.epoch_changes()
             .shared_data()
             .import(
-                descendent_query(&*started.node.client),
+                sc_consensus_epochs::descendent_query(&*started.node.client),
                 header.hash(),
                 header.number,
                 started.genesis.hash(),
@@ -110,11 +109,11 @@ async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
     }
     let sdk = Sdk::start(&started, expected.keystore(), DenyUnsafe::No);
     assert_authorship(&started, &sdk, &first, generated::SEED, 3).await;
-    let next = code(&started.configuration, 13);
+    let next = crate::rpc::babe::code(&started.configuration, 13);
     let a_next = started.node.import_block(
         &first,
         &mut state_a,
-        crate::rpc::writes(None, &[(CODE, Some(&next))]),
+        crate::rpc::writes(None, &[(well_known_keys::CODE, Some(&next))]),
         NewBlockState::Normal,
         Vec::new(),
         digest(13),
@@ -122,7 +121,7 @@ async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
     let b_next = started.node.import_block(
         &second,
         &mut state,
-        crate::rpc::writes(None, &[(CODE, Some(&next))]),
+        crate::rpc::writes(None, &[(well_known_keys::CODE, Some(&next))]),
         NewBlockState::Normal,
         Vec::new(),
         digest(13),

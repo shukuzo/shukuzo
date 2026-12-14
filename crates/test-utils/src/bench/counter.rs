@@ -80,10 +80,11 @@ fn open() -> io::Result<Vec<std::fs::File>> {
 #[cfg(target_os = "macos")]
 pub(crate) fn subject() -> io::Result<(u64, u64)> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
-    // SAFETY: `usage` is a live, correctly sized RUSAGE_INFO_V4 output for this process.
-    let status = unsafe {
-        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast())
-    };
+    // SAFETY: `getpid` has no preconditions.
+    let process = unsafe { libc::getpid() };
+    // SAFETY: `process` is our PID and `usage` holds the requested RUSAGE_INFO_V4.
+    let status =
+        unsafe { libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
     if status != 0 {
         return Err(io::Error::last_os_error());
     }

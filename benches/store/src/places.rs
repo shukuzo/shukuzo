@@ -7,12 +7,14 @@
 //! range and 8,870,528..=8,870,591 the oldest; the first kept block, 8,870,575, is the bootstrap
 //! snapshot's.
 
-use crate::slice;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use shukuzo_store::prepare;
 use shukuzo_test_support::slice::Slice;
 use sp_core::H256;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::slice;
 
 /// The slice's blocks the store finalizes; the rest it holds above them.
 const FINALIZED: usize = 124;
@@ -72,11 +74,6 @@ pub(crate) fn with_cache(cache_bytes: u64) -> Places {
 impl Places {
     pub(crate) fn place(&self, name: &str) -> &Place {
         self.places.iter().find(|place| place.name == name).unwrap()
-    }
-
-    /// The main-trie keys a block writes.
-    fn writes(&self) -> impl Iterator<Item = &(Vec<u8>, Option<Vec<u8>>)> {
-        self.deep.changes.iter().filter_map(|changes| changes.get(&None)).flatten()
     }
 
     /// The first state's main-trie keys that blocks rewrite and none removes, but the well-known
@@ -145,6 +142,11 @@ impl Places {
                 !self.deep.state[&None].contains_key(key) && !written.contains(key.as_slice())
             })
             .collect()
+    }
+
+    /// The main-trie keys a block writes.
+    fn writes(&self) -> impl Iterator<Item = &(Vec<u8>, Option<Vec<u8>>)> {
+        self.deep.changes.iter().filter_map(|changes| changes.get(&None)).flatten()
     }
 }
 

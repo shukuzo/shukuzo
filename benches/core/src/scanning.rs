@@ -1,21 +1,18 @@
 //! Finney event-record scans beside a scale-decode visitor with the same ordered byte ranges.
 
 use core::ops::{ControlFlow, Range};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use scale_decode::visitor::types::{Array, BitSequence, Composite, Sequence, Str, Tuple, Variant};
-use scale_decode::visitor::{
-    DecodeAsTypeResult, DecodeError, DecodeItemIterator, Visitor, decode_with_visitor,
-};
+use scale_decode::visitor::{DecodeAsTypeResult, DecodeError, DecodeItemIterator, Visitor};
 use scale_info::{PortableRegistry, TypeDef};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
-use std::collections::BTreeSet;
-use std::sync::Arc;
 
 const WORK: usize = 1024;
 
@@ -27,7 +24,7 @@ struct Record {
 }
 
 pub(crate) fn run() {
-    let encoded = protected("shapes/finney/metadata.scale");
+    let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
@@ -72,8 +69,10 @@ pub(crate) fn run() {
             "342cd9ff27e70b572a08b1c599d5c8acfc7b1656218362f798838c18a393c0a8",
         ),
     ] {
-        let block: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+        let block: serde_json::Value = serde_json::from_slice(
+            &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
+        )
+        .unwrap();
         let encoded = hex::decode(block["events"].as_str().unwrap()).unwrap();
         let mut input = encoded.as_slice();
         let count = Compact::<u32>::decode(&mut input).unwrap().0;
@@ -149,8 +148,12 @@ pub(crate) fn run() {
                 let name =
                     format!("{count} System.Events records from block {number} for {selection}");
                 let iterations = (WORK / count) as u32;
-                bench(&format!("scan {name}"), iterations, ours);
-                bench(&format!("scan {name} with scale-decode"), iterations, direct);
+                shukuzo_test_utils::bench::bench(&format!("scan {name}"), iterations, ours);
+                shukuzo_test_utils::bench::bench(
+                    &format!("scan {name} with scale-decode"),
+                    iterations,
+                    direct,
+                );
             }
         }
     }
@@ -168,7 +171,7 @@ fn library(
     for position in 0..count {
         values.clear();
         let base = input.len();
-        decode_with_visitor(
+        scale_decode::visitor::decode_with_visitor(
             &mut input,
             id,
             registry,

@@ -1,14 +1,13 @@
 //! Entry classification and owned serialization across key lengths and entry kinds, beside
 //! direct slice operations and parity-scale-codec fields on identical bytes.
 
-use core::hint::black_box;
-use core::iter::repeat_n;
+use core::hint;
+
 use parity_scale_codec::{Decode as _, Encode};
 use scale_info::Path;
 use scale_info::form::PortableForm;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_test_utils::bench::bench;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+use sp_storage::well_known_keys;
 
 const COUNT: usize = 256;
 const WORK: usize = 1024;
@@ -21,8 +20,8 @@ pub(crate) fn run() {
     for suffix in [0, 8, 4096] {
         let keys: Vec<_> = (0..COUNT)
             .map(|row| {
-                let mut key = DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec();
-                key.extend(repeat_n(row as u8, suffix));
+                let mut key = well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec();
+                key.extend(core::iter::repeat_n(row as u8, suffix));
                 key
             })
             .collect();
@@ -50,8 +49,11 @@ pub(crate) fn run() {
                 Entry::Index(Path::<PortableForm> {
                     segments: (0..segments)
                         .map(|segment| {
-                            repeat_n(char::from(b'a' + ((row + segment) % 26) as u8), bytes)
-                                .collect()
+                            core::iter::repeat_n(
+                                char::from(b'a' + ((row + segment) % 26) as u8),
+                                bytes,
+                            )
+                            .collect()
                         })
                         .collect(),
                 })
@@ -67,27 +69,45 @@ pub(crate) fn run() {
 fn classify(shape: &str, keys: &[Vec<u8>]) {
     for count in [1, 16, COUNT] {
         let keys: Vec<_> = keys[..count].iter().map(Vec::as_slice).collect();
-        let ours = || keys.iter().map(|key| Entry::of(black_box(key))).collect::<Vec<_>>();
-        let fields = || keys.iter().map(|key| classify_fields(black_box(key))).collect::<Vec<_>>();
+        let ours = || keys.iter().map(|key| Entry::of(hint::black_box(key))).collect::<Vec<_>>();
+        let fields =
+            || keys.iter().map(|key| classify_fields(hint::black_box(key))).collect::<Vec<_>>();
         assert_eq!(ours(), fields());
         let classified = ours();
         let own = || {
-            classified.iter().cloned().map(|key| black_box(key).into_owned()).collect::<Vec<_>>()
+            classified
+                .iter()
+                .cloned()
+                .map(|key| hint::black_box(key).into_owned())
+                .collect::<Vec<_>>()
         };
-        let copy =
-            || classified.iter().cloned().map(|key| own_fields(black_box(key))).collect::<Vec<_>>();
+        let copy = || {
+            classified
+                .iter()
+                .cloned()
+                .map(|key| own_fields(hint::black_box(key)))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(own(), copy());
         let iterations = (WORK / count) as u32;
         let name = format!("{count} {shape}");
-        bench(&format!("classify {name}"), iterations, ours);
-        bench(&format!("classify {name} with slices"), iterations, fields);
-        bench(&format!("own entry keys of {name}"), iterations, own);
-        bench(&format!("copy entry keys of {name} with slices"), iterations, copy);
+        shukuzo_test_utils::bench::bench(&format!("classify {name}"), iterations, ours);
+        shukuzo_test_utils::bench::bench(
+            &format!("classify {name} with slices"),
+            iterations,
+            fields,
+        );
+        shukuzo_test_utils::bench::bench(&format!("own entry keys of {name}"), iterations, own);
+        shukuzo_test_utils::bench::bench(
+            &format!("copy entry keys of {name} with slices"),
+            iterations,
+            copy,
+        );
     }
 }
 
 fn classify_fields(key: &[u8]) -> Key<&[u8]> {
-    if key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+    if key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
         Key::ChildRoots
     } else if key.len() < 32 {
         Key::Short(key)
@@ -128,24 +148,36 @@ fn serialization(shape: &str, values: &[Entry]) {
         assert_eq!(read(), values);
         let name = format!("{count} {shape}");
         let iterations = (WORK / count) as u32;
-        bench(&format!("encode {name}"), iterations, encode);
-        bench(&format!("encode {name} with codec fields"), iterations, fields);
-        bench(&format!("decode {name}"), iterations, decode);
-        bench(&format!("decode {name} with codec fields"), iterations, read);
-        bench(&format!("skip {name}"), iterations, || {
+        shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+        shukuzo_test_utils::bench::bench(
+            &format!("encode {name} with codec fields"),
+            iterations,
+            fields,
+        );
+        shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+        shukuzo_test_utils::bench::bench(
+            &format!("decode {name} with codec fields"),
+            iterations,
+            read,
+        );
+        shukuzo_test_utils::bench::bench(&format!("skip {name}"), iterations, || {
             let mut input = encoded.as_slice();
             for _ in 0..count {
                 Entry::skip(&mut input).unwrap();
             }
             assert_eq!(input, [0_u8; 0]);
         });
-        bench(&format!("decode and discard {name} with codec fields"), iterations, || {
-            let mut input = encoded.as_slice();
-            for _ in 0..count {
-                let _ = black_box(decode_fields(&mut input));
-            }
-            assert_eq!(input, [0_u8; 0]);
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("decode and discard {name} with codec fields"),
+            iterations,
+            || {
+                let mut input = encoded.as_slice();
+                for _ in 0..count {
+                    let _ = hint::black_box(decode_fields(&mut input));
+                }
+                assert_eq!(input, [0_u8; 0]);
+            },
+        );
         if matches!(&values[0], Entry::Main(_)) {
             let decode = || {
                 let mut input = encoded.as_slice();
@@ -167,8 +199,12 @@ fn serialization(shape: &str, values: &[Entry]) {
                 keys
             };
             assert_eq!(decode(), fields());
-            bench(&format!("decode keys of {name}"), iterations, decode);
-            bench(&format!("decode keys of {name} with codec fields"), iterations, fields);
+            shukuzo_test_utils::bench::bench(&format!("decode keys of {name}"), iterations, decode);
+            shukuzo_test_utils::bench::bench(
+                &format!("decode keys of {name} with codec fields"),
+                iterations,
+                fields,
+            );
         }
     }
 }
@@ -188,12 +224,15 @@ fn decode_fields(input: &mut &[u8]) -> Entry {
     match u8::decode(input).unwrap() {
         0 => {
             let key = <[u8; 32]>::decode(input).unwrap();
-            assert!(!key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX));
+            assert!(!key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX));
             Entry::Main(Key::Prefix(key))
         }
         1 => {
             let key = Vec::<u8>::decode(input).unwrap();
-            assert!(key.len() < 32 && !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX));
+            assert!(
+                key.len() < 32
+                    && !key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            );
             Entry::Main(Key::Short(key.into()))
         }
         2 => Entry::Main(Key::ChildRoots),

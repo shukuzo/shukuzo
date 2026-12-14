@@ -1,18 +1,18 @@
 //! Extrinsic selection preparation beside its public field-projection and Arrow components.
 
-use crate::{agreements, envelope};
-use arrow::array::{Array as _, ArrayRef, AsArray as _, StructArray, new_null_array};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{Array as _, ArrayRef, AsArray as _, StructArray};
 use arrow::datatypes::{DataType, FieldRef};
 use parity_scale_codec::Encode as _;
-use shukuzo_core::decode::select;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_test_utils::bench::bench;
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::{agreements, envelope};
 
 type Envelope = Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>;
 
@@ -80,7 +80,7 @@ pub(crate) fn run() {
             for (name, paths) in selections {
                 let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
                 let field = project(table.field(), &borrowed);
-                assert_eq!(select(table.field(), &borrowed).unwrap(), field);
+                assert_eq!(shukuzo_core::decode::select(table.field(), &borrowed).unwrap(), field);
                 let expected = values(&full, &field);
                 let prepare = || table.selection(&paths).unwrap();
                 let selected = prepare();
@@ -104,13 +104,21 @@ pub(crate) fn run() {
                     "{name} from {count} extensions in {versions} versions through {} paths",
                     paths.len()
                 );
-                bench(&format!("prepare an extrinsic selection of {name}"), CALLS, prepare);
-                bench(&format!("select the fields of {name} with decode::select"), CALLS, || {
-                    select(table.field(), &borrowed).unwrap()
-                });
-                bench(&format!("select the fields of {name} with Arrow"), CALLS, || {
-                    project(table.field(), &borrowed)
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("prepare an extrinsic selection of {name}"),
+                    CALLS,
+                    prepare,
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("select the fields of {name} with decode::select"),
+                    CALLS,
+                    || shukuzo_core::decode::select(table.field(), &borrowed).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("select the fields of {name} with Arrow"),
+                    CALLS,
+                    || project(table.field(), &borrowed),
+                );
             }
         }
     }
@@ -137,7 +145,7 @@ fn project(field: &FieldRef, paths: &[&[usize]]) -> FieldRef {
 
 fn values(array: &ArrayRef, field: &FieldRef) -> ArrayRef {
     if field.data_type() == &DataType::Null {
-        return new_null_array(&DataType::Null, array.len());
+        return arrow::array::new_null_array(&DataType::Null, array.len());
     }
     if array.data_type() == field.data_type() {
         return Arc::clone(array);

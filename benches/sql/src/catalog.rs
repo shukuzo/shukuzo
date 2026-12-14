@@ -3,19 +3,18 @@
 //! because these chain facts have no block position or row-count series. Set-up builds the
 //! recorded slice, declaration owner, `DataFusion` template and one-worker Tokio runtime once.
 //! The engine template keeps the upstream scalar functions SQL's information schema declares.
-use crate::{functions, query, slice};
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, UInt16Array};
-use arrow::compute::concat_batches;
 use datafusion::datasource::MemTable;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use shukuzo_sql::session::Head;
 use shukuzo_store::chain::Chain;
 use shukuzo_store::finality::Finalized;
-use shukuzo_test_utils::bench::bench;
 use sp_runtime::generic::BlockId;
-use std::sync::Arc;
+
+use crate::{functions, query, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
@@ -66,14 +65,20 @@ pub(crate) fn run() {
             .unwrap();
         runtime.block_on(async { context.sql(sql).await.unwrap().collect().await.unwrap() })
     };
-    bench("construct the accepted chain row", ITERATIONS, || row(store.chain()));
+    shukuzo_test_utils::bench::bench("construct the accepted chain row", ITERATIONS, || {
+        row(store.chain())
+    });
     for (selection, sql) in
         [("genesis", "SELECT genesis_hash FROM chains"), ("identity", "SELECT * FROM chains")]
     {
         let expected = direct(sql);
-        let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
+        let expected = arrow::compute::concat_batches(&expected[0].schema(), &expected).unwrap();
         assert_eq!(expected.num_rows(), 1);
-        bench(&format!("answer chain {selection} from a MemTable"), ITERATIONS, || direct(sql));
+        shukuzo_test_utils::bench::bench(
+            &format!("answer chain {selection} from a MemTable"),
+            ITERATIONS,
+            || direct(sql),
+        );
         for (place, block) in [
             ("head", last),
             ("open", open),
@@ -83,10 +88,14 @@ pub(crate) fn run() {
         ] {
             let at = store.finalized(Some(&BlockId::Number(block))).unwrap().unwrap();
             let batches = answer(&at, sql);
-            let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
             assert_eq!(actual.num_rows(), 1);
             assert_eq!(actual.columns(), expected.columns());
-            bench(&format!("answer chain {selection} {place}"), ITERATIONS, || answer(&at, sql));
+            shukuzo_test_utils::bench::bench(
+                &format!("answer chain {selection} {place}"),
+                ITERATIONS,
+                || answer(&at, sql),
+            );
         }
     }
 }

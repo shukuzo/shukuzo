@@ -1,7 +1,8 @@
-use crate::network;
-
 use core::fmt::Debug;
 use core::time::Duration;
+use std::sync::Arc;
+use std::time::Instant;
+
 use jsonrpsee::core::client::{Client, ClientT as _};
 use jsonrpsee::core::params::{ArrayParams, ObjectParams};
 use jsonrpsee::core::traits::ToRpcParams;
@@ -14,11 +15,10 @@ use shukuzo_executor::Executor;
 use shukuzo_node::cli::stop;
 use shukuzo_node::service;
 use shukuzo_store::{Cause, End};
-use shukuzo_test_utils::bench::bench;
 use sp_storage::ChildInfo;
-use std::sync::Arc;
-use std::time::Instant;
 use tokio::runtime::Runtime;
+
+use crate::network;
 
 pub(crate) const ANSWER: Duration = Duration::from_secs(5);
 
@@ -54,7 +54,7 @@ pub(crate) struct Calls<'a> {
 }
 
 impl Calls<'_> {
-    pub(crate) fn call(&self, method: &str, params: impl ToRpcParams + Send) -> Value {
+    pub(crate) fn call<Params: ToRpcParams + Send>(&self, method: &str, params: Params) -> Value {
         self.runtime.block_on(self.websocket.request(method, params)).unwrap()
     }
 
@@ -106,14 +106,26 @@ pub(crate) fn iterators<
         .unwrap();
         let response: Value = serde_json::from_str(&calls.local(&request)).unwrap();
         assert_eq!(response["result"], json);
-        bench(&format!("{method} of {shape}"), 200, || wire(method));
-        bench(&format!("transportless {method} of {shape}"), 200, || calls.local(&request));
+        shukuzo_test_utils::bench::bench(&format!("{method} of {shape}"), 200, || wire(method));
+        shukuzo_test_utils::bench::bench(
+            &format!("transportless {method} of {shape}"),
+            200,
+            || calls.local(&request),
+        );
     }
     let method = methods.first().unwrap();
-    bench(&format!("SDK {method} of {shape}"), 200, &mut sdk);
-    bench(&format!("client iterator for {method} of {shape}"), 200, &mut client);
-    bench(&format!("captured iterator for {method} of {shape}"), 200, &mut captured);
-    bench(&format!("encode {method} of {shape} as JSON"), 200, || {
+    shukuzo_test_utils::bench::bench(&format!("SDK {method} of {shape}"), 200, &mut sdk);
+    shukuzo_test_utils::bench::bench(
+        &format!("client iterator for {method} of {shape}"),
+        200,
+        &mut client,
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("captured iterator for {method} of {shape}"),
+        200,
+        &mut captured,
+    );
+    shukuzo_test_utils::bench::bench(&format!("encode {method} of {shape} as JSON"), 200, || {
         serde_json::to_vec(expected).unwrap()
     });
 }
@@ -170,59 +182,65 @@ pub(crate) fn parameters<T: Serialize>(
             let response: Value = serde_json::from_str(&calls.local(request)).unwrap();
             assert_eq!(&response["result"], expected);
         }
-        bench(&format!("{method} with named parameters {place}"), iterations.rpc, || {
-            calls.call(method, object())
-        });
-        bench(&format!("{method} with positional parameters {place}"), iterations.rpc, || {
-            calls.call(method, array())
-        });
-        bench(
+        shukuzo_test_utils::bench::bench(
+            &format!("{method} with named parameters {place}"),
+            iterations.rpc,
+            || calls.call(method, object()),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("{method} with positional parameters {place}"),
+            iterations.rpc,
+            || calls.call(method, array()),
+        );
+        shukuzo_test_utils::bench::bench(
             &format!("transportless {method} with named parameters {place}"),
             iterations.rpc,
             || calls.local(&named),
         );
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("transportless {method} with positional parameters {place}"),
             iterations.rpc,
             || calls.local(&positional),
         );
     }
     let method = methods.first().unwrap();
-    bench(&format!("SDK {method} {place}"), iterations.sdk, &mut sdk);
-    bench(&format!("encode {method} result as JSON {place}"), iterations.sdk, || {
-        serde_json::to_vec(&answer).unwrap()
-    });
+    shukuzo_test_utils::bench::bench(&format!("SDK {method} {place}"), iterations.sdk, &mut sdk);
+    shukuzo_test_utils::bench::bench(
+        &format!("encode {method} result as JSON {place}"),
+        iterations.sdk,
+        || serde_json::to_vec(&answer).unwrap(),
+    );
 }
 
-pub(crate) fn run(operation: impl FnOnce(Calls<'_>)) {
+pub(crate) fn run<F: FnOnce(Calls<'_>)>(operation: F) {
     run_with(network::prepare_values, operation);
 }
 
-pub(crate) fn run_keys(key: fn(u32, u32) -> Vec<u8>, operation: impl FnOnce(Calls<'_>)) {
+pub(crate) fn run_keys<F: FnOnce(Calls<'_>)>(key: fn(u32, u32) -> Vec<u8>, operation: F) {
     run_with(|| network::prepare_keys(key), operation);
 }
 
-pub(crate) fn run_changes(value: fn(u32) -> Option<Vec<u8>>, operation: impl FnOnce(Calls<'_>)) {
+pub(crate) fn run_changes<F: FnOnce(Calls<'_>)>(value: fn(u32) -> Option<Vec<u8>>, operation: F) {
     run_with(|| network::prepare_changes(value), operation);
 }
 
-pub(crate) fn run_child(
+pub(crate) fn run_child<F: FnOnce(Calls<'_>)>(
     child: &ChildInfo,
     key: fn(u32, u32) -> Vec<u8>,
-    operation: impl FnOnce(Calls<'_>),
+    operation: F,
 ) {
     run_with(|| network::prepare_child(child, key), operation);
 }
 
-pub(crate) fn run_headers(bytes: usize, operation: impl FnOnce(Calls<'_>)) {
+pub(crate) fn run_headers<F: FnOnce(Calls<'_>)>(bytes: usize, operation: F) {
     run_with(|| network::prepare_headers(bytes), operation);
 }
 
-pub(crate) fn run_codes(codes: &[Vec<u8>; network::CODES], operation: impl FnOnce(Calls<'_>)) {
+pub(crate) fn run_codes<F: FnOnce(Calls<'_>)>(codes: &[Vec<u8>; network::CODES], operation: F) {
     run_with(|| network::prepare_codes(codes), operation);
 }
 
-fn run_with(prepare: impl FnOnce() -> network::Serving, operation: impl FnOnce(Calls<'_>)) {
+fn run_with<F: FnOnce() -> network::Serving>(prepare: F, operation: impl FnOnce(Calls<'_>)) {
     // reason: synchronous SDK samples must not stop the WebSocket client's ping responses.
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();

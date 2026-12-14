@@ -6,13 +6,13 @@
 //! Each statement is planned alone, to its stream, and planned and read; reading is the
 //! difference. A session over the store starts at the head from the one owner of its
 //! declarations.
-use crate::{ACCOUNTS, query, slice};
+use std::sync::Arc;
 
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::{query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -53,19 +53,23 @@ pub(crate) fn run() {
             .map(arrow::array::RecordBatch::num_rows)
             .sum::<usize>()
     };
-    bench("plan SELECT 1 in DataFusion", 200, || engine_plan("SELECT 1"));
-    bench("answer SELECT 1 in DataFusion", 200, || {
+    shukuzo_test_utils::bench::bench("plan SELECT 1 in DataFusion", 200, || {
+        engine_plan("SELECT 1")
+    });
+    shukuzo_test_utils::bench::bench("answer SELECT 1 in DataFusion", 200, || {
         assert_eq!(engine_answer("SELECT 1"), 1);
     });
-    for (rows, limit) in [(1, " LIMIT 1"), (100, " LIMIT 100"), (ACCOUNTS, "")] {
+    for (rows, limit) in [(1, " LIMIT 1"), (100, " LIMIT 100"), (crate::ACCOUNTS, "")] {
         let (engine, sql) = (format!("SELECT * FROM account{limit}"), format!("{SQL}{limit}"));
         let name = format!("{rows} System.Account rows");
-        bench(&format!("plan {name} in DataFusion"), 200, || engine_plan(&engine));
-        bench(&format!("answer {name} in DataFusion"), 200, || {
+        shukuzo_test_utils::bench::bench(&format!("plan {name} in DataFusion"), 200, || {
+            engine_plan(&engine)
+        });
+        shukuzo_test_utils::bench::bench(&format!("answer {name} in DataFusion"), 200, || {
             assert_eq!(engine_answer(&engine), rows);
         });
-        bench(&format!("plan {name}"), 5, || plan(&sql));
-        bench(&format!("answer {name}"), 5, || {
+        shukuzo_test_utils::bench::bench(&format!("plan {name}"), 5, || plan(&sql));
+        shukuzo_test_utils::bench::bench(&format!("answer {name}"), 5, || {
             assert_eq!(answer(&sql), rows);
         });
     }

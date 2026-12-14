@@ -1,11 +1,11 @@
 //! Recorded Finney state calls over their read proofs beside the SDK executor.
 
-use crate::{HEAP_PAGES, Header, KEPT, LIVE, versions};
+use std::borrow::Cow;
+
 use parity_scale_codec::DecodeAll as _;
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 use sp_core::storage::well_known_keys;
 use sp_core::traits::{
     CallContext, CodeExecutor, ReadRuntimeVersionExt, RuntimeCode, WrappedRuntimeCode,
@@ -14,26 +14,29 @@ use sp_externalities::Extensions;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges, StateMachine, TrieBackend};
 use sp_trie::{MemoryDB, StorageProof};
-use std::borrow::Cow;
+
+use crate::{Header, versions};
 
 const CALLS: u32 = 4;
 type Recorded = (u32, String, Vec<u8>, StorageProof);
 type Backend = TrieBackend<MemoryDB<BlakeTwo256>, BlakeTwo256>;
 
 pub(crate) fn run() {
-    let bytes = protected("shapes/finney/runtime.code");
+    let bytes = vectors::protected("shapes/finney/runtime.code");
     let code_hash = BlakeTwo256::hash(&bytes);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&bytes));
     let headers =
-        Vec::<Header>::decode_all(&mut protected("state-calls/headers.scale").as_slice()).unwrap();
+        Vec::<Header>::decode_all(&mut vectors::protected("state-calls/headers.scale").as_slice())
+            .unwrap();
     assert_eq!(headers[1].parent_hash, headers[0].hash());
     let recorded =
-        Vec::<Recorded>::decode_all(&mut protected("state-calls/calls.scale").as_slice()).unwrap();
+        Vec::<Recorded>::decode_all(&mut vectors::protected("state-calls/calls.scale").as_slice())
+            .unwrap();
     assert_eq!(recorded.len(), 25);
     let answers: serde_json::Value =
-        serde_json::from_slice(&protected("runtime-calls/calls.json")).unwrap();
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
-    let sdk = versions::sdk(KEPT.get() as usize);
+        serde_json::from_slice(&vectors::protected("runtime-calls/calls.json")).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
+    let sdk = versions::sdk(crate::KEPT.get() as usize);
     for (number, method, params, proof) in recorded {
         let header = headers.iter().find(|header| header.number == number).unwrap();
         let answer = answers["calls"]
@@ -107,8 +110,16 @@ pub(crate) fn run() {
                 assert_eq!(actual, expected, "{method}: return bytes");
                 assert_eq!(effects(&mut overlay), expected_changes, "{method}: storage changes");
             }
-            bench(&format!("{name} {through} in the executor"), CALLS, ours);
-            bench(&format!("{name} {through} with the SDK executor"), CALLS, reference);
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} {through} in the executor"),
+                CALLS,
+                ours,
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} {through} with the SDK executor"),
+                CALLS,
+                reference,
+            );
         }
     }
 }

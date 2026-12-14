@@ -1,31 +1,28 @@
 //! Storage suffixes decoded into Arrow and reconstructed, beside frame-decode, native hashing,
 //! the codec and Arrow on identical keys. Opaque hashes are copied without decoding a value.
 
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray};
 use arrow::datatypes::{DataType, FieldRef};
-use frame_decode::storage::{
-    StorageHasher, StorageInfo, StorageKeyInfo, decode_storage_key_with_info,
-    encode_storage_key_prefix,
-};
+use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use scale_info::{PortableRegistry, Registry, meta_type};
+use scale_info::{PortableRegistry, Registry};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
 use shukuzo_core::storage::{KeyBatch, key};
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 
 const COUNT: usize = 256;
 const ROWS: usize = 4096;
 
 pub(crate) fn run() {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<Vec<u8>>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<Vec<u8>>()).id;
     let metadata = crate::columns::metadata(registry.into());
     let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("key", id)]).unwrap();
     let programs = [Program::try_new(&schema, 0).unwrap()];
-    let prefix = encode_storage_key_prefix("Pallet", "Map");
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Pallet", "Map");
     for hasher in [
         StorageHasher::Identity,
         StorageHasher::Twox64Concat,
@@ -77,17 +74,19 @@ pub(crate) fn run() {
                 };
                 assert!(encode().iter().map(Vec::as_slice).eq(suffixes.iter().copied()), "{name}");
                 let iterations = (ROWS / count) as u32;
-                bench(&format!("decode {name}"), iterations, decode);
-                bench(&format!("parse {name} with frame-decode and Arrow"), iterations, || {
-                    library(keys, &info, &schema)
-                });
-                bench(&format!("encode {name}"), iterations, encode);
+                shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+                shukuzo_test_utils::bench::bench(
+                    &format!("parse {name} with frame-decode and Arrow"),
+                    iterations,
+                    || library(keys, &info, &schema),
+                );
+                shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
                 let floor = if hasher.ends_with_key() {
                     format!("reconstruct {name} with the codec and hashing")
                 } else {
                     format!("copy {name} from Arrow")
                 };
-                bench(&floor, iterations, || {
+                shukuzo_test_utils::bench::bench(&floor, iterations, || {
                     if hasher.ends_with_key() {
                         let values = column.as_binary::<i32>();
                         (0..count).map(|row| suffix(hasher, values.value(row))).collect::<Vec<_>>()
@@ -123,7 +122,8 @@ fn library(keys: &[Vec<u8>], info: &StorageInfo<'_, u32>, schema: &Schema) -> (F
 
 fn part<'a>(key: &'a [u8], info: &StorageInfo<'_, u32>, registry: &PortableRegistry) -> &'a [u8] {
     let mut input = key;
-    let parsed = decode_storage_key_with_info(&mut input, info, registry).unwrap();
+    let parsed =
+        frame_decode::storage::decode_storage_key_with_info(&mut input, info, registry).unwrap();
     assert_eq!(input, <&[u8]>::default());
     let part = parsed.parts().next().unwrap();
     match part.value() {

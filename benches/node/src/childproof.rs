@@ -1,18 +1,18 @@
-use crate::{calls, cases, enumeration, network};
+use std::collections::HashMap;
 
 use jsonrpsee::rpc_params;
 use sc_client_api::ProofProvider as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
 use sc_rpc_api::state::ReadProof;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_storage::ChildInfo;
 use sp_trie::StorageProof;
-use std::collections::HashMap;
+
+use crate::{calls, cases, enumeration, network};
 
 pub(crate) fn run() {
     let child = ChildInfo::new_default(b"served");
@@ -147,27 +147,50 @@ pub(crate) fn run() {
                     assert_eq!(local, answer);
                     let shape = format!("{shape} in {child_name} {place}");
                     let iterations = (128 / keys.len() as u32).clamp(2, 100);
-                    bench(&format!("state_getChildReadProof of {shape}"), iterations, || {
-                        calls
-                            .call("state_getChildReadProof", rpc_params![&storage_key, &keys, hash])
-                    });
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("state_getChildReadProof of {shape}"),
+                        iterations,
+                        || {
+                            calls.call(
+                                "state_getChildReadProof",
+                                rpc_params![&storage_key, &keys, hash],
+                            )
+                        },
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("transportless child read proof of {shape}"),
                         iterations,
                         || calls.local(&request),
                     );
-                    bench(&format!("SDK child read proof of {shape}"), iterations, || {
-                        sdk.read_child_proof(storage_key.clone(), keys.clone(), Some(hash)).unwrap()
-                    });
-                    bench(&format!("client child read proof of {shape}"), iterations, client);
-                    bench(&format!("captured child read proof of {shape}"), iterations, captured);
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("SDK child read proof of {shape}"),
+                        iterations,
+                        || {
+                            sdk.read_child_proof(storage_key.clone(), keys.clone(), Some(hash))
+                                .unwrap()
+                        },
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("client child read proof of {shape}"),
+                        iterations,
+                        client,
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("captured child read proof of {shape}"),
+                        iterations,
+                        captured,
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("SDK memory captured child read proof of {shape}"),
                         iterations,
                         memory_captured,
                     );
-                    bench(&format!("check child read proof of {shape}"), iterations, verify);
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("check child read proof of {shape}"),
+                        iterations,
+                        verify,
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("encode child read proof of {shape} as JSON"),
                         iterations,
                         || serde_json::to_vec(&answer).unwrap(),

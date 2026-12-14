@@ -1,10 +1,10 @@
 //! Schema compatibility beside scale-info comparisons over aligned portable type identifiers.
 
-use parity_scale_codec::Encode;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
-use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
+
+use parity_scale_codec::Encode;
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
+use shukuzo_core::schema::Schema;
 
 const CALLS: u32 = 1024;
 
@@ -16,8 +16,8 @@ struct Record {
 
 pub(crate) fn run() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<Record>()).id;
-    let primitive = registry.register_type(&meta_type::<u32>()).id;
+    let root = registry.register_type(&scale_info::meta_type::<Record>()).id;
+    let primitive = registry.register_type(&scale_info::meta_type::<u32>()).id;
     let original: PortableRegistry = registry.into();
     for fields in [1, 16, 256] {
         let mut types: Vec<_> = (0..fields)
@@ -121,11 +121,23 @@ pub(crate) fn run() {
             assert_eq!(left.compatible_type(id, &right, id), same_type, "type: {difference}");
             assert_eq!(library_type(), same_type, "scale-info type: {difference}");
             let name = format!("{fields} field schemas with {difference}");
-            bench(&format!("compare {name}"), CALLS, || left.compatible(&right));
-            bench(&format!("compare {name} with scale-info"), CALLS, library_schema);
+            shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
+                left.compatible(&right)
+            });
+            shukuzo_test_utils::bench::bench(
+                &format!("compare {name} with scale-info"),
+                CALLS,
+                library_schema,
+            );
             let name = format!("{fields} field types with {difference}");
-            bench(&format!("compare {name}"), CALLS, || left.compatible_type(id, &right, id));
-            bench(&format!("compare {name} with scale-info"), CALLS, library_type);
+            shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
+                left.compatible_type(id, &right, id)
+            });
+            shukuzo_test_utils::bench::bench(
+                &format!("compare {name} with scale-info"),
+                CALLS,
+                library_type,
+            );
         }
     }
 }

@@ -18,7 +18,8 @@ use sc_transaction_pool_api::{
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
 use shukuzo_node::service;
-use shukuzo_test_support::{generated::development, history, runtime};
+use shukuzo_test_support::generated::development;
+use shukuzo_test_support::{history, runtime};
 use sp_api::ProvideRuntimeApi as _;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
@@ -29,10 +30,11 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidity,
 };
 use sp_state_machine::{Backend as _, InMemoryBackend};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 use sp_transaction_pool::runtime_api::TaggedTransactionQueue as _;
 use substrate_prometheus_endpoint::Registry;
+
+use crate::node::Mortal as _;
 
 struct Node {
     rpc: sc_service::RpcHandlers,
@@ -93,8 +95,6 @@ impl Node {
     }
 
     async fn died(&mut self) -> String {
-        use crate::node::Mortal as _;
-
         tokio::select! {
             biased;
             failed = crate::node::failed(&self.store) => failed,
@@ -161,17 +161,21 @@ impl Node {
             ("TaggedTransactionQueue_validate_transaction", validity.encode()),
         ]);
         let state = InMemoryBackend::<BlakeTwo256>::from((
-            BTreeMap::from([(CODE.to_vec(), development::code())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), development::code())]),
             StateVersion::V1,
         ));
-        let (root, transaction) =
-            state.storage_root([(CODE, Some(code.as_slice()))].into_iter(), StateVersion::V1);
+        let (root, transaction) = state.storage_root(
+            [(well_known_keys::CODE, Some(code.as_slice()))].into_iter(),
+            StateVersion::V1,
+        );
         let header = history::child(&parent, root);
         let hash = header.hash();
         let mut operation = self.store.begin_operation().unwrap();
         self.store.begin_state_operation(&mut operation, parent.hash()).unwrap();
         operation.update_db_storage(transaction).unwrap();
-        operation.update_storage(vec![(CODE.to_vec(), Some(code))], Vec::new()).unwrap();
+        operation
+            .update_storage(vec![(well_known_keys::CODE.to_vec(), Some(code))], Vec::new())
+            .unwrap();
         operation
             .set_block_data(header, Some(Vec::new()), None, None, NewBlockState::Best)
             .unwrap();

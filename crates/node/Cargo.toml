@@ -32,10 +32,6 @@ sp-panic-handler.workspace = true
 shukuzo-store = { path = "../store" }
 shukuzo-executor.workspace = true
 sc-executor-common.workspace = true
-shukuzo-sql = { path = "../sql" }
-arrow.workspace = true
-arrow-flight.workspace = true
-tonic.workspace = true
 futures = { workspace = true, features = ["std", "executor"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
@@ -64,7 +60,7 @@ sc-rpc-api.workspace = true
 sp-rpc.workspace = true
 sc-rpc-spec-v2.workspace = true
 array-bytes.workspace = true
-serde = { workspace = true, features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive", "rc", "std"] }
 jsonrpsee = { workspace = true, features = ["client-core", "jsonrpsee-types", "server-core"] }
 sp-blockchain.workspace = true
 sp-consensus.workspace = true

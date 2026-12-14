@@ -1,12 +1,11 @@
 //! Null rows and finishing unwritten columns, beside direct Arrow null-array construction.
 //! Finish-only calls receive decoders whose null rows were appended before measurement.
 
-use crate::columns;
-use arrow::array::new_null_array;
 use scale_info::TypeInfo;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_test_utils::bench::bench;
+
+use crate::columns;
 
 const ROWS: usize = 4096;
 
@@ -33,17 +32,23 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
             (decoder, charge)
         };
         let finish = || columns::finish(filled());
-        let arrow = || new_null_array(field.data_type(), count);
+        let arrow = || arrow::array::new_null_array(field.data_type(), count);
         let column = finish();
         assert_eq!(column.value().as_ref(), arrow().as_ref());
         assert_eq!(column.value().len(), count);
         assert_eq!(column.value().null_count(), count);
         let name = format!("{count} null {shape} rows");
         let iterations = (ROWS / count) as u32;
-        bench(&format!("append and finish {name}"), iterations, finish);
-        bench(&format!("append and finish {name} with arrow"), iterations, arrow);
+        shukuzo_test_utils::bench::bench(&format!("append and finish {name}"), iterations, finish);
+        shukuzo_test_utils::bench::bench(
+            &format!("append and finish {name} with arrow"),
+            iterations,
+            arrow,
+        );
         let mut decoders: Vec<_> = (0..=iterations).map(|_| filled()).collect();
-        bench(&format!("finish {name}"), iterations, || columns::finish(decoders.pop().unwrap()));
-        bench(&format!("finish {name} with arrow"), iterations, arrow);
+        shukuzo_test_utils::bench::bench(&format!("finish {name}"), iterations, || {
+            columns::finish(decoders.pop().unwrap())
+        });
+        shukuzo_test_utils::bench::bench(&format!("finish {name} with arrow"), iterations, arrow);
     }
 }

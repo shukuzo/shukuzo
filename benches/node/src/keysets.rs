@@ -1,15 +1,15 @@
-use crate::{calls, network, sparse};
+use std::collections::BTreeSet;
 
 use jsonrpsee::Extensions;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use shukuzo_store::BlockTrie;
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_state_machine::Backend as _;
-use std::collections::BTreeSet;
+
+use crate::{calls, network, sparse};
 
 pub(crate) fn run() {
     calls::run_changes(sparse::value, |calls| {
@@ -98,10 +98,12 @@ pub(crate) fn run() {
                         || sdk.query_storage(&extensions, keys.clone(), from, Some(to)).unwrap(),
                         calls::Iterations { rpc: iterations, sdk: iterations },
                     );
-                    bench(&format!("SDK memory history {shape}"), iterations, || {
-                        memory.query_storage(&extensions, keys.clone(), from, Some(to)).unwrap()
-                    });
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("SDK memory history {shape}"),
+                        iterations,
+                        || memory.query_storage(&extensions, keys.clone(), from, Some(to)).unwrap(),
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("captured history of {} distinct keys {shape}", unique.len()),
                         iterations,
                         || read(&states, &hashes, &unique),

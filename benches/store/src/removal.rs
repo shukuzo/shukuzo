@@ -5,15 +5,17 @@
 //! empty store also removes exactly one, sixteen or 256 orphan files, beside the same database
 //! opens and unlinks directly; those lines include opening because orphan cleanup is internal.
 
-use crate::finalization::{self, Held, Inputs};
-use crate::generated;
 use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::testing::persisted;
-use shukuzo_test_utils::bench::bench;
-use std::collections::BTreeSet;
+use shukuzo_test_utils::bench;
+
+use crate::finalization::{self, Held, Inputs};
+use crate::generated;
 
 const CALLS: u32 = 1;
 
@@ -24,7 +26,7 @@ pub(crate) fn run() {
     // The one-block window keeps four additional files for replay of its predecessor.
     for (ranges, window, count) in [(1, 32, 1), (5, 1, 13), (64, 32, 210)] {
         let mut prepared = Vec::with_capacity(2);
-        bench(
+        bench::bench(
             &format!("prepare removal after {ranges} ranges with {window} kept blocks"),
             1,
             || {
@@ -43,7 +45,7 @@ pub(crate) fn run() {
         assert_eq!(removed.len(), count);
         let files: Vec<_> = files.into_iter().filter(|(name, _)| removed.contains(name)).collect();
         let mut awaiting = stores.iter();
-        bench(
+        bench::bench(
             &format!(
                 "prune {} kept files and remove {} oldest files with {window} kept blocks",
                 before.len(),
@@ -56,13 +58,13 @@ pub(crate) fn run() {
         );
         let directories: Vec<_> = (0..=CALLS)
             .map(|_| {
-                let directory = shukuzo_test_utils::bench::store_directory();
+                let directory = bench::store_directory();
                 persisted::write(directory.path(), &files);
                 directory
             })
             .collect();
         let mut awaiting = directories.iter();
-        bench(
+        bench::bench(
             &format!(
                 "unlink the same {} oldest files with {window} kept blocks directly",
                 removed.len()
@@ -99,7 +101,7 @@ pub(crate) fn run() {
 
 fn orphans(inputs: &Inputs) {
     let mut prepared = Vec::with_capacity(2);
-    bench("prepare the empty store for orphan removal", 1, || {
+    bench::bench("prepare the empty store for orphan removal", 1, || {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             directory.path(),
@@ -128,7 +130,7 @@ fn orphans(inputs: &Inputs) {
             })
             .collect();
         let mut prepared = Vec::with_capacity(2);
-        bench(&format!("prepare opening with {count} orphan files"), 1, || {
+        bench::bench(&format!("prepare opening with {count} orphan files"), 1, || {
             prepared.push(
                 (0..2 * (CALLS + 1))
                     .map(|_| {
@@ -150,23 +152,27 @@ fn orphans(inputs: &Inputs) {
         let (native, direct) = directories.split_at((CALLS + 1) as usize);
         let mut opened = Vec::with_capacity(native.len());
         let mut awaiting = native.iter();
-        bench(&format!("open an empty store and remove {count} orphan files"), CALLS, || {
-            opened.push(
-                Store::open(
-                    awaiting.next().unwrap().path(),
-                    inputs.chain.clone(),
-                    None,
-                    shukuzo_store::Resources {
-                        hasher: shukuzo_store::SeedableRandomState::fixed(),
-                        effects: shukuzo_store::sync::issue,
-                        budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
-                    },
-                    None,
-                    &crate::RANDOMNESS,
-                )
-                .unwrap(),
-            );
-        });
+        bench::bench(
+            &format!("open an empty store and remove {count} orphan files"),
+            CALLS,
+            || {
+                opened.push(
+                    Store::open(
+                        awaiting.next().unwrap().path(),
+                        inputs.chain.clone(),
+                        None,
+                        shukuzo_store::Resources {
+                            hasher: shukuzo_store::SeedableRandomState::fixed(),
+                            effects: shukuzo_store::sync::issue,
+                            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
+                        },
+                        None,
+                        &crate::RANDOMNESS,
+                    )
+                    .unwrap(),
+                );
+            },
+        );
         for store in &opened {
             assert_eq!(store.head(), None);
         }
@@ -174,7 +180,7 @@ fn orphans(inputs: &Inputs) {
         let mut awaiting = direct.iter();
         let mut builder = redb::Database::builder();
         let _ = builder.set_cache_size(generated::DATABASE_CACHE_BYTES);
-        bench(
+        bench::bench(
             &format!("open the databases and unlink {count} orphan files directly"),
             CALLS,
             || {

@@ -1,4 +1,4 @@
-use crate::{calls, enumeration, network};
+use std::collections::HashMap;
 
 use jsonrpsee::Extensions;
 use sc_rpc_api::DenyUnsafe;
@@ -7,7 +7,8 @@ use serde_json::json;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::StorageProof;
-use std::collections::HashMap;
+
+use crate::{calls, enumeration, network};
 
 pub(crate) fn run() {
     calls::run_keys(enumeration::key, |calls| {

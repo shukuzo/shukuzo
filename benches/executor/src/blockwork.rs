@@ -1,16 +1,17 @@
 //! Recorded Finney blocks over their parent proofs and code substitutes beside the SDK executor.
 
-use crate::{HEAP_PAGES, KEPT, LIVE, recordings, stateapi, versions};
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode;
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::backend::BackendRuntimeCode;
 use sp_state_machine::{Ext, OverlayedChanges, TrieBackend};
 use sp_trie::MemoryDB;
-use std::borrow::Cow;
+
+use crate::{recordings, stateapi, versions};
 
 const CALLS: u32 = 1;
 
@@ -23,8 +24,8 @@ pub(crate) fn run() {
             substitute.spec == recorded.spec && recorded.parent.number >= substitute.first
         })
     }));
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
-    let sdk = versions::sdk(KEPT.get() as usize);
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
+    let sdk = versions::sdk(crate::KEPT.get() as usize);
     for recorded in recorded {
         let nodes = recorded.proof.iter_nodes().count();
         let proof_bytes = recorded.proof.iter_nodes().map(Vec::len).sum::<usize>();
@@ -143,8 +144,16 @@ pub(crate) fn run() {
                     block.header.state_root
                 );
             }
-            bench(&format!("{name} {through} in the executor"), CALLS, ours);
-            bench(&format!("{name} {through} with the SDK executor"), CALLS, reference);
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} {through} in the executor"),
+                CALLS,
+                ours,
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} {through} with the SDK executor"),
+                CALLS,
+                reference,
+            );
         }
     }
 }

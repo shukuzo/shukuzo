@@ -5,13 +5,14 @@
 //! verification against the block's finalized header, as a light client checks it, with 64 MiB
 //! and 256 MiB store caches.
 
-use crate::places;
+use std::collections::BTreeSet;
+
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::memory::Budget;
 use shukuzo_store::verify;
-use shukuzo_test_utils::bench::bench;
 use sp_runtime::traits::BlakeTwo256;
-use std::collections::BTreeSet;
+
+use crate::places;
 
 pub(crate) fn run() {
     for cache_mib in [64, 256] {
@@ -43,7 +44,7 @@ fn with_cache(cache_mib: u64) {
                 sp_state_machine::prove_read::<_, BlakeTwo256, _>(state, keys).unwrap()
             };
             let mut proofs = calls.iter();
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!("read proof of {count} written keys {name} with {cache_mib} MiB"),
                 20,
                 || prove(proofs.next().unwrap()),
@@ -51,7 +52,7 @@ fn with_cache(cache_mib: u64) {
             if name == "in the newest closed range" {
                 let proof = prove(&calls[0]);
                 let keys: BTreeSet<Vec<u8>> = calls[0].iter().map(|key| key.to_vec()).collect();
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("verify a read proof of {count} written keys with {cache_mib} MiB"),
                     500,
                     || verify::read::read(&finalized, None, &proof, &keys, &budget).unwrap(),

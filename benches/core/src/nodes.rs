@@ -1,20 +1,17 @@
 //! Trie node movement and frontier materialization beside the same codec operations and complete
 //! SDK node output.
 
-use crate::merkle::key;
+use std::collections::BTreeMap;
+
 use shukuzo_core::merkle::testing::RawRow;
-use shukuzo_core::merkle::{
-    self, Entry, Key, MerkleValues, StorageBytes, closest_descendant, descendant_depths, reposition,
-};
-use shukuzo_test_utils::bench::bench;
+use shukuzo_core::merkle::{self, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV0, LayoutV1, NodeCodec, PrefixedMemoryDB};
-use std::collections::BTreeMap;
 use trie_db::node::{Node, Value};
 use trie_db::{
     ChildReference, MerkleValue, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode as _,
-    TrieBuilder, TrieRoot, trie_visit,
+    TrieBuilder, TrieRoot,
 };
 
 type Nodes = PrefixedMemoryDB<BlakeTwo256>;
@@ -28,8 +25,11 @@ pub(crate) fn run() {
             for count in [1, 16, 256] {
                 let mut rows: Vec<_> = (0..count)
                     .map(|index| {
-                        let key =
-                            if short { (index as u64).to_be_bytes().to_vec() } else { key(index) };
+                        let key = if short {
+                            (index as u64).to_be_bytes().to_vec()
+                        } else {
+                            crate::merkle::key(index)
+                        };
                         RawRow { key, value: StorageBytes::inline(vec![index as u8; bytes]) }
                     })
                     .collect();
@@ -51,7 +51,7 @@ fn movement() {
             let node = encoded_node(children, NibbleSlice::new(&key), &value);
             let name = format!("{kind} node with {bytes} value bytes");
             for depth in [0, 1, 32, 63, 64] {
-                let ours = || reposition(&node, depth).unwrap();
+                let ours = || merkle::reposition(&node, depth).unwrap();
                 let sdk = || {
                     let node = NodeCodec::<BlakeTwo256>::decode(&node).unwrap();
                     let suffix = partial(&node);
@@ -62,19 +62,19 @@ fn movement() {
                 };
                 assert_eq!(ours(), sdk());
                 let name = format!("reposition a {name} by {depth} nibbles");
-                bench(&name, WORK as u32, ours);
-                bench(&format!("{name} with trie-db"), WORK as u32, sdk);
+                shukuzo_test_utils::bench::bench(&name, WORK as u32, ours);
+                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), WORK as u32, sdk);
             }
             for (from, depth) in
                 [(0, 0), (0, 1), (0, 64), (1, 0), (1, 32), (64, 0), (64, 63), (64, 64)]
             {
                 let node = encoded_node(children, NibbleSlice::new_offset(&key, from), &value);
-                let ours = || closest_descendant(&prefix, from, depth, &node).unwrap();
+                let ours = || merkle::closest_descendant(&prefix, from, depth, &node).unwrap();
                 let sdk = || descendant(&prefix, from, depth, &node);
                 assert_eq!(ours(), sdk());
                 let name = format!("reencode a {name} from {from} to {depth} nibbles");
-                bench(&name, WORK as u32, ours);
-                bench(&format!("{name} with trie-db"), WORK as u32, sdk);
+                shukuzo_test_utils::bench::bench(&name, WORK as u32, ours);
+                shukuzo_test_utils::bench::bench(&format!("{name} with trie-db"), WORK as u32, sdk);
             }
         }
     }
@@ -164,7 +164,7 @@ fn descendant(
 
 fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
     let entries: Vec<_> = rows.iter().map(|row| Entry::of(&row.key).into_owned()).collect();
-    let depths = descendant_depths(entries.iter().map(Key::bytes));
+    let depths = merkle::descendant_depths(entries.iter().map(Key::bytes));
     let boundaries: Vec<merkle::Row> = rows
         .iter()
         .zip(entries)
@@ -199,16 +199,28 @@ fn materialization(kind: &str, bytes: usize, rows: &[RawRow]) {
         (0..=iterations).map(|_| MerkleValues::new(boundaries.clone()).unwrap()).collect();
     let mut index = 0;
     let name = format!("{count} {kind} merkle entries of {bytes} value bytes");
-    bench(&format!("materialize {name} for the first time"), iterations, || {
-        let result = materialize(&values[index]);
-        index += 1;
-        result
+    shukuzo_test_utils::bench::bench(
+        &format!("materialize {name} for the first time"),
+        iterations,
+        || {
+            let result = materialize(&values[index]);
+            index += 1;
+            result
+        },
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("materialize {name} for the first time with trie-db"),
+        iterations,
+        || build(rows),
+    );
+    shukuzo_test_utils::bench::bench(&format!("materialize {name} again"), iterations, || {
+        materialize(&warm)
     });
-    bench(&format!("materialize {name} for the first time with trie-db"), iterations, || {
-        build(rows)
-    });
-    bench(&format!("materialize {name} again"), iterations, || materialize(&warm));
-    bench(&format!("materialize {name} again with trie-db"), iterations, || build(rows));
+    shukuzo_test_utils::bench::bench(
+        &format!("materialize {name} again with trie-db"),
+        iterations,
+        || build(rows),
+    );
 }
 
 fn materialize(values: &MerkleValues) -> (H256, Nodes) {
@@ -221,7 +233,7 @@ fn build(rows: &[RawRow]) -> (H256, Nodes) {
     let mut nodes = Nodes::default();
     let root = {
         let mut builder = TrieBuilder::<LayoutV0<BlakeTwo256>, _>::new(&mut nodes);
-        trie_visit::<LayoutV0<BlakeTwo256>, _, _, _, _>(
+        trie_db::trie_visit::<LayoutV0<BlakeTwo256>, _, _, _, _>(
             rows.iter().map(|row| (&row.key, &row.value.bytes)),
             &mut builder,
         );

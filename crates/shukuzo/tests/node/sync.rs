@@ -1,13 +1,19 @@
 //! The import queue the node assembles over `Store`, over generated chains.
 
-use crate::node::{Running, alive, holds};
-use crate::{node, queue};
-use shukuzo_test_utils::wait;
+use core::net::SocketAddr;
+use core::time::Duration;
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
 
+use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow_flight::sql::ProstMessageExt as _;
+use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::{DecodeAll as _, Encode};
 use prost::Message as _;
+use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
 use sc_client_api::backend::{
     AuxStore as _, Backend as _, BlockImportOperation as _, NewBlockState,
 };
@@ -18,6 +24,7 @@ use sc_client_api::{
 use sc_consensus::{
     BasicQueue, BlockImport as _, BlockImportStatus, ImportQueue as _, IncomingBlock,
 };
+use sc_consensus_grandpa::warp_proof::{HardForks, NetworkProvider};
 use sc_consensus_grandpa::{GrandpaParams, SharedVoterState, VotingRulesBuilder};
 use sc_executor::WasmExecutor;
 use sc_network::config::FullNetworkConfiguration;
@@ -26,51 +33,51 @@ use sc_network::{
     IfDisconnected, Litep2pNetworkBackend, NetworkBackend, NetworkPeers as _, NetworkRequest as _,
     NetworkStateInfo as _, NetworkWorker, NotificationService, ProtocolName,
 };
+use sc_network_common::sync::message::BlockAttributes;
+use sc_network_sync::block_request::FromBlock;
 use sc_network_sync::service::network::NetworkServiceProvider;
+use sc_network_sync::strategy::warp::{EncodedProof, VerificationResult, WarpSyncProvider as _};
 use sc_network_sync::{BlockRequest, Direction, SyncEventStream as _, SyncingService};
 use sc_service::config::{DatabaseSource, Multiaddr, MultiaddrWithPeerId, PrometheusConfig, Role};
 use sc_service::{BuildNetworkAdvancedParams, Configuration, TaskManager, WarpSyncConfig};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
-use shukuzo_node::service::{Client, Service};
-use shukuzo_node::{cli, service};
+use shukuzo_node::cli;
+use shukuzo_node::service::{self, Client, Service};
 use shukuzo_store::Store;
-use shukuzo_test_support::levels::logged_calls;
-const BLOCKS_PER_FILE: u32 = 32;
-use core::net::SocketAddr;
-use core::time::Duration;
 use shukuzo_store::file::Kind;
-use shukuzo_test_support::generated::{SEED, document, genesis};
-use shukuzo_test_support::history;
-use shukuzo_test_support::justification::justification;
+use shukuzo_store::finality::WarpSyncFragment;
+use shukuzo_test_support::{generated, history, justification, levels};
+use shukuzo_test_utils::wait;
 use sp_blockchain::{Backend as _, Info};
 use sp_consensus::BlockOrigin;
-use sp_consensus_babe::BABE_ENGINE_ID;
 use sp_consensus_babe::digests::{NextEpochDescriptor, PreDigest, SecondaryPlainPreDigest};
-use sp_consensus_grandpa::{GRANDPA_ENGINE_ID, ScheduledChange};
+use sp_consensus_grandpa::ScheduledChange;
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
 use sp_keystore::Keystore as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{DigestItem, Justifications};
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{StateVersion, Storage};
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Arc;
+use sp_state_machine::Backend as _;
+use sp_storage::{StateVersion, Storage, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
+
+use crate::node::{self, Running};
+use crate::queue;
 
 mod authorities;
 mod receiving;
 mod refusal;
 mod serving;
 
+const BLOCKS_PER_FILE: u32 = 32;
+
 pub(crate) fn aura_input(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (Header, Vec<u8>) {
     let root = BlakeTwo256::trie_root(rows.clone(), StateVersion::V1);
     let genesis = history::header(0, H256::zero(), root);
     let mut input: serde_json::Value =
-        serde_json::from_slice(&document(&[(genesis.hash(), 0)])).unwrap();
+        serde_json::from_slice(&generated::document(&[(genesis.hash(), 0)])).unwrap();
     input["genesis"]["raw"]["top"] = json!(
         rows.into_iter()
             .map(|(key, value)| (
@@ -121,7 +128,8 @@ async fn close(partial: Service) {
 /// An empty store over the generated chain finalized from genesis, with the client and import
 /// queue over it.
 fn node(path: &Path) -> Node {
-    let (_, service) = open(path, &document(&[(genesis().hash(), 0)]), &["--sync=full"]);
+    let (_, service) =
+        open(path, &generated::document(&[(generated::genesis().hash(), 0)]), &["--sync=full"]);
     Node {
         client: service.parts.client,
         queue: service.parts.import_queue,
@@ -157,9 +165,9 @@ pub(crate) fn incoming(blocks: &[(Header, Option<Vec<u8>>)]) -> Vec<IncomingBloc
             header: Some(header.clone()),
             body: Some(Vec::new()),
             indexed_body: None,
-            justifications: justification
-                .clone()
-                .map(|proof| Justifications::from((GRANDPA_ENGINE_ID, proof))),
+            justifications: justification.clone().map(|proof| {
+                Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))
+            }),
             origin: None,
             allow_missing_state: false,
             skip_execution: false,
@@ -170,7 +178,7 @@ pub(crate) fn incoming(blocks: &[(Header, Option<Vec<u8>>)]) -> Vec<IncomingBloc
 }
 
 /// A child of `parent` with state `root`, `engine`'s pre-runtime digest `pre`,
-/// the further digest items `logs` and a `DigestItem::Seal` signed by the authority from `SEED`.
+/// the further digest items `logs` and a `DigestItem::Seal` signed by the authority from `generated::SEED`.
 pub(crate) fn child(
     parent: &Header,
     root: H256,
@@ -184,10 +192,14 @@ pub(crate) fn child(
         header.digest.push(log);
     }
     let pre_hash = header.hash();
-    let signature = if engine == BABE_ENGINE_ID {
-        sp_consensus_babe::AuthorityPair::from_seed(&SEED).sign(pre_hash.as_ref()).encode()
+    let signature = if engine == sp_consensus_babe::BABE_ENGINE_ID {
+        sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED)
+            .sign(pre_hash.as_ref())
+            .encode()
     } else {
-        sp_consensus_aura::sr25519::AuthorityPair::from_seed(&SEED).sign(pre_hash.as_ref()).encode()
+        sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED)
+            .sign(pre_hash.as_ref())
+            .encode()
     };
     header.digest.push(DigestItem::Seal(engine, signature));
     header
@@ -207,7 +219,7 @@ pub(crate) fn babe(parent: &Header, slot: u64, logs: Vec<DigestItem>) -> Header 
     child(
         parent,
         parent.state_root,
-        BABE_ENGINE_ID,
+        sp_consensus_babe::BABE_ENGINE_ID,
         PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
             authority_index: 0,
             slot: slot.into(),
@@ -219,24 +231,33 @@ pub(crate) fn babe(parent: &Header, slot: u64, logs: Vec<DigestItem>) -> Header 
 
 /// A GRANDPA justification of `header` by set `set`, whose one authority is the one from `seed`.
 pub(crate) fn justify(header: &Header, seed: &[u8; 32], set: u64) -> Vec<u8> {
-    justification(header, &[sp_consensus_grandpa::AuthorityPair::from_seed(seed)], 1, set).encode()
+    justification::justification(
+        header,
+        &[sp_consensus_grandpa::AuthorityPair::from_seed(seed)],
+        1,
+        set,
+    )
+    .encode()
 }
 
 /// One queue imports a chain authored under Aura and then under BABE: each header's pre-runtime
 /// digest selects its engine, so only the BABE blocks carry BABE's block weight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn digest_selects_engine() {
-    let first = aura(&genesis(), 1, Vec::new());
+    let first = aura(&generated::genesis(), 1, Vec::new());
     let second = aura(&first, 2, Vec::new());
     let descriptor = NextEpochDescriptor {
-        authorities: vec![(sp_consensus_babe::AuthorityPair::from_seed(&SEED).public(), 1)],
+        authorities: vec![(
+            sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
+            1,
+        )],
         randomness: [0; 32],
     };
     let third = babe(
         &second,
         3,
         vec![DigestItem::Consensus(
-            BABE_ENGINE_ID,
+            sp_consensus_babe::BABE_ENGINE_ID,
             sp_consensus_babe::ConsensusLog::NextEpochData(descriptor).encode(),
         )],
     );
@@ -306,7 +327,7 @@ fn no_prepared_updates(store: &Store, before: u64) {
 }
 
 async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, mut service) = open(path, &input, &["--sync=warp"]);
     let (_, storage) = service::chain(
         &config,
@@ -316,7 +337,7 @@ async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
         None,
     )
     .unwrap();
-    let first = aura(&genesis(), 1, Vec::new());
+    let first = aura(&generated::genesis(), 1, Vec::new());
     let second = aura(&first, 2, Vec::new());
     warp_through_queue(&mut service, storage, &[(second.clone(), 0)]).await;
     assert_eq!(
@@ -340,7 +361,7 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
             if !missing {
                 let _ = shukuzo_store::testing::record_ancestry(
                     &service.parts.backend,
-                    vec![(first.clone(), Vec::new()), (genesis(), Vec::new())],
+                    vec![(first.clone(), Vec::new()), (generated::genesis(), Vec::new())],
                 )
                 .unwrap();
                 assert_eq!(
@@ -366,7 +387,7 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
                         let before = shukuzo_store::sync::testing::counts(&service.parts.backend)
                             .root_updates;
                         assert_eq!(
-                            alive(
+                            node::alive(
                                 "the prepared block import returns",
                                 &mut [("importing", &mut service.task_manager)],
                                 service.parts.consensus.import_block(prepared_params(
@@ -390,9 +411,10 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
         close(service).await;
 
         let directory = shukuzo_test_utils::directory::scratch();
-        let bad = aura(&genesis(), 1, Vec::new());
+        let bad = aura(&generated::genesis(), 1, Vec::new());
         let mut input: serde_json::Value =
-            serde_json::from_slice(&document(&[(genesis().hash(), 0)])).unwrap();
+            serde_json::from_slice(&generated::document(&[(generated::genesis().hash(), 0)]))
+                .unwrap();
         input["badBlocks"] = json!([bad.hash()]);
         let (_, mut service) =
             open(directory.path(), &serde_json::to_vec(&input).unwrap(), &["--sync=full"]);
@@ -403,7 +425,7 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
                     let before =
                         shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     assert_eq!(
-                        alive(
+                        node::alive(
                             "the prepared block import returns",
                             &mut [("importing", &mut service.task_manager)],
                             service.parts.consensus.import_block(prepared_params(
@@ -432,7 +454,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
         let (mut service, first, second) = prepared_starting_state(directory.path()).await;
         let _ = shukuzo_store::testing::record_ancestry(
             &service.parts.backend,
-            vec![(first.clone(), Vec::new()), (genesis(), Vec::new())],
+            vec![(first.clone(), Vec::new()), (generated::genesis(), Vec::new())],
         )
         .unwrap();
         assert_eq!(
@@ -449,7 +471,14 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
         let expected_facts = facts();
         assert_eq!(expected_facts.0, Some(second.clone()));
         assert_eq!(expected_facts.1, Some(Vec::new()));
-        assert!(expected_facts.2.as_ref().unwrap().get(GRANDPA_ENGINE_ID).is_some());
+        assert!(
+            expected_facts
+                .2
+                .as_ref()
+                .unwrap()
+                .get(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+                .is_some()
+        );
         // An SDK notification can still pin the warp target during its stateless re-import.
         // Hold that pin explicitly so parent-state availability cannot depend on unpin scheduling.
         sc_client_api::Backend::pin_block(&*service.parts.backend, second.hash()).unwrap();
@@ -458,7 +487,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                 for header in [&first, &second] {
                     let before =
                         shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
-                    let result = alive(
+                    let result = node::alive(
                         "the prepared block import returns",
                         &mut [("importing", &mut service.task_manager)],
                         service.parts.consensus.import_block(prepared_params(
@@ -472,7 +501,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                     .unwrap();
                     let expected = if execute_if_possible {
                         let client = &*service.parts.client;
-                        alive(
+                        node::alive(
                             "the prepared block import returns",
                             &mut [("importing", &mut service.task_manager)],
                             client.import_block(prepared_params(
@@ -522,7 +551,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
                 params
             };
             let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
-            let result = alive(
+            let result = node::alive(
                 "the prepared block import returns",
                 &mut [("importing", &mut service.task_manager)],
                 service.parts.consensus.import_block(params(false)),
@@ -530,7 +559,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
             .await
             .unwrap();
             let client = &*service.parts.client;
-            let expected = alive(
+            let expected = node::alive(
                 "the prepared block import returns",
                 &mut [("importing", &mut service.task_manager)],
                 client.import_block(params(true)),
@@ -548,6 +577,12 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
     });
 }
 
+const MARKER: &[u8] = b":queued-upgrade-executed";
+const VALUE: &[u8] = b"only runtime two writes this";
+const OLD: &str = "aura_node_upgrade_old";
+const NEW: &str = "aura_node_upgrade_new";
+const SUBSTITUTE: &str = "aura_node_upgrade_substitute";
+
 /// Block 1 installs new code through `execute_block`; only that new code can produce block 2's
 /// independently SDK-derived marker root. Forcing old code for block 2 must fail its import.
 #[test]
@@ -559,16 +594,9 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
             .build()
             .unwrap()
             .block_on(async {
-                use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
-                use std::io::Write as _;
-                const MARKER: &[u8] = b":queued-upgrade-executed";
-                const VALUE: &[u8] = b"only runtime two writes this";
-                const OLD: &str = "aura_node_upgrade_old";
-                const NEW: &str = "aura_node_upgrade_new";
-                const SUBSTITUTE: &str = "aura_node_upgrade_substitute";
-                let new = shukuzo_test_support::generated::aura_counting(2, 12000, NEW, Some((MARKER, VALUE)));
-                let old = shukuzo_test_support::generated::aura_counting(1, 6000, OLD, Some((CODE, &new)));
-                let replacement = shukuzo_test_support::generated::aura_facts(
+                let new = generated::aura_counting(2, 12000, NEW, Some((MARKER, VALUE)));
+                let old = generated::aura_counting(1, 6000, OLD, Some((well_known_keys::CODE, &new)));
+                let replacement = generated::aura_facts(
                     ("generated", 1),
                     Some(Encode::encode(&6000_u64)),
                     shukuzo_test_support::runtime::storage_metadata(
@@ -578,16 +606,16 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                         frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                     ),
                     SUBSTITUTE,
-                    Some((CODE, &new)),
+                    Some((well_known_keys::CODE, &new)),
                 );
                 let initial = (
                     0,
                     0,
-                    logged_calls(OLD),
+                    levels::logged_calls(OLD),
                     0,
-                    logged_calls(SUBSTITUTE),
+                    levels::logged_calls(SUBSTITUTE),
                     0,
-                    logged_calls(NEW),
+                    levels::logged_calls(NEW),
                 );
                 let hashes = [
                     sp_crypto_hashing::blake2_256(&replacement),
@@ -595,13 +623,13 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 ];
                 assert_ne!(hashes[0], hashes[1]);
                 let root = |rows| BlakeTwo256::trie_root(rows, StateVersion::V1);
-                let (genesis, input) = aura_input(vec![(CODE.to_vec(), old.clone())]);
+                let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), old.clone())]);
                 let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
                 input["codeSubstitutes"] = json!({"0": format!("0x{}", hex::encode(&replacement))});
                 let input = serde_json::to_vec(&input).unwrap();
                 let first = child(
                     &genesis,
-                    root(vec![(CODE.to_vec(), new.clone())]),
+                    root(vec![(well_known_keys::CODE.to_vec(), new.clone())]),
                     sp_consensus_aura::AURA_ENGINE_ID,
                     sp_consensus_babe::Slot::from(1_u64).encode(),
                     vec![DigestItem::RuntimeEnvironmentUpdated],
@@ -609,7 +637,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 let second = child(
                     &first,
                     root(vec![
-                        (CODE.to_vec(), new.clone()),
+                        (well_known_keys::CODE.to_vec(), new.clone()),
                         (MARKER.to_vec(), VALUE.to_vec()),
                     ]),
                     sp_consensus_aura::AURA_ENGINE_ID,
@@ -644,7 +672,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                                 &mut service.task_manager,
                                 &mut service.parts.import_queue,
                                 BlockOrigin::NetworkBroadcast,
-                                incoming(&[(header.clone(), Some(justify(header, &SEED, 0)))]),
+                                incoming(&[(header.clone(), Some(justify(header, &generated::SEED, 0)))]),
                             )
                             .await;
                             assert_eq!(imported.len(), 1);
@@ -660,10 +688,10 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                                     sc_network::PeerId::random(),
                                     header.hash(),
                                     header.number,
-                                    Justifications::from((GRANDPA_ENGINE_ID, justify(header, &SEED, 0))),
+                                    Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(header, &generated::SEED, 0))),
                                 );
                                 let client = &service.parts.client;
-                                alive(
+                                node::alive(
                                     &format!("block {} is finalized", header.number),
                                     &mut [("importing", &mut service.task_manager)],
                                     async {
@@ -693,7 +721,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                                 "the runtime that executed each queued block"
                             );
                             let _ = selected.code().metadata().unwrap();
-                            observations.push((header.number, 0, logged_calls(OLD), 1, logged_calls(SUBSTITUTE), 1, logged_calls(NEW)));
+                            observations.push((header.number, 0, levels::logged_calls(OLD), 1, levels::logged_calls(SUBSTITUTE), 1, levels::logged_calls(NEW)));
                             assert_eq!(
                                 selected.code().aura_slot_duration().unwrap().as_millis(),
                                 if header.number == 1 { 6000 } else { 12000 },
@@ -707,7 +735,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                             .state()
                             .unwrap();
                         assert_eq!(
-                            sp_state_machine::Backend::storage(&state, CODE).unwrap(),
+                            sp_state_machine::Backend::storage(&state, well_known_keys::CODE).unwrap(),
                             Some(new)
                         );
                         assert_eq!(
@@ -815,14 +843,14 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                         true,
                     ),
                 ] {
-                    let before = logged_calls(target);
-                    let code = shukuzo_test_support::generated::aura_counting(
+                    let before = levels::logged_calls(target);
+                    let code = generated::aura_counting(
                         1,
                         6000,
                         target,
-                        Some((sp_storage::well_known_keys::HEAP_PAGES, &heap)),
+                        Some((well_known_keys::HEAP_PAGES, &heap)),
                     );
-                    let (genesis, input) = aura_input(vec![(CODE.to_vec(), code.clone())]);
+                    let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
                     let directory = shukuzo_test_utils::directory::scratch();
                     let (_, service) = open(directory.path(), &input, &["--sync=full"]);
                     let mut node = Node {
@@ -834,8 +862,8 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                         &genesis,
                         BlakeTwo256::trie_root(
                             vec![
-                                (CODE.to_vec(), code),
-                                (sp_storage::well_known_keys::HEAP_PAGES.to_vec(), heap.clone())
+                                (well_known_keys::CODE.to_vec(), code),
+                                (well_known_keys::HEAP_PAGES.to_vec(), heap.clone())
                             ],
                             StateVersion::V1,
                         ),
@@ -877,7 +905,7 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                         _ => core::error::Error::source(&error)
                             .map_or_else(|| error.to_string(), ToString::to_string),
                     });
-                    let calls = logged_calls(target) - before;
+                    let calls = levels::logged_calls(target) - before;
                     let expected_calls = 1 + usize::from(!refused);
                     observations.push(json!({"heap":hex::encode(heap),"expected_refusal":refused,"sdk":sdk,"ours":ours,"expected_calls":expected_calls,"observed_calls":calls,"pass":sdk == ours && sdk.is_err() == refused && calls == expected_calls}));
                 }
@@ -894,6 +922,9 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
     })
 }
 
+const ORIGINAL: &str = "aura_node_activation_original";
+const ACTIVATED: &str = "aura_node_activation_substitute";
+
 /// The code hash stays unchanged across the configured substitute boundary, including a
 /// later read on a shorter fork; the selected facts must follow the parent height.
 #[test]
@@ -905,12 +936,10 @@ fn aura_slot_duration_follows_substitute_activation() {
             .build()
             .unwrap()
             .block_on(async {
-                const ORIGINAL: &str = "aura_node_activation_original";
-                const SUBSTITUTE: &str = "aura_node_activation_substitute";
-                let code = shukuzo_test_support::generated::aura_counting(1, 6000, ORIGINAL, None);
-                let replacement = shukuzo_test_support::generated::aura_counting(1, 12000, SUBSTITUTE, None);
-                let mut observations = vec![(0, 0, logged_calls(ORIGINAL), 0, logged_calls(SUBSTITUTE))];
-                let (genesis, input) = aura_input(vec![(CODE.to_vec(), code.clone())]);
+                let code = generated::aura_counting(1, 6000, ORIGINAL, None);
+                let replacement = generated::aura_counting(1, 12000, ACTIVATED, None);
+                let mut observations = vec![(0, 0, levels::logged_calls(ORIGINAL), 0, levels::logged_calls(ACTIVATED))];
+                let (genesis, input) = aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
                 let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
                 input["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&replacement))});
                 let directory = shukuzo_test_utils::directory::scratch();
@@ -935,13 +964,13 @@ fn aura_slot_duration_follows_substitute_activation() {
                     observations.push((
                         slot,
                         1,
-                        logged_calls(ORIGINAL),
+                        levels::logged_calls(ORIGINAL),
                         1,
-                        logged_calls(SUBSTITUTE),
+                        levels::logged_calls(ACTIVATED),
                     ));
                     let state = node.client.state_at(header.hash()).unwrap();
                     assert_eq!(
-                        sp_state_machine::Backend::storage_hash(&state, CODE).unwrap(),
+                        sp_state_machine::Backend::storage_hash(&state, well_known_keys::CODE).unwrap(),
                         Some(H256::from(sp_crypto_hashing::blake2_256(&code)))
                     );
                     parent = header;
@@ -952,7 +981,7 @@ fn aura_slot_duration_follows_substitute_activation() {
                     matches!(&imported[0].0, Ok(BlockImportStatus::ImportedUnknown(..))),
                     "{imported:?}"
                 );
-                observations.push((10, 1, logged_calls(ORIGINAL), 1, logged_calls(SUBSTITUTE)));
+                observations.push((10, 1, levels::logged_calls(ORIGINAL), 1, levels::logged_calls(ACTIVATED)));
                 let selected = node
                     .client
                     .state_at(fork.hash())
@@ -980,13 +1009,14 @@ fn aura_slot_duration_follows_substitute_activation() {
     })
 }
 
+const NEXT: [u8; 32] = [3; 32];
+
 /// Imported forward, a block whose standard set change carries no justification asks sync for
 /// one, and GRANDPA keeps the set before it until that block is finalized: the new set's
 /// justification of a later block finalizes nothing (`grandpa/src/import.rs:419,741-750`).
 /// Crossing such a block needs its justification or a forced hard fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_sync_stops_at_justification_less_set_change() {
-    const NEXT: [u8; 32] = [3; 32];
     let directory = shukuzo_test_utils::directory::scratch();
     let mut node = node(directory.path());
     let change = ScheduledChange {
@@ -994,10 +1024,10 @@ async fn full_sync_stops_at_justification_less_set_change() {
         delay: 0,
     };
     let first = aura(
-        &genesis(),
+        &generated::genesis(),
         1,
         vec![DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
         )],
     );
@@ -1023,7 +1053,6 @@ async fn full_sync_stops_at_justification_less_set_change() {
 /// with delay 3 have this shape, so full sync crosses them without a skipped justification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
-    const NEXT: [u8; 32] = [3; 32];
     let directory = shukuzo_test_utils::directory::scratch();
     let mut node = node(directory.path());
     let change = ScheduledChange {
@@ -1031,10 +1060,10 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
         delay: 3,
     };
     let signal = aura(
-        &genesis(),
+        &generated::genesis(),
         1,
         vec![DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
         )],
     );
@@ -1042,7 +1071,7 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
     let third = aura(&second, 3, Vec::new());
     let enacted = aura(&third, 4, Vec::new());
     let next = aura(&enacted, 5, Vec::new());
-    let handoff = justify(&enacted, &SEED, 0);
+    let handoff = justify(&enacted, &generated::SEED, 0);
     let results = node
         .import(&[(signal, None), (second, None), (third, None), (enacted.clone(), Some(handoff))])
         .await;
@@ -1067,10 +1096,10 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
         sc_network::PeerId::random(),
         next.hash(),
         next.number,
-        Justifications::from((GRANDPA_ENGINE_ID, justify(&next, &NEXT, 1))),
+        Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(&next, &NEXT, 1))),
     );
     let client = &node.client;
-    alive(
+    node::alive(
         "the justified block past the enactment is finalized",
         &mut [("importing", &mut node.tasks)],
         async {
@@ -1106,8 +1135,11 @@ fn port(address: &Multiaddr) -> u16 {
 #[test]
 fn peer_address_is_bound_before_publication() {
     run(async |[directory]| {
-        let (config, service) =
-            open(directory.path(), &document(&[(genesis().hash(), 0)]), &["--sync=full"]);
+        let (config, service) = open(
+            directory.path(),
+            &generated::document(&[(generated::genesis().hash(), 0)]),
+            &["--sync=full"],
+        );
         let claimed =
             std::net::TcpListener::bind(("127.0.0.1", port(&config.network.listen_addresses[0])))
                 .unwrap();
@@ -1128,18 +1160,18 @@ async fn until<C: HeaderBackend<Block> + ?Sized>(
     client: &Arc<C>,
     condition: impl Fn(&Info<Block>) -> bool,
 ) {
-    holds(what, nodes, async || condition(&client.info())).await;
+    node::holds(what, nodes, async || condition(&client.info())).await;
 }
 
 /// Waits until `ready` holds of `store`, checking it at each of the store's commits, while the
 /// nodes `nodes` live.
-async fn committed(
+async fn committed<F: Fn() -> bool>(
     what: &str,
     nodes: &mut [(&str, &mut dyn node::Mortal)],
     store: &Store,
-    ready: impl Fn() -> bool,
+    ready: F,
 ) {
-    alive(what, nodes, async {
+    node::alive(what, nodes, async {
         loop {
             // reason: a store a failed task ended fails this wait through its node's death, which
             // names the task.
@@ -1166,7 +1198,15 @@ const GENERATED: Duration = Duration::from_secs(60);
 #[expect(clippy::type_complexity, reason = "the SDK's network handles")]
 fn sdk_network<
     Net: NetworkBackend<Block, H256>,
-    C,
+    C: sp_api::ProvideRuntimeApi<Block>
+        + sp_blockchain::HeaderMetadata<Block, Error = sp_blockchain::Error>
+        + sp_consensus::block_validation::Chain<Block>
+        + BlockBackend<Block>
+        + sp_runtime::traits::BlockIdTo<Block, Error = sp_blockchain::Error>
+        + ProofProvider<Block>
+        + HeaderBackend<Block>
+        + BlockchainEvents<Block>
+        + 'static,
     P: sc_transaction_pool_api::TransactionPool<Block = Block, Hash = H256> + 'static,
 >(
     config: &Configuration,
@@ -1182,18 +1222,7 @@ fn sdk_network<
     ProtocolName,
     tokio::sync::oneshot::Receiver<String>,
     Box<dyn core::any::Any + Send>,
-)
-where
-    C: sp_api::ProvideRuntimeApi<Block>
-        + sp_blockchain::HeaderMetadata<Block, Error = sp_blockchain::Error>
-        + sp_consensus::block_validation::Chain<Block>
-        + BlockBackend<Block>
-        + sp_runtime::traits::BlockIdTo<Block, Error = sp_blockchain::Error>
-        + ProofProvider<Block>
-        + HeaderBackend<Block>
-        + BlockchainEvents<Block>
-        + 'static,
-{
+) {
     let mut net_config = FullNetworkConfiguration::<_, _, Net>::new(&config.network, None);
     let metrics = Net::register_notification_metrics(None);
     let protocol_name = sc_consensus_grandpa::protocol_standard_name(
@@ -1309,7 +1338,7 @@ async fn finney_store_opens_at_its_genesis() {
 #[test]
 fn voter_finalization_commits() {
     run(async |[authority, directory]| {
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let (mut config, command) =
             node::configuration(&input, authority.path(), &["--sync=full"], 32);
         config.role = Role::Authority;
@@ -1334,7 +1363,7 @@ fn voter_finalization_commits() {
             .keystore()
             .ed25519_generate_new(
                 sp_consensus_grandpa::KEY_TYPE,
-                Some(&format!("0x{}", hex::encode(SEED))),
+                Some(&format!("0x{}", hex::encode(generated::SEED))),
             )
             .unwrap();
         let mut imports = queue.service();
@@ -1386,7 +1415,7 @@ fn voter_finalization_commits() {
         )
         .await;
 
-        let mut parent = genesis();
+        let mut parent = generated::genesis();
         let mut finalized = 0;
         for slot in [1, 7] {
             let blocks = (slot..slot + 6)
@@ -1431,7 +1460,7 @@ fn voter_finalization_commits() {
             async_channel::bounded(1).0,
         );
         let header = node.header(node.info().finalized_hash).unwrap().unwrap();
-        let (bytes, _) = alive(
+        let (bytes, _) = node::alive(
             "the authority answers the finalized block's state request",
             &mut [("authority", &mut authority), ("node", &mut running)],
             node_network.request(
@@ -1467,7 +1496,7 @@ fn voter_finalization_commits() {
 #[test]
 fn directory_reopens_once_the_store_is_released() {
     run(async |[directory]| {
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let (config, service) = open(directory.path(), &input, &["--sync=full"]);
         let store = Arc::clone(&service.parts.backend);
         let (tasks, ..) = Running::start(config, service);
@@ -1515,12 +1544,12 @@ async fn released(store: Arc<Store>) {
 #[test]
 fn node_warp_syncs_from_node() {
     run(async |[serving, directory]| {
-        let first = aura(&genesis(), 1, Vec::new());
+        let first = aura(&generated::genesis(), 1, Vec::new());
         let second = aura(&first, 2, Vec::new());
         let third = aura(&second, 3, Vec::new());
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let (config, mut service) = open(serving.path(), &input, &["--sync=full"]);
-        let proof = justify(&third, &SEED, 0);
+        let proof = justify(&third, &generated::SEED, 0);
         let blocks = [(first, None), (second, None), (third.clone(), Some(proof))];
         for (result, hash) in queue::import(
             &mut service.task_manager,
@@ -1538,7 +1567,7 @@ fn node_warp_syncs_from_node() {
         assert_eq!(service.parts.client.info().finalized_hash, third.hash());
         let (mut serving, network, _, _) = Running::start(config, service);
 
-        let warping = document(&[(third.hash(), third.number)]);
+        let warping = generated::document(&[(third.hash(), third.number)]);
         let (warp_config, service) = open(
             directory.path(),
             &warping,
@@ -1580,18 +1609,21 @@ fn node_warp_syncs_from_node() {
 #[test]
 fn reserved_node_serves_blocks() {
     run(async |[holding, directory]| {
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let (config, mut service) = open(holding.path(), &input, &["--sync=full"]);
         let (client, store) =
             (Arc::clone(&service.parts.client), Arc::clone(&service.parts.backend));
-        let mut parent = genesis();
+        let mut parent = generated::genesis();
         // reason: the store holds at most `UNFINALIZED_BLOCKS` blocks while finality stalls, so
         // justifications come at GRANDPA's import period.
         let blocks: Vec<_> = (1..BLOCKS_PER_FILE)
             .map(|number| {
                 parent = aura(&parent, u64::from(number), Vec::new());
                 let justified = number % service::GRANDPA_JUSTIFICATION_PERIOD == 0;
-                (parent.clone(), if justified { Some(justify(&parent, &SEED, 0)) } else { None })
+                (
+                    parent.clone(),
+                    if justified { Some(justify(&parent, &generated::SEED, 0)) } else { None },
+                )
             })
             .collect();
         for blocks in blocks.chunks(service::GRANDPA_JUSTIFICATION_PERIOD as usize) {
@@ -1615,7 +1647,10 @@ fn reserved_node_serves_blocks() {
             sc_network::PeerId::random(),
             parent.hash(),
             parent.number,
-            Justifications::from((GRANDPA_ENGINE_ID, justify(&parent, &SEED, 0))),
+            Justifications::from((
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                justify(&parent, &generated::SEED, 0),
+            )),
         );
         until(
             "the holding node finalizes its last block",
@@ -1677,7 +1712,7 @@ fn reserved_node_serves_blocks() {
                     sp_blockchain::Backend::justifications(&*node_store, header.hash())
                         .unwrap()
                         .unwrap()
-                        .get(GRANDPA_ENGINE_ID),
+                        .get(sp_consensus_grandpa::GRANDPA_ENGINE_ID),
                     Some(proof)
                 );
             }
@@ -1718,8 +1753,11 @@ async fn imported(
     forks: &[(H256, u32)],
     blocks: &[(Header, Option<Vec<u8>>)],
 ) -> (Configuration, Service) {
-    let (config, mut service) =
-        open(path, &document(forks), &["--sync=full", "--state-pruning=archive-canonical"]);
+    let (config, mut service) = open(
+        path,
+        &generated::document(forks),
+        &["--sync=full", "--state-pruning=archive-canonical"],
+    );
     for blocks in blocks.chunks(service::GRANDPA_JUSTIFICATION_PERIOD as usize) {
         for (result, hash) in queue::import(
             &mut service.task_manager,
@@ -1764,16 +1802,13 @@ fn serving(config: Configuration, service: Service) -> Generated {
     Generated { client, address: address(&network), imports, running }
 }
 
-fn warp_chain() -> &'static [Header; 6] {
-    static CHAIN: std::sync::LazyLock<[Header; 6]> = std::sync::LazyLock::new(|| {
-        let mut chain = vec![genesis()];
-        for slot in 1..=5 {
-            chain.push(aura(chain.last().unwrap(), slot, Vec::new()));
-        }
-        chain.try_into().unwrap()
-    });
-    &CHAIN
-}
+static WARP_CHAIN: std::sync::LazyLock<[Header; 6]> = std::sync::LazyLock::new(|| {
+    let mut chain = vec![generated::genesis()];
+    for slot in 1..=5 {
+        chain.push(aura(chain.last().unwrap(), slot, Vec::new()));
+    }
+    chain.try_into().unwrap()
+});
 
 /// An empty node started under `--sync warp` over the generated chain with the hard forks
 /// `forks`, whose one peer is `peer`, and a service of its import queue.
@@ -1804,7 +1839,7 @@ fn warping_through(
     Running,
 ) {
     let args = [&["--sync=warp", "--state-pruning=32"][..], peering].concat();
-    let (config, service) = open(path, &document(forks), &args);
+    let (config, service) = open(path, &generated::document(forks), &args);
     let (store, client) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
     let imports = service.parts.import_queue.service();
     assert_eq!(client.info().finalized_state, None);
@@ -1821,10 +1856,10 @@ fn warping_through(
 #[test]
 fn warp_target_above_first_hard_fork() {
     run(async |[source, directory]| {
-        let chain = warp_chain();
+        let chain = &*WARP_CHAIN;
         let target = chain[chain.len() - 1].clone();
-        let checkpoint = justify(&chain[2], &SEED, 0);
-        let proof = justify(&target, &SEED, 0);
+        let checkpoint = justify(&chain[2], &generated::SEED, 0);
+        let proof = justify(&target, &generated::SEED, 0);
         let fork = (chain[2].hash(), 2);
         let blocks = chain[1..]
             .iter()
@@ -1839,7 +1874,7 @@ fn warp_target_above_first_hard_fork() {
             .collect::<Vec<_>>();
         assert_eq!(blocks.len(), 5);
         let (config, mut service) =
-            imported(source.path(), &[(genesis().hash(), 0), fork], &blocks).await;
+            imported(source.path(), &[(generated::genesis().hash(), 0), fork], &blocks).await;
         assert!(authorities::justification(&mut service, &target, proof.clone()).await);
         let mut serving = serving(config, service);
         assert_eq!(serving.client.info().finalized_hash, target.hash());
@@ -1868,12 +1903,12 @@ fn warp_target_above_first_hard_fork() {
         }
         assert_eq!(
             client.justifications(target.hash()).unwrap(),
-            Some(Justifications::from((GRANDPA_ENGINE_ID, proof)))
+            Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)))
         );
         assert_eq!(client.hash(2).unwrap(), Some(chain[2].hash()));
         assert_eq!(
             client.justifications(chain[2].hash()).unwrap(),
-            Some(Justifications::from((GRANDPA_ENGINE_ID, checkpoint)))
+            Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, checkpoint)))
         );
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), target.state_root);
         running.stop().await;
@@ -1888,13 +1923,16 @@ fn warp_target_above_first_hard_fork() {
 #[test]
 fn warped_node_follows_boot_and_reserved_peers() {
     run(async |[boot_source, boot, reserved_source, reserved]| {
-        let chain = warp_chain();
+        let chain = &*WARP_CHAIN;
         let target = chain[chain.len() - 1].clone();
         let blocks = chain[1..]
             .iter()
             .map(|header| {
                 let justified = header.number == target.number;
-                (header.clone(), if justified { Some(justify(header, &SEED, 0)) } else { None })
+                (
+                    header.clone(),
+                    if justified { Some(justify(header, &generated::SEED, 0)) } else { None },
+                )
             })
             .collect::<Vec<_>>();
         assert_eq!(blocks.len(), 5);
@@ -1903,9 +1941,14 @@ fn warped_node_follows_boot_and_reserved_peers() {
             [(boot_source, boot, false), (reserved_source, reserved, true)]
         {
             let (config, mut service) =
-                imported(source.path(), &[(genesis().hash(), 0)], &blocks).await;
+                imported(source.path(), &[(generated::genesis().hash(), 0)], &blocks).await;
             assert!(
-                authorities::justification(&mut service, &target, justify(&target, &SEED, 0)).await
+                authorities::justification(
+                    &mut service,
+                    &target,
+                    justify(&target, &generated::SEED, 0)
+                )
+                .await
             );
             let mut serving = serving(config, service);
             let named = serving.address.to_string();
@@ -1916,7 +1959,7 @@ fn warped_node_follows_boot_and_reserved_peers() {
             };
             let peering = peering.iter().map(String::as_str).collect::<Vec<_>>();
             let (_store, client, _, mut running) =
-                warping_through(directory.path(), &[(genesis().hash(), 0)], &peering);
+                warping_through(directory.path(), &[(generated::genesis().hash(), 0)], &peering);
             until(
                 "the warping node finalizes the warp target",
                 &mut [("serving", &mut serving.running), ("warping", &mut running)],
@@ -1972,17 +2015,12 @@ pub(crate) struct SdkNode {
     pub sync: Arc<SyncingService<Block>>,
     pub imports: Box<dyn sc_consensus::import_queue::ImportQueueService<Block>>,
     pub metrics: Registry,
-    pub _silent: Option<Box<dyn NotificationService>>,
+    pub silent: Option<Box<dyn NotificationService>>,
     pub tasks: node::Sdk,
     pub commands: Box<dyn core::any::Any + Send>,
 }
 
 impl SdkNode {
-    /// The node's first listen address: libp2p, unlike litep2p, binds it after its network starts.
-    fn address(&self) -> MultiaddrWithPeerId {
-        address(&self.network)
-    }
-
     /// Drops node handles and stops the tasks, retaining their command handles until every
     /// registered task has finished, so no in-flight poll sees its controller close.
     pub(crate) async fn stop(self) {
@@ -1994,12 +2032,17 @@ impl SdkNode {
             sync,
             imports,
             metrics,
-            _silent,
+            silent,
             tasks,
             commands,
         } = self;
-        drop((client, backend, authorities, network, sync, imports, metrics, _silent));
+        drop((client, backend, authorities, network, sync, imports, metrics, silent));
         shukuzo_test_support::service::shutdown_keeping(tasks.tasks, commands).await;
+    }
+
+    /// The node's first listen address: libp2p, unlike litep2p, binds it after its network starts.
+    fn address(&self) -> MultiaddrWithPeerId {
+        address(&self.network)
     }
 }
 
@@ -2007,7 +2050,7 @@ impl SdkNode {
 /// lives in `directory`, on the current runtime.
 fn sdk_peer(directory: &Path) -> SdkNode {
     sdk_node::<Litep2pNetworkBackend>(
-        &document(&[(genesis().hash(), 0)]),
+        &generated::document(&[(generated::genesis().hash(), 0)]),
         directory,
         &["--sync=full"],
         Role::Authority,
@@ -2032,7 +2075,7 @@ async fn sdk_follower<Net: NetworkBackend<Block, H256>>(
     let mut connected = follower.sync.event_stream("sdk-shukuzo-handshake");
     // reason: the SDK's syncing engine replays its connected peers to a new event stream
     // (`engine.rs:659-665`), so a handshake that completes before this subscription is still seen.
-    let accepted = alive(
+    let accepted = node::alive(
         "the SDK follower's block-announce handshake with its Shukuzo peer",
         &mut [("SDK follower", &mut follower.tasks), ("Shukuzo peer", serving)],
         async {
@@ -2064,7 +2107,7 @@ pub(crate) async fn connected(
 ) {
     let mut events = sync.event_stream("sdk-handshakes");
     let mut waiting: BTreeSet<_> = peers.iter().map(|peer| peer.peer_id).collect();
-    alive("the block-announce handshakes complete", nodes, async {
+    node::alive("the block-announce handshakes complete", nodes, async {
         while !waiting.is_empty() {
             let event = events
                 .next()
@@ -2121,7 +2164,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
             .keystore()
             .ed25519_generate_new(
                 sp_consensus_grandpa::KEY_TYPE,
-                Some(&format!("0x{}", hex::encode(SEED))),
+                Some(&format!("0x{}", hex::encode(generated::SEED))),
             )
             .unwrap();
     }
@@ -2175,10 +2218,10 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
         )
         .build(),
     );
-    let provider = sc_consensus_grandpa::warp_proof::NetworkProvider::new(
+    let provider = NetworkProvider::new(
         Arc::clone(&backend),
         authorities.clone(),
-        sc_consensus_grandpa::warp_proof::HardForks::new_hard_forked_authorities(Vec::new()),
+        HardForks::new_hard_forked_authorities(Vec::new()),
     );
     let (network, sync, notification_service, protocol_name, syncing_ended, commands) =
         sdk_network::<Net, _, _>(
@@ -2231,7 +2274,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
         sync,
         imports,
         metrics,
-        _silent: silent,
+        silent,
         tasks,
         commands,
     }
@@ -2256,10 +2299,10 @@ fn metered(input: &[u8], directory: &Path) -> (Configuration, Service, Storage, 
 #[test]
 fn sdk_node_warp_syncs_to_first_hard_fork() {
     run(async |[serving, directory]| {
-        let first = aura(&genesis(), 1, Vec::new());
+        let first = aura(&generated::genesis(), 1, Vec::new());
         let second = aura(&first, 2, Vec::new());
         let target = aura(&second, 3, Vec::new());
-        let input = document(&[(target.hash(), target.number)]);
+        let input = generated::document(&[(target.hash(), target.number)]);
         let (config, mut service) = open(serving.path(), &input, &["--sync=warp"]);
         let (_, storage) =
             service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
@@ -2296,10 +2339,10 @@ fn sdk_node_warp_syncs_to_first_hard_fork() {
 #[test]
 fn sdk_node_syncs_from_shukuzo() {
     run(async |[authority, serving, early, restarted, later]| {
-        let first = aura(&genesis(), 1, Vec::new());
+        let first = aura(&generated::genesis(), 1, Vec::new());
         let change = aura(&first, 2, vec![scheduled_change()]);
         let target = aura(&change, 3, Vec::new());
-        let headers = [genesis(), first, change, target.clone()];
+        let headers = [generated::genesis(), first, change, target.clone()];
         let mut peer = sdk_peer(authority.path());
         let blocks = headers[1..].iter().map(|header| (header.clone(), None)).collect::<Vec<_>>();
         peer.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
@@ -2311,7 +2354,7 @@ fn sdk_node_syncs_from_shukuzo() {
         )
         .await;
 
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let (config, mut service, storage, metrics) = metered(&input, serving.path());
         warp_through_queue(&mut service, storage, &[(headers[2].clone(), 0), (target.clone(), 1)])
             .await;
@@ -2437,7 +2480,7 @@ fn sdk_node_syncs_from_shukuzo() {
         )
         .await;
         assert_eq!(follower.authorities.set_id(), 2);
-        let peers = alive(
+        let peers = node::alive(
             "the SDK follower answers peers_info",
             &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
             follower.sync.peers_info(),
@@ -2448,7 +2491,7 @@ fn sdk_node_syncs_from_shukuzo() {
         // reason: the node announces its next blocks only to a peer its syncing engine has
         // registered, which its `system_peers` lists.
         let follower_peer = follower.network.local_peer_id().to_string();
-        holds(
+        node::holds(
             "the Shukuzo node registers the libp2p SDK follower",
             &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
             async || {
@@ -2488,7 +2531,7 @@ fn sdk_node_syncs_from_shukuzo() {
                 header.number,
             );
         }
-        holds(
+        node::holds(
             "the libp2p SDK follower and the Shukuzo node exchange GRANDPA neighbour packets",
             &mut [("SDK follower", &mut follower.tasks), ("Shukuzo", &mut tasks)],
             async || neighbours(&follower.metrics) > 0.0 && neighbours(&metrics) > before,
@@ -2503,10 +2546,10 @@ fn sdk_node_syncs_from_shukuzo() {
 /// A GRANDPA change to the generated chain's one authority again, at once: the next set.
 fn scheduled_change() -> DigestItem {
     DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(
-                sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(),
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
                 1,
             )],
             delay: 0,
@@ -2515,24 +2558,21 @@ fn scheduled_change() -> DigestItem {
     )
 }
 
-fn finality_headers() -> &'static [Header; 13] {
-    static HEADERS: std::sync::LazyLock<[Header; 13]> = std::sync::LazyLock::new(|| {
-        let mut headers = vec![genesis()];
-        for number in 1..=12 {
-            let logs = (number == 3).then(scheduled_change).into_iter().collect();
-            headers.push(aura(headers.last().unwrap(), number, logs));
-        }
-        headers.try_into().unwrap()
-    });
-    &HEADERS
-}
+static FINALITY_HEADERS: std::sync::LazyLock<[Header; 13]> = std::sync::LazyLock::new(|| {
+    let mut headers = vec![generated::genesis()];
+    for number in 1..=12 {
+        let logs = (number == 3).then(scheduled_change).into_iter().collect();
+        headers.push(aura(headers.last().unwrap(), number, logs));
+    }
+    headers.try_into().unwrap()
+});
 
 /// The sum of the metric `name` over the labels of `registry` that `selected` keeps, counters and
 /// gauges alike.
-fn metric(
+fn metric<F: Fn(&substrate_prometheus_endpoint::prometheus::proto::Metric) -> bool>(
     registry: &Registry,
     name: &str,
-    selected: impl Fn(&substrate_prometheus_endpoint::prometheus::proto::Metric) -> bool,
+    selected: F,
 ) -> f64 {
     registry
         .gather()
@@ -2557,7 +2597,7 @@ fn round(registry: &Registry) -> f64 {
 async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let mut source = sdk_node::<Litep2pNetworkBackend>(
         &input,
         source_directory.path(),
@@ -2593,7 +2633,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     )
     .await;
     let batch_blocks = 2 * store.chain().blocks_per_file();
-    let mut parent = genesis();
+    let mut parent = generated::genesis();
     let mut initial = Vec::new();
     for _ in 0..2 {
         parent = aura(&parent, u64::from(parent.number + 1), Vec::new());
@@ -2608,7 +2648,10 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     .await;
     // The SDK node commits a block before its GRANDPA import stores the block's justification,
     // so a block request answered in between carries none, and nothing asks for it again.
-    let proof = Justifications::from((GRANDPA_ENGINE_ID, justify(&parent, &SEED, 0)));
+    let proof = Justifications::from((
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        justify(&parent, &generated::SEED, 0),
+    ));
     source.imports.import_justifications(target_peer, parent.hash(), parent.number, proof.clone());
     imports.import_justifications(
         source.network.local_peer_id(),
@@ -2658,7 +2701,10 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             }
         });
         let _holding = shukuzo_store::sync::testing::observe(&root, observer);
-        let proof = Justifications::from((GRANDPA_ENGINE_ID, justify(&parent, &SEED, 0)));
+        let proof = Justifications::from((
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            justify(&parent, &generated::SEED, 0),
+        ));
         source.imports.import_justifications(
             target_peer,
             parent.hash(),
@@ -2698,7 +2744,10 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         )
         .await;
         // Between the SDK's 512-block periods, sync delivers requested justifications separately.
-        let proof = Justifications::from((GRANDPA_ENGINE_ID, justify(&last, &SEED, 0)));
+        let proof = Justifications::from((
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            justify(&last, &generated::SEED, 0),
+        ));
         source.imports.import_justifications(target_peer, last.hash(), last.number, proof.clone());
         imports.import_justifications(
             source.network.local_peer_id(),
@@ -2716,7 +2765,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         )
         .await;
         assert!(
-            alive(
+            node::alive(
                 "the SDK source returns its peers after delayed closing",
                 &mut [("SDK source", &mut source.tasks), ("node", &mut tasks)],
                 source.sync.peers_info(),
@@ -2749,7 +2798,7 @@ async fn extend(
 ) {
     for block in blocks {
         imports.import_blocks(BlockOrigin::Own, incoming(core::slice::from_ref(block)));
-        holds(
+        node::holds(
             &format!("every follower imports block {}", block.0.number),
             &mut *nodes,
             async || followers.iter().all(|follower| follower.info().best_hash == block.0.hash()),
@@ -2819,13 +2868,13 @@ fn restart_resumes_finality() {
             sdk_directory,
             shukuzo_directory,
         ]| {
-            let headers = finality_headers();
+            let headers = &*FINALITY_HEADERS;
             let blocks =
                 headers[1..].iter().map(|header| (header.clone(), None)).collect::<Vec<_>>();
             let (before, after) = blocks.split_at(6);
             let (stopped, target) = (headers[6].clone(), headers[12].clone());
-            let origin = (genesis().hash(), 0);
-            let input = document(&[origin]);
+            let origin = (generated::genesis().hash(), 0);
+            let input = generated::document(&[origin]);
             let mut authority = sdk_peer(authority_directory.path());
             let boot = format!("--bootnodes={}", authority.address());
             let mut gossiping = sdk_node::<Litep2pNetworkBackend>(
@@ -2896,8 +2945,12 @@ fn restart_resumes_finality() {
                 Role::Full,
                 true,
             );
-            let mut shukuzo =
-                Following::start(&input, shukuzo_directory.path(), &follow, genesis().hash());
+            let mut shukuzo = Following::start(
+                &input,
+                shukuzo_directory.path(),
+                &follow,
+                generated::genesis().hash(),
+            );
             let followers = [sdk.address(), address(&shukuzo.network)];
             for relay in [&gossiping.sync, &silent.sync] {
                 connected(
@@ -2960,7 +3013,7 @@ fn restart_resumes_finality() {
             // reason: a voter more than `CATCH_UP_THRESHOLD` (2) rounds behind a peer asks it for a
             // catch-up (`communication/gossip.rs:1122-1160`), the route that does not depend on how long
             // the relay's current round has run.
-            holds(
+            node::holds(
                 "the gossiping relay's rounds pass the followers' by the catch-up threshold",
                 &mut [
                     ("gossiping relay", &mut gossiping.tasks),
@@ -3024,25 +3077,19 @@ fn restart_resumes_finality() {
 /// fragment under the set selected by the header's delay, including across proof messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
-    use sc_consensus_grandpa::warp_proof::{HardForks, NetworkProvider};
-    use sc_network_sync::strategy::warp::{
-        EncodedProof, VerificationResult, WarpSyncProvider as _,
-    };
-    use shukuzo_store::finality::WarpSyncFragment;
-
     let directory = shukuzo_test_utils::directory::scratch();
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let authorities = vec![(key.public(), 1)];
     for delay in [0, 2] {
         let (_, service) = open(
             &directory.path().join(delay.to_string()),
-            &document(&[(genesis().hash(), 0)]),
+            &generated::document(&[(generated::genesis().hash(), 0)]),
             &["--sync=warp"],
         );
         let store = &service.parts.backend;
-        let mut change = history::child(&genesis(), genesis().state_root);
+        let mut change = history::child(&generated::genesis(), generated::genesis().state_root);
         change.digest.push(DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                 next_authorities: authorities.clone(),
                 delay,
@@ -3052,7 +3099,12 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
         let target = history::child(&change, change.state_root);
         let fragment = |header: &Header, set| WarpSyncFragment {
             header: header.clone(),
-            justification: justification(header, core::slice::from_ref(&key), 1, set),
+            justification: justification::justification(
+                header,
+                core::slice::from_ref(&key),
+                1,
+                set,
+            ),
         };
         let fragments = [fragment(&change, 0), fragment(&target, 1)];
         let provider = NetworkProvider::new(
@@ -3061,7 +3113,7 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
             HardForks::new_hard_forked_authorities(vec![
                 sc_consensus_grandpa::AuthoritySetHardFork {
                     set_id: 0,
-                    block: (genesis().hash(), 0),
+                    block: (generated::genesis().hash(), 0),
                     authorities: authorities.clone(),
                     last_finalized: None,
                 },
@@ -3122,7 +3174,7 @@ fn warp_target_finalizes_from_proof() {
         let mut peer = sdk_peer(directory.path());
         // reason: the voter keeps the justification of its first finalization
         // (`environment.rs:1375-1378`), so the target is the second.
-        let mut parent = genesis();
+        let mut parent = generated::genesis();
         for slot in [1, 4] {
             let blocks = (slot..slot + 3)
                 .map(|slot| {
@@ -3146,7 +3198,7 @@ fn warp_target_finalizes_from_proof() {
         assert_eq!(proof.target(), (6, target.hash()));
 
         let (store, node, _, mut running) =
-            warping(receiving.path(), &[(genesis().hash(), 0)], peer.address());
+            warping(receiving.path(), &[(generated::genesis().hash(), 0)], peer.address());
         until(
             "the warping node finalizes the warp target",
             &mut [("SDK authority", &mut peer.tasks), ("warping", &mut running)],
@@ -3157,7 +3209,7 @@ fn warp_target_finalizes_from_proof() {
         assert_eq!(node.info().finalized_state, Some((target.hash(), 6)));
         assert_eq!(
             node.justifications(target.hash()).unwrap(),
-            Some(Justifications::from((GRANDPA_ENGINE_ID, proof.encode())))
+            Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.encode())))
         );
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), target.state_root);
     });
@@ -3176,11 +3228,11 @@ fn backfill_reports_an_invalid_link_to_the_peer_store() {
         // first finalization a warp proof ends at.
         let last: u32 = 130;
         let justified = |offset: u64| {
-            let mut chain = vec![genesis()];
+            let mut chain = vec![generated::genesis()];
             for slot in 1..=u64::from(last) {
                 chain.push(aura(&chain[chain.len() - 1], slot + offset, Vec::new()));
             }
-            let proof = justify(&chain[last as usize], &SEED, 0);
+            let proof = justify(&chain[last as usize], &generated::SEED, 0);
             let blocks: Vec<_> = chain[1..]
                 .iter()
                 .map(|header| {
@@ -3189,7 +3241,7 @@ fn backfill_reports_an_invalid_link_to_the_peer_store() {
                 .collect();
             (chain, blocks)
         };
-        let root = (genesis().hash(), 0);
+        let root = (generated::genesis().hash(), 0);
         let (chain, blocks) = justified(0);
         let mut serving = generated(source.path(), &[root], &blocks).await;
         let (_, fork) =
@@ -3198,7 +3250,7 @@ fn backfill_reports_an_invalid_link_to_the_peer_store() {
 
         let (mut config, service) = open(
             directory.path(),
-            &document(&[root]),
+            &generated::document(&[root]),
             &[
                 "--sync=warp",
                 "--state-pruning=32",
@@ -3258,32 +3310,35 @@ fn backfill_reports_an_invalid_link_to_the_peer_store() {
 #[test]
 fn warp_target_builds_babe() {
     run(async |[source, directory]| {
-        let first = aura(&genesis(), 1, Vec::new());
+        let first = aura(&generated::genesis(), 1, Vec::new());
         let second = aura(&first, 2, Vec::new());
         let descriptor = NextEpochDescriptor {
-            authorities: vec![(sp_consensus_babe::AuthorityPair::from_seed(&SEED).public(), 1)],
+            authorities: vec![(
+                sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
+                1,
+            )],
             randomness: [0; 32],
         };
         let third = babe(
             &second,
             3,
             vec![DigestItem::Consensus(
-                BABE_ENGINE_ID,
+                sp_consensus_babe::BABE_ENGINE_ID,
                 sp_consensus_babe::ConsensusLog::NextEpochData(descriptor).encode(),
             )],
         );
         let fourth = babe(&third, 4, Vec::new());
-        let proof = justify(&fourth, &SEED, 0);
+        let proof = justify(&fourth, &generated::SEED, 0);
         let mut serving = generated(
             source.path(),
-            &[(genesis().hash(), 0)],
+            &[(generated::genesis().hash(), 0)],
             &[(first, None), (second, None), (third, None), (fourth.clone(), Some(proof))],
         )
         .await;
         let peer = format!("--bootnodes={}", serving.address);
         let (config, service) = open(
             directory.path(),
-            &document(&[(genesis().hash(), 0)]),
+            &generated::document(&[(generated::genesis().hash(), 0)]),
             &["--sync=warp", "--state-pruning=32", &peer],
         );
         let mut publication = service.parts.consensus.state();
@@ -3303,7 +3358,7 @@ fn warp_target_builds_babe() {
             fourth.hash(),
         )
         .unwrap();
-        holds(
+        node::holds(
             "BABE's state import writes the target's epochs",
             &mut [("warping", &mut tasks)],
             async || {
@@ -3363,6 +3418,11 @@ fn warp_target_builds_babe() {
     });
 }
 
+const FILE_BLOCKS: u32 = 64;
+const STOP: Duration = Duration::from_secs(90);
+const _: () = assert!(GENERATED.as_secs() < STOP.as_secs());
+const FIRST: u32 = 8;
+
 /// The built binary keeps what it committed through a stop signal: it full-syncs generated blocks
 /// to their first justification from a node that holds them, takes SIGINT, and a node started on
 /// its store without peers answers `query` with the synced head; a second run syncs to the end of
@@ -3370,13 +3430,9 @@ fn warp_target_builds_babe() {
 /// exits successfully.
 #[test]
 fn binary_keeps_commits_at_stop_signals() {
-    const FILE_BLOCKS: u32 = 64;
     run(async |[source, directory]| {
-        const STOP: Duration = Duration::from_secs(90);
-        const _: () = assert!(GENERATED.as_secs() < STOP.as_secs());
-        const FIRST: u32 = 8;
         let period = service::GRANDPA_JUSTIFICATION_PERIOD;
-        let mut chain = vec![genesis()];
+        let mut chain = vec![generated::genesis()];
         for slot in 1..=period {
             chain.push(aura(&chain[chain.len() - 1], slot.into(), Vec::new()));
         }
@@ -3387,13 +3443,16 @@ fn binary_keeps_commits_at_stop_signals() {
                 .iter()
                 .map(|header| {
                     let justified = header.number == end;
-                    (header.clone(), if justified { Some(justify(header, &SEED, 0)) } else { None })
+                    (
+                        header.clone(),
+                        if justified { Some(justify(header, &generated::SEED, 0)) } else { None },
+                    )
                 })
                 .collect::<Vec<_>>()
         };
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let mut serving =
-            generated(source.path(), &[(genesis().hash(), 0)], &round(1, FIRST)).await;
+            generated(source.path(), &[(generated::genesis().hash(), 0)], &round(1, FIRST)).await;
         let file = directory.path().join("chain.json");
         std::fs::write(&file, &input).unwrap();
         let base = directory.path().join("base");
@@ -3484,25 +3543,30 @@ fn binary_keeps_commits_at_stop_signals() {
 /// the generated chain's genesis storage.
 async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: &[(Header, u64)]) {
     assert!(storage.children_default.is_empty());
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let fragments: Vec<_> = fragments
         .iter()
-        .map(|(header, set)| shukuzo_store::finality::WarpSyncFragment {
+        .map(|(header, set)| WarpSyncFragment {
             header: header.clone(),
-            justification: justification(header, core::slice::from_ref(&key), 1, *set),
+            justification: justification::justification(
+                header,
+                core::slice::from_ref(&key),
+                1,
+                *set,
+            ),
         })
         .collect();
     // reason: the node's warp-sync provider verifies a proof through GRANDPA's, which keeps the
     // set the proof authenticates for the target's state import, and hands the store the
     // fragments.
-    let provider = sc_consensus_grandpa::warp_proof::NetworkProvider::new(
+    let provider = NetworkProvider::new(
         Arc::clone(&service.parts.backend),
         service.parts.link.shared_authority_set().clone(),
-        sc_consensus_grandpa::warp_proof::HardForks::new_hard_forked_authorities(Vec::new()),
+        HardForks::new_hard_forked_authorities(Vec::new()),
     );
     let _ = sc_network_sync::strategy::warp::WarpSyncProvider::verify(
         &provider,
-        &sc_network_sync::strategy::warp::EncodedProof((&fragments, true).encode()),
+        &EncodedProof((&fragments, true).encode()),
         0,
         vec![(key.public(), 1)],
     )
@@ -3550,15 +3614,15 @@ async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: 
 #[test]
 fn warp_state_import_updates_block_announce_handshake() {
     run(async |[source, warp, full, after_warp, after_full]| {
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         for (directory, observer, warping) in [(warp, after_warp, true), (full, after_full, false)]
         {
             let (mut tasks, network, target) = if warping {
-                let target = aura(&genesis(), 1, Vec::new());
+                let target = aura(&generated::genesis(), 1, Vec::new());
                 let mut serving = generated(
                     source.path(),
-                    &[(genesis().hash(), 0)],
-                    &[(target.clone(), Some(justify(&target, &SEED, 0)))],
+                    &[(generated::genesis().hash(), 0)],
+                    &[(target.clone(), Some(justify(&target, &generated::SEED, 0)))],
                 )
                 .await;
                 let peer = format!("--bootnodes={}", serving.address);
@@ -3575,7 +3639,7 @@ fn warp_state_import_updates_block_announce_handshake() {
                 .await;
                 let Generated { running, client: _, address: _, imports: _ } = serving;
                 running.stop().await;
-                holds(
+                node::holds(
                     "the node's sync engine records the warped best block",
                     &mut [("node", &mut tasks)],
                     async || {
@@ -3596,7 +3660,7 @@ fn warp_state_import_updates_block_announce_handshake() {
                 let client = Arc::clone(&service.parts.client);
                 let mut importing = service.parts.import_queue.service();
                 let (mut tasks, network, _, _) = Running::start(config, service);
-                let mut parent = genesis();
+                let mut parent = generated::genesis();
                 let blocks: Vec<_> = (1..=3)
                     .map(|slot| {
                         parent = aura(&parent, slot, Vec::new());
@@ -3622,7 +3686,7 @@ fn warp_state_import_updates_block_announce_handshake() {
                 false,
             );
             let sync = Arc::clone(&follower.sync);
-            let observed = alive(
+            let observed = node::alive(
                 "the SDK observer learns the node's best block",
                 &mut [("SDK observer", &mut follower.tasks), ("node", &mut tasks)],
                 async {
@@ -3649,23 +3713,26 @@ fn warp_state_import_updates_block_announce_handshake() {
 /// A warp target's finality is checked at bootstrap, before a later justified block advances it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_bootstrap_finality_precedes_forward_execution() {
-    let first = aura(&genesis(), 1, Vec::new());
+    let first = aura(&generated::genesis(), 1, Vec::new());
     let second = aura(&first, 2, Vec::new());
     let target = aura(&second, 3, Vec::new());
     let change = ScheduledChange {
-        next_authorities: vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(), 1)],
+        next_authorities: vec![(
+            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+            1,
+        )],
         delay: 0,
     };
     let next = aura(
         &target,
         4,
         vec![DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
         )],
     );
     let directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, mut service) = open(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) =
         service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
@@ -3681,7 +3748,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
         &mut service.task_manager,
         &mut service.parts.import_queue,
         BlockOrigin::NetworkInitialSync,
-        incoming(&[(next.clone(), Some(justify(&next, &SEED, 0)))]),
+        incoming(&[(next.clone(), Some(justify(&next, &generated::SEED, 0)))]),
     )
     .await;
     assert!(
@@ -3705,20 +3772,26 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_execution_blocks_never_reach_grandpa() {
     let change = ScheduledChange {
-        next_authorities: vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(), 1)],
+        next_authorities: vec![(
+            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+            1,
+        )],
         delay: 0,
     };
     let changed = aura(
-        &genesis(),
+        &generated::genesis(),
         1,
         vec![DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
         )],
     );
     let directory = shukuzo_test_utils::directory::scratch();
-    let (_, mut service) =
-        open(directory.path(), &document(&[(genesis().hash(), 0)]), &["--sync=full"]);
+    let (_, mut service) = open(
+        directory.path(),
+        &generated::document(&[(generated::genesis().hash(), 0)]),
+        &["--sync=full"],
+    );
     let set = service.parts.link.shared_authority_set().clone();
     let recorded = || {
         set.authority_set_changes()
@@ -3729,7 +3802,7 @@ async fn skip_execution_blocks_never_reach_grandpa() {
             .count()
     };
     let malicious = justify(&changed, &[9; 32], 0);
-    let honest = justify(&changed, &SEED, 0);
+    let honest = justify(&changed, &generated::SEED, 0);
     for proof in [Some(malicious.clone()), Some(malicious), Some(honest.clone()), None] {
         let mut block = incoming(&[(changed.clone(), proof)]).pop().unwrap();
         block.origin = Some(sc_network::PeerId::random());
@@ -3753,7 +3826,7 @@ async fn skip_execution_blocks_never_reach_grandpa() {
         );
         assert_eq!(recorded(), 0, "refused block changed GRANDPA's recorded sets");
         assert!(service.parts.backend.header(changed.hash()).unwrap().is_none());
-        assert_eq!(service.parts.client.info().finalized_hash, genesis().hash());
+        assert_eq!(service.parts.client.info().finalized_hash, generated::genesis().hash());
     }
     let processed = queue::import(
         &mut service.task_manager,
@@ -3776,15 +3849,18 @@ async fn skip_execution_blocks_never_reach_grandpa() {
 /// genesis still keeps every ancestor header and its authenticated body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_babe_ancestors_import_without_babe_built() {
-    let first = aura(&genesis(), 1, Vec::new());
+    let first = aura(&generated::genesis(), 1, Vec::new());
     let second = aura(&first, 2, Vec::new());
     let third = babe(
         &second,
         3,
         vec![DigestItem::Consensus(
-            BABE_ENGINE_ID,
+            sp_consensus_babe::BABE_ENGINE_ID,
             sp_consensus_babe::ConsensusLog::NextEpochData(NextEpochDescriptor {
-                authorities: vec![(sp_consensus_babe::AuthorityPair::from_seed(&SEED).public(), 1)],
+                authorities: vec![(
+                    sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
+                    1,
+                )],
                 randomness: [0; 32],
             })
             .encode(),
@@ -3793,18 +3869,18 @@ async fn native_babe_ancestors_import_without_babe_built() {
     let fourth = babe(&third, 4, Vec::new());
     let target = babe(&fourth, 5, Vec::new());
     let directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, service) = open(directory.path(), &input, &["--sync=warp"]);
     let (_, storage) =
         service::chain(&config, &input, None, core::num::NonZeroU32::new(32), None).unwrap();
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     // reason: the store takes the warp target's state through its backend, as it holds it after a
     // restart, so no import through the queue builds BABE in this process.
     let store = &service.parts.backend;
     store
-        .warp(&[shukuzo_store::finality::WarpSyncFragment {
+        .warp(&[WarpSyncFragment {
             header: target.clone(),
-            justification: justification(&target, core::slice::from_ref(&key), 1, 0),
+            justification: justification::justification(&target, core::slice::from_ref(&key), 1, 0),
         }])
         .unwrap();
     let mut operation = store.begin_operation().unwrap();
@@ -3826,8 +3902,8 @@ async fn native_babe_ancestors_import_without_babe_built() {
         ancestors.iter().map(|header| (header.clone(), Vec::new())).collect(),
     )
     .expect("native ancestry must not require BABE parent state");
-    assert_eq!(lowest, genesis());
-    assert_eq!(store.lowest_block().unwrap(), Some(genesis()));
+    assert_eq!(lowest, generated::genesis());
+    assert_eq!(store.lowest_block().unwrap(), Some(generated::genesis()));
     for header in ancestors {
         assert_eq!(store.header(header.hash()).unwrap(), Some(header.clone()));
         assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()));
@@ -3903,17 +3979,13 @@ fn unmeasured(registry: &Registry) -> Vec<String> {
 /// fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_operation_is_measured() {
-    use arrow::array::{ArrayRef, RecordBatch, StringArray};
-    use arrow_flight::sql::client::FlightSqlServiceClient;
-    use sp_state_machine::Backend as _;
-
-    let first = aura(&genesis(), 1, Vec::new());
+    let first = aura(&generated::genesis(), 1, Vec::new());
     let second = aura(&first, 2, Vec::new());
     let target = aura(&second, 3, Vec::new());
     let next = aura(&target, 4, Vec::new());
     let last = aura(&next, 5, Vec::new());
     let directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (mut config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
     let registry = Registry::new();
     config.prometheus_config = Some(PrometheusConfig {
@@ -3921,7 +3993,7 @@ async fn every_operation_is_measured() {
         registry: registry.clone(),
     });
     let (store, storage) = node::store(&config, &command, &input).unwrap();
-    let code = storage.top.get(CODE).cloned();
+    let code = storage.top.get(well_known_keys::CODE).cloned();
     let mut service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
     let _ = shukuzo_store::testing::record_ancestry(
@@ -3945,7 +4017,7 @@ async fn every_operation_is_measured() {
     assert_eq!(service.parts.client.info().finalized_hash, last.hash());
     let historical =
         store.state_at(next.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    assert_eq!(historical.storage(CODE).unwrap(), code);
+    assert_eq!(historical.storage(well_known_keys::CODE).unwrap(), code);
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 1..=target.number - 1).unwrap());
 
     let (mut tasks, _, rpc, _) = Running::start(config, service);
@@ -3954,14 +4026,14 @@ async fn every_operation_is_measured() {
     let body =
         json!({"jsonrpc": "2.0", "id": 1, "method": "chain_getHeader", "params": []}).to_string();
     let address = format!("{}:{}", parts[2], parts[4]);
-    let mut stream = alive(
+    let mut stream = node::alive(
         "the HTTP metrics probe connects",
         &mut [("node", &mut tasks)],
         tokio::net::TcpStream::connect(&address),
     )
     .await
     .unwrap();
-    alive("the HTTP metrics probe writes its request", &mut [("node", &mut tasks)], tokio::io::AsyncWriteExt::write_all(
+    node::alive("the HTTP metrics probe writes its request", &mut [("node", &mut tasks)], tokio::io::AsyncWriteExt::write_all(
         &mut stream,
         format!(
             "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -3972,7 +4044,7 @@ async fn every_operation_is_measured() {
     .await
     .unwrap();
     let mut response = Vec::new();
-    let _ = alive(
+    let _ = node::alive(
         "the HTTP metrics probe receives its complete response",
         &mut [("node", &mut tasks)],
         tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut response),
@@ -3997,13 +4069,13 @@ async fn every_operation_is_measured() {
     ));
     let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
         [("node", &mut tasks), ("Flight SQL server", &mut serving)];
-    let mut client = alive("the metered Flight connection opens", &mut nodes, async {
+    let mut client = node::alive("the metered Flight connection opens", &mut nodes, async {
         FlightSqlServiceClient::new(
             tonic::transport::Channel::from_shared(uri).unwrap().connect().await.unwrap(),
         )
     })
     .await;
-    let info = alive(
+    let info = node::alive(
         "the metered Flight query returns",
         &mut nodes,
         client.execute("SELECT 1".into(), None),
@@ -4011,12 +4083,12 @@ async fn every_operation_is_measured() {
     .await
     .unwrap();
     let ticket = info.endpoint[0].ticket.clone().unwrap();
-    let data: Vec<_> = alive("the metered Flight result stream ends", &mut nodes, async {
+    let data: Vec<_> = node::alive("the metered Flight result stream ends", &mut nodes, async {
         client.do_get(ticket).await.unwrap().try_collect().await.unwrap()
     })
     .await;
     assert_eq!(data.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let mut prepared = alive(
+    let mut prepared = node::alive(
         "the metered prepared statement is created",
         &mut nodes,
         client.prepare("SELECT $1".into(), None),
@@ -4025,11 +4097,13 @@ async fn every_operation_is_measured() {
     .unwrap();
     let value: ArrayRef = Arc::new(StringArray::from(vec!["value"]));
     prepared.set_parameters(RecordBatch::try_from_iter([("value", value)]).unwrap()).unwrap();
-    let _ = alive("the metered prepared statement executes", &mut nodes, prepared.execute())
+    let _ = node::alive("the metered prepared statement executes", &mut nodes, prepared.execute())
         .await
         .unwrap();
-    alive("the metered prepared statement closes", &mut nodes, prepared.close()).await.unwrap();
-    let _ = alive(
+    node::alive("the metered prepared statement closes", &mut nodes, prepared.close())
+        .await
+        .unwrap();
+    let _ = node::alive(
         "the metered Flight schema is returned",
         &mut nodes,
         client.inner_mut().get_schema(arrow_flight::FlightDescriptor::new_cmd(
@@ -4043,23 +4117,24 @@ async fn every_operation_is_measured() {
     )
     .await
     .unwrap();
-    let actions: Vec<_> = alive("the metered Flight actions stream ends", &mut nodes, async {
-        client
-            .inner_mut()
-            .list_actions(arrow_flight::Empty {})
-            .await
-            .unwrap()
-            .into_inner()
-            .try_collect()
-            .await
-            .unwrap()
-    })
-    .await;
+    let actions: Vec<_> =
+        node::alive("the metered Flight actions stream ends", &mut nodes, async {
+            client
+                .inner_mut()
+                .list_actions(arrow_flight::Empty {})
+                .await
+                .unwrap()
+                .into_inner()
+                .try_collect()
+                .await
+                .unwrap()
+        })
+        .await;
     assert_ne!(actions, []);
 
     // reason: the server observes a DoGet and its statement once their stream drops, after the
     // client has read it.
-    holds(
+    node::holds(
         "every operation's metrics are observed",
         &mut [("node", &mut tasks), ("Flight SQL server", &mut serving)],
         async || unmeasured(&registry).is_empty(),
@@ -4076,7 +4151,7 @@ async fn every_operation_is_measured() {
 #[tokio::test]
 async fn service_open_preserves_the_typed_store_cause() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, _) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
     let chain = shukuzo_store::chain::Request::new(
         &input,
@@ -4121,25 +4196,25 @@ async fn aura_no_equivocation_aux_writes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut node = node(directory.path());
     let slot = sp_timestamp::Timestamp::current().as_millis() / 6000;
-    let first = aura(&genesis(), slot, Vec::new());
-    let second = aura(&genesis(), slot, vec![DigestItem::Other(vec![1])]);
+    let first = aura(&generated::genesis(), slot, Vec::new());
+    let second = aura(&generated::genesis(), slot, vec![DigestItem::Other(vec![1])]);
     for (result, hash) in node.import(&[(first, None), (second, None)]).await {
         assert!(
             matches!(result, Ok(BlockImportStatus::ImportedUnknown(..))),
             "{hash:?}: {result:?}"
         );
     }
-    let mut bad_seal = aura(&genesis(), slot, Vec::new());
+    let mut bad_seal = aura(&generated::genesis(), slot, Vec::new());
     let _seal = bad_seal.digest.pop();
     let bad_slot = child(
-        &genesis(),
-        genesis().state_root,
+        &generated::genesis(),
+        generated::genesis().state_root,
         sp_consensus_aura::AURA_ENGINE_ID,
         Vec::new(),
         Vec::new(),
     );
     let bad_root = child(
-        &genesis(),
+        &generated::genesis(),
         H256::repeat_byte(99),
         sp_consensus_aura::AURA_ENGINE_ID,
         sp_consensus_babe::Slot::from(slot).encode(),
@@ -4148,7 +4223,7 @@ async fn aura_no_equivocation_aux_writes() {
     for (result, _) in node.import(&[(bad_seal, None), (bad_slot, None), (bad_root, None)]).await {
         assert!(result.is_err(), "{result:?}");
     }
-    assert_eq!(node.client.info().finalized_hash, genesis().hash());
+    assert_eq!(node.client.info().finalized_hash, generated::genesis().hash());
     assert!(node.client.get_aux(b"slot_header_start").unwrap().is_none());
     let mut key = b"slot_header_map".to_vec();
     key.extend(Encode::encode(&slot));
@@ -4157,11 +4232,8 @@ async fn aura_no_equivocation_aux_writes() {
 
 #[tokio::test]
 async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justifications() {
-    use sc_network_common::sync::message::BlockAttributes;
-    use sc_network_sync::block_request::FromBlock;
-
     let directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
     let (store, storage) = node::store(&config, &command, &input).unwrap();
     let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
@@ -4186,7 +4258,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
         )
         .unwrap(),
     );
-    let mut headers = vec![genesis()];
+    let mut headers = vec![generated::genesis()];
     let mut bodies = vec![Vec::new()];
     for number in 1_u8..=130 {
         let body = vec![sp_runtime::OpaqueExtrinsic::from_bytes(&[4, number]).unwrap()];
@@ -4198,10 +4270,15 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
         headers.push(header);
         bodies.push(body);
     }
-    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
-    let fragments = [64_usize, 130].map(|index| shukuzo_store::finality::WarpSyncFragment {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+    let fragments = [64_usize, 130].map(|index| WarpSyncFragment {
         header: headers[index].clone(),
-        justification: justification(&headers[index], core::slice::from_ref(&key), 1, 0),
+        justification: justification::justification(
+            &headers[index],
+            core::slice::from_ref(&key),
+            1,
+            0,
+        ),
     });
     for (index, header) in headers.iter().enumerate().skip(1) {
         let mut operation = sdk_backend.begin_operation().unwrap();
@@ -4214,7 +4291,10 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
                 None,
                 fragments.iter().find(|fragment| fragment.header.hash() == header.hash()).map(
                     |fragment| {
-                        Justifications::from((GRANDPA_ENGINE_ID, fragment.justification.encode()))
+                        Justifications::from((
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            fragment.justification.encode(),
+                        ))
                     },
                 ),
                 NewBlockState::Final,
@@ -4336,7 +4416,7 @@ fn refused_a_bad_block(registry: &Registry) -> bool {
 }
 
 /// Blocks 1 to `last` above genesis, each sealed at `slot` plus its number, with the set-0
-/// justification `SEED` signs at each block of `proven`.
+/// justification `generated::SEED` signs at each block of `proven`.
 fn proven_chain(
     parent: &Header,
     first: u32,
@@ -4348,7 +4428,11 @@ fn proven_chain(
     let mut blocks = Vec::new();
     for number in first..=last {
         parent = aura(&parent, slot + u64::from(number), Vec::new());
-        let proof = if proven.contains(&number) { Some(justify(&parent, &SEED, 0)) } else { None };
+        let proof = if proven.contains(&number) {
+            Some(justify(&parent, &generated::SEED, 0))
+        } else {
+            None
+        };
         blocks.push((parent.clone(), proof));
     }
     blocks
@@ -4361,7 +4445,7 @@ async fn blocks_past_the_bound_finalize_on_a_later_justification() {
     for (end, proofs) in [(2000, &[1600][..]), (1536, &[512, 1024, 1536][..])] {
         let source_directory = shukuzo_test_utils::directory::scratch();
         let target_directory = shukuzo_test_utils::directory::scratch();
-        let input = document(&[(genesis().hash(), 0)]);
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
         let mut source = sdk_node::<Litep2pNetworkBackend>(
             &input,
             source_directory.path(),
@@ -4369,7 +4453,7 @@ async fn blocks_past_the_bound_finalize_on_a_later_justification() {
             Role::Full,
             false,
         );
-        let blocks = proven_chain(&genesis(), 1, end, 0, proofs);
+        let blocks = proven_chain(&generated::genesis(), 1, end, 0, proofs);
         let proven = &blocks[(*proofs.last().unwrap() - 1) as usize].0;
         let last = &blocks.last().unwrap().0;
         source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
@@ -4384,7 +4468,7 @@ async fn blocks_past_the_bound_finalize_on_a_later_justification() {
             &input,
             target_directory.path(),
             &["--sync=full", &format!("--bootnodes={}", source.address())],
-            genesis().hash(),
+            generated::genesis().hash(),
         );
         until(
             "the node follows the peer to its best and finalized heads",
@@ -4411,7 +4495,7 @@ async fn blocks_past_the_bound_finalize_on_a_later_justification() {
 async fn blocks_without_finality_commit_past_the_bound() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
     let mut source = sdk_node::<Litep2pNetworkBackend>(
         &input,
         source_directory.path(),
@@ -4419,7 +4503,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
         Role::Full,
         false,
     );
-    let mut blocks = proven_chain(&genesis(), 1, 2000, 0, &[]);
+    let mut blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
     source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
     let last = blocks[1999].0.clone();
     until(
@@ -4433,7 +4517,7 @@ async fn blocks_without_finality_commit_past_the_bound() {
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", source.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     until(
         "the node imports the 2,000 blocks",
@@ -4483,8 +4567,8 @@ async fn a_held_fork_gives_way_to_the_finalized_chain() {
     let canonical_directory = shukuzo_test_utils::directory::scratch();
     let fork_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let canonical_blocks = proven_chain(&genesis(), 1, 2000, 0, &[1600]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let canonical_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[1600]);
     let common = canonical_blocks[899].0.clone();
     let mut fork_blocks = canonical_blocks[..900].to_vec();
     fork_blocks.extend(proven_chain(&common, 901, 1024, 1_000_000, &[]));
@@ -4509,7 +4593,7 @@ async fn a_held_fork_gives_way_to_the_finalized_chain() {
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", fork.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     until(
         "the node holds the fork at its bound",
@@ -4563,8 +4647,8 @@ async fn a_node_reopened_with_its_heads_apart_finalizes_on_a_justification() {
     let unproven_directory = shukuzo_test_utils::directory::scratch();
     let proving_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let proving_blocks = proven_chain(&genesis(), 1, 2100, 0, &[2050]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[2050]);
     let unproven_blocks: Vec<_> =
         proving_blocks[..2000].iter().map(|(header, _)| (header.clone(), None)).collect();
     let committed = Some((991, unproven_blocks[990].0.hash()));
@@ -4588,7 +4672,7 @@ async fn a_node_reopened_with_its_heads_apart_finalizes_on_a_justification() {
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", unproven.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     until(
         "the node imports the 2,000 blocks",
@@ -4616,8 +4700,12 @@ async fn a_node_reopened_with_its_heads_apart_finalizes_on_a_justification() {
         |info| info.finalized_hash == proven.hash(),
     )
     .await;
-    let mut node =
-        Following::start(&input, target_directory.path(), &["--sync=full"], genesis().hash());
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full"],
+        generated::genesis().hash(),
+    );
     assert_eq!((node.store.head(), node.client.info().best_hash), (committed, held.hash()));
     node.network.add_reserved_peer(proving.address()).unwrap();
     until(
@@ -4641,9 +4729,9 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
     let held_directory = shukuzo_test_utils::directory::scratch();
     let proving_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let held_blocks = proven_chain(&genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = proven_chain(&genesis(), 1, 2100, 0, &[1600]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
+    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[1600]);
     assert_ne!(held_blocks[0].0.hash(), proving_blocks[0].0.hash());
     let (proven, last) = (proving_blocks[1599].0.clone(), proving_blocks[2099].0.clone());
     let mut held = sdk_node::<Litep2pNetworkBackend>(
@@ -4666,7 +4754,7 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", held.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     until(
         "the node imports the first chain",
@@ -4693,7 +4781,7 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
     .await;
     let holding = node.store.holding().watch();
     node.network.add_reserved_peer(proving.address()).unwrap();
-    holds(
+    node::holds(
         "the node refuses the second chain's first block",
         &mut [
             ("held", &mut held.tasks),
@@ -4727,13 +4815,13 @@ async fn a_chain_branching_below_the_committed_head_is_refused() {
 async fn an_undeclared_forced_change_ends_the_node_at_finality() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let mut blocks = proven_chain(&genesis(), 1, 1299, 0, &[]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let mut blocks = proven_chain(&generated::genesis(), 1, 1299, 0, &[]);
     let forced = sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(
         0,
         ScheduledChange {
             next_authorities: vec![(
-                sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(),
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
                 1,
             )],
             delay: 0,
@@ -4742,12 +4830,12 @@ async fn an_undeclared_forced_change_ends_the_node_at_finality() {
     let signalling = aura(
         &blocks[1298].0,
         1300,
-        vec![DigestItem::Consensus(GRANDPA_ENGINE_ID, forced.encode())],
+        vec![DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode())],
     );
     blocks.push((signalling.clone(), None));
     blocks.extend(proven_chain(&signalling, 1301, 2000, 0, &[]));
     let proven = blocks[1599].0.clone();
-    blocks[1599].1 = Some(justify(&proven, &SEED, 1));
+    blocks[1599].1 = Some(justify(&proven, &generated::SEED, 1));
     let mut source = sdk_node::<Litep2pNetworkBackend>(
         &input,
         source_directory.path(),
@@ -4767,12 +4855,14 @@ async fn an_undeclared_forced_change_ends_the_node_at_finality() {
         &input,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", source.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     let store = Arc::clone(&node.store);
-    holds("the node ends at the forced change", &mut [("SDK", &mut source.tasks)], async || {
-        store.ended().is_some()
-    })
+    node::holds(
+        "the node ends at the forced change",
+        &mut [("SDK", &mut source.tasks)],
+        async || store.ended().is_some(),
+    )
     .await;
     let Some(shukuzo_store::End::Failed(error)) = store.ended() else {
         panic!("the node ended otherwise: {:?}", store.ended().map(|end| format!("{end:?}")));
@@ -4797,9 +4887,9 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     let held_directory = shukuzo_test_utils::directory::scratch();
     let proving_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let held_blocks = proven_chain(&genesis(), 1, 2000, 0, &[]);
-    let proving_blocks = proven_chain(&genesis(), 1, 2100, 0, &[1600]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let held_blocks = proven_chain(&generated::genesis(), 1, 2000, 0, &[]);
+    let proving_blocks = proven_chain(&generated::genesis(), 1, 2100, 0, &[1600]);
     let refused = proving_blocks[0].0.hash();
     let mut listing: serde_json::Value = serde_json::from_slice(&input).unwrap();
     listing["badBlocks"] = json!([format!("{refused:#x}")]);
@@ -4825,7 +4915,7 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
         &listing,
         target_directory.path(),
         &["--sync=full", &format!("--bootnodes={}", held.address())],
-        genesis().hash(),
+        generated::genesis().hash(),
     );
     until(
         "the node imports the first chain",
@@ -4850,7 +4940,7 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
     )
     .await;
     node.network.add_reserved_peer(proving.address()).unwrap();
-    holds(
+    node::holds(
         "the node refuses the listed block",
         &mut [
             ("held", &mut held.tasks),
@@ -4878,8 +4968,8 @@ async fn a_finalized_chain_through_a_listed_bad_block_is_refused() {
 async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_survives_reopen() {
     let held_directory = shukuzo_test_utils::directory::scratch();
     let target_directory = shukuzo_test_utils::directory::scratch();
-    let input = document(&[(genesis().hash(), 0)]);
-    let first = aura(&genesis(), 1, vec![scheduled_change()]);
+    let input = generated::document(&[(generated::genesis().hash(), 0)]);
+    let first = aura(&generated::genesis(), 1, vec![scheduled_change()]);
     let mut held_blocks = vec![(first.clone(), None)];
     held_blocks.extend(proven_chain(&first, 2, 1100, 0, &[]));
     let (second, third) = (held_blocks[1].0.clone(), held_blocks[2].0.clone());
@@ -4926,7 +5016,7 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
         &mut consensus,
         first.hash(),
         first.number,
-        (GRANDPA_ENGINE_ID, justify(&first, &SEED, 0)),
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(&first, &generated::SEED, 0)),
     )
     .await
     .unwrap();
@@ -4941,7 +5031,7 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
         &mut consensus,
         second.hash(),
         second.number,
-        (GRANDPA_ENGINE_ID, justify(&second, &SEED, 1)),
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(&second, &generated::SEED, 1)),
     )
     .await
     .unwrap();
@@ -4964,7 +5054,7 @@ async fn a_late_justification_of_a_committed_enactment_advances_grandpa_and_surv
         &mut consensus,
         third.hash(),
         third.number,
-        (GRANDPA_ENGINE_ID, justify(&third, &SEED, 1)),
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, justify(&third, &generated::SEED, 1)),
     )
     .await
     .unwrap();

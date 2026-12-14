@@ -3,8 +3,6 @@
 
 use crate::generated;
 
-use shukuzo_test_utils::bench::bench;
-
 pub(crate) fn run() {
     let (_directory, store, headers) = generated::store(100);
     let hash = |number: u32| {
@@ -14,6 +12,10 @@ pub(crate) fn run() {
     // Blocks 64..=95 are a closed file range; 96..=100 are open.
     let (head, closed) = (hash(100), hash(80));
     let key = generated::written(80).next().unwrap();
-    bench("read at the head", 100_000, || store.value(&head, &key).unwrap());
-    bench("read at a closed block", 100_000, || store.value(&closed, &key).unwrap());
+    shukuzo_test_utils::bench::bench("read at the head", 100_000, || {
+        store.value(&head, &key).unwrap()
+    });
+    shukuzo_test_utils::bench::bench("read at a closed block", 100_000, || {
+        store.value(&closed, &key).unwrap()
+    });
 }

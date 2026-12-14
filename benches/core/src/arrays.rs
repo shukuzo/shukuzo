@@ -1,14 +1,16 @@
 //! Fixed non-byte arrays, unit values and the fixed SCALE representation of wide integers,
 //! beside the codec and direct Arrow construction.
 
-use crate::columns::{measure, portable, schema};
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, ListArray, UInt32Array,
 };
 use arrow::buffer::{BooleanBuffer, OffsetBuffer};
 use arrow::datatypes::DataType;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, meta_type};
-use std::sync::Arc;
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive};
+
+use crate::columns;
 
 const COUNT: usize = 256;
 
@@ -16,11 +18,11 @@ pub(crate) fn run() {
     fixed::<0>();
     fixed::<4>();
     fixed::<64>();
-    measure(&schema::<()>(), "unit values", &[(); COUNT], |values, _| {
+    columns::measure(&columns::schema::<()>(), "unit values", &[(); COUNT], |values, _| {
         Arc::new(BooleanArray::new(BooleanBuffer::new_set(values.len()), None))
     });
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<[u8; 32]>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<[u8; 32]>()).id;
     let registry: PortableRegistry = registry.into();
     let values: Vec<_> = (0..COUNT).map(|row| [row as u8; 32]).collect();
     for (name, primitive) in [
@@ -29,7 +31,7 @@ pub(crate) fn run() {
     ] {
         let mut registry = registry.clone();
         registry.types[id as usize].ty.type_def = TypeDef::Primitive(primitive);
-        measure(&portable(registry, id), name, &values, |values, _| {
+        columns::measure(&columns::portable(registry, id), name, &values, |values, _| {
             Arc::new(
                 FixedSizeBinaryArray::try_from_iter(values.iter().map(<[u8; 32]>::as_slice))
                     .unwrap(),
@@ -41,8 +43,8 @@ pub(crate) fn run() {
 fn fixed<const N: usize>() {
     let values: Vec<[u32; N]> =
         (0..COUNT).map(|row| core::array::from_fn(|item| (row * N + item) as u32)).collect();
-    measure(
-        &schema::<[u32; N]>(),
+    columns::measure(
+        &columns::schema::<[u32; N]>(),
         &format!("arrays of {N} u32 values"),
         &values,
         |values, field| {

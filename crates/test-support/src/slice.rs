@@ -1,10 +1,13 @@
 //! The committed slice of recorded Finney blocks under `vectors/slice/`, which
 //! the workspace's tests and benchmarks read.
-use crate::recorded::{Changes, Tries};
-use crate::spec::Header;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use serde_json::Value;
-use shukuzo_test_utils::vectors::{protected, protected_path};
+use shukuzo_test_utils::vectors;
 use sp_consensus_grandpa::{AuthorityPair, GrandpaJustification};
 use sp_core::Pair as _;
 use sp_core::crypto::Ss58Codec as _;
@@ -12,10 +15,9 @@ use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::InMemoryBackend;
 use sp_storage::{ChildInfo, StateVersion};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::path::Path;
-use std::sync::LazyLock;
+
+use crate::recorded::{Changes, Tries};
+use crate::spec::Header;
 
 /// The slice's directory under the protected vectors.
 const DIRECTORY: &str = "slice";
@@ -76,17 +78,18 @@ impl Slice {
     }
 }
 
+static SLICE: LazyLock<Slice> = LazyLock::new(|| Slice::read(&vectors::protected_path(DIRECTORY)));
+static DOCUMENT: LazyLock<Vec<u8>> =
+    LazyLock::new(|| slice().document(&vectors::protected("chain/finney/source.json")));
+
 /// The committed slice, read once per process.
 pub fn slice() -> &'static Slice {
-    static SLICE: LazyLock<Slice> = LazyLock::new(|| Slice::read(&protected_path(DIRECTORY)));
     &SLICE
 }
 
 /// The slice's chain document: Finney's protected chain spec with the slice's declaration, whose
 /// first hard fork is the slice's first block under the test authority set.
 pub fn document() -> Vec<u8> {
-    static DOCUMENT: LazyLock<Vec<u8>> =
-        LazyLock::new(|| slice().document(&protected("chain/finney/source.json")));
     DOCUMENT.clone()
 }
 
@@ -94,7 +97,7 @@ pub fn document() -> Vec<u8> {
 /// Finney's state at the slice's first block.
 pub fn entries() -> BTreeMap<[u8; 32], usize> {
     let document: Value =
-        serde_json::from_slice(&protected(format!("{DIRECTORY}/entries.json"))).unwrap();
+        serde_json::from_slice(&vectors::protected(format!("{DIRECTORY}/entries.json"))).unwrap();
     document["counts"]
         .as_object()
         .unwrap()
@@ -172,7 +175,8 @@ impl Slice {
         let declared = &self.declaration["shukuzo"]["hardForks"][0];
         let set = declared["setId"].as_u64().unwrap();
         let provenance: Value =
-            serde_json::from_slice(&protected(format!("{DIRECTORY}/provenance.json"))).unwrap();
+            serde_json::from_slice(&vectors::protected(format!("{DIRECTORY}/provenance.json")))
+                .unwrap();
         let authority =
             AuthorityPair::from_string(provenance["authority"]["seed"].as_str().unwrap(), None)
                 .unwrap();

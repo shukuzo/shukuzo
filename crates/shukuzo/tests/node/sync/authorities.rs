@@ -1,9 +1,8 @@
 //! The authority sets live GRANDPA and BABE verify under, over a store whose chain input declares
 //! an ordinary hard fork, and the record of GRANDPA's set the store and GRANDPA each write and
 //! read.
-use crate::sync::{aura, babe, close, incoming, justify, open, run};
-use crate::{node, queue};
 use core::task::Poll;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::{AuxStore as _, BlockBackend as _, HeaderBackend as _};
@@ -11,16 +10,15 @@ use sc_consensus::{BlockImportStatus, ImportQueue as _, Link};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_node::service;
 use shukuzo_store::finality::record;
-use shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET;
-use shukuzo_test_support::generated::{SEED, genesis};
 use shukuzo_test_support::{generated, spec};
 use sp_consensus::BlockOrigin;
-use sp_consensus_babe::BABE_ENGINE_ID;
 use sp_consensus_babe::digests::NextEpochDescriptor;
-use sp_consensus_grandpa::{GRANDPA_ENGINE_ID, ScheduledChange};
+use sp_consensus_grandpa::ScheduledChange;
 use sp_core::{H256, Pair as _};
 use sp_runtime::{DigestItem, Justifications};
-use sp_storage::well_known_keys::CODE;
+use sp_storage::well_known_keys;
+
+use crate::{node, queue, sync};
 
 /// The authority of the set the generated chain hands over to.
 const NEXT: [u8; 32] = [3; 32];
@@ -32,7 +30,7 @@ fn grandpa(seed: &[u8; 32]) -> sp_consensus_grandpa::AuthorityList {
 /// The change to the set of the authority from `NEXT`, enacted at its own block.
 fn handoff() -> DigestItem {
     DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: grandpa(&NEXT),
             delay: 0,
@@ -43,7 +41,7 @@ fn handoff() -> DigestItem {
 
 fn forced_change() -> DigestItem {
     DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(
             0,
             ScheduledChange { next_authorities: grandpa(&NEXT), delay: 0 },
@@ -71,7 +69,7 @@ pub(crate) async fn justification(
         sc_network::PeerId::random(),
         header.hash(),
         header.number,
-        Justifications::from((GRANDPA_ENGINE_ID, proof)),
+        Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
     );
     let link = Justified::default();
     let queue = &mut service.parts.import_queue;
@@ -94,7 +92,7 @@ async fn imports(service: &mut service::Service, header: &Header) {
         &mut service.task_manager,
         &mut service.parts.import_queue,
         BlockOrigin::NetworkBroadcast,
-        incoming(&[(header.clone(), None)]),
+        sync::incoming(&[(header.clone(), None)]),
     )
     .await;
     assert!(
@@ -111,29 +109,29 @@ async fn imports(service: &mut service::Service, header: &Header) {
 #[test]
 fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
     for (held, queued) in [(false, false), (true, false), (false, true)] {
-        run(async move |[directory]| {
-            let first = aura(&genesis(), 1, Vec::new());
-            let second = aura(&first, 2, Vec::new());
-            let third = aura(&second, 3, Vec::new());
+        sync::run(async move |[directory]| {
+            let first = sync::aura(&generated::genesis(), 1, Vec::new());
+            let second = sync::aura(&first, 2, Vec::new());
+            let third = sync::aura(&second, 3, Vec::new());
             let mut declared = spec::fork(7, (second.hash(), 2));
             declared.authorities = grandpa(&NEXT);
             let input = forked(declared);
             let (_, mut service) = if held {
-                open(
+                sync::open(
                     directory.path(),
-                    &generated::document(&[(genesis().hash(), 0)]),
+                    &generated::document(&[(generated::genesis().hash(), 0)]),
                     &["--sync=full"],
                 )
             } else {
-                open(directory.path(), &input, &["--sync=full"])
+                sync::open(directory.path(), &input, &["--sync=full"])
             };
             if queued {
-                let third = aura(&second, 3, vec![handoff()]);
+                let third = sync::aura(&second, 3, vec![handoff()]);
                 let processed = queue::import(
                     &mut service.task_manager,
                     &mut service.parts.import_queue,
                     BlockOrigin::NetworkBroadcast,
-                    incoming(&[(first, None), (second.clone(), None), (third.clone(), None)]),
+                    sync::incoming(&[(first, None), (second.clone(), None), (third.clone(), None)]),
                 )
                 .await;
                 assert_eq!(processed.len(), 3);
@@ -157,31 +155,37 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
                         &mut service.task_manager,
                         &mut service.parts.import_queue,
                         BlockOrigin::NetworkBroadcast,
-                        incoming(&[(third.clone(), None)]),
+                        sync::incoming(&[(third.clone(), None)]),
                     )
                     .await;
                     assert!(matches!(refused[..], [(Err(_), _)]), "{refused:?}");
                 }
             }
             assert_eq!(service.parts.client.info().finalized_number, 0);
-            close(service).await;
-            let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+            sync::close(service).await;
+            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
             assert!(service.parts.backend.ended().is_none());
             assert_eq!(service.parts.client.info().finalized_hash, second.hash());
-            let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+            let bytes =
+                service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
             assert_eq!(record::grandpa_set(&bytes).unwrap(), (7, grandpa(&NEXT)));
             assert_eq!(service.parts.link.shared_authority_set().set_id(), 7);
             if !queued {
                 imports(&mut service, &third).await;
                 assert!(
-                    !justification(&mut service, &third, justify(&third, &SEED, 0)).await,
+                    !justification(
+                        &mut service,
+                        &third,
+                        sync::justify(&third, &generated::SEED, 0)
+                    )
+                    .await,
                     "the superseded genesis set's justification is refused"
                 );
                 assert_eq!(service.parts.client.info().finalized_hash, second.hash());
-                assert!(justification(&mut service, &third, justify(&third, &NEXT, 7)).await);
+                assert!(justification(&mut service, &third, sync::justify(&third, &NEXT, 7)).await);
                 assert_eq!(service.parts.client.info().finalized_hash, third.hash());
             }
-            close(service).await;
+            sync::close(service).await;
         });
     }
 }
@@ -190,20 +194,24 @@ fn ordinary_hard_fork_verifies_live_finality_under_its_declared_set() {
 /// resumes after that proof without ending the service.
 #[test]
 fn held_hard_fork_resumes_after_an_agreeing_enactment() {
-    for (set, seed) in [(0, &SEED), (1, &NEXT), (7, &NEXT)] {
-        run(async move |[directory]| {
-            let first = aura(&genesis(), 1, if set == 0 { Vec::new() } else { vec![handoff()] });
-            let second = aura(&first, 2, Vec::new());
-            let third = aura(&second, 3, if set == 7 { vec![handoff()] } else { Vec::new() });
+    for (set, seed) in [(0, &generated::SEED), (1, &NEXT), (7, &NEXT)] {
+        sync::run(async move |[directory]| {
+            let first = sync::aura(
+                &generated::genesis(),
+                1,
+                if set == 0 { Vec::new() } else { vec![handoff()] },
+            );
+            let second = sync::aura(&first, 2, Vec::new());
+            let third = sync::aura(&second, 3, if set == 7 { vec![handoff()] } else { Vec::new() });
             let mut declared = spec::fork(set, (second.hash(), 2));
             declared.authorities = grandpa(seed);
             let input = forked(declared);
             let (_, mut service) = if set == 0 {
-                open(directory.path(), &input, &["--sync=full"])
+                sync::open(directory.path(), &input, &["--sync=full"])
             } else {
-                open(
+                sync::open(
                     directory.path(),
-                    &generated::document(&[(genesis().hash(), 0)]),
+                    &generated::document(&[(generated::genesis().hash(), 0)]),
                     &["--sync=full"],
                 )
             };
@@ -211,21 +219,26 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
             imports(&mut service, &second).await;
             if set != 0 {
                 assert_eq!(service.parts.client.info().finalized_number, 0);
-                close(service).await;
-                (_, service) = open(directory.path(), &input, &["--sync=full"]);
+                sync::close(service).await;
+                (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.client.info().finalized_number, 0);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), 0);
                 assert!(service.parts.backend.ended().is_none());
                 if set == 7 {
                     service.parts.import_queue.service_ref().import_blocks(
                         BlockOrigin::NetworkBroadcast,
-                        incoming(&[(third.clone(), None)]),
+                        sync::incoming(&[(third.clone(), None)]),
                     );
-                    assert!(!justification(&mut service, &first, justify(&first, &NEXT, 1)).await);
+                    assert!(
+                        !justification(&mut service, &first, sync::justify(&first, &NEXT, 1)).await
+                    );
                     assert_eq!(service.parts.client.info().finalized_number, 0);
                     assert!(service.parts.backend.ended().is_none());
                 }
-                assert!(justification(&mut service, &first, justify(&first, &SEED, 0)).await);
+                assert!(
+                    justification(&mut service, &first, sync::justify(&first, &generated::SEED, 0))
+                        .await
+                );
             }
             if set == 7 {
                 assert_eq!(service.parts.client.info().finalized_hash, first.hash());
@@ -237,20 +250,22 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
             } else {
                 assert!(service.parts.backend.ended().is_none());
                 imports(&mut service, &third).await;
-                assert!(justification(&mut service, &third, justify(&third, seed, set)).await);
+                assert!(
+                    justification(&mut service, &third, sync::justify(&third, seed, set)).await
+                );
                 assert_eq!(service.parts.client.info().finalized_hash, third.hash());
                 assert_eq!(service.parts.backend.authority_set().set_id(), set);
                 assert!(service.parts.backend.ended().is_none());
             }
-            close(service).await;
+            sync::close(service).await;
             if set != 0 {
-                let (_, service) = open(directory.path(), &input, &["--sync=full"]);
+                let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), set);
                 assert_eq!(
                     service.parts.client.info().finalized_hash,
                     if set == 7 { second.hash() } else { third.hash() }
                 );
-                close(service).await;
+                sync::close(service).await;
             }
         });
     }
@@ -261,12 +276,12 @@ fn held_hard_fork_resumes_after_an_agreeing_enactment() {
 #[test]
 fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
     for finalized_signal in [false, true] {
-        run(async move |[directory]| {
-            let first = aura(
-                &genesis(),
+        sync::run(async move |[directory]| {
+            let first = sync::aura(
+                &generated::genesis(),
                 1,
                 vec![DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                         next_authorities: grandpa(&NEXT),
                         delay: 1,
@@ -274,19 +289,25 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
                     .encode(),
                 )],
             );
-            let second = aura(&first, 2, Vec::new());
-            let third = aura(&second, 3, Vec::new());
+            let second = sync::aura(&first, 2, Vec::new());
+            let third = sync::aura(&second, 3, Vec::new());
             let mut declared = spec::fork(0, (second.hash(), 2));
-            declared.authorities = grandpa(&SEED);
+            declared.authorities = grandpa(&generated::SEED);
             let input = forked(declared);
-            let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
             imports(&mut service, &first).await;
             if finalized_signal {
-                assert!(justification(&mut service, &first, justify(&first, &SEED, 0)).await);
+                assert!(
+                    justification(&mut service, &first, sync::justify(&first, &generated::SEED, 0))
+                        .await
+                );
             }
             imports(&mut service, &second).await;
             assert!(service.parts.backend.ended().is_none());
-            assert!(justification(&mut service, &second, justify(&second, &SEED, 0)).await);
+            assert!(
+                justification(&mut service, &second, sync::justify(&second, &generated::SEED, 0))
+                    .await
+            );
             assert_eq!(service.parts.client.info().finalized_hash, second.hash());
             assert_eq!(service.parts.link.shared_authority_set().set_id(), 1);
             assert_eq!(
@@ -296,25 +317,25 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
             );
             assert_eq!(
                 record::grandpa_set(
-                    &service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap()
+                    &service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap()
                 )
                 .unwrap(),
                 (1, grandpa(&NEXT))
             );
             imports(&mut service, &third).await;
-            assert!(justification(&mut service, &third, justify(&third, &NEXT, 1)).await);
+            assert!(justification(&mut service, &third, sync::justify(&third, &NEXT, 1)).await);
             assert_eq!(service.parts.backend.authority_set().set_id(), 1);
             assert!(service.parts.backend.ended().is_none());
-            close(service).await;
+            sync::close(service).await;
 
-            let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
             assert_eq!(service.parts.client.info().finalized_hash, third.hash());
             assert_eq!(service.parts.link.shared_authority_set().set_id(), 1);
             assert_eq!(service.parts.backend.authority_set().set_id(), 1);
-            let fourth = aura(&third, 4, Vec::new());
+            let fourth = sync::aura(&third, 4, Vec::new());
             imports(&mut service, &fourth).await;
-            assert!(justification(&mut service, &fourth, justify(&fourth, &NEXT, 1)).await);
-            close(service).await;
+            assert!(justification(&mut service, &fourth, sync::justify(&fourth, &NEXT, 1)).await);
+            sync::close(service).await;
         });
     }
 }
@@ -322,14 +343,14 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
 #[test]
 fn published_consensus_follows_queued_finality() {
     for (queued, babe_best) in [(true, true), (true, false), (false, true), (false, false)] {
-        run(async move |[directory]| {
-            let b1 = babe(&genesis(), 3, vec![next_epoch()]);
-            let b2 = babe(&b1, 4, Vec::new());
-            let a1 = aura(&genesis(), 1, Vec::new());
-            let a2 = aura(&a1, 2, Vec::new());
+        sync::run(async move |[directory]| {
+            let b1 = sync::babe(&generated::genesis(), 3, vec![next_epoch()]);
+            let b2 = sync::babe(&b1, 4, Vec::new());
+            let a1 = sync::aura(&generated::genesis(), 1, Vec::new());
+            let a2 = sync::aura(&a1, 2, Vec::new());
             let (first, second, target) = if babe_best { (&b1, &b2, &a1) } else { (&a1, &a2, &b1) };
-            let input = generated::document(&[(genesis().hash(), 0)]);
-            let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+            let input = generated::document(&[(generated::genesis().hash(), 0)]);
+            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
             let publication = service.parts.consensus.state();
             if !babe_best {
                 imports(&mut service, target).await;
@@ -344,7 +365,7 @@ fn published_consensus_follows_queued_finality() {
                 matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
                 babe_best
             );
-            let proof = justify(target, &SEED, 0);
+            let proof = sync::justify(target, &generated::SEED, 0);
             if queued {
                 assert!(justification(&mut service, target, proof).await);
             } else {
@@ -358,23 +379,33 @@ fn published_consensus_follows_queued_finality() {
                 sc_client_api::Finalizer::finalize_block(
                     &*service.parts.client,
                     target.hash(),
-                    Some((GRANDPA_ENGINE_ID, proof)),
+                    Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
                     true,
                 )
                 .unwrap();
             }
             assert_eq!(service.parts.client.info().best_hash, target.hash());
             assert_eq!(service.parts.client.info().finalized_hash, target.hash());
-            let successor =
-                if babe_best { aura(target, 5, Vec::new()) } else { babe(target, 5, Vec::new()) };
+            let successor = if babe_best {
+                sync::aura(target, 5, Vec::new())
+            } else {
+                sync::babe(target, 5, Vec::new())
+            };
             imports(&mut service, &successor).await;
             assert_eq!(
                 matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
                 !babe_best,
                 "the import after finality publishes the finalized chain's engine"
             );
-            assert!(justification(&mut service, &successor, justify(&successor, &SEED, 0)).await);
-            close(service).await;
+            assert!(
+                justification(
+                    &mut service,
+                    &successor,
+                    sync::justify(&successor, &generated::SEED, 0)
+                )
+                .await
+            );
+            sync::close(service).await;
         });
     }
 }
@@ -383,34 +414,41 @@ fn published_consensus_follows_queued_finality() {
 /// encodes back to the same bytes, and those bytes are the set GRANDPA holds.
 #[test]
 fn grandpa_written_record_reads_as_the_store_record() {
-    run(async |[directory]| {
-        let input = generated::document(&[(genesis().hash(), 0)]);
-        let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
-        let first = aura(&genesis(), 1, vec![handoff()]);
+    sync::run(async |[directory]| {
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
+        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
+        let first = sync::aura(&generated::genesis(), 1, vec![handoff()]);
         imports(&mut service, &first).await;
-        assert!(justification(&mut service, &first, justify(&first, &SEED, 0)).await);
+        assert!(
+            justification(&mut service, &first, sync::justify(&first, &generated::SEED, 0)).await
+        );
         assert_eq!(service.parts.client.info().finalized_hash, first.hash());
-        let bytes = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+        let bytes = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
         assert_eq!(record::grandpa_set(&bytes).unwrap(), (1, grandpa(&NEXT)));
         assert_eq!(record::grandpa_reencoded(&bytes).unwrap(), bytes);
         assert_eq!(service.parts.link.shared_authority_set().clone_inner().encode(), bytes);
-        close(service).await;
+        sync::close(service).await;
     });
 }
 
 /// A new store starts GRANDPA with the set and id of its first hard fork.
 #[test]
 fn new_store_records_its_first_hard_fork() {
-    run(async |[directory]| {
-        let first = aura(&genesis(), 1, Vec::new());
-        let second = aura(&first, 2, Vec::new());
-        let third = aura(&second, 3, Vec::new());
-        let origin = (genesis().hash(), 0);
+    sync::run(async |[directory]| {
+        let first = sync::aura(&generated::genesis(), 1, Vec::new());
+        let second = sync::aura(&first, 2, Vec::new());
+        let third = sync::aura(&second, 3, Vec::new());
+        let origin = (generated::genesis().hash(), 0);
         for (index, (block, id, seed, args)) in [
             ((second.hash(), 2), 7, &NEXT, &["--sync=warp"][..]),
-            ((third.hash(), 3), 0, &SEED, &["--sync=warp"][..]),
-            (origin, 0, &SEED, &["--sync=full"][..]),
-            (origin, 0, &SEED, &["--sync=warp", "--state-pruning=archive-canonical"][..]),
+            ((third.hash(), 3), 0, &generated::SEED, &["--sync=warp"][..]),
+            (origin, 0, &generated::SEED, &["--sync=full"][..]),
+            (
+                origin,
+                0,
+                &generated::SEED,
+                &["--sync=warp", "--state-pruning=archive-canonical"][..],
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -419,11 +457,12 @@ fn new_store_records_its_first_hard_fork() {
             declared.authorities = grandpa(seed);
             let input = serde_json::to_vec(&spec::document(
                 "generated",
-                [(CODE.to_vec(), generated::code())],
+                [(well_known_keys::CODE.to_vec(), generated::code())],
                 &[declared],
             ))
             .unwrap();
-            let (config, service) = open(&directory.path().join(index.to_string()), &input, args);
+            let (config, service) =
+                sync::open(&directory.path().join(index.to_string()), &input, args);
             assert_eq!(
                 service.parts.link.shared_authority_set().clone_inner().encode(),
                 record::grandpa(id, grandpa(seed), Vec::new())
@@ -437,22 +476,25 @@ fn new_store_records_its_first_hard_fork() {
 
 /// A chain input whose hard forks are genesis's set and `declared`.
 fn forked(declared: sc_consensus_grandpa::AuthoritySetHardFork<Block>) -> Vec<u8> {
-    let mut origin = spec::fork(0, (genesis().hash(), 0));
-    origin.authorities = grandpa(&SEED);
+    let mut origin = spec::fork(0, (generated::genesis().hash(), 0));
+    origin.authorities = grandpa(&generated::SEED);
     serde_json::to_vec(&spec::document(
         "generated",
-        [(CODE.to_vec(), generated::code())],
+        [(well_known_keys::CODE.to_vec(), generated::code())],
         &[origin, declared],
     ))
     .unwrap()
 }
 
-/// BABE's next-epoch announcement of the authority from `SEED`.
+/// BABE's next-epoch announcement of the authority from `generated::SEED`.
 fn next_epoch() -> DigestItem {
     DigestItem::Consensus(
-        BABE_ENGINE_ID,
+        sp_consensus_babe::BABE_ENGINE_ID,
         sp_consensus_babe::ConsensusLog::NextEpochData(NextEpochDescriptor {
-            authorities: vec![(sp_consensus_babe::AuthorityPair::from_seed(&SEED).public(), 1)],
+            authorities: vec![(
+                sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED).public(),
+                1,
+            )],
             randomness: [0; 32],
         })
         .encode(),
@@ -464,20 +506,20 @@ fn next_epoch() -> DigestItem {
 /// genesis's, while GRANDPA's record holds the forced set.
 #[test]
 fn forced_change_at_import_leaves_the_finalized_set_across_restart() {
-    run(async |[directory]| {
-        let input = generated::document(&[(genesis().hash(), 0)]);
-        let first = aura(&genesis(), 1, vec![forced_change()]);
-        let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+    sync::run(async |[directory]| {
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
+        let first = sync::aura(&generated::genesis(), 1, vec![forced_change()]);
+        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
         imports(&mut service, &first).await;
-        let live = service.parts.client.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap();
+        let live = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
         assert_eq!(record::grandpa_set(&live).unwrap(), (1, grandpa(&NEXT)));
         assert_eq!(service.parts.backend.authority_set().set_id(), 0);
-        close(service).await;
-        let (_, service) = open(directory.path(), &input, &["--sync=full"]);
+        sync::close(service).await;
+        let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
         assert_eq!(service.parts.client.info().finalized_number, 0);
         assert_eq!(service.parts.backend.authority_set().set_id(), 0);
         assert_eq!(service.parts.link.shared_authority_set().set_id(), 1);
-        close(service).await;
+        sync::close(service).await;
     });
 }
 
@@ -485,20 +527,20 @@ fn forced_change_at_import_leaves_the_finalized_set_across_restart() {
 /// and keeps importing without a crossing.
 #[test]
 fn forced_change_matching_the_declared_set_keeps_live_consensus() {
-    for (set, seed) in [(0, &SEED), (1, &NEXT)] {
-        run(async move |[directory]| {
-            let first = aura(&genesis(), 1, vec![forced_change()]);
-            let second = aura(&first, 2, Vec::new());
-            let proof = justify(&first, &NEXT, 1);
+    for (set, seed) in [(0, &generated::SEED), (1, &NEXT)] {
+        sync::run(async move |[directory]| {
+            let first = sync::aura(&generated::genesis(), 1, vec![forced_change()]);
+            let second = sync::aura(&first, 2, Vec::new());
+            let proof = sync::justify(&first, &NEXT, 1);
             let mut declared = spec::fork(set, (first.hash(), 1));
             declared.authorities = grandpa(seed);
             let input = forked(declared);
-            let (_, mut service) = open(directory.path(), &input, &["--sync=full"]);
+            let (_, mut service) = sync::open(directory.path(), &input, &["--sync=full"]);
             let processed = queue::import(
                 &mut service.task_manager,
                 &mut service.parts.import_queue,
                 BlockOrigin::NetworkBroadcast,
-                incoming(&[(first.clone(), Some(proof.clone()))]),
+                sync::incoming(&[(first.clone(), Some(proof.clone()))]),
             )
             .await;
             assert!(processed[0].0.is_ok(), "{processed:?}");
@@ -512,27 +554,27 @@ fn forced_change_matching_the_declared_set_keeps_live_consensus() {
                     Some(shukuzo_store::End::Crossed { set: 0, block: 1 })
                 ));
                 assert_eq!(service.parts.backend.authority_set().set_id(), 0);
-                close(service).await;
+                sync::close(service).await;
 
-                (_, service) = open(directory.path(), &input, &["--sync=full"]);
+                (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), 0);
             } else {
                 assert!(service.parts.backend.ended().is_none());
                 assert_eq!(service.parts.backend.authority_set().set_id(), 1);
                 assert_eq!(
                     service.parts.client.justifications(first.hash()).unwrap(),
-                    Some(Justifications::from((GRANDPA_ENGINE_ID, proof)))
+                    Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)))
                 );
             }
             imports(&mut service, &second).await;
-            assert!(justification(&mut service, &second, justify(&second, seed, set)).await);
-            close(service).await;
+            assert!(justification(&mut service, &second, sync::justify(&second, seed, set)).await);
+            sync::close(service).await;
 
             if set == 1 {
-                let (_, service) = open(directory.path(), &input, &["--sync=full"]);
+                let (_, service) = sync::open(directory.path(), &input, &["--sync=full"]);
                 assert_eq!(service.parts.link.shared_authority_set().set_id(), set);
                 assert_eq!(service.parts.client.info().finalized_hash, second.hash());
-                close(service).await;
+                sync::close(service).await;
             }
         });
     }
@@ -544,13 +586,13 @@ fn forced_change_matching_the_declared_set_keeps_live_consensus() {
 /// next start imports the block's successor.
 #[test]
 fn babe_state_import_records_its_epochs_with_the_state() {
-    run(async |[directory]| {
-        let input = generated::document(&[(genesis().hash(), 0)]);
-        let first = aura(&genesis(), 1, Vec::new());
-        let second = babe(&first, 2, vec![next_epoch()]);
-        let third = babe(&second, 3, Vec::new());
+    sync::run(async |[directory]| {
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
+        let first = sync::aura(&generated::genesis(), 1, Vec::new());
+        let second = sync::babe(&first, 2, vec![next_epoch()]);
+        let third = sync::babe(&second, 3, Vec::new());
         {
-            let (_, service) = open(directory.path(), &input, &["--sync=warp"]);
+            let (_, service) = sync::open(directory.path(), &input, &["--sync=warp"]);
             service
                 .parts
                 .backend
@@ -558,7 +600,7 @@ fn babe_state_import_records_its_epochs_with_the_state() {
                     header: third.clone(),
                     justification: shukuzo_test_support::justification::justification(
                         &third,
-                        &[sp_consensus_grandpa::AuthorityPair::from_seed(&SEED)],
+                        &[sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED)],
                         1,
                         0,
                     ),
@@ -568,7 +610,7 @@ fn babe_state_import_records_its_epochs_with_the_state() {
             let _ = operation
                 .reset_storage(
                     sp_storage::Storage {
-                        top: [(CODE.to_vec(), generated::code())].into(),
+                        top: [(well_known_keys::CODE.to_vec(), generated::code())].into(),
                         children_default: Default::default(),
                     },
                     sp_storage::StateVersion::V1,
@@ -579,18 +621,21 @@ fn babe_state_import_records_its_epochs_with_the_state() {
                     third.clone(),
                     Some(Vec::new()),
                     None,
-                    Some(Justifications::from((GRANDPA_ENGINE_ID, justify(&third, &SEED, 0)))),
+                    Some(Justifications::from((
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                        sync::justify(&third, &generated::SEED, 0),
+                    ))),
                     sc_client_api::backend::NewBlockState::Final,
                 )
                 .unwrap();
             service.parts.backend.commit_operation(operation).unwrap();
             assert!(service.parts.client.get_aux(b"babe_epoch_changes").unwrap().is_some());
-            close(service).await;
+            sync::close(service).await;
         }
-        let (_, mut service) = open(directory.path(), &input, &["--sync=warp"]);
-        let fourth = babe(&third, 4, Vec::new());
+        let (_, mut service) = sync::open(directory.path(), &input, &["--sync=warp"]);
+        let fourth = sync::babe(&third, 4, Vec::new());
         imports(&mut service, &fourth).await;
         assert_eq!(service.parts.client.info().best_hash, fourth.hash());
-        close(service).await;
+        sync::close(service).await;
     });
 }

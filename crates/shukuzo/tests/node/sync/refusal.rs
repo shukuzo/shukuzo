@@ -126,10 +126,11 @@ async fn babe_header_under_a_runtime_without_babe_is_refused() {
     sync::close(partial).await;
 }
 
+const INPUT: &[u8] = b"input";
+const OUTPUT: &[u8] = b"output";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn altered_head_state_is_refused_at_open() {
-    const INPUT: &[u8] = b"input";
-    const OUTPUT: &[u8] = b"output";
     let code = generated::copying(INPUT, OUTPUT);
     let (genesis, document) = sync::aura_input(vec![
         (well_known_keys::CODE.to_vec(), code.clone()),

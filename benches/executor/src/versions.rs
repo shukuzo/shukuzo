@@ -1,18 +1,19 @@
 //! Warm runtime-version reads across cache capacities and independently sized version data.
 
-use crate::{HEAP_PAGES, HostFunctions, LIVE};
 use core::cell::Cell;
 use core::num::NonZeroU32;
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use sc_executor::{HeapAllocStrategy, RuntimeVersionOf, WasmExecutor};
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{FetchRuntimeCode, RuntimeCode};
 use sp_externalities::Externalities;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
-use std::borrow::Cow;
+
+use crate::HostFunctions;
 
 const CALLS: u32 = 1024;
 
@@ -88,9 +89,13 @@ pub(crate) fn run() {
                 })
                 .collect();
             let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
-            let executor =
-                Executor::try_new(HEAP_PAGES, LIVE, NonZeroU32::new(kept as u32).unwrap(), None)
-                    .unwrap();
+            let executor = Executor::try_new(
+                crate::HEAP_PAGES,
+                crate::LIVE,
+                NonZeroU32::new(kept as u32).unwrap(),
+                None,
+            )
+            .unwrap();
             let sdk = sdk(kept);
             let mut ext = BasicExternalities::new_empty();
             for (code, expected) in codes.iter().zip(&versions) {
@@ -120,7 +125,11 @@ pub(crate) fn run() {
                         .collect::<Vec<_>>()
                 };
                 assert_eq!(ours(), versions);
-                bench(&format!("{name} in the executor"), CALLS / kept as u32, ours);
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} in the executor"),
+                    CALLS / kept as u32,
+                    ours,
+                );
                 let mut sdk_read = || {
                     codes
                         .iter()
@@ -128,10 +137,16 @@ pub(crate) fn run() {
                         .collect::<Vec<_>>()
                 };
                 assert_eq!(sdk_read(), versions);
-                bench(&format!("{name} with the SDK executor"), CALLS / kept as u32, sdk_read);
-                bench(&format!("{name} by cloning versions"), CALLS / kept as u32, || {
-                    versions.clone()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} with the SDK executor"),
+                    CALLS / kept as u32,
+                    sdk_read,
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} by cloning versions"),
+                    CALLS / kept as u32,
+                    || versions.clone(),
+                );
             }
             assert_eq!(
                 fetchers.iter().map(|fetcher| fetcher.fetches.get()).collect::<Vec<_>>(),
@@ -142,9 +157,9 @@ pub(crate) fn run() {
     }
 }
 
-fn point(
+fn point<Sdk: RuntimeVersionOf>(
     executor: &impl RuntimeVersionOf,
-    sdk: &impl RuntimeVersionOf,
+    sdk: &Sdk,
     ext: &mut dyn Externalities,
     code: &RuntimeCode<'_>,
     expected: &RuntimeVersion,
@@ -152,19 +167,21 @@ fn point(
 ) {
     let mut ours = || executor.runtime_version(ext, code).unwrap();
     assert_eq!(ours(), *expected);
-    bench(&format!("{name} in the executor"), CALLS, ours);
+    shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
     let mut sdk_read = || sdk.runtime_version(ext, code).unwrap();
     assert_eq!(sdk_read(), *expected);
-    bench(&format!("{name} with the SDK executor"), CALLS, sdk_read);
-    bench(&format!("{name} by cloning the version"), CALLS, || expected.clone());
+    shukuzo_test_utils::bench::bench(&format!("{name} with the SDK executor"), CALLS, sdk_read);
+    shukuzo_test_utils::bench::bench(&format!("{name} by cloning the version"), CALLS, || {
+        expected.clone()
+    });
 }
 
 pub(crate) fn sdk(kept: usize) -> WasmExecutor<HostFunctions> {
-    let heap = HeapAllocStrategy::Static { extra_pages: HEAP_PAGES };
+    let heap = HeapAllocStrategy::Static { extra_pages: crate::HEAP_PAGES };
     WasmExecutor::builder()
         .with_onchain_heap_alloc_strategy(heap)
         .with_offchain_heap_alloc_strategy(heap)
-        .with_max_runtime_instances(LIVE.get() as usize)
+        .with_max_runtime_instances(crate::LIVE.get() as usize)
         .with_runtime_cache_size(kept as u8)
         .build()
 }

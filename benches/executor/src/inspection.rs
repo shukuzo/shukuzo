@@ -1,20 +1,20 @@
 //! Direct runtime-version inspection of plain and Zstd code blobs.
 
-use crate::{HEAP_PAGES, KEPT, LIVE, versions};
 use parity_scale_codec::Encode as _;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::ReadRuntimeVersion as _;
 use sp_state_machine::BasicExternalities;
+
+use crate::versions;
 
 const CALLS: u32 = 16;
 // reason: the SDK distinguishes compressed code from Wasm by this prefix before reading Zstd.
 const ZSTD_PREFIX: [u8; 8] = [82, 188, 83, 118, 70, 219, 142, 5];
 
 pub(crate) fn run() {
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
-    let sdk = versions::sdk(KEPT.get() as usize);
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
+    let sdk = versions::sdk(crate::KEPT.get() as usize);
     for (name_bytes, apis, padding) in versions::CASES {
         let version = versions::version(name_bytes, apis, 2468, 11);
         let expected = version.encode();
@@ -50,17 +50,25 @@ pub(crate) fn run() {
                 let mut ext = BasicExternalities::new_empty();
                 let mut ours = || executor.read_runtime_version(&input, &mut ext).unwrap();
                 assert_eq!(ours(), expected);
-                bench(&format!("{name} in the executor"), CALLS, ours);
+                shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
                 let mut sdk_read = || sdk.read_runtime_version(&input, &mut ext).unwrap();
                 assert_eq!(sdk_read(), expected);
-                bench(&format!("{name} with the SDK executor"), CALLS, sdk_read);
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} with the SDK executor"),
+                    CALLS,
+                    sdk_read,
+                );
                 if embedded {
                     let direct = || {
                         let blob = RuntimeBlob::uncompress_if_needed(&input).unwrap();
                         sc_executor::read_embedded_version(&blob).unwrap().unwrap().encode()
                     };
                     assert_eq!(direct(), expected);
-                    bench(&format!("{name} with the SDK parser and codec"), CALLS, direct);
+                    shukuzo_test_utils::bench::bench(
+                        &format!("{name} with the SDK parser and codec"),
+                        CALLS,
+                        direct,
+                    );
                 }
             }
         }

@@ -21,7 +21,6 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
 use tonic::Request;
 
 use crate::{memory, query, small};
@@ -142,19 +141,25 @@ pub(crate) fn run() {
             .map(|connection| request(action.clone(), connection))
             .collect::<Vec<_>>()
             .into_iter();
-        bench(&format!("prepare {bytes} SQL bytes through Flight"), ITERATIONS, || {
-            served(requests.next().unwrap())
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("prepare {bytes} SQL bytes through Flight"),
+            ITERATIONS,
+            || served(requests.next().unwrap()),
+        );
         let maps = (0..=ITERATIONS).map(|_| Statements::default()).collect::<Vec<_>>();
         let pools = (0..=ITERATIONS).map(|_| memory::pool()).collect::<Vec<_>>();
         let mut inputs = maps
             .iter()
             .zip(&pools)
             .zip((0..=ITERATIONS).map(|_| action.clone()).collect::<Vec<_>>());
-        bench(&format!("insert {bytes} SQL bytes in a charged map"), ITERATIONS, || {
-            let ((map, pool), action) = inputs.next().unwrap();
-            insert(action, map, pool, &sequence)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("insert {bytes} SQL bytes in a charged map"),
+            ITERATIONS,
+            || {
+                let ((map, pool), action) = inputs.next().unwrap();
+                insert(action, map, pool, &sequence)
+            },
+        );
         drop(inputs);
         drop(connections);
         drop(maps);
@@ -184,13 +189,19 @@ pub(crate) fn run() {
             })
             .collect::<Vec<_>>()
             .into_iter();
-        bench(&format!("close a Flight statement of {bytes} SQL bytes"), ITERATIONS, || {
-            served(requests.next().unwrap())
-        });
-        bench(&format!("remove {bytes} SQL bytes from a charged map"), ITERATIONS, || {
-            let (map, action) = inputs.next().unwrap();
-            remove(action, map)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("close a Flight statement of {bytes} SQL bytes"),
+            ITERATIONS,
+            || served(requests.next().unwrap()),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("remove {bytes} SQL bytes from a charged map"),
+            ITERATIONS,
+            || {
+                let (map, action) = inputs.next().unwrap();
+                remove(action, map)
+            },
+        );
         for (map, pool) in maps.iter().zip(&pools) {
             assert!(map.lock().is_empty());
             assert_eq!(pool.reserved(), 0);

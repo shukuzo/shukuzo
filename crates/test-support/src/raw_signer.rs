@@ -3,15 +3,17 @@
 //! `MultiAddress::Raw` address: from spec 490 Finney's runtime reads a `Raw` address as a hashed
 //! account's authorization whose first 32 bytes are the account, and requires the dispatch
 //! origin to be that account.
-use crate::spec::Header;
+use std::io::Read as _;
+
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 use sp_runtime::StateVersion;
 use sp_runtime::generic::{Digest, DigestItem};
 use sp_runtime::traits::{BlakeTwo256, Hash as _, Header as _};
 use sp_state_machine::StorageProof;
-use std::io::Read as _;
+
+use crate::spec::Header;
 
 /// The block's number.
 pub const NUMBER: u32 = 9_495_815;
@@ -33,7 +35,7 @@ fn bytes(value: &serde_json::Value) -> Vec<u8> {
 /// Finney computes under state version 0.
 pub fn block() -> (Header, Vec<Vec<u8>>, RuntimeMetadataPrefixed) {
     let block: serde_json::Value =
-        serde_json::from_slice(&protected("finney-raw-signer/block.json")).unwrap();
+        serde_json::from_slice(&vectors::protected("finney-raw-signer/block.json")).unwrap();
     let hash = |value: &serde_json::Value| sp_core::H256::from_slice(&bytes(value));
     let fields = &block["header"];
     let number = u32::from_str_radix(&fields["number"].as_str().unwrap()[2..], 16).unwrap();
@@ -65,9 +67,11 @@ pub fn block() -> (Header, Vec<Vec<u8>>, RuntimeMetadataPrefixed) {
         *header.extrinsics_root()
     );
     let mut metadata = Vec::new();
-    let _ = flate2::read::GzDecoder::new(&protected("finney-raw-signer/metadata.scale.gz")[..])
-        .read_to_end(&mut metadata)
-        .unwrap();
+    let _ = flate2::read::GzDecoder::new(
+        &vectors::protected("finney-raw-signer/metadata.scale.gz")[..],
+    )
+    .read_to_end(&mut metadata)
+    .unwrap();
     assert_eq!(
         hex::encode(sp_crypto_hashing::sha2_256(&metadata)),
         "6c1f9314e97e88d9ec4ffbdc1e2f7335e86c2b41bf27e726bef5bd3fa5305401"
@@ -80,7 +84,7 @@ pub fn block() -> (Header, Vec<Vec<u8>>, RuntimeMetadataPrefixed) {
 /// header's state root.
 pub fn events(header: &Header) -> Vec<u8> {
     let events: serde_json::Value =
-        serde_json::from_slice(&protected("finney-raw-signer/events.json")).unwrap();
+        serde_json::from_slice(&vectors::protected("finney-raw-signer/events.json")).unwrap();
     let key = bytes(&events["key"]);
     assert_eq!(
         key,

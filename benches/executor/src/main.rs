@@ -32,16 +32,16 @@ mod uncached;
 mod versions;
 
 use core::num::NonZeroU32;
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::{Executor, HostFunctions};
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CallContext, ReadRuntimeVersionExt, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Extensions;
 use sp_runtime::traits::{BlakeTwo256, Hash};
 use sp_state_machine::backend::BackendRuntimeCode;
 use sp_state_machine::{OverlayedChanges, StateMachine, TrieBackend};
 use sp_trie::MemoryDB;
-use std::borrow::Cow;
 
 type Header = sp_runtime::generic::Header<u32, BlakeTwo256>;
 type Block = sp_runtime::generic::Block<Header, sp_runtime::OpaqueExtrinsic>;
@@ -166,22 +166,26 @@ fn execute() {
             let _ = block.header.digest.logs.pop();
         }
         let block = block.encode();
-        bench(&format!("execute block of spec {}", recorded.spec), 10, || {
-            let mut overlay = OverlayedChanges::default();
-            let mut extensions = Extensions::default();
-            extensions.register(ReadRuntimeVersionExt::new(executor.clone()));
-            StateMachine::new(
-                &backend,
-                &mut overlay,
-                &executor,
-                "Core_execute_block",
-                &block,
-                &mut extensions,
-                &runtime,
-                CallContext::Onchain,
-            )
-            .execute()
-            .expect("the recorded block executes")
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("execute block of spec {}", recorded.spec),
+            10,
+            || {
+                let mut overlay = OverlayedChanges::default();
+                let mut extensions = Extensions::default();
+                extensions.register(ReadRuntimeVersionExt::new(executor.clone()));
+                StateMachine::new(
+                    &backend,
+                    &mut overlay,
+                    &executor,
+                    "Core_execute_block",
+                    &block,
+                    &mut extensions,
+                    &runtime,
+                    CallContext::Onchain,
+                )
+                .execute()
+                .expect("the recorded block executes")
+            },
+        );
     }
 }

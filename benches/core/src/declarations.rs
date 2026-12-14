@@ -1,12 +1,13 @@
 //! Storage declarations retain ordered key hashers and the whole declared value.
 
-use crate::view_cases;
+use std::sync::Arc;
+
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::Encode;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::view_cases;
 
 const CALLS: u32 = 256;
 const IDENTITY: [u8; 32] = [0xA5; 32];
@@ -35,12 +36,12 @@ pub(crate) fn run() {
 fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: Option<usize>) {
     let mut registry = Registry::new();
     let key_ids = [
-        registry.register_type(&meta_type::<u32>()).id,
-        registry.register_type(&meta_type::<Vec<u8>>()).id,
-        registry.register_type(&meta_type::<(u32, Vec<u8>)>()).id,
+        registry.register_type(&scale_info::meta_type::<u32>()).id,
+        registry.register_type(&scale_info::meta_type::<Vec<u8>>()).id,
+        registry.register_type(&scale_info::meta_type::<(u32, Vec<u8>)>()).id,
     ];
-    let value_id = registry.register_type(&meta_type::<T>()).id;
-    let element_id = registry.register_type(&meta_type::<E>()).id;
+    let value_id = registry.register_type(&scale_info::meta_type::<T>()).id;
+    let element_id = registry.register_type(&scale_info::meta_type::<E>()).id;
     let metadata = crate::columns::metadata(registry.into());
     let owner = Schema::try_new(
         Arc::new(metadata),
@@ -116,8 +117,10 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
             assert!(selected.schema.is_shared());
             assert!(core::ptr::eq(selected.schema.registry(), owner.registry()));
             let name = format!("a {shape} storage declaration with {count} {mode} keys");
-            bench(&format!("select {name}"), CALLS, || owner.clone().storage(&info).unwrap());
-            bench(&format!("assemble {name} with arrow"), CALLS, direct);
+            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
+                owner.clone().storage(&info).unwrap()
+            });
+            shukuzo_test_utils::bench::bench(&format!("assemble {name} with arrow"), CALLS, direct);
         }
     }
 }

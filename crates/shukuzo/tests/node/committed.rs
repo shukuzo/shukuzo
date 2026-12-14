@@ -3,11 +3,13 @@
 //! root, closing at 32 and 64 blocks per file, history at closed and open ranges against the
 //! slice replayed, real values typed by the real metadata, the Index, and the justifications the
 //! declared test authority signs.
-use crate::setup;
+use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
 use arrow::array::AsArray as _;
 use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow::record_batch::RecordBatch;
-use core::ops::RangeInclusive;
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use sc_client_api::backend::{Backend, TrieCacheContext};
 use sc_consensus_grandpa::GrandpaJustification;
@@ -17,13 +19,11 @@ use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::{BlockTrie, Store};
 use shukuzo_test_support::recorded::{Changes, Tries};
 use shukuzo_test_support::slice;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::Pair as _;
 use sp_state_machine::{Backend as _, IterArgs};
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
 use sp_storage::{ChildInfo, StateVersion};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+
+use crate::setup;
 
 /// A store built from the slice, the slice's headers from its first block on, and the complete
 /// file ranges that awaited closing, in order.
@@ -40,39 +40,41 @@ impl Built {
     }
 }
 
+static CHAINS: std::sync::LazyLock<
+    BTreeMap<u32, (shukuzo_store::chain::Request, sp_storage::Storage)>,
+> = std::sync::LazyLock::new(|| {
+    [32, 64]
+        .map(|blocks| {
+            let chain = shukuzo_store::chain::Request::new(
+                &slice::document(),
+                &shukuzo_test_support::runtime::executor(),
+                Some(core::num::NonZeroU32::new(blocks).unwrap()),
+                None,
+            )
+            .unwrap();
+            (blocks, chain)
+        })
+        .into()
+});
+
 pub(crate) fn chain(
     blocks_per_file: u32,
 ) -> &'static (shukuzo_store::chain::Request, sp_storage::Storage) {
-    static CHAINS: std::sync::LazyLock<
-        BTreeMap<u32, (shukuzo_store::chain::Request, sp_storage::Storage)>,
-    > = std::sync::LazyLock::new(|| {
-        [32, 64]
-            .map(|blocks| {
-                let chain = shukuzo_store::chain::Request::new(
-                    &slice::document(),
-                    &shukuzo_test_support::runtime::executor(),
-                    Some(core::num::NonZeroU32::new(blocks).unwrap()),
-                    None,
-                )
-                .unwrap();
-                (blocks, chain)
-            })
-            .into()
-    });
     &CHAINS[&blocks_per_file]
 }
 
+static VERSION: std::sync::LazyLock<StateVersion> = std::sync::LazyLock::new(|| {
+    shukuzo_store::runtime::Code::new(
+        &slice::slice().state[&None][sp_storage::well_known_keys::CODE],
+        &shukuzo_test_support::runtime::executor(),
+    )
+    .unwrap()
+    .version()
+    .state_version()
+});
+
 /// The slice's runtime state version, prepared once with its immutable recorded code.
 pub(crate) fn state_version() -> StateVersion {
-    static VERSION: std::sync::LazyLock<StateVersion> = std::sync::LazyLock::new(|| {
-        shukuzo_store::runtime::Code::new(
-            &slice::slice().state[&None][CODE],
-            &shukuzo_test_support::runtime::executor(),
-        )
-        .unwrap()
-        .version()
-        .state_version()
-    });
     *VERSION
 }
 
@@ -183,8 +185,8 @@ fn pairs(state: &BlockTrie, child: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
     state.pairs(args).unwrap().map(Result::unwrap).collect()
 }
 
-fn read(
-    state: &impl sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>,
+fn read<State: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
+    state: &State,
     child: Option<&[u8]>,
     key: &[u8],
 ) -> Option<Vec<u8>> {
@@ -214,11 +216,9 @@ fn history(built: &Built) {
         if index > 0 {
             let changes = &slice.changes[index - 1];
             let parent = state_at(store, &built.headers[index - 1]);
-            let main = changes
-                .get(&None)
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX));
+            let main = changes.get(&None).into_iter().flatten().filter(|(key, _)| {
+                !key.starts_with(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            });
             let children: Vec<_> = changes
                 .iter()
                 .filter_map(|(child, rows)| Some((ChildInfo::new_default(child.as_deref()?), rows)))
@@ -275,7 +275,10 @@ fn sdk_reads(state: &BlockTrie, tries: &Tries, version: StateVersion, number: u3
                 child.as_deref().map(ChildInfo::new_default),
                 trie.iter()
                     .filter(|(key, _)| {
-                        child.is_some() || !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                        child.is_some()
+                            || !key.starts_with(
+                                sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+                            )
                     })
                     .map(|(key, value)| (key.clone(), Some(value.clone())))
                     .collect(),
@@ -391,9 +394,11 @@ fn finality(built: &Built, blocks_per_file: u32) {
         .chain(slice.blocks.iter().map(|block| (&block.header, block.justification.as_ref())));
     let mut fragments = Vec::new();
     for (header, recorded) in justified {
-        let kept = sp_blockchain::Backend::justifications(store, header.hash())
-            .unwrap()
-            .and_then(|justifications| justifications.into_justification(GRANDPA_ENGINE_ID));
+        let kept = sp_blockchain::Backend::justifications(store, header.hash()).unwrap().and_then(
+            |justifications| {
+                justifications.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+            },
+        );
         assert_eq!(kept.as_ref(), recorded, "block {}", header.number);
         let Some(kept) = kept else { continue };
         let justification = GrandpaJustification::<Block>::decode(&mut kept.as_slice()).unwrap();
@@ -708,7 +713,7 @@ async fn slice_at_32_blocks_per_file() {
 /// Every documented Finney SQL example answers rows over the slice, and the public runtime
 /// catalogue returns the metadata identity of the slice's runtime.
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
-    let code = store.state().unwrap().storage(CODE).unwrap().unwrap();
+    let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
     let identity = store.runtime(&code).unwrap().metadata().unwrap().identity();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
     let mut paths: Vec<_> =

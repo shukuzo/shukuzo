@@ -1,11 +1,10 @@
-use crate::{calls, childkeys, enumeration, network};
-
 use sc_client_api::StorageProvider as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::StorageKey;
 use sp_storage::ChildInfo;
+
+use crate::{calls, childkeys, enumeration, network};
 
 pub(crate) fn run() {
     let child = ChildInfo::new_default(b"served");
@@ -155,8 +154,16 @@ pub(crate) fn run() {
                         calls::Iterations { rpc: iterations, sdk: iterations },
                     );
                     let method = methods[0];
-                    bench(&format!("client iterator for {method} {shape}"), iterations, client);
-                    bench(&format!("captured iterator for {method} {shape}"), iterations, captured);
+                    shukuzo_test_utils::bench::bench(
+                        &format!("client iterator for {method} {shape}"),
+                        iterations,
+                        client,
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("captured iterator for {method} {shape}"),
+                        iterations,
+                        captured,
+                    );
                 }
             }
         }

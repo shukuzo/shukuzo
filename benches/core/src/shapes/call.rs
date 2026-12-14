@@ -17,11 +17,13 @@ pub(crate) enum SystemCall {
 #[derive(Decode, Encode, TypeInfo)]
 pub(crate) enum BalancesCall {
     TransferAllowDeath {
+        // plainstyle-allow(abbreviated-name): `TypeInfo` carries the runtime's `dest` into the measured schema.
         dest: AccountId32,
         #[codec(compact)]
         value: u128,
     },
     TransferKeepAlive {
+        // plainstyle-allow(abbreviated-name): `TypeInfo` carries the runtime's `dest` into the measured schema.
         dest: AccountId32,
         #[codec(compact)]
         value: u128,

@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::{Value, json};
 pub use shukuzo_core::block::{Block, Header};
-use shukuzo_test_utils::vectors::protected;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
@@ -47,19 +46,20 @@ pub fn document(
     document
 }
 
+static TOP: LazyLock<Vec<(Vec<u8>, Vec<u8>)>> = LazyLock::new(|| {
+    vec![
+        (
+            sp_storage::well_known_keys::CODE.to_vec(),
+            runtime::metadata_code(1, 1, runtime::empty_metadata()),
+        ),
+        (b"a".to_vec(), b"one".to_vec()),
+        (b"b".to_vec(), b"two".to_vec()),
+    ]
+});
+
 /// The genesis storage of `small`: a runtime of empty metadata and the keys `a` and `b`, built
 /// once per process.
 fn small_top() -> Vec<(Vec<u8>, Vec<u8>)> {
-    static TOP: LazyLock<Vec<(Vec<u8>, Vec<u8>)>> = LazyLock::new(|| {
-        vec![
-            (
-                sp_storage::well_known_keys::CODE.to_vec(),
-                runtime::metadata_code(1, 1, runtime::empty_metadata()),
-            ),
-            (b"a".to_vec(), b"one".to_vec()),
-            (b"b".to_vec(), b"two".to_vec()),
-        ]
-    });
     TOP.clone()
 }
 
@@ -83,15 +83,21 @@ pub fn finney(forks: &[AuthoritySetHardFork<Block>]) -> Vec<u8> {
 
 /// The hard fork at Finney's genesis, set 0.
 pub fn finney_genesis() -> AuthoritySetHardFork<Block> {
-    let expected: Value = serde_json::from_slice(&protected("chain/finney/expected.json")).unwrap();
+    let expected: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+        "chain/finney/expected.json",
+    ))
+    .unwrap();
     fork(0, (serde_json::from_value(expected["genesis_hash"].clone()).unwrap(), 0))
 }
+
+static SOURCE: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_slice(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"))
+        .unwrap()
+});
 
 /// Finney's protected chain spec, as Subtensor ships it, without Shukuzo's extension, parsed
 /// once per process.
 pub fn finney_source() -> Value {
-    static SOURCE: LazyLock<Value> =
-        LazyLock::new(|| serde_json::from_slice(&protected("chain/finney/source.json")).unwrap());
     SOURCE.clone()
 }
 

@@ -1,12 +1,13 @@
 //! GRANDPA justifications: those test authorities sign, and the protected recording of the
 //! trusted Finney checkpoint's.
-use crate::spec::Header;
 use finality_grandpa::{Commit, Message, Precommit, SignedPrecommit};
 use parity_scale_codec::DecodeAll as _;
 use serde_json::Value;
-use sp_consensus_grandpa::{AuthorityPair, GRANDPA_ENGINE_ID, GrandpaJustification};
+use sp_consensus_grandpa::{AuthorityPair, GrandpaJustification};
 use sp_core::Pair as _;
 use sp_runtime::{Justifications, OpaqueExtrinsic};
+
+use crate::spec::Header;
 
 /// The justification of `header` that `keys`, each an authority of set `set`, sign in `round`.
 pub fn justification(
@@ -61,7 +62,9 @@ fn header(record: &Value) -> (Header, Option<Vec<u8>>) {
     let justification =
         serde_json::from_value::<Option<Justifications>>(result["justifications"].clone())
             .unwrap()
-            .and_then(|justifications| justifications.into_justification(GRANDPA_ENGINE_ID));
+            .and_then(|justifications| {
+                justifications.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+            });
     (header, justification)
 }
 

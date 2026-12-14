@@ -4,13 +4,14 @@
 //! diff over 16 and 64 blocks ending in the newest closed range and at the head.
 //! Each read runs with a 64 MiB and a 256 MiB store cache, named on its line.
 
-use crate::{places, slice};
 use core::ops::ControlFlow;
+
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_store::{BlockTrie, Store};
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_state_machine::Backend as _;
+
+use crate::{places, slice};
 
 /// The main-trie keys whose values differ between the state after block `from`, numbered
 /// `ancestor`, and the state after its descendant `to`, with their values in the latter.
@@ -72,18 +73,20 @@ fn reads(cache_bytes: u64) {
         ("in the oldest closed range", 8_870_583),
     ] {
         let (from, to) = (hash(last - 1), hash(last));
-        bench(&format!("storage diff of one block {name} with a {cache_mib} MiB cache"), 2, || {
-            diff(store, from, last - 1, to)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("storage diff of one block {name} with a {cache_mib} MiB cache"),
+            2,
+            || diff(store, from, last - 1, to),
+        );
         let state = store.state_at(to, TrieCacheContext::Untrusted).unwrap();
         let previous = store.state_at(from, TrieCacheContext::Untrusted).unwrap();
         let keys = candidates(&state, &previous, last - 1);
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("candidate keys of one block {name} with a {cache_mib} MiB cache"),
             2,
             || candidates(&state, &previous, last - 1),
         );
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("endpoint values of one block {name} with a {cache_mib} MiB cache"),
             2,
             || {
@@ -103,7 +106,7 @@ fn reads(cache_bytes: u64) {
     for (name, last) in [("in the newest closed range", 8_870_655), ("at the head", 8_870_699)] {
         for length in [16, 64] {
             let (from, to) = (hash(last - length), hash(last));
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!("storage diff over {length} blocks {name} with a {cache_mib} MiB cache"),
                 1,
                 || diff(store, from, last - length, to),

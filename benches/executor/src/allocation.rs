@@ -1,17 +1,16 @@
 //! Runtime allocation sizes and immediate reuse versus multiple live blocks, beside the same
 //! SDK module and `FreeingBumpHeapAllocator` sequence over reusable linear memory.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
-use core::hint::black_box;
+use std::borrow::Cow;
+
 use sc_allocator::FreeingBumpHeapAllocator;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::Pointer;
-use std::borrow::Cow;
 use wasmtime::{Caller, Engine, InstancePre, Store};
+
+use crate::{compiled, host, runtime};
 
 const MODULE: &str = r#"(module
     (import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))
@@ -75,7 +74,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let mut ext = BasicExternalities::new_empty();
     let mut memory = host::Plain(vec![0; 32 * 65536]);
@@ -91,18 +90,26 @@ pub(crate) fn run() {
                 let mut direct =
                     || allocate(&mut memory, &mut pointers, &input, count, bytes, live);
                 let expected = direct();
-                assert_eq!(call(&executor, &mut ext, &code, "allocate", &input), expected);
-                assert_eq!(call(&sdk, &mut ext, &code, "allocate", &input), expected);
+                assert_eq!(runtime::call(&executor, &mut ext, &code, "allocate", &input), expected);
+                assert_eq!(runtime::call(&sdk, &mut ext, &code, "allocate", &input), expected);
                 let operation =
                     format!("allocate and free {count} blocks of {bytes} bytes {pattern}");
                 let iterations = WORK / count;
-                bench(&format!("{operation} in a runtime"), iterations, || {
-                    call(&executor, &mut ext, &code, "allocate", &input)
-                });
-                bench(&format!("{operation} through the SDK host"), iterations, || {
-                    call(&sdk, &mut ext, &code, "allocate", &input)
-                });
-                bench(&format!("{operation} with the SDK allocator"), iterations, direct);
+                shukuzo_test_utils::bench::bench(
+                    &format!("{operation} in a runtime"),
+                    iterations,
+                    || runtime::call(&executor, &mut ext, &code, "allocate", &input),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("{operation} through the SDK host"),
+                    iterations,
+                    || runtime::call(&sdk, &mut ext, &code, "allocate", &input),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("{operation} with the SDK allocator"),
+                    iterations,
+                    direct,
+                );
             }
         }
     }
@@ -155,7 +162,7 @@ fn allocate(
     memory.0[input_pointer..input_pointer + input.len()].copy_from_slice(input);
     let mut sum = 0_u32;
     for slot in &mut pointers[..count as usize] {
-        let pointer = heap.allocate(memory, black_box(bytes)).unwrap();
+        let pointer = heap.allocate(memory, core::hint::black_box(bytes)).unwrap();
         sum = sum.wrapping_add(u32::from(pointer));
         if live {
             *slot = pointer;

@@ -1,18 +1,18 @@
 //! Compressed and uncompressed ECDSA recovery, including encoded errors, through both runtime
 //! executors and the SDK's native body. The input and final encoded result are identical.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
-use core::hint::black_box;
+use core::hint;
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{Pair as _, ecdsa};
 use sp_io::EcdsaVerifyError;
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 use wasmtime::{Caller, Store};
+
+use crate::{compiled, host, runtime};
 
 const WORK: u32 = 256;
 
@@ -86,7 +86,7 @@ pub(crate) fn run() {
     let checked = &host::Counted { engine: &engine, pre: &counted };
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure::<64>(
         "uncompressed",
@@ -148,23 +148,30 @@ fn measure<const N: usize>(
             let native = || {
                 let mut result = Vec::new();
                 for _ in 0..count {
-                    result =
-                        black_box(recover(black_box(&signature), black_box(&message)).encode());
+                    result = hint::black_box(
+                        recover(hint::black_box(&signature), hint::black_box(&message)).encode(),
+                    );
                 }
                 result
             };
             assert_eq!(native(), expected);
-            assert_eq!(call(executor, &mut ext, code, form, &input), expected);
-            assert_eq!(call(sdk, &mut ext, code, form, &input), expected);
+            assert_eq!(runtime::call(executor, &mut ext, code, form, &input), expected);
+            assert_eq!(runtime::call(sdk, &mut ext, code, form, &input), expected);
             let name = format!("recover {count} {form} ECDSA keys from {case}");
             let iterations = WORK / count;
-            bench(&format!("{name} in a runtime"), iterations, || {
-                call(executor, &mut ext, code, form, &input)
+            shukuzo_test_utils::bench::bench(&format!("{name} in a runtime"), iterations, || {
+                runtime::call(executor, &mut ext, code, form, &input)
             });
-            bench(&format!("{name} through the SDK host"), iterations, || {
-                call(sdk, &mut ext, code, form, &input)
-            });
-            bench(&format!("{name} with native SDK crypto and the codec"), iterations, native);
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} through the SDK host"),
+                iterations,
+                || runtime::call(sdk, &mut ext, code, form, &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} with native SDK crypto and the codec"),
+                iterations,
+                native,
+            );
         }
     }
 }

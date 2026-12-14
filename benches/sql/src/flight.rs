@@ -4,7 +4,7 @@
 //! state, declaration owner, server, connection and one-worker Tokio runtime.
 //! No socket is opened, and scalar rows have no storage place.
 //! A range supplies the rows without growing the statement beyond its token limit.
-use crate::{memory, query, small};
+use std::sync::Arc;
 
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::FlightDescriptor;
@@ -15,9 +15,9 @@ use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 use tonic::Request;
+
+use crate::{memory, query, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -75,8 +75,12 @@ pub(crate) fn run() {
     for rows in [1, 16, 256] {
         let sql = format!("SELECT value FROM range(0, {rows})");
         assert_eq!(served(&sql), direct(&sql));
-        bench(&format!("answer {rows} scalar rows through Flight"), ITERATIONS, || served(&sql));
-        bench(
+        shukuzo_test_utils::bench::bench(
+            &format!("answer {rows} scalar rows through Flight"),
+            ITERATIONS,
+            || served(&sql),
+        );
+        shukuzo_test_utils::bench::bench(
             &format!("serve {rows} scalar rows with the Arrow Flight encoder"),
             ITERATIONS,
             || direct(&sql),

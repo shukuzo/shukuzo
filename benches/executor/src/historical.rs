@@ -1,18 +1,18 @@
 //! Cold preparation of every recorded runtime beside the SDK and Wasmtime compiler component.
 
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, recordings, versions};
+use std::collections::BTreeSet;
+
 use parity_scale_codec::DecodeAll as _;
 use sc_executor::RuntimeVersionOf as _;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
-use sp_core::storage::well_known_keys::CODE;
 use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, BasicExternalities};
 use sp_version::RuntimeVersion;
-use std::collections::BTreeSet;
+
+use crate::{compiled, recordings, versions};
 
 const CALLS: u32 = 1;
 
@@ -35,7 +35,7 @@ pub(crate) fn codes() -> Vec<RecordedCode> {
         output.push(RecordedCode {
             spec: recorded.spec,
             form: "onchain",
-            bytes: backend.storage(CODE).unwrap().unwrap(),
+            bytes: backend.storage(sp_core::storage::well_known_keys::CODE).unwrap().unwrap(),
         });
     }
     assert_eq!(specs, BTreeSet::from([101, 143, 202, 481]));
@@ -58,7 +58,7 @@ pub(crate) fn run() {
         transformed.convert_memory_import_into_export().unwrap();
         transformed
             .setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-                extra_pages: HEAP_PAGES,
+                extra_pages: crate::HEAP_PAGES,
             })
             .unwrap();
         let wasm = transformed.serialize();
@@ -68,11 +68,13 @@ pub(crate) fn run() {
         let form = if embedded.is_some() { "embedded metadata" } else { "Core_version" };
         let name = format!(
             "prepare the recorded Finney spec {} {} runtime from {code_bytes} code bytes through {form} with {HEAP_PAGES} extra heap pages",
-            recorded.spec, recorded.form
+            recorded.spec,
+            recorded.form,
+            HEAP_PAGES = crate::HEAP_PAGES
         );
         let before = source.fetches();
         let mut owners: Vec<_> =
-            (0..CALLS + 2).map(|_| versions::sdk(KEPT.get() as usize)).collect();
+            (0..CALLS + 2).map(|_| versions::sdk(crate::KEPT.get() as usize)).collect();
         let mut sdk_prepare = || {
             let executor = owners.pop().unwrap();
             let mut ext = BasicExternalities::new_empty();
@@ -87,13 +89,17 @@ pub(crate) fn run() {
         assert_eq!(source.fetches(), before + 1);
         check(&prepared, &code, &expected);
         assert_eq!(source.fetches(), before + 1, "Core_version uses the prepared runtime");
-        bench(&format!("{name} with a fresh SDK executor"), CALLS, sdk_prepare);
+        shukuzo_test_utils::bench::bench(
+            &format!("{name} with a fresh SDK executor"),
+            CALLS,
+            sdk_prepare,
+        );
         assert!(owners.is_empty());
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
 
         let before = source.fetches();
         let mut owners: Vec<_> = (0..CALLS + 2)
-            .map(|_| Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap())
+            .map(|_| Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap())
             .collect();
         let mut prepare = || {
             let executor = owners.pop().unwrap();
@@ -106,7 +112,7 @@ pub(crate) fn run() {
         assert_eq!(source.fetches(), before + 1);
         check(&prepared, &code, &expected);
         assert_eq!(source.fetches(), before + 1, "Core_version uses the prepared runtime");
-        bench(&format!("{name} with a fresh executor"), CALLS, prepare);
+        shukuzo_test_utils::bench::bench(&format!("{name} with a fresh executor"), CALLS, prepare);
         assert!(owners.is_empty());
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
 
@@ -118,7 +124,7 @@ pub(crate) fn run() {
         };
         let (_, module) = compile();
         assert!(module.exports().any(|export| export.name() == "Core_version"));
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!(
                 "compile the Wasmtime module component for Finney spec {} {} in {} serialized bytes",
                 recorded.spec,

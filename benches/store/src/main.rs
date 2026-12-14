@@ -33,6 +33,7 @@ mod value;
 mod walk;
 mod warp;
 
+// plainstyle-allow(use-constant): the shared generated store reads `crate::RANDOMNESS` from each binary.
 use shukuzo_store::testing::RANDOMNESS;
 
 fn main() -> std::process::ExitCode {

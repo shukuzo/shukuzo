@@ -1,17 +1,16 @@
 //! Borrowed storage inputs at independent key lengths, value lengths and call counts, beside
 //! the SDK host functions and direct externalities. Every write call starts with empty storage.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
-use core::hint::black_box;
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Externalities as _;
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 use wasmtime::{Caller, Engine, InstancePre, Store};
+
+use crate::{compiled, host, runtime};
 
 const MODULE: &str = r#"(module
     (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
@@ -91,7 +90,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (width, bytes) in [
         (4, Some(32)),
@@ -131,21 +130,29 @@ pub(crate) fn run() {
             };
             let iterations = WORK / count;
             check(&engine, &counted, &input, keys, &value);
-            assert_eq!(call(&executor, &mut ext, &code, "get", &input), value.encode());
-            assert_eq!(call(&sdk, &mut ext, &code, "get", &input), value.encode());
-            bench(&format!("read {name} in a runtime"), iterations, || {
-                call(&executor, &mut ext, &code, "get", &input)
-            });
-            bench(&format!("read {name} through the SDK host"), iterations, || {
-                call(&sdk, &mut ext, &code, "get", &input)
-            });
-            bench(&format!("read {name} from the externalities"), iterations, || {
-                let mut value = None;
-                for key in keys {
-                    value = black_box(ext.storage(black_box(key)));
-                }
-                value.encode()
-            });
+            assert_eq!(runtime::call(&executor, &mut ext, &code, "get", &input), value.encode());
+            assert_eq!(runtime::call(&sdk, &mut ext, &code, "get", &input), value.encode());
+            shukuzo_test_utils::bench::bench(
+                &format!("read {name} in a runtime"),
+                iterations,
+                || runtime::call(&executor, &mut ext, &code, "get", &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("read {name} through the SDK host"),
+                iterations,
+                || runtime::call(&sdk, &mut ext, &code, "get", &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("read {name} from the externalities"),
+                iterations,
+                || {
+                    let mut value = None;
+                    for key in keys {
+                        value = core::hint::black_box(ext.storage(core::hint::black_box(key)));
+                    }
+                    value.encode()
+                },
+            );
             if let Some(value) = &value {
                 input[8..12].copy_from_slice(&(value.len() as u32).to_le_bytes());
                 input.extend_from_slice(value);
@@ -169,13 +176,17 @@ pub(crate) fn run() {
                 );
                 let mut states: Vec<_> =
                     (0..=iterations).map(|_| BasicExternalities::new_empty()).collect();
-                bench(&format!("write {name} to the externalities"), iterations, || {
-                    let mut ext = states.pop().unwrap();
-                    for key in keys {
-                        ext.set_storage(key.clone(), value.clone());
-                    }
-                    (ext, Vec::<u8>::new())
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("write {name} to the externalities"),
+                    iterations,
+                    || {
+                        let mut ext = states.pop().unwrap();
+                        for key in keys {
+                            ext.set_storage(key.clone(), value.clone());
+                        }
+                        (ext, Vec::<u8>::new())
+                    },
+                );
             }
         }
     }
@@ -211,14 +222,14 @@ fn writes(
     iterations: u32,
 ) {
     let mut ext = BasicExternalities::new_empty();
-    assert_eq!(call(executor, &mut ext, code, "set", input), [0_u8; 0]);
+    assert_eq!(runtime::call(executor, &mut ext, code, "set", input), [0_u8; 0]);
     for key in keys {
         assert_eq!(ext.storage(key).as_deref(), Some(value));
     }
     let mut states: Vec<_> = (0..=iterations).map(|_| BasicExternalities::new_empty()).collect();
-    bench(name, iterations, || {
+    shukuzo_test_utils::bench::bench(name, iterations, || {
         let mut ext = states.pop().unwrap();
-        let output = call(executor, &mut ext, code, "set", input);
+        let output = runtime::call(executor, &mut ext, code, "set", input);
         (ext, output)
     });
 }

@@ -1,5 +1,5 @@
-use crate::LIVE;
 use std::path::Path;
+
 use wasmtime::{
     Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, OptLevel,
     PoolingAllocationConfig, WasmFeatures,
@@ -29,9 +29,9 @@ pub(crate) fn engine(cache: Option<&Path>) -> Engine {
         .max_memory_size(0x10000 * 65536)
         .max_tables_per_module(1)
         .max_memories_per_module(1)
-        .total_core_instances(LIVE.get())
-        .total_tables(LIVE.get())
-        .total_memories(LIVE.get())
+        .total_core_instances(crate::LIVE.get())
+        .total_tables(crate::LIVE.get())
+        .total_memories(crate::LIVE.get())
         .total_component_instances(0);
     let _ = config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
     if let Some(cache) = cache {

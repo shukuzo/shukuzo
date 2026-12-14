@@ -8,12 +8,11 @@ use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
 
+#[cfg(target_os = "linux")]
+use sc_network::multiaddr::Protocol;
 use shukuzo_test_utils::wait;
 
-use crate::binary::{
-    Running, announced, announcements, collected, command, every_address, executing_chain, node,
-    node_with, rpc, run,
-};
+use crate::binary::{self, Running};
 
 /// Sends `signals`, in order, to `running`'s process.
 fn signal(running: &Running, signals: &[&str]) {
@@ -49,7 +48,7 @@ fn no_error(lines: &[String]) {
 fn chain() -> (shukuzo_test_utils::directory::Scratch, std::path::PathBuf, std::path::PathBuf) {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = directory.path().join("chain.json");
-    fs::write(&chain, executing_chain().0).unwrap();
+    fs::write(&chain, &binary::EXECUTING_CHAIN.0).unwrap();
     let base = directory.path().join("base");
     (directory, chain, base)
 }
@@ -72,7 +71,7 @@ fn generated_chain()
 fn forms_print_one_text(flight: &str, genesis: &str) {
     let sql = "SELECT number, hash, justification, named_struct('hash', parent_hash) AS parent FROM blocks";
     let output = |format| {
-        let output = run(&["query", "--connect", flight, "--format", format, sql]);
+        let output = binary::run(&["query", "--connect", flight, "--format", format, sql]);
         String::from_utf8(output.stdout).unwrap()
     };
     let parent = format!("{{hash: 0x{}}}", "00".repeat(32));
@@ -103,6 +102,13 @@ fn forms_print_one_text(flight: &str, genesis: &str) {
     );
 }
 
+const SECOND_SIGNAL: Duration = Duration::from_secs(10);
+const REFUSED: Duration = Duration::from_secs(20);
+const SERVICE_STOP: Duration = Duration::from_secs(70);
+const _: () = assert!(
+    SECOND_SIGNAL.as_secs() < REFUSED.as_secs() && REFUSED.as_secs() < SERVICE_STOP.as_secs()
+);
+
 /// The service command executes and answers JSON-RPC and SQL with runtime calls through the
 /// client's executor from one store, listening for P2P, JSON-RPC, Flight SQL and Prometheus alone.
 /// `shukuzo status` reads one published observation through JSON-RPC. While it runs, a second
@@ -114,13 +120,8 @@ fn forms_print_one_text(flight: &str, genesis: &str) {
 /// unspecified, so either signal can be the one the node names.
 #[test]
 fn node_starts_and_stops() {
-    const SECOND_SIGNAL: Duration = Duration::from_secs(10);
-    const REFUSED: Duration = Duration::from_secs(20);
-    const STOP: Duration = Duration::from_secs(70);
-    const _: () =
-        assert!(SECOND_SIGNAL.as_secs() < REFUSED.as_secs() && REFUSED.as_secs() < STOP.as_secs());
     let (_directory, chain, base) = chain();
-    let genesis = format!("{:#x}", executing_chain().1);
+    let genesis = format!("{:#x}", binary::EXECUTING_CHAIN.1);
     for start in ["first", "reopened"] {
         #[expect(
             clippy::disallowed_methods,
@@ -128,11 +129,11 @@ fn node_starts_and_stops() {
         )]
         let started = std::time::Instant::now();
         let (running, lines) = match start {
-            "first" => node_with(&chain, Some(&base), &["--prometheus-port", "0"], 32),
-            _ => node(&chain, &base),
+            "first" => binary::node_with(&chain, Some(&base), &["--prometheus-port", "0"], 32),
+            _ => binary::node(&chain, &base),
         };
         let (addresses, prometheus) = if start == "first" {
-            let [rpc, flight, prometheus] = every_address(
+            let [rpc, flight, prometheus] = binary::every_address(
                 &lines,
                 [
                     " INFO shukuzo::serve: RPC addresses=\"",
@@ -144,11 +145,11 @@ fn node_starts_and_stops() {
             only_announced_and_p2p(running.id(), [&rpc, &flight, &prometheus]);
             ([rpc[0].clone(), format!("http://{}", flight[0])], Some(prometheus[0].clone()))
         } else {
-            (announced(&lines), None)
+            (binary::announced(&lines), None)
         };
         let [rpc_address, flight] = addresses;
         assert_eq!(
-            rpc(&rpc_address, "chain_getBlockHash", serde_json::json!([0]), wait::ANSWER,),
+            binary::rpc(&rpc_address, "chain_getBlockHash", serde_json::json!([0]), wait::ANSWER,),
             genesis.as_str()
         );
         let document = include_str!("../../../../../docs/QUERYING.md");
@@ -156,7 +157,7 @@ fn node_starts_and_stops() {
         let request: serde_json::Value =
             serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
                 .unwrap();
-        let finalized = rpc(
+        let finalized = binary::rpc(
             &rpc_address,
             request["method"].as_str().unwrap(),
             request["params"].clone(),
@@ -169,7 +170,7 @@ fn node_starts_and_stops() {
                 .unwrap();
         assert_eq!(request["params"][2], "BLOCK_HASH");
         request["params"][2] = finalized;
-        let result = rpc(
+        let result = binary::rpc(
             &rpc_address,
             request["method"].as_str().unwrap(),
             request["params"].clone(),
@@ -194,13 +195,13 @@ fn node_starts_and_stops() {
         let mut arguments: Vec<_> = arguments
             .split_whitespace()
             .skip(1)
-            .map(|arg| match arg {
+            .map(|argument| match argument {
                 "http://127.0.0.1:8815" => flight.as_str(),
-                arg => arg,
+                other => other,
             })
             .collect();
         arguments.push(&sql);
-        let output = run(&arguments);
+        let output = binary::run(&arguments);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"spec": 447}])
@@ -215,7 +216,7 @@ fn node_starts_and_stops() {
             .find(|line| line.starts_with("shukuzo query \""))
             .unwrap();
         let sql = example.strip_prefix("shukuzo query \"").unwrap().strip_suffix('"').unwrap();
-        let output = run(&["query", "--connect", flight.as_str(), "--format", "json", sql]);
+        let output = binary::run(&["query", "--connect", flight.as_str(), "--format", "json", sql]);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"blocks": 1}])
@@ -232,7 +233,7 @@ fn node_starts_and_stops() {
         if start == "reopened" {
             // The SQL call prepared version 16. Recording version 14 makes this session write,
             // so the previous close's allocator state cannot conceal a skipped database close.
-            let metadata = rpc(
+            let metadata = binary::rpc(
                 &rpc_address,
                 "state_call",
                 serde_json::json!(["Metadata_metadata_at_version", "0x0e000000", genesis]),
@@ -286,7 +287,7 @@ fn node_starts_and_stops() {
             continue;
         }
         status(&rpc_address, prometheus.as_deref().unwrap());
-        let (second, refused) = node(&chain, &base);
+        let (second, refused) = binary::node(&chain, &base);
         let (status, refused) = ended(second, &refused, REFUSED);
         assert_eq!(status.code(), Some(1), "{status}");
         let errors: Vec<_> = refused.iter().filter(|line| line.contains(" ERROR ")).collect();
@@ -300,7 +301,7 @@ fn node_starts_and_stops() {
             "{refused:#?}"
         );
         signal(&running, &["-TERM"]);
-        let (status, last) = ended(running, &lines, STOP);
+        let (status, last) = ended(running, &lines, SERVICE_STOP);
         assert!(status.success(), "{status}: {last:#?}");
         no_error(&last);
         let stopping = last
@@ -316,15 +317,16 @@ fn node_starts_and_stops() {
     }
 }
 
+const FINALIZED: Duration = Duration::from_secs(60);
+// reason: closed method, transport and Boolean labels and fixed histogram buckets bound
+// the series. One MiB leaves room for their combinations in the assembled registry.
+const EXPOSITION_BYTES: usize = 1 << 20;
+
 /// The node's status comes from JSON-RPC alone; its metrics still describe their operations.
 fn status(rpc: &str, prometheus: &str) {
-    const FINALIZED: Duration = Duration::from_secs(60);
-    // reason: closed method, transport and Boolean labels and fixed histogram buckets bound
-    // the series; 1 MiB leaves room for their combinations in the assembled registry.
-    const EXPOSITION_BYTES: usize = 1 << 20;
     let status = || {
-        let output = collected(
-            &mut command(&["status", "--connect", &format!("http://{rpc}")]),
+        let output = binary::collected(
+            &mut binary::command(&["status", "--connect", &format!("http://{rpc}")]),
             None,
             wait::START,
         );
@@ -339,7 +341,7 @@ fn status(rpc: &str, prometheus: &str) {
         || metrics(prometheus).contains("substrate_block_height{status=\"finalized\""),
     );
     // reason: one runtime call leaves its answer in the call memo, which the scrape then reports.
-    let _ = crate::binary::rpc(
+    let _ = binary::rpc(
         rpc,
         "state_call",
         serde_json::json!(["AuraApi_slot_duration", "0x"]),
@@ -472,8 +474,8 @@ fn status(rpc: &str, prometheus: &str) {
         &["--base-path", "unused"][..],
         &["--prometheus-uri", "http://127.0.0.1:9615/metrics"][..],
     ] {
-        let output = collected(
-            command(&["status", "--connect", &format!("http://{rpc}")]).args(former),
+        let output = binary::collected(
+            binary::command(&["status", "--connect", &format!("http://{rpc}")]).args(former),
             None,
             wait::START,
         );
@@ -484,7 +486,8 @@ fn status(rpc: &str, prometheus: &str) {
     }
     let absent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let uri = format!("http://{absent}");
-    let output = collected(&mut command(&["status", "--connect", &uri]), None, wait::START);
+    let output =
+        binary::collected(&mut binary::command(&["status", "--connect", &uri]), None, wait::START);
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains(&uri), "{error}");
@@ -518,26 +521,27 @@ fn metrics(address: &str) -> String {
     }
 }
 
+const BANNER: Duration = Duration::from_secs(60);
+const STOP: Duration = Duration::from_secs(20);
+const _: () = assert!(STOP.as_secs() < BANNER.as_secs());
+
 /// A stop signal during the start, before any server is announced, stops the node by the same
 /// lines.
 #[test]
 fn stop_during_start_is_named() {
-    const BANNER: Duration = Duration::from_secs(60);
-    const STOP: Duration = Duration::from_secs(20);
-    const _: () = assert!(STOP.as_secs() < BANNER.as_secs());
     let (_directory, chain, base) = chain();
     let extra = ["--no-prometheus", "--rpc-max-connections", "5", "--name", "node", "--name", "x"];
-    let (running, lines) = node_with(&chain, Some(&base), &extra, 32);
+    let (running, lines) = binary::node_with(&chain, Some(&base), &extra, 32);
     let deadline = wait::Deadline::new(BANNER);
     // reason: the logger writes the first byte: no-effect options are its first event, once.
-    let decided = crate::binary::line(&lines, &deadline, "the no-effect options", &[]);
+    let decided = binary::line(&lines, &deadline, "the no-effect options", &[]);
     assert!(
         decided
             .ends_with(" INFO shukuzo::node: Options no_effect=\"--rpc-max-connections, --name\""),
         "{decided}"
     );
     let seen = vec![decided];
-    let banner = crate::binary::line(&lines, &deadline, "banner", &seen);
+    let banner = binary::line(&lines, &deadline, "banner", &seen);
     assert!(banner.contains(" INFO shukuzo::node: Shukuzo version="), "{banner}");
     signal(&running, &["-INT"]);
     let (status, last) = ended(running, &lines, STOP);
@@ -559,9 +563,9 @@ fn stop_during_start_is_named() {
 fn operator_field_filters_keep_server_and_store_announcements() {
     let (_directory, chain, base) = generated_chain();
     for new in [true, false] {
-        let mut process = command(&[]);
+        let mut process = binary::command(&[]);
         let _ = process.env_remove("RUST_LOG");
-        let (running, lines) = crate::binary::started(
+        let (running, lines) = binary::started(
             process,
             &chain,
             Some(&base),
@@ -574,11 +578,9 @@ fn operator_field_filters_keep_server_and_store_announcements() {
         let mut seen = Vec::new();
         let deadline = wait::Deadline::new(wait::START);
         loop {
-            let next =
-                crate::binary::line(&lines, &deadline, "filtered server announcement", &seen);
-            let last =
-                crate::binary::announcement(&next, " INFO shukuzo::serve: Flight SQL addresses=\"")
-                    .is_some();
+            let next = binary::line(&lines, &deadline, "filtered server announcement", &seen);
+            let last = binary::announcement(&next, " INFO shukuzo::serve: Flight SQL addresses=\"")
+                .is_some();
             seen.push(next);
             if last {
                 break;
@@ -587,7 +589,7 @@ fn operator_field_filters_keep_server_and_store_announcements() {
         for event in ["RPC", "Flight SQL"] {
             assert!(
                 seen.iter().any(|line| {
-                    crate::binary::announcement(
+                    binary::announcement(
                         line,
                         &format!(" INFO shukuzo::serve: {event} addresses=\""),
                     )
@@ -613,13 +615,12 @@ fn operator_field_filters_keep_server_and_store_announcements() {
 /// serve every interface without authentication or encryption; without it no warning is written.
 #[test]
 fn public_listeners_warn_once() {
-    const STOP: Duration = Duration::from_secs(20);
     let (_directory, chain, base) = generated_chain();
     for (extra, warned) in
         [(&["--no-prometheus", "--rpc-external"][..], 1), (&["--no-prometheus"][..], 0)]
     {
-        let (running, lines) = node_with(&chain, Some(&base), extra, 32);
-        let [rpc, flight] = announcements(
+        let (running, lines) = binary::node_with(&chain, Some(&base), extra, 32);
+        let [rpc, flight] = binary::announcements(
             &lines,
             [
                 " INFO shukuzo::serve: RPC addresses=\"",
@@ -644,12 +645,10 @@ fn public_listeners_warn_once() {
 /// Asserts that the process owns exactly the announced listeners and its bound P2P listener.
 #[cfg(target_os = "linux")]
 fn only_announced_and_p2p(id: u32, announced: [&[String]; 3]) {
-    use sc_network::multiaddr::Protocol;
-
     // reason: the SDK answers from the live network service after bind. The P2P log line
     // names the configured address, whose port is zero in this test.
     let deadline = wait::Deadline::new(wait::ANSWER);
-    let [p2p]: [String; 1] = serde_json::from_value(rpc(
+    let [p2p]: [String; 1] = serde_json::from_value(binary::rpc(
         &announced[0][0],
         "system_localListenAddresses",
         serde_json::json!([]),

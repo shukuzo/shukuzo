@@ -1,16 +1,17 @@
 //! Recursive values represented by their canonical SCALE bytes, with depth and row count
 //! varied independently, beside metadata validation and direct Arrow construction or copying.
 
-use crate::columns::schema;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder, FixedSizeBinaryArray, StructArray};
 use arrow::datatypes::DataType;
 use parity_scale_codec::Encode;
-use scale_decode::visitor::{IgnoreVisitor, decode_with_visitor};
+use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeInfo};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::columns::schema;
 
 const COUNT: usize = 256;
 const ROWS: usize = 1024;
@@ -29,7 +30,7 @@ pub(crate) fn run() {
         panic!("recursive values hold encoded bytes and metadata identity")
     };
     let validate = |mut input: &[u8]| {
-        decode_with_visitor(
+        scale_decode::visitor::decode_with_visitor(
             &mut input,
             id,
             schema.registry(),
@@ -93,10 +94,18 @@ pub(crate) fn run() {
             assert_eq!(copy(), encoded[..count]);
             let name = format!("{count} recursive values of depth {depth}");
             let iterations = (ROWS / count) as u32;
-            bench(&format!("decode {name}"), iterations, decode);
-            bench(&format!("read {name} with scale-decode into Arrow"), iterations, library);
-            bench(&format!("encode {name}"), iterations, encode);
-            bench(&format!("validate and copy {name} with scale-decode"), iterations, copy);
+            shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+            shukuzo_test_utils::bench::bench(
+                &format!("read {name} with scale-decode into Arrow"),
+                iterations,
+                library,
+            );
+            shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+            shukuzo_test_utils::bench::bench(
+                &format!("validate and copy {name} with scale-decode"),
+                iterations,
+                copy,
+            );
             crate::columns::measure_pass(&schema, &program, &inputs, &name, iterations);
         }
     }

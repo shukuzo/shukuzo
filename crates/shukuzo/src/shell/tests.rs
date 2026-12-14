@@ -92,8 +92,14 @@ fn published_guides_have_parsed_commands_and_sql() {
                                 }
                                 cli::Command::Prove(prove) => {
                                     let kind = match prove.scope {
-                                        cli::proof::Scope::Point { .. } => "point",
-                                        cli::proof::Scope::Interval { .. } => "interval",
+                                        cli::proof::Scope::Point { at: _, keys: _, trie: _ } => {
+                                            "point"
+                                        }
+                                        cli::proof::Scope::Interval {
+                                            from: _,
+                                            to: _,
+                                            entries: _,
+                                        } => "interval",
                                     };
                                     proofs.push((kind, prove.output));
                                 }
@@ -257,8 +263,14 @@ fn shell_commands_preserve_names_and_sdk_block_ids() {
         assert_eq!(rest.trim(), trailing, "{input}");
     }
     assert!(matches!(shell::statement("SELECT 1"), Ok(None)));
-    assert_matches!(shell::statement("SELECT 'unfinished"), Err(TokenizerError { .. }));
-    assert_matches!(shell::statement("/* unfinished"), Err(TokenizerError { .. }));
+    assert_matches!(
+        shell::statement("SELECT 'unfinished"),
+        Err(TokenizerError { message: _, location: _ })
+    );
+    assert_matches!(
+        shell::statement("/* unfinished"),
+        Err(TokenizerError { message: _, location: _ })
+    );
 }
 
 #[test]

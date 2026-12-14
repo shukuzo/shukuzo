@@ -57,7 +57,7 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     (directory, store)
@@ -76,7 +76,7 @@ pub(crate) fn metadata(store: &Arc<Store>, head: &Finalized, context: CallContex
     selected.code().metadata().unwrap()
 }
 
-pub(crate) fn places(store: &Arc<Store>, range: RangeInclusive<u32>, run: impl Fn(&str)) {
+pub(crate) fn places<F: Fn(&str)>(store: &Arc<Store>, range: RangeInclusive<u32>, run: F) {
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = store.first_complete_block().unwrap()..=*range.end();
     let sources = || {

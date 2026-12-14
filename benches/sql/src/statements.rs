@@ -4,13 +4,13 @@
 //! every batch. Statements prepare their tables and read history on the blocking pool and run
 //! partitions as tokio tasks, so the first count, which covers every thread, is a statement's cost;
 //! the calling thread's is the part its caller's own thread runs.
-use crate::{query, slice};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::{query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -63,7 +63,9 @@ pub(crate) fn run() {
     let plan = |sql: &str| query::plan(&runtime, &owner, &head, sql);
     for (name, sql) in statements {
         let sql = over_slice(sql);
-        bench(&format!("plan {name}"), 10, || plan(&sql));
-        bench(&format!("answer {name}"), 10, || query::collect(&runtime, plan(&sql)));
+        shukuzo_test_utils::bench::bench(&format!("plan {name}"), 10, || plan(&sql));
+        shukuzo_test_utils::bench::bench(&format!("answer {name}"), 10, || {
+            query::collect(&runtime, plan(&sql))
+        });
     }
 }

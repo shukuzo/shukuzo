@@ -1,8 +1,7 @@
 //! History an archive from genesis serves a peer over loopback, and the provider record that
 //! names it.
 
-use crate::node::{Running, alive};
-use crate::sync::{address, open, run};
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -15,11 +14,10 @@ use sc_network::{
 };
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
-use shukuzo_test_support::generated::{document, genesis};
-use shukuzo_test_support::history;
-use sp_core::H256;
+use shukuzo_test_support::{generated, history};
 use sp_storage::StateVersion;
-use std::sync::Arc;
+
+use crate::node::Running;
 
 /// The archive's last block, the end of file range 2.
 const HEAD: u32 = 95;
@@ -64,10 +62,13 @@ fn extend(store: &Store) -> Vec<Header> {
 /// no record.
 #[test]
 fn an_archive_from_genesis_serves_history_and_is_its_provider() {
-    run(async |[serving, asking]| {
-        let input = document(&[(genesis().hash(), 0)]);
-        let (config, service) =
-            open(serving.path(), &input, &["--sync=full", "--state-pruning=archive-canonical"]);
+    crate::sync::run(async |[serving, asking]| {
+        let input = generated::document(&[(generated::genesis().hash(), 0)]);
+        let (config, service) = crate::sync::open(
+            serving.path(),
+            &input,
+            &["--sync=full", "--state-pruning=archive-canonical"],
+        );
         let store = Arc::clone(&service.parts.backend);
         let headers = extend(&store);
         let state = sc_network_sync::state_request_handler::generate_protocol_config::<
@@ -76,7 +77,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
             Litep2pNetworkBackend,
         >(
             &config.protocol_id(),
-            genesis().hash(),
+            generated::genesis().hash(),
             config.chain_spec.fork_id(),
             async_channel::bounded(1).0,
         )
@@ -85,22 +86,22 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         let (mut archive, archive_network, archive_rpc, _) = Running::start(config, service);
         let archive_peer = archive_network.local_peer_id();
 
-        let (config, service) = open(
+        let (config, service) = crate::sync::open(
             asking.path(),
             &input,
             &[
                 "--sync=warp",
                 "--state-pruning=archive-canonical",
                 "--reserved-only",
-                &format!("--bootnodes={}", address(&archive_network)),
+                &format!("--bootnodes={}", crate::sync::address(&archive_network)),
             ],
         );
         let client = Arc::clone(&service.parts.client);
         let (mut peer, network, rpc, _) = Running::start(config, service);
         let protocol: ProtocolName =
-            format!("/{}/shukuzo/history/1", hex::encode(genesis().hash())).into();
+            format!("/{}/shukuzo/history/1", hex::encode(generated::genesis().hash())).into();
         let mut ask = async |what: &str, protocol: &ProtocolName, request: Vec<u8>| {
-            let (answer, _) = alive(
+            let (answer, _) = crate::node::alive(
                 what,
                 &mut [("archive", &mut archive), ("peer", &mut peer)],
                 network.request(
@@ -125,7 +126,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         let second = ask("range 1 after the first answer", &protocol, (1, rest).encode()).await;
         assert_eq!(second[..4], length.to_le_bytes());
         let joined = [&first[4..], &second[4..]].concat();
-        assert_eq!(H256(sp_core::hashing::blake2_256(&joined)), file.file().hash());
+        assert_eq!(sp_core::H256(sp_core::hashing::blake2_256(&joined)), file.file().hash());
         let past = ask("range 3, past the head", &protocol, (3_u32, 0_u32).encode()).await;
         assert_eq!(past, [0_u8; 4]);
 
@@ -148,7 +149,7 @@ fn an_archive_from_genesis_serves_history_and_is_its_provider() {
         let key = KademliaKey::new(&sp_core::hashing::blake2_256(protocol.as_bytes()));
         let mut events = network.event_stream("history-providers");
         network.get_providers(key.clone());
-        let providers = alive(
+        let providers = crate::node::alive(
             "the peer's provider lookup ends",
             &mut [("archive", &mut archive), ("peer", &mut peer)],
             async {

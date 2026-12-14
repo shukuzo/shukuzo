@@ -1,23 +1,21 @@
 //! Bit lengths, store widths and bit orders decoded into Arrow and reconstructed, beside
 //! scale-bits conversion and metadata-driven skipping on the same bytes.
 
-use crate::columns::portable;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, BooleanBuilder, ListBuilder};
 use arrow::datatypes::{DataType, Field};
 use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
-use scale_bits::{decode_using_format_from, encode_using_format};
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefBitSequence, meta_type};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefBitSequence};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 
 const COUNT: usize = 256;
 const ROWS: usize = 1024;
 
 pub(crate) fn run() {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<(u8, u16, u32, u64, ())>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<(u8, u16, u32, u64, ())>()).id;
     let registry: PortableRegistry = registry.into();
     let TypeDef::Tuple(tuple) = &registry.types[id as usize].ty.type_def else {
         panic!("store declarations form a tuple")
@@ -39,7 +37,7 @@ pub(crate) fn run() {
                 bit_store_type: (*store_id).into(),
                 bit_order_type: ids[4].into(),
             });
-            let schema = portable(registry, id);
+            let schema = crate::columns::portable(registry, id);
             let program = Program::try_new(&schema, 0).unwrap();
             let format = Format::new(store, order);
             for bits in [0, 1, width + 1, 4096] {
@@ -48,7 +46,7 @@ pub(crate) fn run() {
                     .collect();
                 let encoded: Vec<_> = values
                     .iter()
-                    .map(|value| encode_using_format(value.iter().copied(), format))
+                    .map(|value| scale_bits::encode_using_format(value.iter().copied(), format))
                     .collect();
                 for count in [1, 16, COUNT] {
                     let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
@@ -72,15 +70,25 @@ pub(crate) fn run() {
                     let name =
                         format!("{count} bit sequences of {bits} bits with {store:?} {order:?}");
                     let iterations = (ROWS / count) as u32;
-                    bench(&format!("decode {name}"), iterations, decode);
-                    bench(&format!("read {name} with scale-bits into Arrow"), iterations, library);
-                    bench(&format!("encode {name}"), iterations, encode);
-                    bench(&format!("write {name} with scale-bits"), iterations, || {
-                        values[..count]
-                            .iter()
-                            .map(|value| encode_using_format(value.iter().copied(), format))
-                            .collect::<Vec<_>>()
-                    });
+                    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+                    shukuzo_test_utils::bench::bench(
+                        &format!("read {name} with scale-bits into Arrow"),
+                        iterations,
+                        library,
+                    );
+                    shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+                    shukuzo_test_utils::bench::bench(
+                        &format!("write {name} with scale-bits"),
+                        iterations,
+                        || {
+                            values[..count]
+                                .iter()
+                                .map(|value| {
+                                    scale_bits::encode_using_format(value.iter().copied(), format)
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    );
                     crate::columns::measure_pass(&schema, &program, &inputs, &name, iterations);
                 }
             }
@@ -93,7 +101,7 @@ fn library(inputs: &[&[u8]], format: Format, field: &Field, bits: usize) -> Arra
     let mut builder = ListBuilder::with_capacity(BooleanBuilder::with_capacity(bits), inputs.len())
         .with_field(Arc::clone(item));
     for &input in inputs {
-        let decoder = decode_using_format_from(input, format).unwrap();
+        let decoder = scale_bits::decode_using_format_from(input, format).unwrap();
         assert_eq!(decoder.encoded_size(), input.len());
         for bit in decoder {
             builder.values().append_value(bit.unwrap());

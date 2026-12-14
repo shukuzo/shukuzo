@@ -1,31 +1,30 @@
 //! SDK networking and JSON-RPC startup through the public service functions, and completed
 //! shutdown through the CLI stop, beside partial assembly, SDK client creation and direct teardown.
-use crate::network;
-use shukuzo_core::merkle::StorageBytes;
-
-use bytes::Bytes;
 use core::time::Duration;
-use http_body_util::{BodyExt as _, Full};
-use hyper_util::rt::TokioIo;
-use parity_scale_codec::Encode as _;
-use sc_service::{Configuration, TaskManager};
-use shukuzo_node::cli::stop;
-use shukuzo_node::service;
-use shukuzo_store::chain::Request;
-use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Cause, End, Store};
-use shukuzo_test_support::justification::justification;
-use shukuzo_test_support::{generated, history};
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::directory::Scratch;
-use sp_core::Pair as _;
-use sp_storage::Storage;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::TokioIo;
+use parity_scale_codec::Encode as _;
+use sc_service::{Configuration, TaskManager};
+use shukuzo_core::merkle::StorageBytes;
+use shukuzo_node::cli::stop;
+use shukuzo_node::service;
+use shukuzo_store::chain::Request;
+use shukuzo_store::pruning::Pruning;
+use shukuzo_store::{Cause, End, Store};
+use shukuzo_test_support::{generated, history};
+use shukuzo_test_utils::directory::Scratch;
+use sp_core::Pair as _;
+use sp_storage::Storage;
 use tokio::runtime::Runtime;
+
+use crate::network;
 
 const BLOCKS: u32 = 64;
 const READINESS: Duration = Duration::from_secs(5);
@@ -50,7 +49,7 @@ struct Running {
     directory: Scratch,
     tasks: TaskManager,
     shutdown: service::Shutdown,
-    _active: Arc<()>,
+    active: Arc<()>,
 }
 
 pub(crate) fn run() {
@@ -67,7 +66,7 @@ pub(crate) fn run() {
     );
     let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let mut images = Vec::with_capacity(2);
-    bench("prepare a store of 64 finalized blocks", 1, || {
+    shukuzo_test_utils::bench::bench("prepare a store of 64 finalized blocks", 1, || {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             &directory.path().join("state"),
@@ -79,13 +78,19 @@ pub(crate) fn run() {
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let mut authorities = store.authority_set();
         for header in &headers {
             store.close_all().unwrap();
-            let proof = justification(header, core::slice::from_ref(&signer), 1, 0).encode();
+            let proof = shukuzo_test_support::justification::justification(
+                header,
+                core::slice::from_ref(&signer),
+                1,
+                0,
+            )
+            .encode();
             let finalized =
                 authorities.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
             let _import = store.import_lock().write();
@@ -244,7 +249,7 @@ fn measure<I, O>(
     let mut input = Some(prepare());
     let mut output = None;
     let mut warming = true;
-    bench(name, 1, || {
+    shukuzo_test_utils::bench::bench(name, 1, || {
         let value = operation(input.take().unwrap());
         // reason: `bench` warms once before its window, so disposing that result and preparing
         // the next input here leaves only one operation inside the measured window.
@@ -269,8 +274,8 @@ fn close(opened: Opened, head: u32) -> Scratch {
 }
 
 fn teardown(running: Running, head: u32) -> Scratch {
-    let Running { runtime, store, signals, directory, tasks, shutdown, _active } = running;
-    assert_eq!(Arc::strong_count(&_active), 2);
+    let Running { runtime, store, signals, directory, tasks, shutdown, active } = running;
+    assert_eq!(Arc::strong_count(&active), 2);
     let _ = store.end(End::Stopping(Cause::Terminate));
     let registry = runtime.block_on(shutdown(tasks)).unwrap();
     let closed = store.closed();
@@ -314,7 +319,7 @@ fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
         chain,
         shukuzo_store::pruning::Request::from(&Pruning::default()),
         service::resources(shukuzo_store::sync::issue, shukuzo_store::SeedableRandomState::fixed()),
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     prepared.config.network.node_key = key;
@@ -377,15 +382,8 @@ fn start(prepared: Prepared, document: &[u8], head: u32, active: &Arc<()>) -> Ru
     }));
     drop((network, rpc));
     drop(_entered);
-    let running = Running {
-        runtime,
-        store,
-        signals,
-        directory,
-        tasks,
-        shutdown,
-        _active: Arc::clone(active),
-    };
+    let running =
+        Running { runtime, store, signals, directory, tasks, shutdown, active: Arc::clone(active) };
     if let Err(error) = answered {
         drop(clean_stop(running, head));
         panic!("RPC readiness: {error}");
@@ -446,8 +444,8 @@ fn check_readiness() {
 }
 
 fn clean_stop(running: Running, head: u32) -> Scratch {
-    let Running { runtime, store, signals, directory, tasks, shutdown, _active } = running;
-    assert_eq!(Arc::strong_count(&_active), 2);
+    let Running { runtime, store, signals, directory, tasks, shutdown, active } = running;
+    assert_eq!(Arc::strong_count(&active), 2);
     let _ = store.end(End::Stopping(Cause::Terminate));
     let stopped = stop::stop(runtime, &signals, shutdown(tasks), store, deadline()).unwrap();
     assert_eq!(stopped.status, ExitCode::SUCCESS);

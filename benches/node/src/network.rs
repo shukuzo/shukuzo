@@ -1,4 +1,8 @@
 use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode;
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, LocalBackend, NewBlockState,
@@ -12,9 +16,7 @@ use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{history, runtime, spec};
-use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
 use sp_blockchain::Backend as _;
 use sp_consensus_grandpa::AuthorityPair;
@@ -22,11 +24,7 @@ use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{DigestItem, OpaqueExtrinsic};
 use sp_state_machine::Backend as _;
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion, Storage};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 pub(crate) const BLOCKS_PER_FILE: u32 = 64;
@@ -92,7 +90,9 @@ fn prepare_sizes(
     } else {
         format!("prepare {} blocks with {digest} digest bytes", LAST + 1)
     };
-    bench(&name, 1, || prepared.push(build(sizes, digest, codes, key, value, child)));
+    shukuzo_test_utils::bench::bench(&name, 1, || {
+        prepared.push(build(sizes, digest, codes, key, value, child))
+    });
     prepared.pop().unwrap()
 }
 
@@ -116,7 +116,7 @@ fn build(
         Some(codes) => codes[0].clone(),
         None => runtime::metadata_code(1, 1, runtime::empty_metadata()),
     };
-    let _ = top.insert(CODE.to_vec(), code);
+    let _ = top.insert(sp_storage::well_known_keys::CODE.to_vec(), code);
     let child_top = child.map(|child| {
         let mut rows: BTreeMap<_, _> =
             (0..KEYS).map(|index| (key(index, 0), vec![8; 64])).collect();
@@ -220,13 +220,21 @@ fn build(
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let mut authorities = store.authority_set();
     let proofs: Vec<_> = headers
         .iter()
-        .map(|header| justification(header, core::slice::from_ref(&signer), 1, 0).encode())
+        .map(|header| {
+            shukuzo_test_support::justification::justification(
+                header,
+                core::slice::from_ref(&signer),
+                1,
+                0,
+            )
+            .encode()
+        })
         .collect();
     for ((header, body), proof) in headers.iter().zip(&bodies).zip(&proofs) {
         store.close_all().unwrap();
@@ -462,9 +470,13 @@ fn writes(
     key: fn(u32, u32) -> Vec<u8>,
     value: fn(u32) -> Option<Vec<u8>>,
 ) -> impl Iterator<Item = (Vec<u8>, Option<Vec<u8>>)> {
-    let code = codes
-        .filter(|_| number != 0 && number.is_multiple_of(BLOCKS_PER_FILE))
-        .map(|codes| (CODE.to_vec(), Some(codes[(number / BLOCKS_PER_FILE) as usize].clone())));
+    let code =
+        codes.filter(|_| number != 0 && number.is_multiple_of(BLOCKS_PER_FILE)).map(|codes| {
+            (
+                sp_storage::well_known_keys::CODE.to_vec(),
+                Some(codes[(number / BLOCKS_PER_FILE) as usize].clone()),
+            )
+        });
     let current = key(KEYS - 1, number);
     let previous = (if number != 0 { Some(key(KEYS - 1, number - 1)) } else { None })
         .filter(|previous| previous != &current)

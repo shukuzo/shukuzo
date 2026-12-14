@@ -6,14 +6,14 @@
 //! event writes; an account's index; blocks; counts; and the shell's catalogue statements. Each answer
 //! starts a session at the head from the one owner of its declarations, plans the statement and
 //! reads every batch.
-use crate::{memory, query, slice};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
 use sp_runtime::generic::BlockId;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::{memory, query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -73,11 +73,13 @@ pub(crate) fn run() {
         query::rows(&runtime, reader)
     };
 
-    bench("start a session", 200, || query::session(&owner, head.clone()).unwrap());
-    bench("start a session on a new head owner", 10, || {
+    shukuzo_test_utils::bench::bench("start a session", 200, || {
+        query::session(&owner, head.clone()).unwrap()
+    });
+    shukuzo_test_utils::bench::bench("start a session on a new head owner", 10, || {
         query::session(&new_owner(), head.clone()).unwrap()
     });
-    bench("answer SELECT 1 on a new head owner", 10, || {
+    shukuzo_test_utils::bench::bench("answer SELECT 1 on a new head owner", 10, || {
         assert_eq!(rows(&new_owner(), "SELECT 1"), 1);
     });
 
@@ -196,7 +198,7 @@ pub(crate) fn run() {
         let count = rows(&owner, &sql);
         assert!(count > 0, "{sql}");
         println!("{name} yielded {count} rows");
-        bench(name, 2, || rows(&owner, &sql));
+        shukuzo_test_utils::bench::bench(name, 2, || rows(&owner, &sql));
     }
     for (place, block) in [
         ("open", open),
@@ -204,7 +206,7 @@ pub(crate) fn run() {
         ("oldest", first + 1),
         ("first", first),
     ] {
-        bench(&format!("start a session {place}"), 50, || {
+        shukuzo_test_utils::bench::bench(&format!("start a session {place}"), 50, || {
             owner.session(Some(&BlockId::Number(block)), memory::QUERY_BYTES).unwrap().unwrap()
         });
     }

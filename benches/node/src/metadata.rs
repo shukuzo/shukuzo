@@ -1,14 +1,13 @@
-use crate::{calls, network};
-
 use frame_metadata::v14::StorageEntryType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use jsonrpsee::rpc_params;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use shukuzo_test_support::runtime;
-use shukuzo_test_utils::bench::bench;
 use sp_core::Bytes;
 use sp_core::traits::CallContext;
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     for entries in [1, 16, 256] {
@@ -44,31 +43,45 @@ pub(crate) fn run() {
                     serde_json::from_str(&calls.local(&request)).unwrap();
                 assert_eq!(local["result"], json);
                 let name = format!("{entries} entries and {bytes} bytes of spec {spec} {place}");
-                bench(&format!("state_getMetadata of {name}"), 100, || {
-                    calls.call("state_getMetadata", rpc_params![hash])
-                });
-                bench(&format!("transportless metadata of {name}"), 100, || calls.local(&request));
-                bench(&format!("SDK metadata of {name}"), 100, || {
+                shukuzo_test_utils::bench::bench(
+                    &format!("state_getMetadata of {name}"),
+                    100,
+                    || calls.call("state_getMetadata", rpc_params![hash]),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("transportless metadata of {name}"),
+                    100,
+                    || calls.local(&request),
+                );
+                shukuzo_test_utils::bench::bench(&format!("SDK metadata of {name}"), 100, || {
                     sdk.metadata(Some(hash)).unwrap()
                 });
-                bench(&format!("stored metadata of {name}"), 1_000, || {
-                    calls
-                        .built
-                        .client
-                        .state_at(hash)
-                        .unwrap()
-                        .code(CallContext::Offchain)
-                        .unwrap()
-                        .code()
-                        .serialized_metadata()
-                        .unwrap()
-                });
-                bench(&format!("cached metadata of {name}"), 1_000, || {
-                    selected.code().serialized_metadata().unwrap()
-                });
-                bench(&format!("encode metadata of {name} as JSON"), 1_000, || {
-                    serde_json::to_vec(&expected).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("stored metadata of {name}"),
+                    1_000,
+                    || {
+                        calls
+                            .built
+                            .client
+                            .state_at(hash)
+                            .unwrap()
+                            .code(CallContext::Offchain)
+                            .unwrap()
+                            .code()
+                            .serialized_metadata()
+                            .unwrap()
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("cached metadata of {name}"),
+                    1_000,
+                    || selected.code().serialized_metadata().unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode metadata of {name} as JSON"),
+                    1_000,
+                    || serde_json::to_vec(&expected).unwrap(),
+                );
             }
         });
     }

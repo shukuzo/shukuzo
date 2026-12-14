@@ -1,15 +1,18 @@
 //! Preparation from populated compile caches beside the SDK and transformed-module loading.
 
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, historical, versions};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
 use sc_executor::{HeapAllocStrategy, RuntimeVersionOf as _, WasmExecutor};
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_state_machine::BasicExternalities;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use tracing::log::{self, Level, LevelFilter, Log, Metadata, Record};
+
+use crate::{HostFunctions, compiled, historical, versions};
 
 const CALLS: u32 = 2;
 
@@ -24,7 +27,7 @@ pub(crate) fn run() {
         let mut blob = RuntimeBlob::uncompress_if_needed(&recorded.bytes).unwrap();
         blob.convert_memory_import_into_export().unwrap();
         blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-            extra_pages: HEAP_PAGES,
+            extra_pages: crate::HEAP_PAGES,
         })
         .unwrap();
         let wasm = blob.serialize();
@@ -36,7 +39,8 @@ pub(crate) fn run() {
         let expected = warm_sdk.runtime_version(&mut ext, &code).unwrap();
         assert_eq!(expected.spec_version, recorded.spec);
         historical::check(&warm_sdk, &code, &expected);
-        let warm = Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap();
+        let warm =
+            Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache)).unwrap();
         assert_eq!(warm.runtime_version(&mut ext, &code).unwrap(), expected);
         historical::check(&warm, &code, &expected);
         let engine = compiled::engine(Some(cache));
@@ -49,7 +53,8 @@ pub(crate) fn run() {
             "the recorded module and memory-restoration module are cached"
         );
         if recorded.spec == 101 {
-            let uncached = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+            let uncached =
+                Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
             let (version, activity) = observe(&directory, &populated, || {
                 uncached.runtime_version(&mut ext, &code).unwrap()
             });
@@ -62,7 +67,8 @@ pub(crate) fn run() {
             "prepare the recorded Finney spec {} {} runtime from {code_bytes} code bytes and {} serialized bytes through a populated compile cache with {HEAP_PAGES} extra heap pages",
             recorded.spec,
             recorded.form,
-            wasm.len()
+            wasm.len(),
+            HEAP_PAGES = crate::HEAP_PAGES
         );
 
         let before = source.fetches();
@@ -79,14 +85,20 @@ pub(crate) fn run() {
         assert_eq!(source.fetches(), before + 1);
         historical::check(&prepared, &code, &expected);
         assert_eq!(source.fetches(), before + 1);
-        bench(&format!("{name} with a fresh SDK executor"), CALLS, prepare_sdk);
+        shukuzo_test_utils::bench::bench(
+            &format!("{name} with a fresh SDK executor"),
+            CALLS,
+            prepare_sdk,
+        );
         assert!(owners.is_empty());
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
         assert_eq!(modules(&directory), populated, "SDK loading reuses the compiled files");
 
         let before = source.fetches();
         let mut owners: Vec<_> = (0..CALLS + 2)
-            .map(|_| Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(cache)).unwrap())
+            .map(|_| {
+                Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache)).unwrap()
+            })
             .collect();
         let mut prepare = || {
             let executor = owners.pop().unwrap();
@@ -100,7 +112,7 @@ pub(crate) fn run() {
         assert_eq!(source.fetches(), before + 1);
         historical::check(&prepared, &code, &expected);
         assert_eq!(source.fetches(), before + 1);
-        bench(&format!("{name} with a fresh executor"), CALLS, prepare);
+        shukuzo_test_utils::bench::bench(&format!("{name} with a fresh executor"), CALLS, prepare);
         assert!(owners.is_empty());
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
         assert_eq!(modules(&directory), populated, "executor loading reuses the compiled files");
@@ -114,7 +126,7 @@ pub(crate) fn run() {
         let ((_, module), activity) = observe(&directory, &populated, &mut load);
         assert_eq!(activity, Activity::HIT);
         assert!(module.exports().any(|export| export.name() == "Core_version"));
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!(
                 "load the transformed Wasmtime module component for Finney spec {} {} from {} serialized bytes through the populated compile cache",
                 recorded.spec,
@@ -207,12 +219,12 @@ impl Log for CacheEvents {
 }
 
 fn sdk(cache: &Path) -> WasmExecutor<HostFunctions> {
-    let heap = HeapAllocStrategy::Static { extra_pages: HEAP_PAGES };
+    let heap = HeapAllocStrategy::Static { extra_pages: crate::HEAP_PAGES };
     WasmExecutor::builder()
         .with_onchain_heap_alloc_strategy(heap)
         .with_offchain_heap_alloc_strategy(heap)
-        .with_max_runtime_instances(LIVE.get() as usize)
-        .with_runtime_cache_size(KEPT.get() as u8)
+        .with_max_runtime_instances(crate::LIVE.get() as usize)
+        .with_runtime_cache_size(crate::KEPT.get() as u8)
         .with_cache_path(cache)
         .build()
 }
@@ -236,15 +248,12 @@ fn modules(root: &Path) -> BTreeMap<PathBuf, ModuleFile> {
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() && path.extension().is_none() {
-                // reason: Wasmtime names modules by an unpadded URL-safe base64 SHA-256;
-                // statistics and atomic-write files have extensions and change asynchronously.
+                // reason: the Wasmtime cache names modules by an unpadded URL-safe base64 SHA-256.
+                // Statistics and atomic-write files have extensions and change asynchronously.
                 assert_eq!(entry.file_name().len(), 43);
                 let metadata = entry.metadata().unwrap();
                 #[cfg(unix)]
-                let identity = {
-                    use std::os::unix::fs::MetadataExt as _;
-                    (metadata.dev(), metadata.ino())
-                };
+                let identity = (metadata.dev(), metadata.ino());
                 let _ = files.insert(
                     path.strip_prefix(root).unwrap().to_path_buf(),
                     ModuleFile {

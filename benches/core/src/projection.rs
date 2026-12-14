@@ -1,17 +1,17 @@
 //! Selected struct fields, including nested fields and no fields, beside a metadata visitor
 //! that validates omitted values and constructs the same Arrow output.
 
-use arrow::array::{ArrayRef, NullArray, StructArray, UInt32Array, UInt64Array, new_null_array};
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, NullArray, StructArray, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Fields};
 use parity_scale_codec::Encode;
 use scale_decode::visitor::types::Composite;
-use scale_decode::visitor::{DecodeError, IgnoreVisitor, Visitor, decode_with_visitor};
-use scale_info::{PortableRegistry, Registry, TypeInfo, meta_type};
+use scale_decode::visitor::{DecodeError, IgnoreVisitor, Visitor};
+use scale_info::{PortableRegistry, Registry, TypeInfo};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 
 const COUNT: usize = 256;
 const ROWS: usize = 4096;
@@ -32,7 +32,7 @@ struct Pair {
 
 pub(crate) fn run() {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<Record>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<Record>()).id;
     let metadata = crate::columns::metadata(registry.into());
     let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
     let sizes = [0, 32, 4096].map(|bytes| {
@@ -63,18 +63,18 @@ pub(crate) fn run() {
                 }
                 decoder.finish(&mut charge).unwrap()
             };
-            let expected = new_null_array(program.field().data_type(), count);
+            let expected = arrow::array::new_null_array(program.field().data_type(), count);
             assert_eq!(nulls().value().as_ref(), expected.as_ref());
             let iterations = (ROWS / count) as u32;
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!("append and finish {count} null rows selecting {name}"),
                 iterations,
                 nulls,
             );
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!("build {count} null rows selecting {name} with Arrow"),
                 iterations,
-                || new_null_array(program.field().data_type(), count),
+                || arrow::array::new_null_array(program.field().data_type(), count),
             );
         }
         for (bytes, values, encoded) in &sizes {
@@ -95,7 +95,7 @@ pub(crate) fn run() {
                         .iter()
                         .map(|input| {
                             let mut input = *input;
-                            let value = decode_with_visitor(
+                            let value = scale_decode::visitor::decode_with_visitor(
                                 &mut input,
                                 id,
                                 schema.registry(),
@@ -117,8 +117,12 @@ pub(crate) fn run() {
                 assert_eq!(library().as_ref(), expected.as_ref());
                 let name = format!("{count} structs with {bytes} omitted bytes selecting {name}");
                 let iterations = (ROWS / count) as u32;
-                bench(&format!("decode {name}"), iterations, decode);
-                bench(&format!("visit {name} with scale-decode and Arrow"), iterations, library);
+                shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+                shukuzo_test_utils::bench::bench(
+                    &format!("visit {name} with scale-decode and Arrow"),
+                    iterations,
+                    library,
+                );
             }
         }
     }

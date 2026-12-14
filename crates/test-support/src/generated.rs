@@ -1,15 +1,15 @@
 //! The generated chain: runtimes with fixed SCALE API results, whose genesis
 //! holds only that runtime, and whose Aura, BABE and GRANDPA authority is the one from `SEED`.
 
-use crate::spec::{Block, Header};
-use crate::{history, runtime, spec};
 use parity_scale_codec::Encode as _;
 use sp_consensus_babe::{AllowedSlots, BabeConfiguration};
 use sp_core::{H256, Pair as _};
 use sp_inherents::CheckInherentsResult;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
+
+use crate::spec::{self, Block, Header};
+use crate::{history, runtime};
 
 pub mod development;
 
@@ -33,12 +33,13 @@ pub fn replaying(changes: &[runtime::Changes], version: StateVersion, number: u3
 
 pub const SEED: [u8; 32] = [2; 32];
 
+static GENERATED_CODE: std::sync::LazyLock<Vec<u8>> =
+    std::sync::LazyLock::new(|| runtime::module(&exports("generated", 1)));
+
 /// A runtime of the generated chain: `Core_execute_block` changes no state, and the consensus
 /// APIs name the one authority from `SEED`.
 pub fn code() -> Vec<u8> {
-    static CODE: std::sync::LazyLock<Vec<u8>> =
-        std::sync::LazyLock::new(|| runtime::module(&exports("generated", 1)));
-    CODE.clone()
+    GENERATED_CODE.clone()
 }
 
 /// The generated consensus APIs, an account nonce and transaction validity selected by nonce.
@@ -101,7 +102,7 @@ pub fn copying(input: &[u8], output: &[u8]) -> Vec<u8> {
 /// the generated chain's consensus/runtime API exports; only `execute_block` changes storage.
 pub fn upgrading(marker: &[u8], value: &[u8]) -> [Vec<u8>; 2] {
     let next = runtime::writing(&exports("generated", 2), marker, value);
-    let first = runtime::writing(&exports("generated", 1), CODE, &next);
+    let first = runtime::writing(&exports("generated", 1), well_known_keys::CODE, &next);
     [first, next]
 }
 
@@ -124,7 +125,7 @@ pub fn before_babe(next: &[u8]) -> Vec<u8> {
             .encode();
         }
     }
-    runtime::writing(&exports, CODE, next)
+    runtime::writing(&exports, well_known_keys::CODE, next)
 }
 
 /// The generated consensus APIs with a counted Aura response and an optional `execute_block` write.
@@ -245,7 +246,10 @@ pub fn genesis_holding(code: &[u8]) -> Header {
     history::header(
         0,
         H256::zero(),
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.to_vec())], StateVersion::V1),
+        BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), code.to_vec())],
+            StateVersion::V1,
+        ),
     )
 }
 
@@ -266,8 +270,12 @@ pub fn document_holding(code: &[u8], forks: &[(H256, u32)]) -> Vec<u8> {
             fork
         })
         .collect();
-    serde_json::to_vec(&spec::document("generated", [(CODE.to_vec(), code.to_vec())], &forks))
-        .unwrap()
+    serde_json::to_vec(&spec::document(
+        "generated",
+        [(well_known_keys::CODE.to_vec(), code.to_vec())],
+        &forks,
+    ))
+    .unwrap()
 }
 
 /// Hard forks and each header's signed justification, with one generated authority and a new set

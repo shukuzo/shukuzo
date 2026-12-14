@@ -36,8 +36,6 @@ mod state;
 mod transports;
 mod versions;
 
-use shukuzo_store::testing::RANDOMNESS;
-
 fn rpc_listeners(config: &sc_service::Configuration) -> shukuzo_node::service::Listeners {
     shukuzo_node::service::reserve(config, || tokio::time::Instant::now().into_std(), [7, 19])
         .unwrap()

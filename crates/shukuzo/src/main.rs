@@ -6,43 +6,45 @@ mod allocator;
 mod output;
 mod shell;
 
-use arrow::array::{RecordBatchIterator, RecordBatchReader};
-use arrow::error::ArrowError;
-use arrow_flight::error::FlightError;
-use arrow_flight::flight_service_client::FlightServiceClient;
-use arrow_flight::sql::client::FlightSqlServiceClient;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use core::{error, fmt};
-use futures::StreamExt as _;
-use rustyline::DefaultEditor;
-use rustyline::error::ReadlineError;
-use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
-use sc_service::{Configuration, RpcHandlers, TaskManager};
-use shukuzo_core::block::Block;
-use shukuzo_node::cli::logging::{LoggingError, event};
-use shukuzo_node::cli::output::OutputError;
-use shukuzo_node::cli::proof::ProofError;
-use shukuzo_node::cli::pruning::Existence;
-use shukuzo_node::cli::query::Query;
-use shukuzo_node::cli::status::StatusError;
-use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, stop};
-use shukuzo_node::listener::Presence;
-use shukuzo_node::service::OpenError;
-use shukuzo_node::{blocking, cli, listener, service};
-use shukuzo_sql::flight::{PLANNING_STACK_BYTES, SLOTS, Server};
-use shukuzo_sql::session::Head;
-use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
-use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
-use sp_runtime::generic::BlockId;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Stderr, Stdout, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
+
+use arrow::array::{RecordBatchIterator, RecordBatchReader};
+use arrow::error::ArrowError;
+use arrow_flight::error::FlightError;
+use arrow_flight::flight_service_client::FlightServiceClient;
+use arrow_flight::sql::client::FlightSqlServiceClient;
+use futures::StreamExt as _;
+use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
+use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
+use sc_network::multiaddr::Protocol;
+use sc_service::{Configuration, RpcHandlers, TaskManager};
+use shukuzo_core::block::Block;
+use shukuzo_node::blocking;
+use shukuzo_node::cli::logging::{LoggingError, event};
+use shukuzo_node::cli::output::OutputError;
+use shukuzo_node::cli::proof::ProofError;
+use shukuzo_node::cli::pruning::Existence;
+use shukuzo_node::cli::query::Query;
+use shukuzo_node::cli::status::StatusError;
+use shukuzo_node::cli::{self, Command, ConfigurationError, Format, Interfaces, stop};
+use shukuzo_node::listener::{self, Presence};
+use shukuzo_node::service::{self, OpenError};
+use shukuzo_sql::flight::Server;
+use shukuzo_sql::session::Head;
+use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
+use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
+use sp_runtime::generic::BlockId;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use substrate_prometheus_endpoint::PrometheusError;
 use tokio::net::TcpListener;
 use tokio::task::JoinError;
@@ -56,7 +58,7 @@ const ENTROPY_BYTES: usize = 32;
 /// decodes.
 const QUERY_BYTES: usize = 64 << 20;
 /// The pools of the statements the Flight server holds at once, each of `QUERY_BYTES`.
-const FLIGHT_BYTES: usize = SLOTS * QUERY_BYTES;
+const FLIGHT_BYTES: usize = shukuzo_sql::flight::SLOTS * QUERY_BYTES;
 /// Prepared statements share this declared connection allowance.
 const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS;
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
@@ -85,10 +87,10 @@ enum CommandError {
     Listen(Box<dyn error::Error + Send + Sync>),
     /// The event stream was not installed or not narrowed.
     Logging(LoggingError),
-    /// A statement of the shell does not tokenize.
-    MalformedStatement(TokenizerError),
     /// The Flight SQL result schema does not decode.
     MalformedSchema(ArrowError),
+    /// A statement of the shell does not tokenize.
+    MalformedStatement(TokenizerError),
     /// The Flight SQL result status is not UTF-8.
     MalformedStatus(core::str::Utf8Error),
     /// A Flight endpoint carries no ticket.
@@ -389,14 +391,14 @@ struct Environment<'value> {
 /// command with the shell's interrupted status, because its output is incomplete.
 /// A command line the node does not take prints its usage error and exits with `cli::USAGE`
 /// before the logger is installed; everything after it is an event.
-fn run(
+fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
     started: &service::Moment,
     rpc_clock: fn() -> Instant,
     arguments: &[OsString],
     environment: &Environment<'_>,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
-    draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
+    draw_entropy: F,
 ) -> Result<ExitCode, CommandError> {
     let Environment { rust_log, no_color, terminal } = *environment;
     let cli = match command_line(arguments, stdout, stderr)? {
@@ -612,8 +614,11 @@ fn stopped(block: Option<u32>, started: Instant, running: &[&'static str]) {
 
 /// An output command on the process's runtime, which a stop signal ends with the shell's
 /// interrupted status.
-fn output<T: std::process::Termination>(
-    operation: impl AsyncFnOnce(tokio::runtime::Handle) -> Result<T, CommandError>,
+fn output<
+    T: std::process::Termination,
+    F: AsyncFnOnce(tokio::runtime::Handle) -> Result<T, CommandError>,
+>(
+    operation: F,
 ) -> Result<ExitCode, CommandError> {
     let runtime = cli::runtime()?;
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
@@ -683,7 +688,7 @@ async fn serve(
         .map_err(CommandError::Listen)?;
     let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
-    let (store, prepared) = blocking::run(move || -> Result<_, CommandError> {
+    let (store, prepared) = blocking::run(move || {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
         let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
@@ -708,13 +713,13 @@ async fn serve(
             service::resources(shukuzo_store::sync::issue, hasher),
             &store_randomness,
         )?;
-        let prepared = (|| -> Result<_, CommandError> {
+        let prepared = (|| {
             service::identify(&mut config.network, key)?;
             let partial = service::new_partial(&config, Arc::clone(&store), genesis)?;
             let bytes = (if !new && show_data { Some(store.bytes()) } else { None }).transpose()?;
-            Ok(Opened { config, partial, directory, new, bytes })
+            Ok::<_, CommandError>(Opened { config, partial, directory, new, bytes })
         })();
-        Ok((store, prepared))
+        Ok::<_, CommandError>((store, prepared))
     })
     .await??;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
@@ -772,15 +777,15 @@ fn spawn_flight(
     for socket in sockets {
         listening.push(listener::listen(socket)?);
     }
-    // reason: Tokio panics when a runtime drops inside the start's async context, so nothing
+    // reason: dropping a runtime in the start's async context panics in Tokio, so nothing
     // fallible follows its build and only `Sql` drops it.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("shukuzo-sql")
-        .thread_stack_size(PLANNING_STACK_BYTES)
+        .thread_stack_size(shukuzo_sql::flight::PLANNING_STACK_BYTES)
         .enable_all()
         .build()?;
-    // reason: Flight SQL ends the store with its failure, so its task is an ordinary one: the
+    // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
     // SDK's essential-task wrapper would log its end without the cause first.
     let serving =
         runtime.spawn(service::supervised(Arc::downgrade(store), "flight-sql", async move {
@@ -878,7 +883,6 @@ fn announce_serving(
 
 /// A JSON-RPC listen address as a socket address, as sc-rpc-server binds it.
 fn socket(address: &sc_network::Multiaddr) -> String {
-    use sc_network::multiaddr::Protocol;
     let mut protocols = address.iter();
     match (protocols.next(), protocols.next()) {
         (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(port))) => {
@@ -1102,6 +1106,7 @@ async fn shell_run(
     let query =
         Query { uri: arguments.uri.clone(), sql: None, format: Format::Table, output: None };
     let mut pending = String::new();
+    // Bound: read one line or interrupt until EOF, quit, error or an interrupt at an empty prompt.
     loop {
         let line_prompt = match prompt {
             Prompt::Hidden => "",
@@ -1131,6 +1136,7 @@ async fn shell_run(
             Err(error) => return Err(CommandError::from(error)),
         };
         let mut remainder = pending.as_str();
+        // Bound: each pass consumes a statement or command, or stops to await more input.
         while !remainder.trim_ascii().is_empty() {
             let (text, rest) = match shell::statement(remainder) {
                 Ok(Some(split)) => split,
@@ -1162,12 +1168,13 @@ async fn shell_run(
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
-    use redb::{ReadableDatabase as _, ReadableTable as _};
-    use shukuzo_node::{cli, service};
-    use shukuzo_store::testing::RANDOMNESS;
-    use shukuzo_test_support::generated;
     use std::ffi::OsString;
     use std::fs;
+
+    use redb::{ReadableDatabase as _, ReadableTable as _};
+    use shukuzo_node::{cli, service};
+    use shukuzo_store::testing;
+    use shukuzo_test_support::generated;
 
     const ANSWER: Duration = Duration::from_secs(30);
 
@@ -1203,18 +1210,18 @@ mod tests {
         document: &[u8],
         opened: &mut Option<std::sync::Arc<shukuzo_store::Store>>,
         tasks: &mut Option<sc_service::TaskManager>,
-        startup: &super::Startup,
+        startup: &crate::Startup,
     ) -> Result<
         (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
-        super::CommandError,
+        crate::CommandError,
     > {
         crate::serve(config, run, Vec::from(document), opened, tasks, startup).await
     }
 
-    fn startup() -> super::Startup {
-        super::Startup {
+    fn startup() -> crate::Startup {
+        crate::Startup {
             started: service::Moment::now(),
-            randomness: RANDOMNESS,
+            randomness: testing::RANDOMNESS,
             rpc_clock: || tokio::time::Instant::now().into_std(),
             filter_seed: [7, 19],
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -1335,7 +1342,7 @@ mod tests {
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
-            &RANDOMNESS,
+            &testing::RANDOMNESS,
         )
         .unwrap();
         let closed = store.closed();
@@ -1401,10 +1408,10 @@ mod tests {
         assert!(created);
         assert!(first_cached);
         let store_directory = service::store_directory(&data);
-        assert_eq!(store_identity(&store_directory), RANDOMNESS.identity);
+        assert_eq!(store_identity(&store_directory), testing::RANDOMNESS.identity);
 
         let (_, config) = startup_service(&chain_path, directory.path(), &key);
-        let mut randomness = RANDOMNESS;
+        let mut randomness = testing::RANDOMNESS;
         randomness.identity[0] = !randomness.identity[0];
         let (manager, store, shutdown) = tokio::time::timeout(
             ANSWER,
@@ -1414,7 +1421,7 @@ mod tests {
                 &document,
                 &mut opened,
                 &mut tasks,
-                &super::Startup { randomness, ..startup() },
+                &crate::Startup { randomness, ..startup() },
             ),
         )
         .await
@@ -1424,7 +1431,7 @@ mod tests {
         stop_service(manager, store, shutdown).await;
         assert_eq!(fs::read(&key).unwrap(), key_bytes);
         assert!(cached);
-        assert_eq!(store_identity(&store_directory), RANDOMNESS.identity);
+        assert_eq!(store_identity(&store_directory), testing::RANDOMNESS.identity);
     }
 
     fn store_identity(directory: &std::path::Path) -> [u8; 32] {
@@ -1483,7 +1490,7 @@ mod tests {
                         budgets,
                     },
                     None,
-                    &RANDOMNESS,
+                    &testing::RANDOMNESS,
                 )
                 .unwrap();
                 let closed = store.closed();
@@ -1515,7 +1522,7 @@ mod tests {
                         budgets,
                     },
                     None,
-                    &RANDOMNESS,
+                    &testing::RANDOMNESS,
                 );
                 let Err(error) = reopen else { panic!("opened the incompatible authority state") };
                 assert_eq!(error.to_string(), expected);
@@ -1571,26 +1578,26 @@ mod tests {
         let bad_uri = "http://[invalid".parse::<tonic::codegen::http::Uri>().unwrap_err();
         let bad_utf8 = core::str::from_utf8(Vec::from([0xFF_u8]).as_slice()).unwrap_err();
         let errors = [
-            super::CommandError::Io(std::io::Error::other("broken pipe")),
-            super::CommandError::Join(join),
-            super::CommandError::InvalidUri(bad_uri),
-            super::CommandError::MalformedSchema(arrow::error::ArrowError::ComputeError(
+            crate::CommandError::Io(std::io::Error::other("broken pipe")),
+            crate::CommandError::Join(join),
+            crate::CommandError::InvalidUri(bad_uri),
+            crate::CommandError::MalformedSchema(arrow::error::ArrowError::ComputeError(
                 String::from("bad schema"),
             )),
-            super::CommandError::MalformedStatus(bad_utf8),
-            super::CommandError::Output(cli::output::OutputError::Create {
+            crate::CommandError::MalformedStatus(bad_utf8),
+            crate::CommandError::Output(cli::output::OutputError::Create {
                 directory: std::path::PathBuf::from("/x"),
                 source: std::io::Error::other("denied"),
             }),
-            super::CommandError::Proof(cli::proof::ProofError::Open {
+            crate::CommandError::Proof(cli::proof::ProofError::Open {
                 path: std::path::PathBuf::from("/p"),
                 source: std::io::Error::other("missing"),
             }),
-            super::CommandError::Store(Box::new(shukuzo_store::StoreError::Read(
+            crate::CommandError::Store(Box::new(shukuzo_store::StoreError::Read(
                 std::io::Error::other("disk"),
             ))),
-            super::CommandError::Listen(Box::new(std::io::Error::other("bind refused"))),
-            super::CommandError::Logging(cli::logging::LoggingError::InvalidDirective {
+            crate::CommandError::Listen(Box::new(std::io::Error::other("bind refused"))),
+            crate::CommandError::Logging(cli::logging::LoggingError::InvalidDirective {
                 directive: Box::from("shukuzo["),
                 source: "shukuzo[".parse::<tracing_subscriber::filter::Directive>().unwrap_err(),
             }),
@@ -1614,14 +1621,14 @@ mod tests {
 
     #[test]
     fn flight_refusal_reports_its_message_without_tonic_wrapper() {
-        let refusal = super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(
+        let refusal = crate::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(
             tonic::Status::invalid_argument("table 'missing' not found"),
         )));
         assert_eq!(shukuzo_core::error::report(&refusal), "table 'missing' not found");
         let mut status = tonic::Status::unknown("transport error");
         let _ = status.set_source(std::sync::Arc::new(std::io::Error::other("connection reset")));
         let transport =
-            super::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(status)));
+            crate::CommandError::from(arrow_flight::error::FlightError::Tonic(Box::new(status)));
         assert_eq!(
             shukuzo_core::error::report(&transport),
             "the node closed the connection before the answer ended."

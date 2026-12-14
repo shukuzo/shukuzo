@@ -1,19 +1,19 @@
 //! Verifying a state proof response against a finalized header: the SDK's read proof of the keys
 //! the committed Finney slice's second block writes, over the slice's first state.
 
-use crate::generated;
 use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use shukuzo_core::memory::Budget;
 use shukuzo_store::chain::Request;
 use shukuzo_store::{Store, verify};
 use shukuzo_test_support::slice;
-use shukuzo_test_utils::bench::bench;
-use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::generated;
 
 pub(crate) fn run() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -42,7 +42,7 @@ pub(crate) fn run() {
         .unwrap();
 
     let mut db = MemoryDB::<BlakeTwo256>::default();
-    let mut root = H256::default();
+    let mut root = sp_core::H256::default();
     {
         let mut trie = TrieDBMutBuilder::<LayoutV1<BlakeTwo256>>::new(&mut db, &mut root).build();
         for (key, value) in &slice.state[&None] {
@@ -55,7 +55,7 @@ pub(crate) fn run() {
         sp_state_machine::prove_read(TrieBackendBuilder::new(db, root).build(), &keys).unwrap();
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
 
-    bench("verify a state proof", 500, || {
+    shukuzo_test_utils::bench::bench("verify a state proof", 500, || {
         verify::read::read(&finalized, None, &proof, &keys, &budget).unwrap()
     });
 }

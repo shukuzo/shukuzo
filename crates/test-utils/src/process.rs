@@ -2,6 +2,8 @@ use core::time::Duration;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -133,7 +135,6 @@ pub fn output(
     };
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt as _;
         let group = match inherited_group() {
             Some(group) => group.get().try_into().expect("the test group fits a PID"),
             None => 0,
@@ -196,22 +197,22 @@ pub fn collected(
     };
     stdout.rewind()?;
     stderr.rewind()?;
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let out_len = stdout.metadata()?.len();
-    let err_len = stderr.metadata()?.len();
-    let _ = stdout.take(out_len).read_to_end(&mut out)?;
-    let _ = stderr.take(err_len).read_to_end(&mut err)?;
+    let mut output = Vec::new();
+    let mut errors = Vec::new();
+    let output_len = stdout.metadata()?.len();
+    let errors_len = stderr.metadata()?.len();
+    let _ = stdout.take(output_len).read_to_end(&mut output)?;
+    let _ = stderr.take(errors_len).read_to_end(&mut errors)?;
     let status = match result {
         Ok(status) => status,
         Err(status) => panic!(
             "timed out waiting until {what} after {:?} (bound {limit:?}); last state: process {id} stopped with {status}; {} stdout bytes, {} stderr bytes\nstdout:\n{}\nstderr:\n{}",
             started.elapsed(),
-            out.len(),
-            err.len(),
-            String::from_utf8_lossy(&out),
-            String::from_utf8_lossy(&err),
+            output.len(),
+            errors.len(),
+            String::from_utf8_lossy(&output),
+            String::from_utf8_lossy(&errors),
         ),
     };
-    Ok(Output { status, stdout: out, stderr: err })
+    Ok(Output { status, stdout: output, stderr: errors })
 }

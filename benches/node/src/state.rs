@@ -1,6 +1,6 @@
 //! State pages answered by the SDK's handler, beside its collection calls, the same handler
 //! over the SDK's in-memory backend, and protobuf encoding of the same response.
-use crate::network;
+use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{BlockBackend, CompactProof, ProofProvider};
@@ -10,11 +10,11 @@ use sc_network::{Litep2pNetworkBackend, PeerId};
 use sc_network_sync::state_request_handler::StateRequestHandler;
 use sc_network_sync::{StateRequest, StateResponse};
 use shukuzo_core::block::Block;
-use shukuzo_test_utils::bench::bench;
-use sp_storage::well_known_keys::CODE;
-use std::sync::Arc;
+use shukuzo_test_utils::bench;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
+
+use crate::network;
 
 // reason: the SDK state handler's response limit is private; collection uses the same limit.
 const RESPONSE_BYTES: usize = 2 << 20;
@@ -45,7 +45,7 @@ pub(crate) fn run() {
             let cursor = if count == network::KEYS + 1 {
                 Vec::new()
             } else if count == network::KEYS {
-                vec![CODE.to_vec()]
+                vec![sp_storage::well_known_keys::CODE.to_vec()]
             } else {
                 vec![network::key(network::KEYS - count - 1)]
             };
@@ -112,24 +112,31 @@ pub(crate) fn run() {
                     assert_eq!(direct.encode(), response.proof);
                 }
                 let name = format!("state request of {count} keys {proof} {place}");
-                bench(&name, 100, || answer(&payload));
-                bench(&format!("SDK memory {name}"), 100, || memory_answer(&payload));
+                bench::bench(&name, 100, || answer(&payload));
+                bench::bench(&format!("SDK memory {name}"), 100, || memory_answer(&payload));
                 if no_proof {
-                    bench(
+                    bench::bench(
                         &format!("collect {count} state keys without proof {place}"),
                         100,
                         || built.client.storage_collection(hash, &cursor, RESPONSE_BYTES).unwrap(),
                     );
-                    bench(
+                    bench::bench(
                         &format!("SDK memory collect {count} state keys without proof {place}"),
                         100,
                         || built.memory.storage_collection(hash, &cursor, RESPONSE_BYTES).unwrap(),
                     );
                 } else {
-                    bench(&format!("collect {count} state keys with proof {place}"), 100, || {
-                        built.client.read_proof_collection(hash, &cursor, RESPONSE_BYTES).unwrap()
-                    });
-                    bench(
+                    bench::bench(
+                        &format!("collect {count} state keys with proof {place}"),
+                        100,
+                        || {
+                            built
+                                .client
+                                .read_proof_collection(hash, &cursor, RESPONSE_BYTES)
+                                .unwrap()
+                        },
+                    );
+                    bench::bench(
                         &format!("SDK memory collect {count} state keys with proof {place}"),
                         100,
                         || {
@@ -140,7 +147,7 @@ pub(crate) fn run() {
                         },
                     );
                 }
-                bench(&format!("protobuf {name}"), 100, || {
+                bench::bench(&format!("protobuf {name}"), 100, || {
                     prost_sdk::Message::encode_to_vec(&response)
                 });
             }

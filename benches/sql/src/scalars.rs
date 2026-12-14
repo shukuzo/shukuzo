@@ -4,13 +4,12 @@
 //! its declaration owner, runtime, engine template and statement strings are shared. A stream
 //! preparation includes physical planning. With no relation input, storage place is immaterial.
 //! The engine template keeps the upstream scalar functions SQL's information schema declares.
-use crate::{functions, query, small};
-
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt as _;
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
+
+use crate::{functions, query, small};
 
 const ITERATIONS: u32 = 50;
 
@@ -49,15 +48,25 @@ pub(crate) fn run() {
         assert_eq!(batches[0].num_rows(), 1);
         assert_eq!(batches[0].num_columns(), expressions);
         assert_eq!(batches[0].columns(), expected[0].columns());
-        bench(&format!("plan {expressions} scalar expressions to a stream"), ITERATIONS, || {
-            plan(&sql)
-        });
-        bench(&format!("prepare {expressions} expressions with DataFusion"), ITERATIONS, || {
-            engine_plan(&sql)
-        });
-        bench(&format!("answer {expressions} scalar expressions"), ITERATIONS, || answer(&sql));
-        bench(&format!("evaluate {expressions} expressions with DataFusion"), ITERATIONS, || {
-            engine_answer(&sql)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("plan {expressions} scalar expressions to a stream"),
+            ITERATIONS,
+            || plan(&sql),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("prepare {expressions} expressions with DataFusion"),
+            ITERATIONS,
+            || engine_plan(&sql),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("answer {expressions} scalar expressions"),
+            ITERATIONS,
+            || answer(&sql),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("evaluate {expressions} expressions with DataFusion"),
+            ITERATIONS,
+            || engine_answer(&sql),
+        );
     }
 }

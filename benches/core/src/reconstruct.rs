@@ -1,6 +1,7 @@
 //! Recorded event reconstruction from Arrow beside the codec and opaque event validation.
 
-use crate::events::{self, Phase, Record};
+use std::sync::Arc;
+
 use arrow::array::{
     Array, BinaryArray, BooleanArray, FixedSizeBinaryArray, ListArray, StringViewArray,
     StructArray, UInt8Array, UInt32Array,
@@ -9,20 +10,19 @@ use arrow::datatypes::{DataType, Field};
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use scale_decode::visitor::{IgnoreVisitor, decode_with_visitor};
+use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeDef};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
-use std::sync::Arc;
+
+use crate::events::{self, Phase, Record};
 
 const WORK: usize = 1024;
 
 pub(crate) fn run() {
-    let bytes = protected("shapes/finney/metadata.scale");
+    let bytes = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&bytes);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
@@ -37,8 +37,10 @@ pub(crate) fn run() {
     ];
     let event_id = native.outer_enums.event_enum_ty.id;
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
-        let block: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+        let block: serde_json::Value = serde_json::from_slice(
+            &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
+        )
+        .unwrap();
         let bytes = hex::decode(block["events"].as_str().unwrap()).unwrap();
         let mut input = bytes.as_slice();
         let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
@@ -86,17 +88,25 @@ pub(crate) fn run() {
                     expected.iter().map(Vec::len).sum::<usize>()
                 );
                 let iterations = (WORK / count) as u32;
-                bench(&format!("encode {name} with a bound program"), iterations, ours);
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode {name} with a bound program"),
+                    iterations,
+                    ours,
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("encode {name} with a bound codec and scale-decode"),
                     iterations,
                     direct,
                 );
-                bench(&format!("bind and encode {name}"), iterations, || {
-                    let bound = encode::rows(schema, 0, column.as_ref()).unwrap();
-                    (0..column.len()).map(|row| bound.row(row).unwrap()).collect::<Vec<_>>()
-                });
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("bind and encode {name}"),
+                    iterations,
+                    || {
+                        let bound = encode::rows(schema, 0, column.as_ref()).unwrap();
+                        (0..column.len()).map(|row| bound.row(row).unwrap()).collect::<Vec<_>>()
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("bind and encode {name} with the codec and scale-decode"),
                     iterations,
                     || {
@@ -200,8 +210,13 @@ impl<'a> Native<'a> {
         require(identities.value(row) == self.identity, "metadata identity")?;
         let bytes = encoded.value(row);
         let mut input = bytes;
-        decode_with_visitor(&mut input, self.event_id, self.registry, IgnoreVisitor::new())
-            .map_err(|_| "event bytes")?;
+        scale_decode::visitor::decode_with_visitor(
+            &mut input,
+            self.event_id,
+            self.registry,
+            IgnoreVisitor::new(),
+        )
+        .map_err(|_| "event bytes")?;
         require(input.is_empty(), "event trailing bytes")?;
         let TypeDef::Variant(pallets) = &self.registry.resolve(self.event_id).unwrap().type_def
         else {

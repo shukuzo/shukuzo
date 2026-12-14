@@ -1,18 +1,6 @@
-use crate::setup;
-use crate::setup::store_directory;
-use shukuzo_test_utils::wait;
-
 mod output;
 
 use core::time::Duration;
-use shukuzo_core::block::Header;
-use shukuzo_store::{ErrorKind, file};
-use shukuzo_test_support::spec;
-use sp_core::H256;
-use sp_runtime::generic::BlockId;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::Backend as _;
-use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
@@ -20,6 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, mpsc};
 use std::{fs, thread};
+
+use shukuzo_core::block::Header;
+use shukuzo_store::{ErrorKind, file};
+use shukuzo_test_support::spec;
+use shukuzo_test_utils::wait;
+use sp_core::H256;
+use sp_runtime::generic::BlockId;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_state_machine::Backend as _;
+use sp_storage::well_known_keys;
+
+use crate::setup;
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shukuzo"));
@@ -104,11 +104,11 @@ fn binary_commands() {
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("store");
     let (store, _) = setup::native(&base, 29, 31, |base, document| {
-        setup::store(&store_directory(base, document), document, 32)
+        setup::store(&setup::store_directory(base, document), document, 32)
     });
     drop(store);
     {
-        let store = setup::store(&store_directory(&base, &document), &document, 32);
+        let store = setup::store(&setup::store_directory(&base, &document), &document, 32);
         assert_eq!(store.head(), Some((31, headers[2].hash())));
         assert!(store.boundary().unwrap().is_none());
         for block in &headers {
@@ -256,7 +256,8 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     let base = directory.path().join("base");
     let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
     let [_, flight] = announced(&lines);
-    let (out, err) = (directory.path().join("stdout"), directory.path().join("stderr"));
+    let stdout = directory.path().join("stdout");
+    let stderr = directory.path().join("stderr");
     // reason: the endless query is killed and reaped if an assertion below fails.
     let mut query = Running::new(
         command(&[
@@ -266,28 +267,28 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
             "SELECT value FROM generate_series(1, 100000000000) AS t(value)",
         ])
         .stdin(Stdio::null())
-        .stdout(fs::File::create(&out).unwrap())
-        .stderr(fs::File::create(&err).unwrap())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap(),
     );
     wait::until(
         "the answer streams",
         Duration::from_secs(30),
-        || format!("no rows in {}", out.display()),
+        || format!("no rows in {}", stdout.display()),
         || {
             assert!(
                 query.0.as_mut().unwrap().try_wait().unwrap().is_none(),
                 "query ended before its answer streamed"
             );
-            fs::metadata(&out).unwrap().len() > 0
+            fs::metadata(&stdout).unwrap().len() > 0
         },
     );
     assert!(!node.stop("-KILL", wait::STOP).success());
     let status = wait::exit(query.0.as_mut().unwrap(), wait::STOP);
     query.0 = None;
     assert_eq!(status.code(), Some(1));
-    let stderr = fs::read_to_string(&err).unwrap();
+    let stderr = fs::read_to_string(stderr).unwrap();
     assert!(
         stderr.contains(
             "Failed error=\"the node closed the connection before the answer ended.\" status=1"
@@ -305,14 +306,15 @@ fn a_shell_statement_after_its_node_stops_names_the_address() {
     let base = directory.path().join("base");
     let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
     let [_, flight] = announced(&lines);
-    let (out, err) = (directory.path().join("stdout"), directory.path().join("stderr"));
+    let stdout = directory.path().join("stdout");
+    let stderr = directory.path().join("stderr");
     // reason: the shell is killed and reaped if an assertion below fails.
     let mut shell = Running::new(
         command(&["query", "--connect", &flight])
             .env("TERM", "dumb")
             .stdin(Stdio::piped())
-            .stdout(fs::File::create(&out).unwrap())
-            .stderr(fs::File::create(&err).unwrap())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -321,8 +323,8 @@ fn a_shell_statement_after_its_node_stops_names_the_address() {
     wait::until(
         "the first statement's table ends",
         wait::START,
-        || format!("no footer in {}", out.display()),
-        || footers(&fs::read_to_string(&out).unwrap()).len() == 1,
+        || format!("no footer in {}", stdout.display()),
+        || footers(&fs::read_to_string(&stdout).unwrap()).len() == 1,
     );
     assert!(node.stop("-INT", wait::STOP).success());
     input.write_all(b"SELECT 2;\n").unwrap();
@@ -332,27 +334,28 @@ fn a_shell_statement_after_its_node_stops_names_the_address() {
     assert!(status.success());
     let address = flight.strip_prefix("http://").unwrap();
     assert_eq!(
-        fs::read_to_string(&err).unwrap(),
+        fs::read_to_string(stderr).unwrap(),
         format!("no node answers at {address}. Start the node, or name another with --connect.\n")
     );
 }
+
+const ACCEPT: Duration = Duration::from_secs(5);
+/// A limit below what any store needs beside the node's other descriptors.
+const REFUSED: u32 = 96;
+/// Descriptors above the refusal's figure, so the node starts and the held connections fill
+/// the rest.
+const SPARE: u32 = 32;
+const _: () = assert!(ACCEPT.as_secs() < wait::ANSWER.as_secs());
 
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
 /// the start and names the limit it needs; at that limit, WebSocket sessions that use up every
 /// descriptor fail later accepts without ending the service.
 #[test]
 fn accept_errors_do_not_end_service() {
-    const ACCEPT: Duration = Duration::from_secs(5);
-    /// A limit below what any store needs beside the node's other descriptors.
-    const REFUSED: u32 = 96;
-    /// Descriptors above the refusal's figure, so the node starts and the held connections fill
-    /// the rest.
-    const SPARE: u32 = 32;
-    const _: () = assert!(ACCEPT.as_secs() < wait::ANSWER.as_secs());
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("store");
     let (store, generated) = setup::native(&base, 29, 31, |base, document| {
-        setup::store(&store_directory(base, document), document, 32)
+        setup::store(&setup::store_directory(base, document), document, 32)
     });
     let document = &generated.document;
     let chain = directory.path().join("chain.json");
@@ -458,7 +461,7 @@ fn read_only_commands_create_nothing() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("absent");
-    let expected_store = store_directory(&base, &document);
+    let expected_store = setup::store_directory(&base, &document);
     let missing_store = format!(
         "no store at {}; pass the --base-path and --chain the node runs with",
         expected_store.display()
@@ -508,8 +511,10 @@ fn a_refused_pruning_change_writes_no_executor_cache() {
     drop(store);
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &generated.document).unwrap();
-    let executor =
-        Path::new(&store_directory(&base, &generated.document)).parent().unwrap().join("executor");
+    let executor = Path::new(&setup::store_directory(&base, &generated.document))
+        .parent()
+        .unwrap()
+        .join("executor");
     assert!(!executor.exists());
     let output = collected(
         &mut command(&[
@@ -539,7 +544,7 @@ fn readers_use_the_recorded_blocks_per_file_without_a_flag() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("store");
     let (store, generated) = setup::native(&base, 61, 95, |base, document| {
-        setup::store(&store_directory(base, document), document, 64)
+        setup::store(&setup::store_directory(base, document), document, 64)
     });
     let blocks_per_file = store.chain().blocks_per_file();
     assert_eq!(blocks_per_file, 64);
@@ -625,7 +630,7 @@ fn interrupts_fail_and_recover() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("store");
     let (store, generated) = setup::native(&base, 29, 31, |base, document| {
-        setup::store(&store_directory(base, document), document, 32)
+        setup::store(&setup::store_directory(base, document), document, 32)
     });
     let document = &generated.document;
     let chain = directory.path().join("chain.json");
@@ -692,22 +697,19 @@ fn interrupts_fail_and_recover() {
 
 /// A chain finalized from genesis whose genesis holds only Subtensor's spec-447 code, a recorded
 /// Finney vector, whose metadata declares its runtime APIs, and its genesis hash.
-fn executing_chain() -> (Vec<u8>, H256) {
-    static CHAIN: std::sync::LazyLock<(Vec<u8>, H256)> = std::sync::LazyLock::new(|| {
-        let (code, version, root) = crate::support::subtensor();
-        let top = vec![(CODE.to_vec(), code.clone())];
-        let genesis = Header {
-            number: 0,
-            parent_hash: H256::zero(),
-            state_root: *root,
-            extrinsics_root: BlakeTwo256::trie_root(Vec::new(), *version),
-            digest: Default::default(),
-        };
-        let document = spec::document("executing", top, &[spec::fork(0, (genesis.hash(), 0))]);
-        (serde_json::to_vec(&document).unwrap(), genesis.hash())
-    });
-    CHAIN.clone()
-}
+static EXECUTING_CHAIN: std::sync::LazyLock<(Vec<u8>, H256)> = std::sync::LazyLock::new(|| {
+    let (code, version, root) = crate::support::subtensor();
+    let top = vec![(well_known_keys::CODE.to_vec(), code.clone())];
+    let genesis = Header {
+        number: 0,
+        parent_hash: H256::zero(),
+        state_root: *root,
+        extrinsics_root: BlakeTwo256::trie_root(Vec::new(), *version),
+        digest: Default::default(),
+    };
+    let document = spec::document("executing", top, &[spec::fork(0, (genesis.hash(), 0))]);
+    (serde_json::to_vec(&document).unwrap(), genesis.hash())
+});
 
 /// A running service command, killed when dropped unless `stop` reaped it, so a failing test
 /// leaves no process.
@@ -744,10 +746,6 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn new(child: Child) -> Self {
-        Self(Some(child), None)
-    }
-
     /// The process's id.
     pub(crate) fn id(&self) -> u32 {
         self.0.as_ref().unwrap().id()
@@ -768,6 +766,10 @@ impl Running {
             wait::joined("the stopped process's log reader ends", reader).unwrap();
         }
         status
+    }
+
+    fn new(child: Child) -> Self {
+        Self(Some(child), None)
     }
 }
 
@@ -1039,8 +1041,8 @@ fn bind_errors_name_the_listener() {
     }
 }
 
-/// The running node owns its P2P port exclusively despite litep2p's SO_REUSEPORT.
-/// After it stops, TIME_WAIT must not prevent an immediate restart on that port.
+/// The running node owns its P2P port exclusively despite litep2p's `SO_REUSEPORT`.
+/// After it stops, `TIME_WAIT` must not prevent an immediate restart on that port.
 #[test]
 fn a_restart_within_a_second_binds_its_p2p_port() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1165,7 +1167,7 @@ fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
     let window = store.window();
     assert_eq!((window.start, window.head), (8096, Some(8196)));
     let first = generated.headers[1].hash();
-    let expected = store.value(&first, CODE).unwrap();
+    let expected = store.value(&first, well_known_keys::CODE).unwrap();
     assert!(expected.is_some());
     drop(store);
 
@@ -1173,8 +1175,10 @@ fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
     fs::write(&chain, &generated.document).unwrap();
     let key = directory.path().join("bad-key");
     fs::write(&key, [0]).unwrap();
-    let executor =
-        Path::new(&store_directory(&base, &generated.document)).parent().unwrap().join("executor");
+    let executor = Path::new(&setup::store_directory(&base, &generated.document))
+        .parent()
+        .unwrap()
+        .join("executor");
     assert!(!executor.exists());
     let stderr = directory.path().join("stderr");
     let mut child = command(&[
@@ -1202,17 +1206,19 @@ fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
     assert!(stderr.contains("Ed25519 secret key"), "{stderr}");
     assert!(!executor.exists(), "{stderr}");
 
-    let store = setup::store(&store_directory(&base, &generated.document), &generated.document, 32);
+    let store =
+        setup::store(&setup::store_directory(&base, &generated.document), &generated.document, 32);
     assert_eq!(store.pruning().states.unwrap().get(), 101);
     assert_eq!(store.window(), window);
-    assert_eq!(store.value(&first, CODE).unwrap(), expected);
+    assert_eq!(store.value(&first, well_known_keys::CODE).unwrap(), expected);
 }
 
 /// A store of `document` under `base` that keeps 101 states and 101 bodies.
 fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
-    fs::create_dir_all(Path::new(&store_directory(base, document)).parent().unwrap()).unwrap();
+    fs::create_dir_all(Path::new(&setup::store_directory(base, document)).parent().unwrap())
+        .unwrap();
     shukuzo_store::testing::open(
-        &store_directory(base, document),
+        &setup::store_directory(base, document),
         setup::chain(document, 32),
         Some(shukuzo_store::pruning::Pruning {
             states: core::num::NonZeroU32::new(101),
@@ -1258,7 +1264,7 @@ fn check_store_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
             let chain = directory.path().join("chain.json");
             fs::write(&chain, &document).unwrap();
             let base = directory.path().join("base");
-            let path = store_directory(&base, &document);
+            let path = setup::store_directory(&base, &document);
             let store = setup::store(&path, &document, 32);
             let closed = store.closed();
             drop(store);
@@ -1366,7 +1372,7 @@ fn damaged_checkpoint() -> (shukuzo_test_utils::directory::Scratch, PathBuf, Pat
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("base");
-    let path = store_directory(&base, &document);
+    let path = setup::store_directory(&base, &document);
     let store = setup::store(&path, &document, 32);
     let closed = store.closed();
     drop(store);
@@ -1458,7 +1464,7 @@ fn admission_refuses_links_in_execution_paths() {
     ] {
         let fixture = tempfile::tempdir_in(directory.path()).unwrap();
         let base = fixture.path();
-        let path = store_directory(base, &document);
+        let path = setup::store_directory(base, &document);
         let store = setup::store(&path, &document, 32);
         let closed = store.closed();
         drop(store);
@@ -1498,7 +1504,7 @@ fn check_store_command_checks_pages_offline() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("base");
-    let path = store_directory(&base, &document);
+    let path = setup::store_directory(&base, &document);
     let args =
         ["check-store", "--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()];
     let store = setup::store(&path, &document, 32);
@@ -1521,7 +1527,7 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("base");
     let (store, generated) = setup::native(&base, 29, 31, |base, document| {
-        setup::store(&store_directory(base, document), document, 32)
+        setup::store(&setup::store_directory(base, document), document, 32)
     });
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Item");
     let expected = store.state().unwrap().storage(&key).unwrap();
@@ -1531,7 +1537,7 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
     fs::write(&chain, &generated.document).unwrap();
     let backup = directory.path().join("backup");
     shukuzo_test_utils::directory::copy(&base, &backup);
-    let backup_store = store_directory(&backup, &generated.document);
+    let backup_store = setup::store_directory(&backup, &generated.document);
     let hashes = ["store.redb", "state.redb"]
         .map(|name| sp_crypto_hashing::blake2_256(&fs::read(backup_store.join(name)).unwrap()));
     let working = directory.path().join("working");
@@ -1542,12 +1548,19 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
     let mut args: Vec<_> = example
         .split_whitespace()
         .skip(1)
-        .map(|arg| if arg == "WORKING_BASE" { working.to_str().unwrap() } else { arg })
+        .map(
+            |argument| {
+                if argument == "WORKING_BASE" { working.to_str().unwrap() } else { argument }
+            },
+        )
         .collect();
     args.extend(["--chain", chain.to_str().unwrap()]);
     assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
-    let restored =
-        setup::store(&store_directory(&working, &generated.document), &generated.document, 32);
+    let restored = setup::store(
+        &setup::store_directory(&working, &generated.document),
+        &generated.document,
+        32,
+    );
     assert_eq!(restored.head(), head);
     assert_eq!(restored.state().unwrap().storage(&key).unwrap(), expected);
     for (name, hash) in ["store.redb", "state.redb"].into_iter().zip(hashes) {

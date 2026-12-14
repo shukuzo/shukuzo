@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use nix::sys::stat::Mode;
+
 /// A test's scratch directory in the platform's temporary directory, removed when dropped.
 pub struct Scratch {
-    /// Removes the directory when the scratch drops.
-    _directory: tempfile::TempDir,
+    #[expect(dead_code, reason = "dropping the temporary directory removes the scratch files")]
+    directory: tempfile::TempDir,
     /// The directory's canonical path, as a store names its own directory, so a path a test
     /// joins to it names a file as the store does; macOS reaches its temporary directory
     /// through the link `/var`.
@@ -35,13 +38,12 @@ pub fn scratch() -> Scratch {
         .tempdir()
         .expect("create scratch");
     let path = fs::canonicalize(directory.path()).expect("the scratch directory exists");
-    Scratch { _directory: directory, path }
+    Scratch { directory, path }
 }
 
 /// Makes a FIFO at `path` that only its owner reads and writes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn fifo(path: &Path) {
-    use nix::sys::stat::Mode;
     nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).expect("make FIFO");
 }
 

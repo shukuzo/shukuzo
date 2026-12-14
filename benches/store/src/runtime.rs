@@ -4,13 +4,13 @@
 //! finalized as GRANDPA finalizes a followed block, read for the main-trie keys the next block
 //! writes, one key per call.
 
-use crate::slice;
+use std::sync::Arc;
 
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_store::prepare;
-use shukuzo_test_utils::bench::bench;
 use sp_state_machine::Backend as _;
-use std::sync::Arc;
+
+use crate::slice;
 
 /// The followed blocks below the read state: fewer than the store holds before closing must run.
 pub(crate) const FOLLOWED: usize = 40;
@@ -33,15 +33,15 @@ pub(crate) fn run() {
         deep.changes[FOLLOWED][&None].iter().map(|(key, _)| key.as_slice()).collect();
     let calls = u32::try_from(keys.len()).unwrap();
     let mut read = keys.iter().cycle();
-    bench("read a storage value as the runtime does", calls, || {
+    shukuzo_test_utils::bench::bench("read a storage value as the runtime does", calls, || {
         state.storage(read.next().unwrap()).unwrap()
     });
     let mut step = keys.iter().cycle();
-    bench("step to the next key as the runtime does", calls, || {
+    shukuzo_test_utils::bench::bench("step to the next key as the runtime does", calls, || {
         state.next_storage_key(step.next().unwrap()).unwrap()
     });
     let mut at = keys[0].to_vec();
-    bench("step through the keys as the runtime does", calls, || {
+    shukuzo_test_utils::bench::bench("step through the keys as the runtime does", calls, || {
         // reason: past the last key the walk starts again at the first.
         at = match state.next_storage_key(&at).unwrap() {
             Some(next) => next,

@@ -6,8 +6,6 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, RecvTimeoutError};
 
-use crate::process::{INTERVAL, PROGRESS};
-
 /// The existing bound for each server-announcement line.
 pub const START: Duration = Duration::from_secs(120);
 
@@ -33,11 +31,6 @@ impl Deadline {
 
     pub fn remaining(&self) -> Duration {
         self.limit.saturating_sub(self.elapsed())
-    }
-
-    #[expect(clippy::disallowed_methods, reason = "this helper owns the wait's clock")]
-    fn elapsed(&self) -> Duration {
-        self.started.elapsed()
     }
 
     pub fn read<D: Fn() -> String>(
@@ -104,6 +97,11 @@ impl Deadline {
         }
         Ok(())
     }
+
+    #[expect(clippy::disallowed_methods, reason = "this helper owns the wait's clock")]
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
 }
 
 /// Uses the channel's timed receive, with one deadline for the whole awaited condition.
@@ -131,7 +129,7 @@ pub fn received<T, D: Fn() -> String>(
 }
 
 pub fn receive<T>(what: &str, receiver: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
-    let deadline = Deadline::new(PROGRESS);
+    let deadline = Deadline::new(crate::process::PROGRESS);
     let result = receiver.recv_timeout(deadline.remaining());
     assert!(
         !matches!(result, Err(RecvTimeoutError::Timeout)),
@@ -143,7 +141,7 @@ pub fn receive<T>(what: &str, receiver: &mpsc::Receiver<T>) -> Result<T, mpsc::R
 }
 
 pub fn drained<T>(what: &str, receiver: &mpsc::Receiver<T>) -> Vec<T> {
-    let deadline = Deadline::new(PROGRESS);
+    let deadline = Deadline::new(crate::process::PROGRESS);
     let mut values = Vec::new();
     loop {
         let remaining = deadline.remaining();
@@ -185,7 +183,7 @@ impl Barrier {
     }
 
     pub fn wait(&self) {
-        self.wait_until(PROGRESS);
+        self.wait_until(crate::process::PROGRESS);
     }
 
     fn wait_until(&self, limit: Duration) {
@@ -319,8 +317,14 @@ pub async fn value<T, D: Fn() -> String, F: Future<Output = String>, E: Future<O
 }
 
 pub async fn completed<T, E: Future<Output = T>>(what: &str, event: E) -> T {
-    value(what, PROGRESS, || String::from("no result received"), core::future::pending(), event)
-        .await
+    value(
+        what,
+        crate::process::PROGRESS,
+        || String::from("no result received"),
+        core::future::pending(),
+        event,
+    )
+    .await
 }
 
 pub fn block_on<T, E: Future<Output = T>>(what: &str, event: E) -> T {
@@ -333,7 +337,12 @@ pub fn block_on<T, E: Future<Output = T>>(what: &str, event: E) -> T {
 
 pub fn joined<T>(what: &str, thread: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
     // reason: std's thread handle has no timed join or completion notification.
-    until(what, PROGRESS, || String::from("the thread is still running"), || thread.is_finished());
+    until(
+        what,
+        crate::process::PROGRESS,
+        || String::from("the thread is still running"),
+        || thread.is_finished(),
+    );
     thread.join()
 }
 
@@ -360,7 +369,7 @@ pub fn until<D: Fn() -> String, R: FnMut() -> bool>(
             deadline.elapsed(),
             describe(),
         );
-        std::thread::sleep(INTERVAL.min(remaining));
+        std::thread::sleep(crate::process::INTERVAL.min(remaining));
     }
 }
 
@@ -375,7 +384,7 @@ pub async fn eventually<D: Fn() -> String, F: Future<Output = String>, R: AsyncF
 ) {
     value(what, limit, describe, failed, async {
         while !ready().await {
-            tokio::time::sleep(INTERVAL).await;
+            tokio::time::sleep(crate::process::INTERVAL).await;
         }
     })
     .await;

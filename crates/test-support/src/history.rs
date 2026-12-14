@@ -1,10 +1,12 @@
 //! Generated headers and state changes.
 
-use crate::spec::Header;
+use std::collections::{BTreeMap, BTreeSet};
+
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::spec::Header;
 
 /// A body of no extrinsics as the network encodes it: its extrinsic count, zero.
 pub fn empty_body() -> Vec<u8> {

@@ -1,15 +1,15 @@
-use crate::memory;
+use core::time::Duration;
+use std::sync::{Arc, Barrier};
 
 use arrow::array::RecordBatchReader;
-use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use core::time::Duration;
 use datafusion::common::{DataFusionError, ParamValues};
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::finality::Finalized;
-use std::sync::{Arc, Barrier};
 use tokio::runtime::Runtime;
+
+use crate::memory;
 
 pub(crate) type Reader = Box<dyn RecordBatchReader + Send>;
 
@@ -94,7 +94,7 @@ pub(crate) fn batch(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str
     let schema = reader.schema();
     let _entered = runtime.enter();
     let batches = drain(reader);
-    concat_batches(&schema, &batches).unwrap()
+    arrow::compute::concat_batches(&schema, &batches).unwrap()
 }
 
 pub(crate) fn rows(runtime: &Runtime, reader: Reader) -> usize {

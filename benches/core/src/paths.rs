@@ -1,11 +1,11 @@
 //! Field-path projection beside direct Arrow construction from selected declarations.
 //! Each nested path removes a sibling, so its depth changes the resulting field tree.
 
-use arrow::datatypes::{DataType, Field, FieldRef};
-use shukuzo_core::decode::select;
-use shukuzo_test_utils::bench::bench;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef};
+use shukuzo_core::decode;
 
 const CALLS: u32 = 256;
 
@@ -44,18 +44,28 @@ pub(crate) fn run() {
                         )))
                     }
                 };
-                let projected = select(&root, &paths).unwrap();
+                let projected = decode::select(&root, &paths).unwrap();
                 assert_eq!(projected, direct());
                 let name = format!("{selection} paths from {width} fields at depth {depth}");
-                bench(&format!("select {name}"), CALLS, || select(&root, &paths).unwrap());
-                bench(&format!("select {name} with arrow"), CALLS, direct);
+                shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
+                    decode::select(&root, &paths).unwrap()
+                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("select {name} with arrow"),
+                    CALLS,
+                    direct,
+                );
             }
             let whole = [&[][..]];
-            let selected = select(&root, &whole).unwrap();
+            let selected = decode::select(&root, &whole).unwrap();
             assert!(Arc::ptr_eq(&selected, &root));
             let name = format!("the whole root of {width} fields at depth {depth}");
-            bench(&format!("select {name}"), CALLS, || select(&root, &whole).unwrap());
-            bench(&format!("select {name} with arrow"), CALLS, || Arc::clone(&root));
+            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
+                decode::select(&root, &whole).unwrap()
+            });
+            shukuzo_test_utils::bench::bench(&format!("select {name} with arrow"), CALLS, || {
+                Arc::clone(&root)
+            });
         }
     }
 }

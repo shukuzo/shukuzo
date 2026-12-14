@@ -1,6 +1,7 @@
 //! The import owns its final root result while public runtime calls compute unrelated roots.
-use crate::node::{Mortal as _, run};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
 use sc_consensus::{
@@ -11,12 +12,14 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_node::service;
 use shukuzo_store::Store;
 use shukuzo_test_support::{history, runtime, spec};
-use sp_core::{H256, traits::CallContext};
+use sp_core::H256;
+use sp_core::traits::CallContext;
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
-use sp_storage::{StateVersion, well_known_keys::CODE};
-use std::sync::Arc;
+use sp_storage::{StateVersion, well_known_keys};
+
+use crate::node::Mortal as _;
 
 const MARKER: &[u8] = b"prepared";
 
@@ -59,11 +62,14 @@ fn code() -> Vec<u8> {
 
 fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, service::Service) {
     let code = code();
-    let root = BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1);
+    let root = BlakeTwo256::trie_root(
+        vec![(well_known_keys::CODE.to_vec(), code.clone())],
+        StateVersion::V1,
+    );
     let genesis = history::header(0, H256::zero(), root);
     let document = serde_json::to_vec(&spec::document(
         "prepared",
-        [(CODE.to_vec(), code)],
+        [(well_known_keys::CODE.to_vec(), code)],
         &[spec::fork(0, (genesis.hash(), 0))],
     ))
     .unwrap();
@@ -83,7 +89,7 @@ fn block(parent: &Header, number: u32, digest_bytes: usize) -> Block {
     let mut block = unrooted(parent.hash(), number, digest_bytes);
     let written = u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec();
     block.header.state_root = BlakeTwo256::trie_root(
-        vec![(CODE.to_vec(), code()), (MARKER.to_vec(), written)],
+        vec![(well_known_keys::CODE.to_vec(), code()), (MARKER.to_vec(), written)],
         StateVersion::V1,
     );
     block
@@ -153,7 +159,7 @@ async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<
 
 #[test]
 fn sibling_forks_keep_their_prepared_root_results() {
-    run(async {
+    crate::node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (_config, store, mut service) = start(directory.path());
         let parent = store.chain().genesis();
@@ -209,7 +215,7 @@ fn sibling_forks_keep_their_prepared_root_results() {
 
 #[test]
 fn refused_preparation_releases_root_result() {
-    run(async {
+    crate::node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (_config, store, mut service) = start(directory.path());
         let head = store.head();
@@ -254,7 +260,7 @@ fn refused_preparation_releases_root_result() {
 
 #[test]
 fn prepared_import_reexecutes_existing_block_without_commit_update() {
-    run(async {
+    crate::node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (_config, store, mut service) = start(directory.path());
         let parent = store.chain().genesis();
@@ -330,7 +336,7 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
 /// penalizing the peer (`chain_sync.rs:762-767`); import then goes on.
 #[test]
 fn a_branch_below_the_committed_head_is_missing_state() {
-    run(async {
+    crate::node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (_config, store, mut service) = start(directory.path());
         let import = service.parts.consensus.clone();

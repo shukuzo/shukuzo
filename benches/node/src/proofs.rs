@@ -1,16 +1,16 @@
-use crate::{calls, cases, network};
+use std::collections::HashMap;
 
 use jsonrpsee::rpc_params;
 use sc_client_api::ProofProvider as _;
 use sc_rpc_api::state::{ReadProof, StateApiServer as _};
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_trie::StorageProof;
-use std::collections::HashMap;
+
+use crate::{calls, cases, network};
 
 pub(crate) fn run() {
     calls::run(|calls| {
@@ -118,47 +118,71 @@ pub(crate) fn run() {
                 let local: ReadProof<H256> =
                     serde_json::from_value(response["result"].clone()).unwrap();
                 assert_eq!(local, answer);
-                bench(&format!("state_getReadProof of {shape} {place}"), 100, || {
-                    calls.call("state_getReadProof", rpc_params![&keys, hash])
-                });
-                bench(&format!("transportless read proof of {shape} {place}"), 100, || {
-                    calls.local(&request)
-                });
-                bench(&format!("SDK read proof of {shape} {place}"), 100, || {
-                    sdk.read_proof(keys.clone(), Some(hash)).unwrap()
-                });
-                bench(&format!("client read proof of {shape} {place}"), 100, || {
-                    calls
-                        .built
-                        .client
-                        .read_proof(hash, &mut keys.iter().map(|key| key.0.as_slice()))
+                shukuzo_test_utils::bench::bench(
+                    &format!("state_getReadProof of {shape} {place}"),
+                    100,
+                    || calls.call("state_getReadProof", rpc_params![&keys, hash]),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("transportless read proof of {shape} {place}"),
+                    100,
+                    || calls.local(&request),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK read proof of {shape} {place}"),
+                    100,
+                    || sdk.read_proof(keys.clone(), Some(hash)).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("client read proof of {shape} {place}"),
+                    100,
+                    || {
+                        calls
+                            .built
+                            .client
+                            .read_proof(hash, &mut keys.iter().map(|key| key.0.as_slice()))
+                            .unwrap()
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("captured read proof of {shape} {place}"),
+                    100,
+                    || {
+                        sp_state_machine::prove_read_on_trie_backend(
+                            state.as_trie_backend(),
+                            keys.iter().map(|key| &key.0),
+                        )
                         .unwrap()
-                });
-                bench(&format!("captured read proof of {shape} {place}"), 100, || {
-                    sp_state_machine::prove_read_on_trie_backend(
-                        state.as_trie_backend(),
-                        keys.iter().map(|key| &key.0),
-                    )
-                    .unwrap()
-                });
-                bench(&format!("SDK memory captured read proof of {shape} {place}"), 100, || {
-                    sp_state_machine::prove_read_on_trie_backend(
-                        memory_state.as_trie_backend(),
-                        keys.iter().map(|key| &key.0),
-                    )
-                    .unwrap()
-                });
-                bench(&format!("check read proof of {shape} {place}"), 100, || {
-                    sp_state_machine::read_proof_check::<BlakeTwo256, _>(
-                        header.state_root,
-                        proof.clone(),
-                        keys.iter().map(|key| &key.0),
-                    )
-                    .unwrap()
-                });
-                bench(&format!("encode read proof of {shape} as JSON {place}"), 100, || {
-                    serde_json::to_vec(&answer).unwrap()
-                });
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK memory captured read proof of {shape} {place}"),
+                    100,
+                    || {
+                        sp_state_machine::prove_read_on_trie_backend(
+                            memory_state.as_trie_backend(),
+                            keys.iter().map(|key| &key.0),
+                        )
+                        .unwrap()
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("check read proof of {shape} {place}"),
+                    100,
+                    || {
+                        sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+                            header.state_root,
+                            proof.clone(),
+                            keys.iter().map(|key| &key.0),
+                        )
+                        .unwrap()
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode read proof of {shape} as JSON {place}"),
+                    100,
+                    || serde_json::to_vec(&answer).unwrap(),
+                );
             }
         }
     });

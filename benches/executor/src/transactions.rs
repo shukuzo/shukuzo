@@ -1,17 +1,17 @@
 //! Storage transaction boundaries at independent nesting depths and change sizes.
 //! Each measured operation owns its overlay above the same immutable backend.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, host, runtime};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::StateVersion;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_externalities::Externalities;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Ext, InMemoryBackend, OverlayedChanges};
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+
+use crate::{host, runtime};
 
 const WORK: usize = 256;
 const MARKER: [u8; 32] = [0xFE; 32];
@@ -68,7 +68,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (count, bytes) in [(0, 32), (1, 32), (16, 32), (256, 32), (16, 0), (16, 4096)] {
         let keys: Vec<_> = (0..count)
@@ -122,14 +122,14 @@ pub(crate) fn run() {
                 let iterations = WORK / count.max(1);
                 let states = || (0..iterations + 2).map(|_| initial()).collect();
                 measure(&format!("{name} in a runtime"), &backend, states(), &outcome, |ext| {
-                    call(&executor, ext, &code, operation.name(), &[])
+                    runtime::call(&executor, ext, &code, operation.name(), &[])
                 });
                 measure(
                     &format!("{name} through the SDK host"),
                     &backend,
                     states(),
                     &outcome,
-                    |ext| call(&sdk, ext, &code, operation.name(), &[]),
+                    |ext| runtime::call(&sdk, ext, &code, operation.name(), &[]),
                 );
                 measure(
                     &format!("{name} in the externalities"),
@@ -143,12 +143,12 @@ pub(crate) fn run() {
     }
 }
 
-fn measure(
+fn measure<F: FnMut(&mut dyn Externalities) -> Vec<u8>>(
     name: &str,
     backend: &InMemoryBackend<BlakeTwo256>,
     mut states: Vec<OverlayedChanges<BlakeTwo256>>,
     expected: &Outcome<'_>,
-    mut operation: impl FnMut(&mut dyn Externalities) -> Vec<u8>,
+    mut operation: F,
 ) {
     let iterations = (states.len() - 2) as u32;
     let mut changes = states.pop().unwrap();
@@ -161,7 +161,7 @@ fn measure(
         assert_eq!(ext.storage(&MARKER).as_deref(), Some([expected.marker].as_slice()));
     }
     assert_eq!(changes.transaction_depth(), expected.depth, "transaction depth");
-    bench(name, iterations, || {
+    shukuzo_test_utils::bench::bench(name, iterations, || {
         let mut changes = states.pop().unwrap();
         let output = operation(&mut Ext::new(&mut changes, backend, None));
         (changes, output)

@@ -2,22 +2,22 @@
 //! tasks run on a runtime worker and the client on the calling thread. The recorded Finney
 //! slice serves the literal and prepared statement cases.
 
-use crate::slice;
+use core::time::Duration;
+use std::sync::Arc;
 
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::{Action, CancelFlightInfoRequest, FlightInfo};
-use core::time::Duration;
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_flight::flight;
-use shukuzo_sql::flight::{MAX_CONNECTIONS, Server};
+use shukuzo_sql::flight::Server;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tonic::transport::Channel;
+
+use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -33,7 +33,7 @@ pub(crate) fn run() {
     serve(built.store, |runtime, channel| literals(runtime, channel, open, slice.first.0.number));
 }
 
-fn serve(store: Arc<Store>, run: impl FnOnce(&Runtime, Channel)) {
+fn serve<F: FnOnce(&Runtime, Channel)>(store: Arc<Store>, run: F) {
     // reason: the server's tasks and the partitions its statements spawn run on the runtime's
     // worker, so the calling thread runs the client alone.
     let runtime =
@@ -47,7 +47,7 @@ fn serve(store: Arc<Store>, run: impl FnOnce(&Runtime, Channel)) {
         server,
         Duration::from_secs(10),
         Duration::from_secs(3600),
-        FLIGHT_BYTES / MAX_CONNECTIONS,
+        FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTIONS,
     ));
     let channel = runtime.block_on(Channel::from_shared(uri).unwrap().connect()).unwrap();
     run(&runtime, channel);
@@ -73,7 +73,7 @@ fn rows(
 
 fn literals(runtime: &Runtime, channel: Channel, open: u32, first: u32) {
     let mut client = FlightSqlServiceClient::new(channel.clone());
-    bench("Flight GetFlightInfo of SELECT 1, cancelled", 500, || {
+    shukuzo_test_utils::bench::bench("Flight GetFlightInfo of SELECT 1, cancelled", 500, || {
         runtime.block_on(async {
             let info = client.execute("SELECT 1".into(), None).await.unwrap();
             let cancel = CancelFlightInfoRequest::new(info).encode_to_vec();
@@ -86,7 +86,7 @@ fn literals(runtime: &Runtime, channel: Channel, open: u32, first: u32) {
                 .unwrap()
         })
     });
-    bench("Flight SELECT 1", 100, || {
+    shukuzo_test_utils::bench::bench("Flight SELECT 1", 100, || {
         let info = runtime.block_on(client.execute("SELECT 1".into(), None)).unwrap();
         assert_eq!(rows(runtime, &mut client, info), 1);
     });
@@ -95,19 +95,19 @@ fn literals(runtime: &Runtime, channel: Channel, open: u32, first: u32) {
     {
         let mut at = FlightSqlServiceClient::new(channel.clone());
         at.set_header("shukuzo-at", block.to_string());
-        bench(&format!("Flight SELECT 1 {place}"), 100, || {
+        shukuzo_test_utils::bench::bench(&format!("Flight SELECT 1 {place}"), 100, || {
             let info = runtime.block_on(at.execute("SELECT 1".into(), None)).unwrap();
             assert_eq!(rows(runtime, &mut at, info), 1);
         });
     }
-    bench("Flight prepared SELECT 1", 100, || {
+    shukuzo_test_utils::bench::bench("Flight prepared SELECT 1", 100, || {
         let mut prepared = runtime.block_on(client.prepare("SELECT 1".into(), None)).unwrap();
         let info = runtime.block_on(prepared.execute()).unwrap();
         assert_eq!(rows(runtime, &mut client, info), 1);
         runtime.block_on(prepared.close()).unwrap();
     });
     let mut prepared = runtime.block_on(client.prepare("SELECT 1".into(), None)).unwrap();
-    bench("Flight prepared SELECT 1 executed again", 100, || {
+    shukuzo_test_utils::bench::bench("Flight prepared SELECT 1 executed again", 100, || {
         let info = runtime.block_on(prepared.execute()).unwrap();
         assert_eq!(rows(runtime, &mut client, info), 1);
     });

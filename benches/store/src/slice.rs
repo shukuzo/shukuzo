@@ -4,6 +4,8 @@
 //! imports it.
 
 use core::num::NonZeroU32;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
@@ -15,16 +17,12 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store, prepare};
 use shukuzo_test_support::recorded::Changes;
-use shukuzo_test_support::slice;
-use shukuzo_test_support::slice::Slice;
+use shukuzo_test_support::slice::{self, Slice};
 use shukuzo_test_utils::directory::Scratch;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageChanges, StorageCollection};
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
-use std::sync::Arc;
 
 pub(crate) const CACHE_BYTES: u64 = 256 << 20;
 
@@ -32,7 +30,8 @@ pub(crate) const CACHE_BYTES: u64 = 256 << 20;
 pub(crate) struct Bootstrapped {
     pub store: Arc<Store>,
     state_version: StateVersion,
-    _directory: Scratch,
+    #[expect(dead_code, reason = "the scratch directory must outlive the store above")]
+    directory: Scratch,
 }
 
 /// One block above the slice's first: its finality, recorded body and changes.
@@ -57,7 +56,11 @@ pub(crate) struct Followed {
 pub(crate) fn deep() -> Slice {
     let slice = slice::slice();
     let executor = shukuzo_test_support::runtime::executor();
-    let code = shukuzo_store::runtime::Code::new(&slice.state[&None][CODE], &executor).unwrap();
+    let code = shukuzo_store::runtime::Code::new(
+        &slice.state[&None][sp_storage::well_known_keys::CODE],
+        &executor,
+    )
+    .unwrap();
     slice.deep(code.version().state_version())
 }
 
@@ -68,7 +71,11 @@ pub(crate) fn bootstrapped(slice: &Slice) -> (Bootstrapped, Vec<Block>) {
 
 pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrapped, Vec<Block>) {
     let executor = shukuzo_test_support::runtime::executor();
-    let code = shukuzo_store::runtime::Code::new(&slice.state[&None][CODE], &executor).unwrap();
+    let code = shukuzo_store::runtime::Code::new(
+        &slice.state[&None][sp_storage::well_known_keys::CODE],
+        &executor,
+    )
+    .unwrap();
     let version = code.version();
     let state_version = version.state_version();
     let document =
@@ -133,19 +140,11 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
             changes: changes.clone(),
         })
         .collect();
-    let bootstrapped = Bootstrapped { store, state_version, _directory: directory };
+    let bootstrapped = Bootstrapped { store, state_version, directory };
     (bootstrapped, blocks)
 }
 
 impl Block {
-    /// The main and child changes of `changes`, a block's.
-    fn split(mut changes: Changes) -> (StorageCollection, ChildStorageCollection) {
-        let main = changes.remove(&None).into_iter().flatten().collect();
-        // The main trie's rows were removed, so every remaining trie is a child.
-        let children = changes.into_iter().map(|(child, rows)| (child.unwrap(), rows)).collect();
-        (main, children)
-    }
-
     /// This block as a following node imports it.
     pub(crate) fn followed(self) -> Followed {
         let (main, children) = Self::split(self.changes);
@@ -156,6 +155,14 @@ impl Block {
             main,
             children,
         }
+    }
+
+    /// The main and child changes of `changes`, a block's.
+    fn split(mut changes: Changes) -> (StorageCollection, ChildStorageCollection) {
+        let main = changes.remove(&None).into_iter().flatten().collect();
+        // The main trie's rows were removed, so every remaining trie is a child.
+        let children = changes.into_iter().map(|(child, rows)| (child.unwrap(), rows)).collect();
+        (main, children)
     }
 }
 
@@ -237,12 +244,18 @@ impl Bootstrapped {
     /// Finalizes `blocks`, held in order above the head, in one operation, each with the
     /// justification the slice records for it, if any. GRANDPA's auxiliary write of its best
     /// justification is left out: the slice records a justification for only some blocks.
-    pub(crate) fn finalize(&self, blocks: impl IntoIterator<Item = (H256, Option<Vec<u8>>)>) {
+    pub(crate) fn finalize<Blocks: IntoIterator<Item = (H256, Option<Vec<u8>>)>>(
+        &self,
+        blocks: Blocks,
+    ) {
         let _import = self.store.import_lock().write();
         let mut operation = self.store.begin_operation().unwrap();
         for (hash, justification) in blocks {
             operation
-                .mark_finalized(hash, justification.map(|proof| (GRANDPA_ENGINE_ID, proof)))
+                .mark_finalized(
+                    hash,
+                    justification.map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                )
                 .unwrap();
         }
         self.store.commit_operation(operation).unwrap();

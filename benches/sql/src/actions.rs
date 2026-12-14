@@ -5,7 +5,7 @@
 //! are shared, with metrics disabled. These paths read no relation and have no storage place.
 //! Rejected transaction queries are decoded but never parsed as SQL. Varying opaque bodies of
 //! unknown actions and malformed protobufs also checks paths that need not read every byte.
-use crate::{memory, query, small};
+use std::sync::Arc;
 
 use arrow::datatypes::Schema;
 use arrow_flight::flight_service_server::FlightService as _;
@@ -18,9 +18,9 @@ use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 use tonic::{Code, Request, Response, Status};
+
+use crate::{memory, query, small};
 
 const ITERATIONS: u32 = 64;
 
@@ -69,12 +69,14 @@ impl Calls {
         same(&actual, &expected);
         let mut requests =
             (0..=ITERATIONS).map(|_| self.request(body.clone())).collect::<Vec<_>>().into_iter();
-        bench(&format!("refuse Flight {name}"), ITERATIONS, || {
+        shukuzo_test_utils::bench::bench(&format!("refuse Flight {name}"), ITERATIONS, || {
             self.runtime.block_on(operation(requests.next().unwrap())).err().unwrap()
         });
-        bench(&format!("construct {name} refusal with Tonic and its codec"), ITERATIONS, || {
-            self.runtime.block_on(async { floor() })
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("construct {name} refusal with Tonic and its codec"),
+            ITERATIONS,
+            || self.runtime.block_on(async { floor() }),
+        );
         assert!(requests.next().is_none());
     }
 }
@@ -117,8 +119,14 @@ pub(crate) fn run() {
     assert_eq!(actions, direct());
     let mut requests =
         (0..=ITERATIONS).map(|_| calls.request(Empty {})).collect::<Vec<_>>().into_iter();
-    bench("list three Flight actions", ITERATIONS, || listed(requests.next().unwrap()));
-    bench("construct and collect three Flight action messages", ITERATIONS, direct);
+    shukuzo_test_utils::bench::bench("list three Flight actions", ITERATIONS, || {
+        listed(requests.next().unwrap())
+    });
+    shukuzo_test_utils::bench::bench(
+        "construct and collect three Flight action messages",
+        ITERATIONS,
+        direct,
+    );
     assert!(requests.next().is_none());
 
     calls.refusal(
@@ -182,9 +190,11 @@ pub(crate) fn run() {
             Code::InvalidArgument,
             || Status::invalid_argument(Any::decode(malformed.as_slice()).unwrap_err().to_string()),
         );
-        bench(&format!("decode malformed {bytes}-byte envelope with prost"), ITERATIONS, || {
-            Any::decode(malformed.as_slice()).unwrap_err()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("decode malformed {bytes}-byte envelope with prost"),
+            ITERATIONS,
+            || Any::decode(malformed.as_slice()).unwrap_err(),
+        );
         let query = format!("SELECT 1{}", " ".repeat(bytes - 8));
         assert_eq!(query.len(), bytes);
         let transaction =
@@ -209,9 +219,11 @@ pub(crate) fn run() {
                 Status::unimplemented("the node's tables are read-only; there are no transactions.")
             },
         );
-        bench(&format!("decode a {bytes}-SQL-byte Flight command with prost"), ITERATIONS, || {
-            decoded(&transaction)
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("decode a {bytes}-SQL-byte Flight command with prost"),
+            ITERATIONS,
+            || decoded(&transaction),
+        );
     }
     for bytes in [0, 7, 9] {
         let command = ActionClosePreparedStatementRequest {

@@ -1,11 +1,15 @@
 //! SDK light requests sent to the running node and checked against an independent SDK database.
 
-use crate::node::Running;
-use crate::{node, queue, relay, sync};
 use core::assert_matches;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use jsonrpsee::core::client::ClientT as _;
 use parity_scale_codec::{DecodeAll as _, Encode};
-use prost::encoding::{DecodeContext, bytes, decode_key};
+use prost::encoding::{DecodeContext, bytes};
 use prost_sdk::Message as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{
     BlockBackend as _, CallExecutor as _, ExecutorProvider as _, HeaderBackend as _,
     ProofProvider as _,
@@ -19,22 +23,22 @@ use sc_network::{
 use sc_network_common::sync::message::BlockAttributes;
 use sc_network_sync::block_request::FromBlock;
 use sc_network_sync::{BlockData, BlockRequest, BlockResponse, Direction};
+use sc_rpc_api::state::StateApiServer as _;
 use sc_service::config::Role;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_executor::HostFunctions;
-use shukuzo_node::service::{Client, HEAP_PAGES};
+use shukuzo_node::service::Client;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::wait;
 use sp_consensus::BlockOrigin;
 use sp_core::H256;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use sp_trie::StorageProof;
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+
+use crate::node::{self, Running};
+use crate::{queue, relay, sync};
 
 // reason: the SDK's light protobuf module is private; prost encodes its length-delimited fields.
 fn encode(fields: &[(u32, Vec<u8>)]) -> Vec<u8> {
@@ -46,7 +50,7 @@ fn encode(fields: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 fn decode(mut encoded: &[u8], tag: u32) -> Vec<u8> {
-    let (actual, wire) = decode_key(&mut encoded).unwrap();
+    let (actual, wire) = prost::encoding::decode_key(&mut encoded).unwrap();
     assert_eq!(actual, tag);
     let mut value = Vec::new();
     bytes::merge(wire, &mut value, &mut encoded, DecodeContext::default()).unwrap();
@@ -194,7 +198,7 @@ fn finalized_call_matches_sdk_proof() {
             (b"".as_slice(), vec![8]),
         ];
         let (genesis, input) = sync::aura_input(
-            core::iter::once((CODE.to_vec(), code.clone()))
+            core::iter::once((well_known_keys::CODE.to_vec(), code.clone()))
                 .chain(rows.iter().map(|(key, value)| (key.to_vec(), value.clone())))
                 .collect(),
         );
@@ -234,7 +238,11 @@ fn malformed_light_requests_are_refused() {
         let response = pair
             .request(encode(&[(
                 4,
-                encode(&[(2, header.hash().encode()), (3, b"light".to_vec()), (6, CODE.to_vec())]),
+                encode(&[
+                    (2, header.hash().encode()),
+                    (3, b"light".to_vec()),
+                    (6, well_known_keys::CODE.to_vec()),
+                ]),
             )]))
             .await
             .unwrap();
@@ -242,16 +250,26 @@ fn malformed_light_requests_are_refused() {
         assert_eq!(decode(&response, 2), Vec::<u8>::new());
         let mut hash = header.hash().encode();
         hash.extend_from_slice(&[7, 8, 9]);
-        let response =
-            pair.request(encode(&[(2, encode(&[(2, hash), (3, CODE.to_vec())]))])).await.unwrap();
-        let expected = pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
+        let response = pair
+            .request(encode(&[(2, encode(&[(2, hash), (3, well_known_keys::CODE.to_vec())]))]))
+            .await
+            .unwrap();
+        let expected = pair
+            .sdk
+            .client
+            .read_proof(header.hash(), &mut [well_known_keys::CODE].into_iter())
+            .unwrap();
         assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
         let proof = decode(&decode(&response, 2), 2);
         let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
         assert_eq!(
-            sp_state_machine::read_proof_check::<BlakeTwo256, _>(header.state_root, proof, [CODE])
-                .unwrap(),
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
+            sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+                header.state_root,
+                proof,
+                [well_known_keys::CODE]
+            )
+            .unwrap(),
+            HashMap::from([(well_known_keys::CODE.to_vec(), Some(generated::code()))]),
         );
         let child = ChildInfo::new_default(b"light").prefixed_storage_key();
         for (name, request) in [
@@ -261,13 +279,23 @@ fn malformed_light_requests_are_refused() {
                 encode(&[(4, encode(&[(2, header.hash().encode()), (3, child.to_vec())]))]),
             ),
             ("truncated_protobuf", vec![0x12, 1]),
-            ("empty_hash", encode(&[(2, encode(&[(2, Vec::new()), (3, CODE.to_vec())]))])),
-            ("short_main_hash", encode(&[(2, encode(&[(2, vec![1; 31]), (3, CODE.to_vec())]))])),
+            (
+                "empty_hash",
+                encode(&[(2, encode(&[(2, Vec::new()), (3, well_known_keys::CODE.to_vec())]))]),
+            ),
+            (
+                "short_main_hash",
+                encode(&[(2, encode(&[(2, vec![1; 31]), (3, well_known_keys::CODE.to_vec())]))]),
+            ),
             (
                 "short_child_hash",
                 encode(&[(
                     4,
-                    encode(&[(2, vec![1; 31]), (3, child.to_vec()), (6, CODE.to_vec())]),
+                    encode(&[
+                        (2, vec![1; 31]),
+                        (3, child.to_vec()),
+                        (6, well_known_keys::CODE.to_vec()),
+                    ]),
                 )]),
             ),
             (
@@ -307,8 +335,10 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                 if fork { format!("/{hash}/fork/light/2") } else { format!("/{hash}/light/2") }
                     .into();
             assert_eq!(pair.protocol, primary);
-            let request =
-                encode(&[(2, encode(&[(2, header.hash().encode()), (3, CODE.to_vec())]))]);
+            let request = encode(&[(
+                2,
+                encode(&[(2, header.hash().encode()), (3, well_known_keys::CODE.to_vec())]),
+            )]);
             let mut protocols = vec![(primary, Vec::new(), true)];
             if !fork {
                 let unrelated: ProtocolName = format!("/{hash}/unrelated/light/2").into();
@@ -366,8 +396,11 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                     continue;
                 }
                 let (response, _) = response.unwrap();
-                let expected =
-                    pair.sdk.client.read_proof(header.hash(), &mut [CODE].into_iter()).unwrap();
+                let expected = pair
+                    .sdk
+                    .client
+                    .read_proof(header.hash(), &mut [well_known_keys::CODE].into_iter())
+                    .unwrap();
                 assert_eq!(response, encode(&[(2, encode(&[(2, expected.encode())]))]));
                 let proof = decode(&decode(&response, 2), 2);
                 let proof = StorageProof::decode_all(&mut proof.as_slice()).unwrap();
@@ -375,10 +408,10 @@ fn fork_qualified_light_primary_matches_sdk_proof() {
                     sp_state_machine::read_proof_check::<BlakeTwo256, _>(
                         header.state_root,
                         proof,
-                        [CODE]
+                        [well_known_keys::CODE]
                     )
                     .unwrap(),
-                    HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
+                    HashMap::from([(well_known_keys::CODE.to_vec(), Some(generated::code()))]),
                 );
             }
             assert_eq!(pair.client.info().finalized_hash, header.hash());
@@ -425,7 +458,7 @@ fn child_read_shapes_match_sdk_proofs() {
             (b"key".to_vec(), b"value".to_vec()),
         ];
         let mut main = rows.clone();
-        main.push((CODE.to_vec(), generated::code()));
+        main.push((well_known_keys::CODE.to_vec(), generated::code()));
         let values: HashMap<_, _> = rows.iter().cloned().collect();
         let (genesis, input) = child_genesis(&child, rows, main);
         let header = sync::aura(&genesis, 1, Vec::new());
@@ -533,7 +566,7 @@ impl Pair {
         };
         let executor = WasmExecutor::<HostFunctions>::builder()
             .with_offchain_heap_alloc_strategy(HeapAllocStrategy::Static {
-                extra_pages: HEAP_PAGES,
+                extra_pages: shukuzo_node::service::HEAP_PAGES,
             })
             .build();
         let mut overlay = Default::default();
@@ -565,7 +598,7 @@ fn historical_light_proofs_match_sdk_state() {
         ];
         let method = "Test_read";
         let code = generated::reading(1, method, &changes);
-        let main = vec![(CODE.to_vec(), code.clone()), (key.clone(), vec![1; 64])];
+        let main = vec![(well_known_keys::CODE.to_vec(), code.clone()), (key.clone(), vec![1; 64])];
         let children = vec![(key.clone(), vec![2; 64])];
         let (genesis, input) = child_genesis(&child, children.clone(), main.clone());
         let mut state = sp_state_machine::InMemoryBackend::<BlakeTwo256>::from((
@@ -615,15 +648,18 @@ fn held_fork_light_proofs_match_sdk_state() {
         ];
         let method = "Test_read";
         let code = generated::reading(1, method, &changes);
-        let first = generated::versioned(1, &[(CODE, code.as_slice())]);
-        let main = vec![(CODE.to_vec(), first), (key.clone(), vec![1; 64])];
+        let first = generated::versioned(1, &[(well_known_keys::CODE, code.as_slice())]);
+        let main = vec![(well_known_keys::CODE.to_vec(), first), (key.clone(), vec![1; 64])];
         let children = vec![(key.clone(), vec![2; 64])];
         let (genesis, input) = child_genesis(&child, children.clone(), main.clone());
         let mut state = sp_state_machine::InMemoryBackend::<BlakeTwo256>::from((
             generated::storage(main, [(child.clone(), children)]),
             StateVersion::V1,
         ));
-        state.insert(vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])], StateVersion::V1);
+        state.insert(
+            vec![(None, vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))])],
+            StateVersion::V1,
+        );
         let header = sync::child(
             &genesis,
             *state.root(),
@@ -678,7 +714,8 @@ fn trapping_call_returns_no_proof() {
                     &[(method, data.clone(), answer.clone())],
                 )
             };
-            let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), code.clone())]);
+            let (genesis, input) =
+                sync::aura_input(vec![(well_known_keys::CODE.to_vec(), code.clone())]);
             let header = sync::aura(&genesis, 1, Vec::new());
             let mut pair = Pair::start(serving.path(), requesting.path(), &input, &header).await;
             let request = |data: Vec<u8>| {
@@ -712,8 +749,8 @@ fn trapping_call_returns_no_proof() {
             }
             if trap {
                 assert_eq!(
-                    pair.read(&header, None, &[CODE]).await,
-                    HashMap::from([(CODE.to_vec(), Some(code))]),
+                    pair.read(&header, None, &[well_known_keys::CODE]).await,
+                    HashMap::from([(well_known_keys::CODE.to_vec(), Some(code))]),
                 );
             } else {
                 let (result, proof) =
@@ -742,12 +779,17 @@ fn call_proofs_select_code_across_an_upgrade() {
         let key = b"key";
         let value = vec![1; 64];
         let next = generated::reading(2, after, &[]);
-        let old =
-            generated::reading(1, before, &[(None, vec![(CODE.to_vec(), Some(next.clone()))])]);
-        let (genesis, input) =
-            sync::aura_input(vec![(CODE.to_vec(), old.clone()), (key.to_vec(), value.clone())]);
+        let old = generated::reading(
+            1,
+            before,
+            &[(None, vec![(well_known_keys::CODE.to_vec(), Some(next.clone()))])],
+        );
+        let (genesis, input) = sync::aura_input(vec![
+            (well_known_keys::CODE.to_vec(), old.clone()),
+            (key.to_vec(), value.clone()),
+        ]);
         let root = BlakeTwo256::trie_root(
-            vec![(CODE.to_vec(), next.clone()), (key.to_vec(), value.clone())],
+            vec![(well_known_keys::CODE.to_vec(), next.clone()), (key.to_vec(), value.clone())],
             StateVersion::V1,
         );
         let header = sync::child(
@@ -763,8 +805,8 @@ fn call_proofs_select_code_across_an_upgrade() {
             [(&genesis, before, &old, after), (&header, after, &next, before)]
         {
             assert_eq!(
-                pair.read(at, None, &[CODE]).await,
-                HashMap::from([(CODE.to_vec(), Some(code.clone()))]),
+                pair.read(at, None, &[well_known_keys::CODE]).await,
+                HashMap::from([(well_known_keys::CODE.to_vec(), Some(code.clone()))]),
             );
             assert_eq!(
                 pair.execution_proof(at, method, key, code).await.0,
@@ -805,8 +847,10 @@ fn call_proofs_select_the_configured_substitute() {
         let value = vec![1; 64];
         let code = generated::reading(1, original, &[]);
         let replacement = generated::reading(1, substituted, &[]);
-        let (genesis, input) =
-            sync::aura_input(vec![(CODE.to_vec(), code.clone()), (key.to_vec(), value.clone())]);
+        let (genesis, input) = sync::aura_input(vec![
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.to_vec(), value.clone()),
+        ]);
         let header = sync::aura(&genesis, 1, Vec::new());
         let mut input: serde_json::Value = serde_json::from_slice(&input).unwrap();
         input["codeSubstitutes"] =
@@ -818,8 +862,8 @@ fn call_proofs_select_the_configured_substitute() {
             (&header, substituted, &replacement, original),
         ] {
             assert_eq!(
-                pair.read(at, None, &[CODE]).await,
-                HashMap::from([(CODE.to_vec(), Some(code.clone()))]),
+                pair.read(at, None, &[well_known_keys::CODE]).await,
+                HashMap::from([(well_known_keys::CODE.to_vec(), Some(code.clone()))]),
             );
             assert_eq!(
                 pair.execution_proof(at, method, key, selected).await.0,
@@ -1135,19 +1179,23 @@ impl Pair {
     async fn assert_no_proofs(&mut self, hash: H256) {
         let child = ChildInfo::new_default(b"light");
         assert_matches!(
-            self.client.read_proof(hash, &mut [CODE].into_iter()),
+            self.client.read_proof(hash, &mut [well_known_keys::CODE].into_iter()),
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
         assert_matches!(
-            self.sdk.client.read_proof(hash, &mut [CODE].into_iter()),
+            self.sdk.client.read_proof(hash, &mut [well_known_keys::CODE].into_iter()),
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
         assert_matches!(
-            self.client.read_child_proof(hash, &child, &mut [CODE].into_iter()),
+            self.client.read_child_proof(hash, &child, &mut [well_known_keys::CODE].into_iter()),
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
         assert_matches!(
-            self.sdk.client.read_child_proof(hash, &child, &mut [CODE].into_iter()),
+            self.sdk.client.read_child_proof(
+                hash,
+                &child,
+                &mut [well_known_keys::CODE].into_iter()
+            ),
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
         assert_matches!(
@@ -1159,14 +1207,14 @@ impl Pair {
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
         for (request, tag) in [
-            (encode(&[(2, encode(&[(2, hash.encode()), (3, CODE.to_vec())]))]), 2),
+            (encode(&[(2, encode(&[(2, hash.encode()), (3, well_known_keys::CODE.to_vec())]))]), 2),
             (
                 encode(&[(
                     4,
                     encode(&[
                         (2, hash.encode()),
                         (3, child.prefixed_storage_key().to_vec()),
-                        (6, CODE.to_vec()),
+                        (6, well_known_keys::CODE.to_vec()),
                     ]),
                 )]),
                 2,
@@ -1192,10 +1240,13 @@ fn unexecuted_block_returns_no_light_proofs() {
         let key = b"marker";
         let value = b"value";
         let [old, next] = generated::upgrading(key, value);
-        let (genesis, input) = sync::aura_input(vec![(CODE.to_vec(), old)]);
+        let (genesis, input) = sync::aura_input(vec![(well_known_keys::CODE.to_vec(), old)]);
         let first = sync::child(
             &genesis,
-            BlakeTwo256::trie_root(vec![(CODE.to_vec(), next.clone())], StateVersion::V1),
+            BlakeTwo256::trie_root(
+                vec![(well_known_keys::CODE.to_vec(), next.clone())],
+                StateVersion::V1,
+            ),
             sp_consensus_aura::AURA_ENGINE_ID,
             sp_consensus_babe::Slot::from(1).encode(),
             vec![sp_runtime::DigestItem::RuntimeEnvironmentUpdated],
@@ -1204,7 +1255,10 @@ fn unexecuted_block_returns_no_light_proofs() {
         let unexecuted = sync::child(
             &first,
             BlakeTwo256::trie_root(
-                vec![(CODE.to_vec(), next.clone()), (key.to_vec(), value.to_vec())],
+                vec![
+                    (well_known_keys::CODE.to_vec(), next.clone()),
+                    (key.to_vec(), value.to_vec()),
+                ],
                 StateVersion::V1,
             ),
             sp_consensus_aura::AURA_ENGINE_ID,
@@ -1241,8 +1295,8 @@ fn unexecuted_block_returns_no_light_proofs() {
         );
         pair.assert_no_proofs(hash).await;
         assert_eq!(
-            pair.read(&first, None, &[CODE]).await,
-            HashMap::from([(CODE.to_vec(), Some(next))]),
+            pair.read(&first, None, &[well_known_keys::CODE]).await,
+            HashMap::from([(well_known_keys::CODE.to_vec(), Some(next))]),
         );
         assert_eq!(pair.client.info().finalized_hash, first.hash());
         pair.stop().await;
@@ -1251,21 +1305,20 @@ fn unexecuted_block_returns_no_light_proofs() {
 
 #[test]
 fn rpc_read_proofs_match_sdk_state_and_selected_headers() {
-    use jsonrpsee::core::client::ClientT as _;
-    use sc_rpc_api::state::StateApiServer as _;
-
     sync::run(async |[serving, requesting]| {
         let key = b"key";
         let absent = b"absent";
         let initial = vec![1; 64];
         let changed = vec![2; 64];
         let code = generated::versioned(1, &[(key, &changed)]);
-        let (genesis, input) =
-            sync::aura_input(vec![(CODE.to_vec(), code.clone()), (key.to_vec(), initial.clone())]);
+        let (genesis, input) = sync::aura_input(vec![
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.to_vec(), initial.clone()),
+        ]);
         let header = sync::child(
             &genesis,
             BlakeTwo256::trie_root(
-                vec![(CODE.to_vec(), code), (key.to_vec(), changed.clone())],
+                vec![(well_known_keys::CODE.to_vec(), code), (key.to_vec(), changed.clone())],
                 StateVersion::V1,
             ),
             sp_consensus_aura::AURA_ENGINE_ID,
@@ -1340,14 +1393,14 @@ fn call_proof_writes_stay_in_the_execution_overlay() {
         let value = vec![9, 8, 7, 6];
         let code = generated::copying(input_key, output_key);
         let (genesis, input) = sync::aura_input(vec![
-            (CODE.to_vec(), code.clone()),
+            (well_known_keys::CODE.to_vec(), code.clone()),
             (input_key.to_vec(), value.clone()),
         ]);
         let header = sync::child(
             &genesis,
             BlakeTwo256::trie_root(
                 vec![
-                    (CODE.to_vec(), code.clone()),
+                    (well_known_keys::CODE.to_vec(), code.clone()),
                     (input_key.to_vec(), value.clone()),
                     (output_key.to_vec(), value.clone()),
                 ],
@@ -1387,15 +1440,18 @@ fn main_and_child_light_proofs_survive_closing() {
             (Some(child.clone()), vec![(key.clone(), Some(vec![4; 64]))]),
         ];
         let next = generated::writing(2, &changes);
-        let old = generated::versioned(1, &[(CODE, &next)]);
-        let main = vec![(CODE.to_vec(), old), (key.clone(), vec![1; 64])];
+        let old = generated::versioned(1, &[(well_known_keys::CODE, &next)]);
+        let main = vec![(well_known_keys::CODE.to_vec(), old), (key.clone(), vec![1; 64])];
         let children = vec![(key.clone(), vec![2; 64])];
         let (genesis, input) = child_genesis(&child, children.clone(), main.clone());
         let mut state = sp_state_machine::InMemoryBackend::<BlakeTwo256>::from((
             generated::storage(main, [(child.clone(), children)]),
             StateVersion::V1,
         ));
-        state.insert(vec![(None, vec![(CODE.to_vec(), Some(next))])], StateVersion::V1);
+        state.insert(
+            vec![(None, vec![(well_known_keys::CODE.to_vec(), Some(next))])],
+            StateVersion::V1,
+        );
         let first = sync::child(
             &genesis,
             *state.root(),
@@ -1498,7 +1554,7 @@ fn main_and_child_light_proofs_survive_pruning_at_the_kept_boundary() {
         let (genesis, input) = child_genesis(
             &child,
             vec![(key.clone(), vec![2; 64])],
-            vec![(CODE.to_vec(), generated::code()), (key.clone(), vec![1; 64])],
+            vec![(well_known_keys::CODE.to_vec(), generated::code()), (key.clone(), vec![1; 64])],
         );
         let first = sync::aura(&genesis, 1, Vec::new());
         let mut pair = Pair::start_with_flags(
@@ -1552,8 +1608,8 @@ fn main_and_child_light_proofs_survive_pruning_at_the_kept_boundary() {
         );
         pair.assert_no_proofs(first.hash()).await;
         assert_eq!(
-            pair.read(&parent, None, &[CODE]).await,
-            HashMap::from([(CODE.to_vec(), Some(generated::code()))]),
+            pair.read(&parent, None, &[well_known_keys::CODE]).await,
+            HashMap::from([(well_known_keys::CODE.to_vec(), Some(generated::code()))]),
         );
         assert_eq!(
             pair.client.block_status(boundary.hash()).unwrap(),
@@ -1583,12 +1639,11 @@ fn main_and_child_light_proofs_survive_pruning_at_the_kept_boundary() {
 
 #[test]
 fn incomplete_imported_history_returns_no_light_proofs() {
-    use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-
     sync::run(async |[serving, requesting]| {
         let child = ChildInfo::new_default(b"light");
         let key = b"key".to_vec();
-        let main = vec![(CODE.to_vec(), generated::code()), (key.clone(), vec![1; 64])];
+        let main =
+            vec![(well_known_keys::CODE.to_vec(), generated::code()), (key.clone(), vec![1; 64])];
         let children = vec![(key.clone(), vec![2; 64])];
         let storage = generated::storage(main.clone(), [(child.clone(), children.clone())]);
         let (genesis, input) = child_genesis(&child, children, main);

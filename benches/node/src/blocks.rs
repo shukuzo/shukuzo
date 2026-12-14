@@ -1,6 +1,6 @@
 //! The SDK block handler over the node's store and the SDK's in-memory backend, with the same
 //! kept headers, bodies and justifications, beside protobuf encoding of the same answer.
-use crate::network;
+use std::sync::Arc;
 
 use parity_scale_codec::Encode;
 use sc_client_api::BlockBackend;
@@ -13,11 +13,12 @@ use sc_network_sync::block_request_handler::BlockRequestHandler;
 use sc_network_sync::service::network::NetworkServiceProvider;
 use sc_network_sync::{BlockRequest, BlockResponse, Direction};
 use shukuzo_core::block::Block;
-use shukuzo_test_utils::bench::bench;
+use shukuzo_test_utils::bench;
 use sp_blockchain::HeaderBackend;
-use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
+
+use crate::network;
 
 pub(crate) fn run() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -102,9 +103,9 @@ pub(crate) fn run() {
                     }
                     let name =
                         format!("{order} request of {count} {shape} {place} returning {returned}");
-                    bench(&name, 100, || answer(&native, &payload));
-                    bench(&format!("SDK memory {name}"), 100, || answer(&memory, &payload));
-                    bench(&format!("protobuf {name}"), 100, || {
+                    bench::bench(&name, 100, || answer(&native, &payload));
+                    bench::bench(&format!("SDK memory {name}"), 100, || answer(&memory, &payload));
+                    bench::bench(&format!("protobuf {name}"), 100, || {
                         prost_sdk::Message::encode_to_vec(&decoded)
                     });
                 }

@@ -5,12 +5,8 @@ use core::hint;
 use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use shukuzo_core::merkle::{
-    Element, Entry, Key, MerkleValues, Row, StorageBytes, descendant_depths,
-};
-use shukuzo_test_utils::bench::bench;
+use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use sp_trie::NodeCodec;
 use trie_db::node::{Node, OwnedNode, Value};
 use trie_db::{NibbleSlice, NodeCodec as _};
@@ -24,7 +20,8 @@ pub(crate) fn run() {
         for bytes in [8, 64, 4096] {
             for count in [1, 16, 256] {
                 let keys = keys(count, 0);
-                let depths = descendant_depths(keys.iter().map(Vec::as_slice));
+                let depths =
+                    shukuzo_core::merkle::descendant_depths(keys.iter().map(Vec::as_slice));
                 let mut rows: Vec<Row> = keys
                     .iter()
                     .zip(depths)
@@ -58,13 +55,18 @@ pub(crate) fn run() {
         for count in [1, 16, 256] {
             let keys = keys(count, shared);
             let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-            let ours = || descendant_depths(hint::black_box(&keys).iter().copied());
+            let ours =
+                || shukuzo_core::merkle::descendant_depths(hint::black_box(&keys).iter().copied());
             let sdk = || depths(hint::black_box(&keys));
             assert_eq!(ours(), sdk());
             let name = format!("{count} merkle entries sharing {shared} key bytes");
             let iterations = (WORK / count) as u32;
-            bench(&format!("derive depths of {name}"), iterations, ours);
-            bench(&format!("derive depths of {name} with trie-db nibbles"), iterations, sdk);
+            shukuzo_test_utils::bench::bench(&format!("derive depths of {name}"), iterations, ours);
+            shukuzo_test_utils::bench::bench(
+                &format!("derive depths of {name} with trie-db nibbles"),
+                iterations,
+                sdk,
+            );
         }
     }
 }
@@ -100,15 +102,25 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     assert_eq!(construct(), inventory);
     let name = format!("{count} {kind} merkle values of {bytes} value bytes");
     let iterations = (WORK / count) as u32;
-    bench(&format!("encode {name}"), iterations, || inventory.encode());
-    bench(&format!("encode {name} with parity-scale-codec"), iterations, encode);
-    bench(&format!("decode {name}"), iterations, || MerkleValues::decode(&encoded).unwrap());
-    bench(
+    shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, || inventory.encode());
+    shukuzo_test_utils::bench::bench(
+        &format!("encode {name} with parity-scale-codec"),
+        iterations,
+        encode,
+    );
+    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, || {
+        MerkleValues::decode(&encoded).unwrap()
+    });
+    shukuzo_test_utils::bench::bench(
         &format!("decode {name} with parity-scale-codec and construction"),
         iterations,
         construct,
     );
-    bench(&format!("read tagged rows of {name} with parity-scale-codec"), iterations, decode);
+    shukuzo_test_utils::bench::bench(
+        &format!("read tagged rows of {name} with parity-scale-codec"),
+        iterations,
+        decode,
+    );
 
     for (order, rows) in
         [("ordered", rows.to_vec()), ("reversed", rows.iter().rev().cloned().collect())]
@@ -118,11 +130,13 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
         assert_eq!(inventory.elements(), elements);
         assert_eq!((0..count).map(|index| inventory.depth(index)).collect::<Vec<_>>(), derived);
         let mut batches = vec![rows.clone(); iterations as usize + 1];
-        bench(&format!("construct {name} from {order} rows"), iterations, || {
-            MerkleValues::new(batches.pop().unwrap()).unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("construct {name} from {order} rows"),
+            iterations,
+            || MerkleValues::new(batches.pop().unwrap()).unwrap(),
+        );
         let mut batches = vec![rows.clone(); iterations as usize + 1];
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("validate and order {name} from {order} rows with trie-db"),
             iterations,
             || native(batches.pop().unwrap()),
@@ -165,12 +179,19 @@ fn native(rows: Vec<Row>) -> (Vec<Element>, Vec<usize>) {
         .into_iter()
         .map(|Row { entry, value: StorageBytes { hashed, bytes: value } }| match entry {
             Key::Short(key) => {
-                assert!(key.len() < 32 && !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX));
+                assert!(
+                    key.len() < 32
+                        && !key.starts_with(
+                            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX
+                        )
+                );
                 assert!(!hashed || value.len() == 32);
                 Element::Short { key: key.into(), hashed, value: value.into() }
             }
             Key::Prefix(id) => {
-                assert!(!id.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX));
+                assert!(
+                    !id.starts_with(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                );
                 assert!(!hashed);
                 let node =
                     OwnedNode::new::<NodeCodec<BlakeTwo256>>(value.into_boxed_slice().into_vec())

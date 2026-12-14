@@ -2,20 +2,19 @@
 //! Arrow construction on the same hashes. One and all recorded runtimes are selected in hash
 //! order at each kept head. The recorded slice, declaration owner and one-worker Tokio runtime
 //! are built once.
-use crate::{memory, query, slice};
+use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringBuilder, UInt8Builder, UInt32Builder,
 };
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_test_utils::bench::bench;
 use sp_runtime::generic::BlockId;
-use std::sync::Arc;
+
+use crate::{memory, query, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
@@ -114,16 +113,17 @@ pub(crate) fn run() {
                 let sql =
                     format!("SELECT {columns} FROM runtimes ORDER BY code_hash LIMIT {count}");
                 let batches = answer(&at, &sql);
-                let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+                let actual =
+                    arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
                 let expected = direct(&store, &at, count, selection);
                 assert_eq!(actual.num_rows(), count);
                 assert_eq!(actual.columns(), expected.columns());
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("answer {count} runtimes selecting {selection} {place}"),
                     ITERATIONS,
                     || answer(&at, &sql),
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("materialize {count} held runtimes as {selection} {place}"),
                     ITERATIONS,
                     || direct(&store, &at, count, selection),

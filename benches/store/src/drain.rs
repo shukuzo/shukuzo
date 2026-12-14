@@ -4,11 +4,11 @@
 //! and recorded with the drained state. Each call drains another store built alike, whose batch
 //! awaits its drain; the batch lies inside a file range, so no range closes with it.
 
-use crate::slice;
-
-use shukuzo_store::{SEGMENT_BLOCKS, prepare};
-use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
+
+use shukuzo_store::prepare;
+
+use crate::slice;
 
 const STORES: u32 = 1;
 
@@ -24,7 +24,7 @@ pub(crate) fn run() {
             // drained and closed here, so the measured call drains the next batch alone.
             let mut batch = Vec::new();
             for block in blocks.by_ref() {
-                let last = (block.number() + 1).is_multiple_of(SEGMENT_BLOCKS);
+                let last = (block.number() + 1).is_multiple_of(shukuzo_store::SEGMENT_BLOCKS);
                 batch.push(slice.hold(&preparation, block));
                 if last {
                     break;
@@ -33,7 +33,7 @@ pub(crate) fn run() {
             slice.finalize(batch);
             slice.store.close_all().unwrap();
             let batch: Vec<_> = blocks
-                .take(SEGMENT_BLOCKS as usize)
+                .take(shukuzo_store::SEGMENT_BLOCKS as usize)
                 .map(|block| slice.hold(&preparation, block))
                 .collect();
             slice.finalize(batch);
@@ -41,7 +41,7 @@ pub(crate) fn run() {
         })
         .collect();
     let mut awaiting = stores.iter();
-    bench("drain a batch of imported blocks", STORES, || {
+    shukuzo_test_utils::bench::bench("drain a batch of imported blocks", STORES, || {
         assert_eq!(awaiting.next().unwrap().store.close().unwrap(), None)
     });
 }

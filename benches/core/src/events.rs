@@ -1,5 +1,7 @@
 //! Recorded Finney event records and whole values beside codec traversal and Arrow construction.
 
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryBuilder, ListArray, StringViewArray,
     StructArray, UInt8Array, UInt32Array,
@@ -9,14 +11,11 @@ use arrow::datatypes::{DataType, Field, Fields};
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use scale_decode::visitor::{IgnoreVisitor, decode_with_visitor};
+use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeDef};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
-use std::sync::Arc;
 
 const WORK: usize = 1024;
 
@@ -35,7 +34,7 @@ pub(crate) struct Record<'a> {
 }
 
 pub(crate) fn run() {
-    let bytes = protected("shapes/finney/metadata.scale");
+    let bytes = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&bytes);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
@@ -74,8 +73,10 @@ pub(crate) fn run() {
     let values_schema =
         Schema::try_new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap();
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
-        let block: serde_json::Value =
-            serde_json::from_slice(&protected(format!("shapes/finney/{number}.json"))).unwrap();
+        let block: serde_json::Value = serde_json::from_slice(
+            &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
+        )
+        .unwrap();
         let encoded = hex::decode(block["events"].as_str().unwrap()).unwrap();
         let mut input = encoded.as_slice();
         let count = Compact::<u32>::decode(&mut input).unwrap().0 as usize;
@@ -158,8 +159,12 @@ pub(crate) fn run() {
                 let name = format!(
                     "{count} records from block {number} as {form} in {bytes} encoded bytes"
                 );
-                bench(&format!("decode {name}"), (WORK / count) as u32, ours);
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("decode {name}"),
+                    (WORK / count) as u32,
+                    ours,
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("decode {name} with the codec, scale-decode and Arrow"),
                     (WORK / count) as u32,
                     library,
@@ -189,7 +194,8 @@ fn parse_record<'a>(
     let start = *input;
     let phase = Phase::decode(input).unwrap();
     let event = *input;
-    decode_with_visitor(input, event_id, registry, IgnoreVisitor::new()).unwrap();
+    scale_decode::visitor::decode_with_visitor(input, event_id, registry, IgnoreVisitor::new())
+        .unwrap();
     let event = &event[..event.len() - input.len()];
     let pallet = pallets.variants.iter().find(|variant| variant.index == event[0]).unwrap();
     let [wrapped] = &pallet.fields[..] else { panic!("a pallet event wraps one enum") };

@@ -1,4 +1,3 @@
-use super::*;
 use core::assert_matches;
 
 use frame_metadata::v14::{
@@ -6,13 +5,15 @@ use frame_metadata::v14::{
     StorageEntryType, StorageHasher,
 };
 use shukuzo_core::memory::Budget;
-use shukuzo_store::file::{Row, read_selected_test, write_test};
+use shukuzo_store::file::Row;
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::AccountId32;
 use sp_core::storage::ChildInfo;
 use sp_core::{Blake2Hasher, H256};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
+
+use super::*;
 
 /// The fixture's file range length: four segments, more than a commit leaves undrained, as a
 /// range of the chain spans many.
@@ -122,7 +123,7 @@ fn chain(mut state: BTreeMap<Vec<u8>, Vec<u8>>) -> (Vec<Changes>, Vec<H256>) {
             main.push((indexed(), Some(number.encode())));
         }
         if number == UPGRADE {
-            main.push((CODE.to_vec(), Some(code(2))));
+            main.push((sp_storage::well_known_keys::CODE.to_vec(), Some(code(2))));
         }
         if number == CHILD {
             let rows: Rows =
@@ -150,7 +151,7 @@ fn chain(mut state: BTreeMap<Vec<u8>, Vec<u8>>) -> (Vec<Changes>, Vec<H256>) {
 fn fixture() -> Fixture {
     let mut top: BTreeMap<Vec<u8>, Vec<u8>> =
         (0..KEYS).map(|index| (key(index), 0_u32.encode())).collect();
-    let _ = top.insert(CODE.to_vec(), code(1));
+    let _ = top.insert(sp_storage::well_known_keys::CODE.to_vec(), code(1));
     let (blocks, roots) = chain(top.clone());
     let headers = history::chain(0, H256::zero(), roots);
     let forks: Vec<_> = (0..)
@@ -360,7 +361,8 @@ fn a_received_row_that_changes_nothing_is_refused_before_its_block_commits() {
     let kind = Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
     let mut input = fs::File::open(fixture.source().join(file.name())).unwrap();
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let read = read_selected_test(&mut input, chain, &budget, (&kind, *blocks.start())).unwrap();
+    let read =
+        file::read_selected_test(&mut input, chain, &budget, (&kind, *blocks.start())).unwrap();
     let mut rows = read.rows;
     let previous = rows.iter().find(|row| row.block == DAMAGED - 1).unwrap();
     let unchanged = Row::new(previous.key(), DAMAGED, previous.payload(), ALLOWANCE).unwrap();
@@ -370,11 +372,26 @@ fn a_received_row_that_changes_nothing_is_refused_before_its_block_commits() {
     let mut damaged = fs::File::create_new(&path).unwrap();
     let range = Range::Changes(blocks.clone());
     let pending = fixture.directory.path();
-    let file = write_test(&mut damaged, pending, chain, &kind, &range, &rows, ALLOWANCE).unwrap();
+    let file =
+        file::write_test(&mut damaged, pending, chain, &kind, &range, &rows, ALLOWANCE).unwrap();
     let input = fs::File::open(&path).unwrap();
     let failure = replay.range(input, &file, blocks.clone(), &mut io::sink()).unwrap_err();
     assert_matches!(failure, RunError::Store(StoreError::InexactBlock { block: DAMAGED }));
     assert_eq!(replay.target.head().map(|(number, _)| number), Some(DAMAGED - 1));
+}
+
+#[test]
+fn parse_status_rejects_a_missing_or_malformed_first_match() {
+    let expected =
+        format!("shukuzo-replay: cannot read /proc/self/status: {}\n", io::ErrorKind::InvalidData);
+    for status in ["VmHWM: 42 kB\n", "VmRSS: bad kB\nVmRSS: 42 kB\n"] {
+        let result = parse_status(status.as_bytes(), RESIDENT);
+        assert_matches!(result, Err(RunError::MalformedStatus), "{status:?}");
+        let mut diagnostics = Vec::new();
+        let code = report(&result.unwrap_err(), &mut diagnostics);
+        assert_eq!(code, ExitCode::FAILURE, "{status:?}");
+        assert_eq!(diagnostics, expected.as_bytes(), "{status:?}");
+    }
 }
 
 #[test]

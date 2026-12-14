@@ -2,12 +2,13 @@
 //! on identical batches and sinks. The five shared batches vary row count and text width
 //! independently. Each isolated write or close prepares seventeen writers outside its count;
 //! a close also prepares their first batch. Storage place is immaterial.
-use crate::output;
+use std::io::Write;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use shukuzo_sql::export::Format;
-use std::io::Write;
+
+use crate::output;
 
 fn native<W: Write>(sink: W, schema: SchemaRef) -> arrow_csv::Writer<W> {
     let mut writer = arrow_csv::WriterBuilder::new()

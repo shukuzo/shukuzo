@@ -2,15 +2,16 @@
 //! block, each with the justification of the slice's declared authority, decoded and followed
 //! through the store's authority set as the node verifies a peer's proof.
 
-use crate::generated;
 use core::num::NonZeroU32;
+
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use shukuzo_core::block::Header;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::slice;
-use shukuzo_test_utils::bench::bench;
 use sp_consensus_grandpa::GrandpaJustification;
+
+use crate::generated;
 
 type Fragment = (Header, GrandpaJustification<Header>);
 
@@ -44,7 +45,7 @@ pub(crate) fn run() {
     let proof = (fragments.to_vec(), true).encode();
     let authorities = store.authority_set();
 
-    bench("verify a warp proof", 2_000, || {
+    shukuzo_test_utils::bench::bench("verify a warp proof", 2_000, || {
         let (fragments, _) = <(Vec<Fragment>, bool)>::decode_all(&mut proof.as_slice()).unwrap();
         let mut authorities = authorities.clone();
         for (header, justification) in &fragments {

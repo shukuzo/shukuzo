@@ -1,10 +1,11 @@
 //! Shared portable-schema root selection beside construction of its declared Arrow fields.
 
-use crate::view_cases;
-use scale_info::{Registry, TypeInfo, meta_type};
-use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
+
+use scale_info::{Registry, TypeInfo};
+use shukuzo_core::schema::Schema;
+
+use crate::view_cases;
 
 const CALLS: u32 = 256;
 const IDENTITY: [u8; 32] = [0xA5; 32];
@@ -17,7 +18,7 @@ pub(crate) fn run() {
 
 fn measure<T: TypeInfo + 'static>(shape: &str) {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<T>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
     let metadata = crate::columns::metadata(registry.into());
     let source = Schema::try_new(Arc::new(metadata), &IDENTITY, &[("value", id)]).unwrap();
     let names: Vec<_> =
@@ -59,8 +60,10 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
             assert_eq!(selected.identity(), IDENTITY, "selected metadata identity");
             let order = if reverse { "reversed" } else { "ordered" };
             let name = format!("{count} {order} roots from a {shape} schema of {types} types");
-            bench(&format!("select {name}"), CALLS, || source.select(&roots).unwrap());
-            bench(&format!("assemble {name} with arrow"), CALLS, direct);
+            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
+                source.select(&roots).unwrap()
+            });
+            shukuzo_test_utils::bench::bench(&format!("assemble {name} with arrow"), CALLS, direct);
         }
     }
 }

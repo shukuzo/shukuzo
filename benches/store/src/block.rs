@@ -5,19 +5,21 @@
 //! range, each of its blocks once. A justification is read at the first justified block of the
 //! open range and of each closed range.
 
-use crate::places;
-use shukuzo_test_utils::bench::bench;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::H256;
+
+use crate::places;
 
 pub(crate) fn run() {
     let places = places::places();
     let store = &places.slice.store;
     for place in places.places.iter().filter(|place| place.name != "at the first kept block") {
-        bench(&format!("header of a block {}", place.name), 20_000, || {
-            store.header(place.hash).unwrap()
-        });
-        bench(&format!("body of a block {}", place.name), 2_000, || {
+        shukuzo_test_utils::bench::bench(
+            &format!("header of a block {}", place.name),
+            20_000,
+            || store.header(place.hash).unwrap(),
+        );
+        shukuzo_test_utils::bench::bench(&format!("body of a block {}", place.name), 2_000, || {
             store.body(place.hash).unwrap()
         });
     }
@@ -39,11 +41,11 @@ pub(crate) fn run() {
     ] {
         let mut headers = blocks(range.clone()).map(|(_, hash, _)| hash).cycle();
         let calls = u32::try_from(blocks(range.clone()).count() - 1).unwrap();
-        bench(&format!("header of each block {name}"), calls, || {
+        shukuzo_test_utils::bench::bench(&format!("header of each block {name}"), calls, || {
             store.header(headers.next().unwrap()).unwrap()
         });
         let mut bodies = blocks(range.clone()).map(|(_, hash, _)| hash).cycle();
-        bench(&format!("body of each block {name}"), calls, || {
+        shukuzo_test_utils::bench::bench(&format!("body of each block {name}"), calls, || {
             store.body(bodies.next().unwrap()).unwrap()
         });
     }
@@ -53,8 +55,10 @@ pub(crate) fn run() {
         ("in the oldest closed range", 8_870_576..=8_870_591),
     ] {
         let (_, justified, _) = blocks(range).find(|(_, _, justified)| *justified).unwrap();
-        bench(&format!("justification of a block {name}"), 20_000, || {
-            store.justifications(justified).unwrap().unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("justification of a block {name}"),
+            20_000,
+            || store.justifications(justified).unwrap().unwrap(),
+        );
     }
 }

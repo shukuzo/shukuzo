@@ -1,9 +1,9 @@
+use std::sync::Arc;
+
 use arrow::array::{RecordBatch, StringArray, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatchWriter;
 use shukuzo_sql::export::{Format, Writer};
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 
 const ITERATIONS: u32 = 16;
 
@@ -15,7 +15,7 @@ pub(crate) fn finish(mut writer: impl RecordBatchWriter, batch: &RecordBatch) {
 fn write<W: RecordBatchWriter>(name: &str, batch: &RecordBatch, new: impl Fn() -> W) {
     let mut writers = (0..=ITERATIONS).map(|_| new()).collect::<Vec<_>>();
     let mut empty = writers.iter_mut();
-    bench(name, ITERATIONS, || {
+    shukuzo_test_utils::bench::bench(name, ITERATIONS, || {
         empty.next().unwrap().write(batch).unwrap();
     });
     drop(writers);
@@ -30,7 +30,7 @@ fn close<W: RecordBatchWriter>(name: &str, batch: &RecordBatch, new: impl Fn() -
         })
         .collect::<Vec<_>>()
         .into_iter();
-    bench(name, ITERATIONS, || {
+    shukuzo_test_utils::bench::bench(name, ITERATIONS, || {
         writers.next().unwrap().close().unwrap();
     });
 }
@@ -45,8 +45,8 @@ pub(crate) fn run<W: RecordBatchWriter>(
     let exported =
         |schema: &SchemaRef| Writer::new(std::io::sink(), schema.clone(), format).unwrap();
     let schema = batch(1, 16).schema();
-    bench(create, ITERATIONS, || exported(&schema));
-    bench(construct, ITERATIONS, || native(&schema));
+    shukuzo_test_utils::bench::bench(create, ITERATIONS, || exported(&schema));
+    shukuzo_test_utils::bench::bench(construct, ITERATIONS, || native(&schema));
 
     for (rows, bytes) in [(1, 16), (16, 16), (256, 16), (16, 256), (16, 4096)] {
         let batch = batch(rows, bytes);

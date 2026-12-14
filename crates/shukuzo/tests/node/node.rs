@@ -2,17 +2,18 @@
 
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::Pin;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::Arc;
+
 use futures::FutureExt as _;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use sp_storage::Storage;
-use std::ffi::OsString;
-use std::path::Path;
-use std::sync::Arc;
 use tokio::runtime::Handle;
 
-pub(crate) fn run(test: impl Future<Output = ()>) {
+pub(crate) fn run<Test: Future<Output = ()>>(test: Test) {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -221,10 +222,10 @@ impl Sdk {
 
 /// Runs a test SDK task under its manager, retaining its terminal result and panic's cause for
 /// the waits that depend on it. Ordinary SDK tasks otherwise end without failing the manager.
-pub(crate) fn watch_task(
+pub(crate) fn watch_task<Task: Future<Output = ()> + Send + 'static>(
     tasks: &TaskManager,
     name: &'static str,
-    task: impl Future<Output = ()> + Send + 'static,
+    task: Task,
 ) -> tokio::sync::oneshot::Receiver<String> {
     let (ended, observed) = tokio::sync::oneshot::channel();
     tasks.spawn_handle().spawn_blocking(name, None, async move {
@@ -385,10 +386,10 @@ async fn watched<T>(
 }
 
 /// Polls `ready`, whose owner exposes no awaitable value, while the named nodes live.
-pub(crate) async fn holds(
+pub(crate) async fn holds<Ready: AsyncFnMut() -> bool>(
     what: &str,
     nodes: &mut [(&str, &mut dyn Mortal)],
-    mut ready: impl AsyncFnMut() -> bool,
+    mut ready: Ready,
 ) {
     watched(&mut std::io::stderr(), what, shukuzo_test_utils::process::PROGRESS, nodes, async {
         while !ready().await {

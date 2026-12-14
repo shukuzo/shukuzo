@@ -1,7 +1,15 @@
 //! The SDK client the node assembles over `Store`.
 
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use core::mem::ManuallyDrop;
+use core::panic::AssertUnwindSafe;
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(target_os = "macos")]
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,32 +24,31 @@ use sc_client_api::{
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_rpc_api::state::StateApiServer as _;
 use sc_service::TaskManager;
-use scale_info::meta_type;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::Budget;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_executor::MissingImports;
-use shukuzo_node::service;
-use shukuzo_node::service::Service;
+use shukuzo_node::service::{self, Service};
 use shukuzo_sql::ParamValues;
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::runtime::Code;
 use shukuzo_test_support::{generated, history, runtime, spec};
-use shukuzo_test_utils::vectors::protected;
-use shukuzo_test_utils::wait;
+use shukuzo_test_utils::{vectors, wait};
 use sp_api::{ApiExt as _, Core as _, ProvideRuntimeApi as _};
+use sp_consensus_aura::AuraApi as _;
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use sp_version::RuntimeVersion;
+use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use crate::node;
-use crate::support::subtensor;
+use crate::{node, support};
 
 /// Exercises the SDK client and isolated provider, independently of the historical worker.
 pub(crate) fn execute_client(
@@ -153,7 +160,7 @@ impl GeneratedHistory {
     }
     fn open(&self, path: &Path) -> Arc<Store> {
         let config = self.config(path);
-        std::fs::create_dir_all(
+        fs::create_dir_all(
             Path::new(&service::store_directory(&config.data_path)).parent().unwrap(),
         )
         .unwrap();
@@ -915,7 +922,7 @@ async fn prepared_genesis_refuses_other_storage() {
 /// them, through its own `Core_version`, at the declared version.
 #[test]
 fn client_apis_exist_in_the_finney_runtime() {
-    let (blob, _, _) = subtensor();
+    let (blob, _, _) = support::subtensor();
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(blob)),
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"
@@ -1009,11 +1016,11 @@ fn upgrade(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_calls_follow_upgrades() {
     let first = "47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f";
-    let recorded = crate::support::runtime_143();
+    let recorded = support::runtime_143();
     let runtimes = [
         (
-            protected(format!("runtime/{first}.blob")),
-            protected(format!("runtime/{first}.metadata")),
+            vectors::protected(format!("runtime/{first}.blob")),
+            vectors::protected(format!("runtime/{first}.metadata")),
             101,
         ),
         (recorded.0.clone(), recorded.1.clone(), 143),
@@ -1035,94 +1042,88 @@ struct Upgrade {
     files: Vec<(std::path::PathBuf, Vec<u8>)>,
 }
 
-fn upgrade_image() -> &'static Upgrade {
-    static IMAGE: std::sync::LazyLock<Upgrade> = std::sync::LazyLock::new(|| {
-        let first = crate::support::runtime_143().0.clone();
-        let (second, version, root) = subtensor();
-        assert_eq!(
-            Code::new(&first, &runtime::executor()).unwrap().version().state_version(),
-            *version
-        );
-        let genesis = Header {
-            number: 0,
-            parent_hash: H256::zero(),
-            state_root: BlakeTwo256::trie_root(
-                vec![(well_known_keys::CODE.to_vec(), first.clone())],
-                *version,
-            ),
-            extrinsics_root: BlakeTwo256::trie_root(Vec::new(), *version),
-            digest: Default::default(),
-        };
-        let next = Header {
-            number: 1,
-            parent_hash: genesis.hash(),
-            state_root: *root,
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), *version),
-            digest: history::digest(1),
-        };
-        let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
-        let document = serde_json::to_vec(&spec::document(
-            "upgrade",
-            [(well_known_keys::CODE.to_vec(), first)],
-            &forks,
-        ))
+static UPGRADE: std::sync::LazyLock<Upgrade> = std::sync::LazyLock::new(|| {
+    let first = support::runtime_143().0.clone();
+    let (second, version, root) = support::subtensor();
+    assert_eq!(
+        Code::new(&first, &runtime::executor()).unwrap().version().state_version(),
+        *version
+    );
+    let genesis = Header {
+        number: 0,
+        parent_hash: H256::zero(),
+        state_root: BlakeTwo256::trie_root(
+            vec![(well_known_keys::CODE.to_vec(), first.clone())],
+            *version,
+        ),
+        extrinsics_root: BlakeTwo256::trie_root(Vec::new(), *version),
+        digest: Default::default(),
+    };
+    let next = Header {
+        number: 1,
+        parent_hash: genesis.hash(),
+        state_root: *root,
+        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), *version),
+        digest: history::digest(1),
+    };
+    let forks = [&genesis, &next].map(|header| spec::fork(0, (header.hash(), header.number)));
+    let document = serde_json::to_vec(&spec::document(
+        "upgrade",
+        [(well_known_keys::CODE.to_vec(), first)],
+        &forks,
+    ))
+    .unwrap();
+    let (chain, storage) = shukuzo_store::chain::Request::new(
+        &document,
+        &runtime::executor(),
+        core::num::NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = shukuzo_store::testing::open(
+        directory.path(),
+        chain,
+        Some(shukuzo_store::pruning::Pruning {
+            states: Some(shukuzo_node::cli::pruning::sdk_window()),
+            blocks: Some(shukuzo_node::cli::pruning::sdk_window()),
+        }),
+        shukuzo_store::sync::testing::observed,
+    );
+    let mut operation = store.begin_operation().unwrap();
+    assert_eq!(operation.reset_storage(storage, *version).unwrap(), genesis.state_root);
+    operation
+        .set_block_data(genesis.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
-        let (chain, storage) = shukuzo_store::chain::Request::new(
-            &document,
-            &runtime::executor(),
-            core::num::NonZeroU32::new(32),
-            None,
-        )
+    store.commit_operation(operation).unwrap();
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
+    operation
+        .update_storage(vec![(well_known_keys::CODE.to_vec(), Some(second.clone()))], Vec::new())
         .unwrap();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = shukuzo_store::testing::open(
-            directory.path(),
-            chain,
-            Some(shukuzo_store::pruning::Pruning {
-                states: Some(shukuzo_node::cli::pruning::sdk_window()),
-                blocks: Some(shukuzo_node::cli::pruning::sdk_window()),
-            }),
-            shukuzo_store::sync::testing::observed,
-        );
-        let mut operation = store.begin_operation().unwrap();
-        assert_eq!(operation.reset_storage(storage, *version).unwrap(), genesis.state_root);
-        operation
-            .set_block_data(genesis.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
-        operation
-            .update_storage(
-                vec![(well_known_keys::CODE.to_vec(), Some(second.clone()))],
-                Vec::new(),
-            )
-            .unwrap();
-        operation
-            .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        Backend::finalize_block(&*store, next.hash(), None).unwrap();
-        assert_eq!(store.head(), Some((1, next.hash())));
-        drop(store);
-        let files = crate::setup::store_files(directory.path(), directory.path());
-        eprintln!(
-            "upgrade image: {} files, {} bytes per private copy",
-            files.len(),
-            files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
-        );
-        Upgrade { document, headers: [genesis, next], files }
-    });
-    &IMAGE
-}
+    operation
+        .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    Backend::finalize_block(&*store, next.hash(), None).unwrap();
+    assert_eq!(store.head(), Some((1, next.hash())));
+    drop(store);
+    let files = crate::setup::store_files(directory.path(), directory.path());
+    eprintln!(
+        "upgrade image: {} files, {} bytes per private copy",
+        files.len(),
+        files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+    );
+    Upgrade { document, headers: [genesis, next], files }
+});
 
 fn copy_upgrade(path: &Path) {
-    crate::setup::copy_store(path, &upgrade_image().files);
+    crate::setup::copy_store(path, &UPGRADE.files);
 }
 
 /// A private store and SDK client over the finalized spec-143 to spec-447 upgrade.
 fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H256; 2]) {
-    let image = upgrade_image();
+    let image = &*UPGRADE;
     let (config, command) = node::configuration(&image.document, path, &["--sync=full"], 32);
     copy_upgrade(&service::store_directory(&config.data_path));
     let (store, genesis) = node::store(&config, &command, &image.document).unwrap();
@@ -1315,7 +1316,7 @@ async fn runtime_calls_are_typed_by_metadata() {
 /// reaches the executor's refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_call_set_follows_upgrades() {
-    let (subtensor, ..) = subtensor();
+    let (subtensor, ..) = support::subtensor();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, client, _tasks, _) = upgraded(directory.path());
     let (any, name) = any_proxy_type(subtensor);
@@ -1415,7 +1416,7 @@ async fn runtime_call_set_follows_upgrades() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_pin_their_block() {
     let counter = b"counter".as_slice();
-    let (code, version, state_root) = subtensor();
+    let (code, version, state_root) = support::subtensor();
     let (version, state_root) = (*version, *state_root);
     let mut headers = vec![Header {
         number: 0,
@@ -1537,8 +1538,44 @@ async fn calls_pin_their_block() {
     assert!(!store.have_state_at(pinned, 2));
 }
 
+const CHILD: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BASE";
+const BLOCKED: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BLOCKED";
+const PASS: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_PASS";
+const CACHE_TEST: &str = "client::compiled_runtimes_are_kept_for_later_processes";
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Each compiled module file by its path, with the inode, the modification time and the length.
+type Files = BTreeMap<String, (u64, i64, i64, u64)>;
+
+/// The compiled modules under `modules`, each by its path below it, with the inode, the
+/// modification time and the length that identify one write of it: wasmtime-cache 8.0.1 writes
+/// a module only after it compiled one the cache lacked or could not load, to a new file it
+/// renames over the path (`lib.rs:153-182,203-226`), and only reads it at a lookup.
+fn written(modules: &Path) -> Files {
+    let mut files = BTreeMap::new();
+    let Ok(compilers) = fs::read_dir(modules) else { return files };
+    for compiler in compilers {
+        for entry in fs::read_dir(compiler.unwrap().path()).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_file() && file.extension().is_none() {
+                let metadata = file.metadata().unwrap();
+                let _ = files.insert(
+                    file.strip_prefix(modules).unwrap().display().to_string(),
+                    (metadata.ino(), metadata.mtime(), metadata.mtime_nsec(), metadata.size()),
+                );
+            }
+        }
+    }
+    files
+}
+
+/// The modules `cache` holds, as one line of the child's log.
+fn state(cache: &Path) -> String {
+    serde_json::json!(written(&cache.join("wasmtime/modules"))).to_string()
+}
+
 /// Fresh service processes keep the genesis runtime and every declared substitute in the SDK cache,
-/// and a later process loads each of them from it without compiling; a cache path that cannot be a
+/// and a later process loads each of them from it without compiling. A cache path that cannot be a
 /// directory refuses the executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
@@ -1546,50 +1583,6 @@ async fn calls_pin_their_block() {
     reason = "the test re-runs its own binary as a child that receives its arguments through the environment"
 )]
 async fn compiled_runtimes_are_kept_for_later_processes() {
-    use core::mem::ManuallyDrop;
-    use core::panic::AssertUnwindSafe;
-    use core::time::Duration;
-    use std::fs;
-    use std::io::Write as _;
-    use std::panic::catch_unwind;
-
-    const CHILD: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BASE";
-    const BLOCKED: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_BLOCKED";
-    const PASS: &str = "SHUKUZO_TEST_COMPILED_RUNTIME_CACHE_PASS";
-    const TEST: &str = "client::compiled_runtimes_are_kept_for_later_processes";
-    const WAIT: Duration = Duration::from_secs(60);
-
-    /// Each compiled module file by its path, with the inode, the modification time and the length.
-    type Files = BTreeMap<String, (u64, i64, i64, u64)>;
-
-    /// The compiled modules under `modules`, each by its path below it, with the inode, the
-    /// modification time and the length that identify one write of it: wasmtime-cache 8.0.1 writes
-    /// a module only after it compiled one the cache lacked or could not load, to a new file it
-    /// renames over the path (`lib.rs:153-182,203-226`), and only reads it at a lookup.
-    fn written(modules: &Path) -> Files {
-        use std::os::unix::fs::MetadataExt as _;
-        let mut files = BTreeMap::new();
-        let Ok(compilers) = fs::read_dir(modules) else { return files };
-        for compiler in compilers {
-            for entry in fs::read_dir(compiler.unwrap().path()).unwrap() {
-                let file = entry.unwrap().path();
-                if file.is_file() && file.extension().is_none() {
-                    let metadata = file.metadata().unwrap();
-                    let _ = files.insert(
-                        file.strip_prefix(modules).unwrap().display().to_string(),
-                        (metadata.ino(), metadata.mtime(), metadata.mtime_nsec(), metadata.size()),
-                    );
-                }
-            }
-        }
-        files
-    }
-
-    /// The modules `cache` holds, as one line of the child's log.
-    fn state(cache: &Path) -> String {
-        serde_json::json!(written(&cache.join("wasmtime/modules"))).to_string()
-    }
-
     let expected = runtime::empty_metadata();
     let mut document: serde_json::Value =
         serde_json::from_slice(&spec::small(&[spec::small_genesis()])).unwrap();
@@ -1764,7 +1757,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         };
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::process::CommandExt as _;
             let _ = command.process_group(0);
         }
         if pass == "blocked" {
@@ -1772,7 +1764,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             let _ = command.env(BLOCKED, "1");
         }
         let mut child = command
-            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .args(["--exact", CACHE_TEST, "--nocapture", "--test-threads=1"])
             .env(CHILD, &base)
             .env(PASS, pass)
             .stdin(Stdio::null())
@@ -1780,34 +1772,37 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             .stderr(output)
             .spawn()
             .unwrap();
-        let status = match catch_unwind(AssertUnwindSafe(|| wait::exit(&mut child, WAIT))) {
-            Ok(status) => status,
-            Err(primary) => {
-                if cfg!(target_os = "macos") {
-                    drop(
-                        Command::new("/bin/kill")
-                            .args(["-KILL", "--", &format!("-{}", child.id())])
-                            .status(),
-                    );
-                }
-                if let Err(error) = child.kill() {
+        let status =
+            match std::panic::catch_unwind(AssertUnwindSafe(|| wait::exit(&mut child, WAIT))) {
+                Ok(status) => status,
+                Err(primary) => {
+                    if cfg!(target_os = "macos") {
+                        drop(
+                            Command::new("/bin/kill")
+                                .args(["-KILL", "--", &format!("-{}", child.id())])
+                                .status(),
+                        );
+                    }
+                    if let Err(error) = child.kill() {
+                        drop(writeln!(
+                            std::io::stderr(),
+                            "cache test child {} stop: {error}",
+                            child.id()
+                        ));
+                    }
+                    let _reaped = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        wait::exit(&mut child, wait::STOP)
+                    }));
                     drop(writeln!(
                         std::io::stderr(),
-                        "cache test child {} stop: {error}",
-                        child.id()
+                        "retained cache test directory {}",
+                        directory.path().display()
                     ));
+                    std::panic::resume_unwind(primary);
                 }
-                let _reaped = catch_unwind(AssertUnwindSafe(|| wait::exit(&mut child, wait::STOP)));
-                drop(writeln!(
-                    std::io::stderr(),
-                    "retained cache test directory {}",
-                    directory.path().display()
-                ));
-                std::panic::resume_unwind(primary);
-            }
-        };
+            };
         if pass == "blocked" {
-            // reason: Shukuzo's executor refuses a cache it cannot set up, where the SDK's logged
+            // reason: the Shukuzo executor refuses a cache it cannot set up, where the SDK's logged
             // and compiled without one (`sc-executor-wasmtime` `runtime.rs:577-584`).
             let log = fs::read_to_string(&output_path).unwrap();
             assert!(!status.success(), "{log}");
@@ -1878,6 +1873,13 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
     drop(ManuallyDrop::into_inner(directory));
 }
 
+const SUPERVISION_TEST: &str = "client::supervised_pending_restores_the_sdk_panic_policy";
+const SUPERVISED: &str = "supervised panic must reach failure handoff";
+const HANDOFF: &str = "supervised panic reached failure handoff";
+const BEFORE: &str = "supervised poll returned Pending";
+const PANIC: &str = "outside supervised poll must use SDK abort";
+const AFTER: &str = "outside panic returned through catch_unwind";
+
 /// Supervision hands off an SDK-hook panic and restores the thread policy before another poll.
 #[test]
 #[expect(
@@ -1885,15 +1887,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
     reason = "the child shows that a panic outside supervision never returns through catch_unwind, and exits with a code the parent refuses if it does"
 )]
 fn supervised_pending_restores_the_sdk_panic_policy() {
-    use core::task::{Context, Poll, Waker};
-
-    const TEST: &str = "client::supervised_pending_restores_the_sdk_panic_policy";
-    const SUPERVISED: &str = "supervised panic must reach failure handoff";
-    const HANDOFF: &str = "supervised panic reached failure handoff";
-    const BEFORE: &str = "supervised poll returned Pending";
-    const PANIC: &str = "outside supervised poll must use SDK abort";
-    const AFTER: &str = "outside panic returned through catch_unwind";
-
     // The child ends by the SDK's abort, which runs no destructor, so the parent owns its directory.
     if let Some(directory) = shukuzo_test_utils::process::handed_directory() {
         sp_panic_handler::set("", env!("CARGO_PKG_VERSION"));
@@ -1935,7 +1928,7 @@ fn supervised_pending_restores_the_sdk_panic_policy() {
     let directory = shukuzo_test_utils::directory::scratch();
     let output = shukuzo_test_utils::process::output(
         "the command returns its output",
-        shukuzo_test_utils::process::test_command_in(TEST, directory.path())
+        shukuzo_test_utils::process::test_command_in(SUPERVISION_TEST, directory.path())
             .unwrap()
             .stdin(Stdio::null()),
         shukuzo_test_utils::process::PROGRESS,
@@ -1978,7 +1971,6 @@ impl tracing::field::Visit for RuntimeEvents {
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RuntimeEvents {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        use tracing_log::NormalizeEvent as _;
         let metadata = event.metadata();
         if metadata.target() == "wasm-runtime" && metadata.module_path() == Some("shukuzo_executor")
         {
@@ -2184,7 +2176,6 @@ fn execution_clients_share_runtimes() {
             .unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(callers).build().unwrap();
         pool.scope(|scope| {
-            use sp_consensus_aura::AuraApi as _;
             let hash = headers[6].hash();
             let head = &service.parts.client;
             let dispatch = &dispatch;
@@ -2272,9 +2263,9 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
                 name: "read",
                 inputs: vec![v16::FunctionParamMetadata {
                     name: "argument",
-                    ty: meta_type::<u32>(),
+                    ty: scale_info::meta_type::<u32>(),
                 }],
-                output: meta_type::<u32>(),
+                output: scale_info::meta_type::<u32>(),
                 docs: Vec::new(),
                 deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
             }],
@@ -2284,17 +2275,17 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         }],
         v16::ExtrinsicMetadata {
             versions: vec![4],
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
             transaction_extensions_by_version: BTreeMap::new(),
             transaction_extensions: Vec::new(),
         },
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<()>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -2409,23 +2400,25 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     }
 }
 
+#[derive(scale_info::TypeInfo)]
+struct Input {
+    #[expect(dead_code, reason = "the runtime metadata uses only the field declaration")]
+    bytes: [u8; 4],
+}
+
 #[tokio::test]
 async fn runtime_call_results_require_complete_scale_and_decode_memory() {
-    #[derive(scale_info::TypeInfo)]
-    struct Input {
-        _bytes: [u8; 4],
-    }
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         vec![v15::RuntimeApiMetadata {
             name: "Example",
             methods: vec![
@@ -2433,36 +2426,36 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
                     name: "read",
                     inputs: vec![v15::RuntimeApiMethodParamMetadata {
                         name: "argument",
-                        ty: meta_type::<u32>(),
+                        ty: scale_info::meta_type::<u32>(),
                     }],
-                    output: meta_type::<u32>(),
+                    output: scale_info::meta_type::<u32>(),
                     docs: Vec::new(),
                 },
                 v15::RuntimeApiMethodMetadata {
                     name: "record",
                     inputs: vec![v15::RuntimeApiMethodParamMetadata {
                         name: "argument",
-                        ty: meta_type::<Input>(),
+                        ty: scale_info::meta_type::<Input>(),
                     }],
-                    output: meta_type::<u32>(),
+                    output: scale_info::meta_type::<u32>(),
                     docs: Vec::new(),
                 },
                 v15::RuntimeApiMethodMetadata {
                     name: "wide",
                     inputs: vec![v15::RuntimeApiMethodParamMetadata {
                         name: "argument",
-                        ty: meta_type::<u32>(),
+                        ty: scale_info::meta_type::<u32>(),
                     }],
-                    output: meta_type::<[u32; 65_536]>(),
+                    output: scale_info::meta_type::<[u32; 65_536]>(),
                     docs: Vec::new(),
                 },
             ],
             docs: Vec::new(),
         }],
         v15::OuterEnums {
-            call_enum_ty: meta_type::<()>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -2545,7 +2538,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
                 .map_err(|error| shukuzo_core::error::report(&error))
         }
     };
-    let [record]: [RecordBatch; 1] = read("record", "named_struct('_bytes', X'01020304')", 4 << 20)
+    let [record]: [RecordBatch; 1] = read("record", "named_struct('bytes', X'01020304')", 4 << 20)
         .await
         .unwrap()
         .try_into()
@@ -2591,13 +2584,13 @@ fn series_code(
         Vec::new(),
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         vec![v15::RuntimeApiMetadata {
             name: "Example",
             methods: vec![v15::RuntimeApiMethodMetadata {
@@ -2609,9 +2602,9 @@ fn series_code(
             docs: Vec::new(),
         }],
         v15::OuterEnums {
-            call_enum_ty: meta_type::<()>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -2677,35 +2670,46 @@ fn series_store<const N: usize>(
     (directory, store, headers)
 }
 
+#[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+struct Before {
+    shared: u16,
+    earlier: u32,
+}
+
+#[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+struct After {
+    added: bool,
+    shared: u32,
+}
+
 #[tokio::test]
 async fn call_series_uses_post_state_and_maps_arguments_by_name() {
-    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-    struct Before {
-        shared: u16,
-        earlier: u32,
-    }
-    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-    struct After {
-        added: bool,
-        shared: u32,
-    }
     let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
     let first = series_code(
         1,
-        vec![parameter("block", meta_type::<u16>()), parameter("flag", meta_type::<bool>())],
-        meta_type::<Before>(),
+        vec![
+            parameter("block", scale_info::meta_type::<u16>()),
+            parameter("flag", scale_info::meta_type::<bool>()),
+        ],
+        scale_info::meta_type::<Before>(),
         ((9_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
     );
     let second = series_code(
         2,
-        vec![parameter("flag", meta_type::<bool>()), parameter("block", meta_type::<u32>())],
-        meta_type::<After>(),
+        vec![
+            parameter("flag", scale_info::meta_type::<bool>()),
+            parameter("block", scale_info::meta_type::<u32>()),
+        ],
+        scale_info::meta_type::<After>(),
         ((true, 9_u32).encode(), After { added: true, shared: 70_000 }.encode()),
     );
     let third = series_code(
         3,
-        vec![parameter("flag", meta_type::<bool>()), parameter("different", meta_type::<u32>())],
-        meta_type::<After>(),
+        vec![
+            parameter("flag", scale_info::meta_type::<bool>()),
+            parameter("different", scale_info::meta_type::<u32>()),
+        ],
+        scale_info::meta_type::<After>(),
         ((true, 9_u32).encode(), vec![1_u8]),
     );
     let (_directory, store, headers) = series_store([first, second, third]);
@@ -2791,8 +2795,10 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
 
 #[tokio::test]
 async fn call_series_names_a_changed_result_declaration() {
-    let first = series_code(1, Vec::new(), meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
-    let second = series_code(2, Vec::new(), meta_type::<bool>(), (Vec::new(), true.encode()));
+    let first =
+        series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
+    let second =
+        series_code(2, Vec::new(), scale_info::meta_type::<bool>(), (Vec::new(), true.encode()));
     let (_directory, store, _) = series_store([first, second]);
     let wasm = runtime::executor();
     let executor = Arc::new(
@@ -2829,7 +2835,8 @@ async fn call_series_names_a_changed_result_declaration() {
 
 #[tokio::test]
 async fn call_series_refuses_an_interior_state_gap_before_execution() {
-    let code = series_code(1, Vec::new(), meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
+    let code =
+        series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let root = BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1);
     let headers = history::headers(

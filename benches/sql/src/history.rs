@@ -1,16 +1,15 @@
 //! Storage changes beside native cursors and schema decoding or counting.
 //! The same committed writes and finalized head are kept across closing.
 //! Each operation captures sources, reads and constructs output under its own pool.
-use crate::{memory, query, slice, small};
-
-use arrow::array::{ArrayRef, Int64Array, UInt32Array};
-use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use arrow::record_batch::RecordBatch;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Int64Array, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use frame_decode::storage::encode_storage_key_prefix;
 use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
@@ -18,10 +17,9 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Metadata;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{Store, code, file};
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::CallContext;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::{memory, query, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
@@ -143,7 +141,7 @@ fn direct(
     let reserve = |bytes| {
         reading
             .try_resize(bytes)
-            .map_err(|err| shukuzo_store::StoreError::MemoryAdmission(Box::new(err)))
+            .map_err(|failure| shukuzo_store::StoreError::MemoryAdmission(Box::new(failure)))
     };
     loop {
         let mut workspace = memory::admission("cursor workspace", &pool);
@@ -203,7 +201,7 @@ pub(crate) fn run() {
     for (name, sequence, names) in
         [("Number", false, &["block", "value"][..]), ("Events", true, &["block"][..])]
     {
-        let prefix = encode_storage_key_prefix("System", name);
+        let prefix = frame_decode::storage::encode_storage_key_prefix("System", name);
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let typed = store.storage(&metadata, &entry).unwrap().unwrap();
         let columns: Arc<[usize]> =
@@ -260,18 +258,19 @@ pub(crate) fn run() {
                     let expected =
                         if count_only { count(reference.num_rows()) } else { reference.clone() };
                     for batches in [answer(&sql), native()] {
-                        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+                        let actual =
+                            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
                         assert_eq!(actual.schema().fields(), expected.schema().fields());
                         assert_eq!(actual.num_rows(), expected.num_rows());
                         assert_eq!(actual.columns(), expected.columns());
                     }
                     let operation = if count_only { "count" } else { "read" };
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("{operation} System.{name} history over {blocks} blocks {place}"),
                         ITERATIONS,
                         || answer(&sql),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("{operation} native {name} history over {blocks} blocks {place}"),
                         ITERATIONS,
                         native,

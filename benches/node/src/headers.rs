@@ -1,11 +1,10 @@
-use crate::{calls, network};
-
 use jsonrpsee::rpc_params;
 use sc_rpc_api::chain::ChainApiServer as _;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_blockchain::HeaderBackend as _;
 use sp_runtime::DigestItem;
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     for bytes in [1, 16, 256] {
@@ -25,21 +24,27 @@ pub(crate) fn run() {
                 let local: serde_json::Value =
                     serde_json::from_str(&calls.local(&request)).unwrap();
                 assert_eq!(local["result"], expected);
-                bench(&format!("chain_getHeader with {bytes} digest bytes {place}"), 200, || {
-                    calls.call("chain_getHeader", rpc_params![hash])
-                });
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("chain_getHeader with {bytes} digest bytes {place}"),
+                    200,
+                    || calls.call("chain_getHeader", rpc_params![hash]),
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("transportless header with {bytes} digest bytes {place}"),
                     200,
                     || calls.local(&request),
                 );
-                bench(&format!("SDK header with {bytes} digest bytes {place}"), 1_000, || {
-                    chain.header(Some(hash)).unwrap()
-                });
-                bench(&format!("store header with {bytes} digest bytes {place}"), 1_000, || {
-                    calls.built.store.header(hash).unwrap()
-                });
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK header with {bytes} digest bytes {place}"),
+                    1_000,
+                    || chain.header(Some(hash)).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("store header with {bytes} digest bytes {place}"),
+                    1_000,
+                    || calls.built.store.header(hash).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("encode header with {bytes} digest bytes as JSON {place}"),
                     1_000,
                     || serde_json::to_vec(header).unwrap(),

@@ -1,5 +1,3 @@
-use crate::{calls, network};
-
 use jsonrpsee::{Extensions, rpc_params};
 use sc_client_api::StorageProvider as _;
 use sc_rpc_api::DenyUnsafe;
@@ -8,6 +6,8 @@ use serde_json::json;
 use shukuzo_store::BlockTrie;
 use sp_core::storage::{StorageData, StorageKey};
 use sp_state_machine::{Backend as _, IterArgs};
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     calls::run_keys(key, |calls| {

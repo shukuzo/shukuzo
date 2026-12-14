@@ -2,7 +2,7 @@
 //! same statement, plus encoding alone. Scalar expressions have no storage place. Set-up shares
 //! one generated three-key state, declaration owner, connection, runtime and function-filtered
 //! engine template. Descriptors and their transport extensions are prepared outside each count.
-use crate::{functions, memory, query, small};
+use std::sync::Arc;
 
 use arrow::datatypes::Schema;
 use arrow::ipc::writer::IpcWriteOptions;
@@ -14,9 +14,9 @@ use datafusion::prelude::SessionConfig;
 use prost::Message as _;
 use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 use tonic::Request;
+
+use crate::{functions, memory, query, small};
 
 const ITERATIONS: u32 = 32;
 
@@ -66,16 +66,23 @@ pub(crate) fn run() {
         let schema = Schema::try_from(&expected).unwrap();
         assert_eq!(schema.fields().len(), fields);
         let mut requests = (0..=ITERATIONS).map(|_| request()).collect::<Vec<_>>().into_iter();
-        bench(&format!("describe {fields} scalar fields through Flight"), ITERATIONS, || {
-            runtime.block_on(server.get_schema(requests.next().unwrap())).unwrap().into_inner()
-        });
-        bench(
+        shukuzo_test_utils::bench::bench(
+            &format!("describe {fields} scalar fields through Flight"),
+            ITERATIONS,
+            || runtime.block_on(server.get_schema(requests.next().unwrap())).unwrap().into_inner(),
+        );
+        shukuzo_test_utils::bench::bench(
             &format!("plan {fields} fields and encode their schema with DataFusion"),
             ITERATIONS,
             || direct(&sql),
         );
-        bench(&format!("encode a schema of {fields} fields with Arrow"), ITERATIONS, || {
-            SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default())).unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("encode a schema of {fields} fields with Arrow"),
+            ITERATIONS,
+            || {
+                SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
+                    .unwrap()
+            },
+        );
     }
 }

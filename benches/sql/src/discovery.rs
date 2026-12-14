@@ -3,12 +3,13 @@
 //! counting; both paths use those same names and fields. The direct path excludes declaration
 //! lookup, result status, admission and tickets. One generated state, warmed declaration set,
 //! server, connection and Tokio worker are shared. No storage place varies.
-use crate::{memory, query, small};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow::record_batch::RecordBatch;
-use arrow::util::display::array_value_to_string;
+use arrow::util::display;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::flight_service_server::FlightService as _;
@@ -23,10 +24,9 @@ use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use tonic::Request;
+
+use crate::{memory, query, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -103,10 +103,10 @@ pub(crate) fn run() {
     let mut declarations = Declarations::new();
     for batch in names {
         for row in 0..batch.num_rows() {
-            let name = array_value_to_string(batch.column(0), row).unwrap();
+            let name = display::array_value_to_string(batch.column(0), row).unwrap();
             assert_eq!(catalog.get_or_insert(name.clone()).as_str(), name.as_str());
-            let schema = array_value_to_string(batch.column(1), row).unwrap();
-            let table = array_value_to_string(batch.column(2), row).unwrap();
+            let schema = display::array_value_to_string(batch.column(1), row).unwrap();
+            let table = display::array_value_to_string(batch.column(2), row).unwrap();
             let descriptor = FlightDescriptor::new_cmd(
                 CommandStatementQuery {
                     query: format!(
@@ -213,13 +213,17 @@ pub(crate) fn run() {
             .map(|_| request(descriptor.clone(), &connection))
             .collect::<Vec<_>>()
             .into_iter();
-        bench(&format!("discover {rows} Flight {name}"), ITERATIONS, || {
-            served(requests.next().unwrap())
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("discover {rows} Flight {name}"),
+            ITERATIONS,
+            || served(requests.next().unwrap()),
+        );
         let mut descriptors =
             (0..=ITERATIONS).map(|_| descriptor.clone()).collect::<Vec<_>>().into_iter();
-        bench(&format!("build and encode {rows} {name} with Arrow"), ITERATIONS, || {
-            direct(descriptors.next().unwrap())
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("build and encode {rows} {name} with Arrow"),
+            ITERATIONS,
+            || direct(descriptors.next().unwrap()),
+        );
     }
 }

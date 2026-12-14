@@ -3,25 +3,24 @@
 //! before and after closing its same range. SQL literal binding and planning remain additional
 //! work; native key arrays and SDK reference states are prepared outside measurement. Each
 //! operation has a fresh 64 MiB pool. Importing, declarations and one Tokio worker are shared.
-use crate::{memory, query, slice, small};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, Int64Array};
-use arrow::compute::{cast, concat_batches};
+use arrow::compute;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use frame_decode::storage::encode_storage_key_prefix;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::schema::Storage;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::{memory, query, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
@@ -139,7 +138,7 @@ fn expected(
         .row(0)
         .unwrap();
         assert_eq!(&encoded, value);
-        let value = cast(column.value(), schema.field(1).data_type()).unwrap();
+        let value = compute::cast(column.value(), schema.field(1).data_type()).unwrap();
         rows.push(
             RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -148,7 +147,7 @@ fn expected(
             .unwrap(),
         );
     }
-    concat_batches(&schema, &rows).unwrap()
+    compute::concat_batches(&schema, &rows).unwrap()
 }
 
 fn direct(
@@ -187,7 +186,7 @@ fn direct(
             admit
                 .grow(shukuzo_store::schema::view_bytes(batch.column(0).as_ref()).unwrap() + 128)
                 .unwrap();
-            let value = cast(batch.column(0), schema.field(1).data_type()).unwrap();
+            let value = compute::cast(batch.column(0), schema.field(1).data_type()).unwrap();
             batches.push(
                 RecordBatch::try_new(
                     Arc::clone(&schema),
@@ -212,8 +211,8 @@ pub(crate) fn run() {
     let block = *range.start() + BLOCKS_PER_FILE / 2 - 1;
     let parent = store.finalized(Some(&BlockId::Number(block - 1))).unwrap().unwrap();
     let metadata = small::metadata(&store, &parent, CallContext::Onchain);
-    let number = encode_storage_key_prefix("System", "Number");
-    let account = encode_storage_key_prefix("System", "Account");
+    let number = frame_decode::storage::encode_storage_key_prefix("System", "Number");
+    let account = frame_decode::storage::encode_storage_key_prefix("System", "Account");
     let state = state(block, &[number, account]);
     let scalar =
         store.storage(&metadata, &Entry::Main(Entry::of(&number).into_owned())).unwrap().unwrap();
@@ -248,7 +247,7 @@ pub(crate) fn run() {
         .collect::<Vec<_>>();
     let arrays = [&present_ids, &absent_ids].map(|ids| {
         let binary = BinaryArray::from_iter_values(ids.iter().map(Vec::as_slice));
-        cast(&binary, map.fields().field(0).data_type()).unwrap()
+        compute::cast(&binary, map.fields().field(0).data_type()).unwrap()
     });
     assert_eq!(encoded(&account, &map, Some(&arrays[0]), POINTS), present);
     let absent = encoded(&account, &map, Some(&arrays[1]), POINTS);
@@ -304,14 +303,16 @@ pub(crate) fn run() {
             let native = || direct(&store, &head, block, *prefix, storage, *keys, *count);
             for (schema, batches) in [answer(sql), native()] {
                 assert_eq!(schema.fields(), expected.schema().fields());
-                let actual = concat_batches(&schema, &batches).unwrap();
+                let actual = compute::concat_batches(&schema, &batches).unwrap();
                 assert_eq!(actual.num_rows(), expected.num_rows());
                 assert_eq!(actual.columns(), expected.columns());
             }
-            bench(&format!("answer {count} {presence} {name} points {place}"), ITERATIONS, || {
-                answer(sql)
-            });
-            bench(
+            shukuzo_test_utils::bench::bench(
+                &format!("answer {count} {presence} {name} points {place}"),
+                ITERATIONS,
+                || answer(sql),
+            );
+            shukuzo_test_utils::bench::bench(
                 &format!("encode, read and decode {count} {presence} {name} points {place}"),
                 ITERATIONS,
                 native,

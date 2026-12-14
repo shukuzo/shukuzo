@@ -1,19 +1,18 @@
 //! Call and event name lookup in Finney metadata beside direct pallet and registry searches.
 
-use core::hint::black_box;
+use core::hint;
+use std::sync::Arc;
+
 use frame_metadata::v16::RuntimeMetadataV16;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::DecodeAll as _;
 use scale_info::TypeDef;
 use shukuzo_core::schema::{OuterEnum, Schema};
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
-use std::sync::Arc;
 
 const CALLS: u32 = 4096;
 
 pub(crate) fn run() {
-    let encoded = protected("shapes/finney/metadata.scale");
+    let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
@@ -87,12 +86,12 @@ fn measure(
     operation: &str,
 ) {
     let which = if event { OuterEnum::Event } else { OuterEnum::Call };
-    let lookup = || schema.outer_variant(which, black_box(pallet), black_box(name));
-    let direct = || find(metadata, event, black_box(pallet), black_box(name));
+    let lookup = || schema.outer_variant(which, hint::black_box(pallet), hint::black_box(name));
+    let direct = || find(metadata, event, hint::black_box(pallet), hint::black_box(name));
     assert_eq!(lookup(), expected);
     assert_eq!(direct(), expected);
-    bench(operation, CALLS, lookup);
-    bench(&format!("{operation} with scale-info"), CALLS, direct);
+    shukuzo_test_utils::bench::bench(operation, CALLS, lookup);
+    shukuzo_test_utils::bench::bench(&format!("{operation} with scale-info"), CALLS, direct);
 }
 
 fn find(

@@ -4,16 +4,15 @@
 //! three-key store are prepared once. SQL sessions use fresh 64 MiB pools and one Tokio worker;
 //! the codec-only reference has no session or pool. Nullable inputs include all-null single rows.
 //! These scalar inputs have no storage placement.
-use crate::{functions, query, small};
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringArray};
-use arrow::compute::concat_batches;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-use std::sync::Arc;
+
+use crate::{functions, query, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -56,7 +55,7 @@ pub(crate) fn run() {
     let identity = |sql: &str| {
         let batches: Vec<RecordBatch> =
             runtime.block_on(async { engine().sql(sql).await.unwrap().collect().await.unwrap() });
-        concat_batches(&batches[0].schema(), &batches).unwrap()
+        arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
     };
     for count in [1, 16, 128] {
         for nullable in [false, true] {
@@ -111,17 +110,17 @@ pub(crate) fn run() {
                 let plain_sql = answer(&plain);
                 assert_eq!(plain_sql.columns(), identity(&plain).columns());
                 let operation = if encoding { "encode" } else { "decode" };
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("{operation} {count} {shape} SS58 accounts through SQL"),
                     ITERATIONS,
                     || answer(&sql),
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("produce {count} {shape} {operation} inputs with DataFusion"),
                     ITERATIONS,
                     || identity(&plain),
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("{operation} {count} {shape} accounts with the SDK and Arrow"),
                     ITERATIONS,
                     direct,

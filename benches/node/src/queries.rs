@@ -1,14 +1,14 @@
-use crate::{calls, cases, network};
+use std::collections::BTreeSet;
 
 use jsonrpsee::rpc_params;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use shukuzo_store::BlockTrie;
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_state_machine::Backend as _;
-use std::collections::BTreeSet;
+
+use crate::{calls, cases, network};
 
 pub(crate) fn run() {
     calls::run(|calls| {
@@ -81,34 +81,42 @@ pub(crate) fn run() {
                 let response: serde_json::Value =
                     serde_json::from_str(&calls.local(&request)).unwrap();
                 assert_eq!(response["result"], expected);
-                bench(&format!("state_queryStorageAt of {shape} {place}"), 200, || {
-                    calls.call("state_queryStorageAt", rpc_params![&keys, hash])
-                });
-                bench(&format!("transportless query of {shape} {place}"), 200, || {
-                    calls.local(&request)
-                });
-                bench(&format!("SDK query of {shape} {place}"), 1_000, || {
-                    sdk.query_storage_at(keys.clone(), Some(hash)).unwrap()
-                });
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("state_queryStorageAt of {shape} {place}"),
+                    200,
+                    || calls.call("state_queryStorageAt", rpc_params![&keys, hash]),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("transportless query of {shape} {place}"),
+                    200,
+                    || calls.local(&request),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK query of {shape} {place}"),
+                    1_000,
+                    || sdk.query_storage_at(keys.clone(), Some(hash)).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("SDK memory query of {shape} {place}"),
                     1_000 / keys.len().max(1) as u32,
                     || memory.query_storage_at(keys.clone(), Some(hash)).unwrap(),
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("capture and read {} distinct keys for {shape} {place}", unique.len()),
                     1_000,
                     || read(&calls.built.client.state_at(hash).unwrap(), hash, &unique),
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
                     &format!("read {} captured distinct keys for {shape} {place}", unique.len()),
                     1_000,
                     || read(&state, hash, &unique),
                 );
                 let answer = sdk.query_storage_at(keys.clone(), Some(hash)).unwrap();
-                bench(&format!("encode query of {shape} as JSON {place}"), 1_000, || {
-                    serde_json::to_vec(&answer).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode query of {shape} as JSON {place}"),
+                    1_000,
+                    || serde_json::to_vec(&answer).unwrap(),
+                );
             }
         }
     });

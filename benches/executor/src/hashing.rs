@@ -1,15 +1,14 @@
 //! The runtime's `twox_128` host call at independent byte lengths and call counts, beside the
 //! identical SDK runtime call and the native primitive on the same bytes.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
-use core::hint::black_box;
+use std::borrow::Cow;
+
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 use wasmtime::{Caller, Engine, InstancePre, Store};
+
+use crate::{compiled, host, runtime};
 
 const MODULE: &str = r#"(module
     (import "env" "ext_hashing_twox_128_version_1" (func $hash (param i64) (result i32)))
@@ -56,7 +55,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let mut ext = BasicExternalities::new_empty();
     for bytes in [0, 32, 4096] {
@@ -66,23 +65,33 @@ pub(crate) fn run() {
             let mut input = count.to_le_bytes().to_vec();
             input.extend_from_slice(&data);
             check(&engine, &counted, &input, &data, count);
-            assert_eq!(call(&executor, &mut ext, &code, "hash", &input), expected);
-            assert_eq!(call(&sdk, &mut ext, &code, "hash", &input), expected);
+            assert_eq!(runtime::call(&executor, &mut ext, &code, "hash", &input), expected);
+            assert_eq!(runtime::call(&sdk, &mut ext, &code, "hash", &input), expected);
             let operation = format!("hash {bytes} bytes {count} times with twox_128");
             let iterations = WORK / count;
-            bench(&format!("{operation} in a runtime"), iterations, || {
-                call(&executor, &mut ext, &code, "hash", &input)
-            });
-            bench(&format!("{operation} through the SDK host"), iterations, || {
-                call(&sdk, &mut ext, &code, "hash", &input)
-            });
-            bench(&format!("{operation} with sp-crypto-hashing"), iterations, || {
-                let mut digest = [0; 16];
-                for _ in 0..count {
-                    digest = black_box(sp_crypto_hashing::twox_128(black_box(&data)));
-                }
-                digest.to_vec()
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("{operation} in a runtime"),
+                iterations,
+                || runtime::call(&executor, &mut ext, &code, "hash", &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{operation} through the SDK host"),
+                iterations,
+                || runtime::call(&sdk, &mut ext, &code, "hash", &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{operation} with sp-crypto-hashing"),
+                iterations,
+                || {
+                    let mut digest = [0; 16];
+                    for _ in 0..count {
+                        digest = core::hint::black_box(sp_crypto_hashing::twox_128(
+                            core::hint::black_box(&data),
+                        ));
+                    }
+                    digest.to_vec()
+                },
+            );
         }
     }
 }

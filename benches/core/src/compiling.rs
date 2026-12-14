@@ -1,18 +1,18 @@
 //! Complete, selected and reporting compilation beside its metadata and Arrow components.
 
-use crate::{columns, view_cases};
-use arrow::array::{ArrayRef, StructArray, UInt32Array, new_null_array};
-use arrow::datatypes::DataType;
 use core::ops::ControlFlow;
-use parity_scale_codec::Encode;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo, meta_type};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::decode::select;
-use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+use arrow::array::{ArrayRef, StructArray, UInt32Array};
+use arrow::datatypes::DataType;
+use parity_scale_codec::Encode;
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::Schema;
+
+use crate::{columns, view_cases};
 
 const CALLS: u32 = 64;
 
@@ -23,8 +23,8 @@ struct Record {
 
 pub(crate) fn run() {
     let mut registry = Registry::new();
-    let root = registry.register_type(&meta_type::<Record>()).id;
-    let integer = registry.register_type(&meta_type::<u32>()).id;
+    let root = registry.register_type(&scale_info::meta_type::<Record>()).id;
+    let integer = registry.register_type(&scale_info::meta_type::<u32>()).id;
     let original: PortableRegistry = registry.into();
     for width in [1, 16, 256] {
         let mut registry = original.clone();
@@ -70,7 +70,8 @@ pub(crate) fn run() {
             };
             let scan = mode.starts_with("scan");
             let path_slices: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-            let expected_field = select(&schema.columns()[0].1, &path_slices).unwrap();
+            let expected_field =
+                shukuzo_core::decode::select(&schema.columns()[0].1, &path_slices).unwrap();
             let mut states: Vec<_> =
                 (0..CALLS + 2).map(|_| schema.select(&[("value", root)]).unwrap()).collect();
             let mut compile = || {
@@ -124,7 +125,7 @@ pub(crate) fn run() {
                     input.len(),
                 ));
                 let expected: ArrayRef = if indices.is_empty() {
-                    new_null_array(&DataType::Null, 1)
+                    arrow::array::new_null_array(&DataType::Null, 1)
                 } else {
                     let DataType::Struct(fields) = expected_field.data_type() else {
                         panic!("selected record fields")
@@ -143,14 +144,18 @@ pub(crate) fn run() {
             drop(owner);
             assert_eq!(traverse(&schema, root), BTreeSet::from([root, integer]));
             let name = format!("a {mode} of {width} integer fields");
-            bench(&format!("compile {name}"), CALLS, compile);
+            shukuzo_test_utils::bench::bench(&format!("compile {name}"), CALLS, compile);
             assert!(states.is_empty());
-            bench(&format!("traverse the declarations for {name} with scale-info"), CALLS, || {
-                traverse(&schema, root)
-            });
-            bench(&format!("assemble the declared field for {name} with arrow"), CALLS, || {
-                view_cases::construct(&expected_field)
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("traverse the declarations for {name} with scale-info"),
+                CALLS,
+                || traverse(&schema, root),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("assemble the declared field for {name} with arrow"),
+                CALLS,
+                || view_cases::construct(&expected_field),
+            );
         }
     }
 }

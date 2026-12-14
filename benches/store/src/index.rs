@@ -5,17 +5,18 @@
 //! `places` builds, for the account of the System.Account key the slice's blocks rewrite most
 //! often.
 
-use crate::places;
 use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 use scale_info::Path;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::import::Occurrence;
-use shukuzo_test_utils::bench::bench;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::places;
 
 /// The index rows under `account` over `blocks`.
 fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> usize {
@@ -90,6 +91,6 @@ pub(crate) fn run() {
         let line = format!(
             "look up an account in the index over {length} blocks in the newest closed range"
         );
-        bench(&line, 20, || lookup(store, &account, blocks.clone()));
+        shukuzo_test_utils::bench::bench(&line, 20, || lookup(store, &account, blocks.clone()));
     }
 }

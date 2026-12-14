@@ -1,5 +1,5 @@
-use crate::rpc::system::{signed, start_code};
-use crate::rpc::{Node, writes};
+use std::collections::BTreeMap;
+
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use sc_client_api::backend::NewBlockState;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
@@ -12,8 +12,8 @@ use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::InMemoryBackend;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
+
+use crate::rpc::{Node, system};
 const METHODS: [(&str, &str, &str); 2] = [
     ("payment_queryInfo", "TransactionPaymentApi_query_info", "Unable to query dispatch info."),
     (
@@ -24,7 +24,7 @@ const METHODS: [(&str, &str, &str); 2] = [
 ];
 
 fn extrinsics() -> Vec<Vec<u8>> {
-    let signed = signed(7).encode();
+    let signed = system::signed(7).encode();
     let bare: OpaqueExtrinsic = UncheckedExtrinsic::<(), u8, (), ()>::new_bare(42).into();
     let mut trailing = signed.clone();
     trailing.extend_from_slice(&[11, 12]);
@@ -78,7 +78,7 @@ fn expected(method: &str, bytes: &[u8]) -> Value {
 async fn payment_queries_match_runtime_answers_and_parameter_forms() {
     let directory = shukuzo_test_utils::directory::scratch();
     let extrinsics = extrinsics();
-    let node = start_code(directory.path(), code(&extrinsics, u64::MAX));
+    let node = system::start_code(directory.path(), code(&extrinsics, u64::MAX));
     let best = node.client.info().best_hash;
     for (rpc, api, _) in METHODS {
         for encoded in &extrinsics {
@@ -123,7 +123,7 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
     let directory = shukuzo_test_utils::directory::scratch();
     let extrinsics = extrinsics();
     let original = code(&extrinsics, 7);
-    let node = start_code(directory.path(), original.clone());
+    let node = system::start_code(directory.path(), original.clone());
     let best = node.client.info().best_hash;
     for (rpc, api, message) in METHODS {
         for malformed in [vec![], vec![0xFF], vec![0x10, 0x84]] {
@@ -154,14 +154,14 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
     }
     let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), original)]),
+        BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), original)]),
         StateVersion::V1,
     ));
     let next = code(&extrinsics, 29);
     let head = node.import(
         &genesis,
         &mut state,
-        writes(None, &[(CODE, Some(&next))]),
+        crate::rpc::writes(None, &[(sp_storage::well_known_keys::CODE, Some(&next))]),
         NewBlockState::Best,
     );
     assert_eq!(node.client.info().best_hash, head.hash());
@@ -183,7 +183,7 @@ async fn payment_queries_preserve_decode_and_runtime_errors() {
         &[("TransactionPaymentApi", 4)],
         &[(api, arguments(encoded), raw.clone())],
     );
-    let node = start_code(directory.path(), code);
+    let node = system::start_code(directory.path(), code);
     let error = sp_api::ApiError::FailedToDecodeReturnValue {
         function: api,
         error: u64::decode(&mut &[][..]).unwrap_err().chain("Could not decode `FeeDetails.tip`"),

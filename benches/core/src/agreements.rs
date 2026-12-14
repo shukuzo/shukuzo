@@ -1,15 +1,15 @@
 //! Extrinsic reconstruction compatibility beside aligned Arrow and portable declarations.
 
-use crate::envelope;
-use arrow::array::new_null_array;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Compact;
 use scale_info::{TypeDef, TypeDefPrimitive};
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_test_utils::bench::bench;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::envelope;
 
 const CALLS: u32 = 1024;
 
@@ -119,7 +119,7 @@ pub(crate) fn run() {
                     let rows = table.rows(&[None], &mut Charge::default()).unwrap();
                     assert_eq!(
                         rows.as_ref(),
-                        new_null_array(table.field().data_type(), 1).as_ref()
+                        arrow::array::new_null_array(table.field().data_type(), 1).as_ref()
                     );
                     assert!(
                         table
@@ -134,8 +134,14 @@ pub(crate) fn run() {
                 let name = format!(
                     "extrinsic tables of {count} extensions in {versions} versions with {difference}"
                 );
-                bench(&format!("compare {name}"), CALLS, || left.compatible(right));
-                bench(&format!("compare {name} with Arrow and scale-info"), CALLS, direct);
+                shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
+                    left.compatible(right)
+                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("compare {name} with Arrow and scale-info"),
+                    CALLS,
+                    direct,
+                );
             }
         }
     }

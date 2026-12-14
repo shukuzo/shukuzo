@@ -1,12 +1,17 @@
 //! The node's logging levels in a test process.
 
 use std::collections::BTreeMap;
+use std::sync::Once;
+
 use tracing_log::{AsLog as _, NormalizeEvent as _};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 /// The node's maximum level, the hint of its default directives (`shukuzo_node::cli::logging`).
 pub const LEVEL: tracing::level_filters::LevelFilter = tracing::level_filters::LevelFilter::INFO;
+
+static LEVELS: Once = Once::new();
+static LOGGER: Once = Once::new();
 
 /// Levels this test process as the node levels itself, once per process: one global subscriber
 /// whose filter holds `LEVEL`, and `LogTracer` capped at `LEVEL`. The SDK allocator's
@@ -15,7 +20,6 @@ pub const LEVEL: tracing::level_filters::LevelFilter = tracing::level_filters::L
 /// feature records every span through `log`; with an uncapped `LogTracer` every `log` record
 /// reaches the subscriber. Every test of the process shares it.
 pub fn levels() {
-    static LEVELS: std::sync::Once = std::sync::Once::new();
     LEVELS.call_once(|| install(tracing_subscriber::registry().with(filter())));
 }
 
@@ -58,7 +62,6 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RuntimeCalls {
 /// Registers `target` before a fixture runs, or reads its count since registration.
 /// Installs the node's logging levels with a subscriber for the calling test process.
 pub fn logged_calls(target: &'static str) -> usize {
-    static LOGGER: std::sync::Once = std::sync::Once::new();
     LOGGER.call_once(|| install(tracing_subscriber::registry().with(filter()).with(RuntimeCalls)));
     *CALLS.lock().expect("fixture call counts").entry(target).or_default()
 }

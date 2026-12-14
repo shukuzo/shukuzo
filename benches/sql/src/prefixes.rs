@@ -6,14 +6,14 @@
 //! SDK-authenticated states and complete native rows stay equal across closing the same range
 //! at the same head. Each operation has a fresh 64 MiB query pool. Importing, declarations, SQL
 //! and one Tokio worker are shared; binding and SQL planning are additional to the native paths.
-use crate::{maps, memory, query, small};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use arrow::array::{BooleanArray, UInt32Array};
-use arrow::compute::{SortColumn, concat_batches, filter_record_batch, lexsort_to_indices, take};
+use arrow::compute::SortColumn;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
-use frame_decode::storage::encode_storage_key_prefix;
 use parity_scale_codec::{Decode as _, DecodeAll as _};
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
@@ -21,13 +21,11 @@ use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::Row;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::BATCH_BYTES;
 use shukuzo_store::runtime::Metadata;
 use shukuzo_store::schema::Storage;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::CallContext;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::{maps, memory, query, small};
 
 const AT: u32 = 47;
 const WIDTH: u32 = 32;
@@ -93,7 +91,7 @@ fn expected(
 }
 
 fn verify(store: &Arc<Store>, head: &Finalized, input: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<Row> {
-    let prefix = encode_storage_key_prefix("Measure", "Map");
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let captured = store
         .history(
@@ -112,7 +110,7 @@ fn verify(store: &Arc<Store>, head: &Finalized, input: &BTreeMap<Vec<u8>, Vec<u8
             AT,
             prefix.to_vec(),
             SessionConfig::new().batch_size(),
-            BATCH_BYTES,
+            shukuzo_store::import::BATCH_BYTES,
             Provenance::Reported,
             shukuzo_core::memory::Charge::default(),
         )
@@ -142,7 +140,7 @@ fn direct(
 ) -> RecordBatch {
     let pool = memory::pool();
     let mut admit = memory::admission("prefix input rows", &pool);
-    let base = encode_storage_key_prefix("Measure", "Map");
+    let base = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
     let entry = Entry::Main(Entry::of(&base).into_owned());
     let captured = store
         .history(
@@ -183,7 +181,7 @@ fn direct(
                 AT,
                 prefix,
                 SessionConfig::new().batch_size(),
-                BATCH_BYTES,
+                shukuzo_store::import::BATCH_BYTES,
                 Provenance::Applied,
                 admit.split(0),
             )
@@ -204,15 +202,15 @@ fn direct(
         .unwrap()
         .map(Result::unwrap)
         .collect::<Vec<_>>();
-    let combined = concat_batches(&schema, &batches).unwrap();
+    let combined = arrow::compute::concat_batches(&schema, &batches).unwrap();
     decoding.grow(combined.get_array_memory_size() * 4 + combined.num_rows() * 8 + 1024).unwrap();
     let left = combined.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
     let right = combined.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
     let keep = BooleanArray::from_iter(
         (0..combined.num_rows()).map(|row| selected.matches(left.value(row), right.value(row))),
     );
-    let filtered = filter_record_batch(&combined, &keep).unwrap();
-    let indices = lexsort_to_indices(
+    let filtered = arrow::compute::filter_record_batch(&combined, &keep).unwrap();
+    let indices = arrow::compute::lexsort_to_indices(
         &[
             SortColumn { values: Arc::clone(filtered.column(0)), options: None },
             SortColumn { values: Arc::clone(filtered.column(1)), options: None },
@@ -223,7 +221,7 @@ fn direct(
     let columns = filtered
         .columns()
         .iter()
-        .map(|column| take(column.as_ref(), &indices, None).unwrap())
+        .map(|column| arrow::compute::take(column.as_ref(), &indices, None).unwrap())
         .collect();
     RecordBatch::try_new(schema, columns).unwrap()
 }
@@ -240,7 +238,7 @@ pub(crate) fn run() {
             let range = store.unclosed().unwrap().unwrap();
             assert_eq!(range, WIDTH..=last);
             let metadata = small::metadata(&store, &head, CallContext::Offchain);
-            let prefix = encode_storage_key_prefix("Measure", "Map");
+            let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
             let storage = store
                 .storage(&metadata, &Entry::Main(Entry::of(&prefix).into_owned()))
                 .unwrap()
@@ -293,21 +291,21 @@ pub(crate) fn run() {
                     }
                     let rows = expected.num_rows();
                     let total = side * side;
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!(
                             "answer {rows} rows from {total} {layout} map rows with {name} {place}"
                         ),
                         ITERATIONS,
                         || answer(sql),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!(
                             "read {rows} native {layout} rows from {total} using {name} {place}"
                         ),
                         ITERATIONS,
                         prefixed,
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!(
                             "decode all {total} {layout} rows and filter {rows} by {name} {place}"
                         ),

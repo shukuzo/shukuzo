@@ -1,15 +1,15 @@
 //! Signature verification over the same signed bytes and public keys through both runtime
 //! executors and the native SDK primitive. Signing and module preparation precede measurement.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, host, runtime};
-use core::hint::black_box;
+use core::hint;
+use std::borrow::Cow;
+
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{Pair, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
+
+use crate::{host, runtime};
 
 const WORK: u32 = 256;
 
@@ -62,7 +62,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure::<ed25519::Pair>(
         &Verifier { method: "ed25519", scheme: "Ed25519" },
@@ -140,29 +140,37 @@ fn measure<P: Pair>(
                 let native = || {
                     let mut passed = 0_u32;
                     for _ in 0..count {
-                        passed += u32::from(black_box(verify(
-                            black_box(&signature),
-                            black_box(&message),
-                            black_box(public),
+                        passed += u32::from(hint::black_box(verify(
+                            hint::black_box(&signature),
+                            hint::black_box(&message),
+                            hint::black_box(public),
                         )));
                     }
                     passed.to_le_bytes().to_vec()
                 };
                 let expected = (if valid { count } else { 0 }).to_le_bytes();
                 assert_eq!(native(), expected);
-                assert_eq!(call(executor, &mut ext, code, method, &input), expected);
-                assert_eq!(call(sdk, &mut ext, code, method, &input), expected);
+                assert_eq!(runtime::call(executor, &mut ext, code, method, &input), expected);
+                assert_eq!(runtime::call(sdk, &mut ext, code, method, &input), expected);
                 let name = format!(
                     "verify {count} {scheme} signatures over {bytes} bytes with {name} public key"
                 );
                 let iterations = WORK / count;
-                bench(&format!("{name} in a runtime"), iterations, || {
-                    call(executor, &mut ext, code, method, &input)
-                });
-                bench(&format!("{name} through the SDK host"), iterations, || {
-                    call(sdk, &mut ext, code, method, &input)
-                });
-                bench(&format!("{name} with sp-core"), iterations, native);
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} in a runtime"),
+                    iterations,
+                    || runtime::call(executor, &mut ext, code, method, &input),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} through the SDK host"),
+                    iterations,
+                    || runtime::call(sdk, &mut ext, code, method, &input),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} with sp-core"),
+                    iterations,
+                    native,
+                );
             }
         }
     }

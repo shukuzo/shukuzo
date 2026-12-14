@@ -15,11 +15,10 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::TransactionSource;
 use sp_runtime::{ApplyExtrinsicResult, OpaqueExtrinsic};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 use substrate_frame_rpc_system::{System, SystemApiServer};
 
 use crate::node;
-use crate::rpc::{Node, configured};
+use crate::rpc::Node;
 
 const NONCE: u32 = 7;
 
@@ -48,16 +47,23 @@ fn start(directory: &std::path::Path) -> Node {
 }
 
 pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
-    let root = BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1);
+    let root = BlakeTwo256::trie_root(
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), code.clone())],
+        StateVersion::V1,
+    );
     let genesis = history::header(0, H256::zero(), root);
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities =
         vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1)];
-    let document =
-        serde_json::to_vec(&spec::document("generated", [(CODE.to_vec(), code)], &[fork])).unwrap();
+    let document = serde_json::to_vec(&spec::document(
+        "generated",
+        [(sp_storage::well_known_keys::CODE.to_vec(), code)],
+        &[fork],
+    ))
+    .unwrap();
     let (config, command) =
         node::configuration(&document, directory, &["--sync=full", "--rpc-methods=unsafe"], 32);
-    configured(config, command, &document)
+    crate::rpc::configured(config, command, &document)
 }
 
 fn sdk(node: &Node, deny: DenyUnsafe) -> RpcModule<()> {

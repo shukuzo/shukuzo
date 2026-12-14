@@ -5,29 +5,29 @@
 //! of the committed Finney slice's first `System.Events` value and its first signed extrinsic,
 //! typed by Finney's metadata, which have no Rust type here.
 
+use core::ops::ControlFlow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayRef, BinaryArray, Decimal256Array, FixedSizeBinaryArray, Int8Array, ListArray,
     StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, i256};
-use core::ops::ControlFlow;
-use frame_decode::storage::{StorageTypeInfo as _, encode_storage_key_prefix};
+use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode, DecodeAll as _, Encode};
-use scale_info::{Registry, TypeInfo, meta_type};
+use scale_info::{Registry, TypeInfo};
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 use sp_core::crypto::AccountId32;
 use sp_runtime::OpaqueExtrinsic;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 /// The values each line decodes over all its calls, so that every line takes about as long.
 const VALUES: usize = 10_000;
@@ -65,13 +65,13 @@ pub(crate) fn run() {
         pair: (index as u16, (index as i8).wrapping_neg()),
     });
     synthetic("nested call", |index| {
-        let dest = AccountId32::new([index as u8; 32]);
+        let destination = AccountId32::new([index as u8; 32]);
         let value = (index as u128) * 1_000_000_007;
         match index % 4 {
             0 => Call::System(SystemCall::Remark { remark: vec![index as u8; index % 33] }),
             1 => Call::System(SystemCall::RemarkWithEvent { remark: vec![index as u8; index % 7] }),
-            2 => Call::Balances(BalancesCall::TransferAllowDeath { dest, value }),
-            _ => Call::Balances(BalancesCall::TransferKeepAlive { dest, value }),
+            2 => Call::Balances(BalancesCall::TransferAllowDeath { dest: destination, value }),
+            _ => Call::Balances(BalancesCall::TransferKeepAlive { dest: destination, value }),
         }
     });
     synthetic("map", |index| {
@@ -97,7 +97,7 @@ fn items(count: usize, item: &str) -> String {
 /// The lines of values of type `T`, the `i`th `value(i)`.
 fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value: fn(usize) -> T) {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<T>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
     let metadata = crate::columns::metadata(registry.into());
     let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
     let field = Arc::clone(&schema.columns()[0].1);
@@ -108,16 +108,27 @@ fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value
         let inputs: Vec<&[u8]> = encoded[..count].iter().map(Vec::as_slice).collect();
         let items = items(count, &format!("{shape} value"));
         let column = ours(&schema, &items, &inputs);
-        bench(&format!("decode {items} with parity-scale-codec"), iterations, || {
-            inputs.iter().map(|input| T::decode_all(&mut &input[..]).unwrap()).collect::<Vec<_>>()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("decode {items} with parity-scale-codec"),
+            iterations,
+            || {
+                inputs
+                    .iter()
+                    .map(|input| T::decode_all(&mut &input[..]).unwrap())
+                    .collect::<Vec<_>>()
+            },
+        );
         assert_eq!(&*T::array(values, &field), &*column, "{items}");
-        bench(&format!("build the Arrow column of {items} with arrow"), iterations, || {
-            T::array(values, &field)
-        });
-        bench(&format!("encode {items} with parity-scale-codec"), iterations, || {
-            values.iter().map(Encode::encode).collect::<Vec<_>>()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("build the Arrow column of {items} with arrow"),
+            iterations,
+            || T::array(values, &field),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("encode {items} with parity-scale-codec"),
+            iterations,
+            || values.iter().map(Encode::encode).collect::<Vec<_>>(),
+        );
     }
 }
 
@@ -129,20 +140,24 @@ fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
     let bytes = inputs.iter().map(|input| input.len()).sum();
     let mut rest = inputs.to_vec();
     let mut filled = || crate::columns::fill(&program, inputs, &mut rest, bytes);
-    bench(&format!("decode {items}"), iterations, || crate::columns::finish(filled()));
+    shukuzo_test_utils::bench::bench(&format!("decode {items}"), iterations, || {
+        crate::columns::finish(filled())
+    });
 
     // One filled decoder per call: the warming call's and each iteration's.
     let mut decoders: Vec<_> = (0..=iterations).map(|_| filled()).collect();
-    bench(&format!("finish the Arrow column of {items}"), iterations, || {
-        crate::columns::finish(decoders.pop().unwrap())
-    });
+    shukuzo_test_utils::bench::bench(
+        &format!("finish the Arrow column of {items}"),
+        iterations,
+        || crate::columns::finish(decoders.pop().unwrap()),
+    );
     let column = Arc::clone(crate::columns::finish(filled()).value());
     let rows = || {
         let bound = encode::rows(schema, 0, column.as_ref()).unwrap();
         (0..inputs.len()).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
     };
     assert!(rows().iter().zip(inputs).all(|(row, input)| row == input));
-    bench(&format!("encode {items}"), iterations, rows);
+    shukuzo_test_utils::bench::bench(&format!("encode {items}"), iterations, rows);
     crate::columns::measure_pass(schema, &program, inputs, items, iterations);
     column
 }
@@ -150,7 +165,7 @@ fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
 /// The records of the slice's first `System.Events` value at one, a hundred and the block's
 /// count, and its first signed extrinsic at one, a hundred and the block's extrinsic count.
 fn finney() {
-    let encoded = protected("shapes/finney/metadata.scale");
+    let encoded = vectors::protected("shapes/finney/metadata.scale");
     let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
@@ -160,9 +175,10 @@ fn finney() {
         .storage(&info)
         .unwrap()
         .schema;
-    let changes = zstd::decode_all(protected("slice/changes.scale.zst").as_slice()).unwrap();
+    let changes =
+        zstd::decode_all(vectors::protected("slice/changes.scale.zst").as_slice()).unwrap();
     let changes = Vec::<Changes>::decode_all(&mut changes.as_slice()).unwrap();
-    let key = encode_storage_key_prefix("System", "Events");
+    let key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
     let (_, events) = changes[0][&None].iter().find(|(changed, _)| *changed == key).unwrap();
     let mut input = events.as_deref().unwrap();
     let count = Compact::<u32>::decode(&mut input).unwrap().0;
@@ -180,7 +196,7 @@ fn finney() {
     }
 
     let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-    let blocks = zstd::decode_all(protected("slice/blocks.scale.zst").as_slice()).unwrap();
+    let blocks = zstd::decode_all(vectors::protected("slice/blocks.scale.zst").as_slice()).unwrap();
     let blocks = Vec::<Block>::decode_all(&mut blocks.as_slice()).unwrap();
     let extrinsics: Vec<Vec<u8>> = blocks[0].1.iter().map(Encode::encode).collect();
     let signed = extrinsics
@@ -194,9 +210,11 @@ fn finney() {
         .unwrap();
     for size in [1, 100, extrinsics.len()] {
         let inputs = vec![Some(signed.as_slice()); size];
-        bench(&format!("decode {}", items(size, "signed extrinsic")), iterations(size), || {
-            table.rows(&inputs, &mut Charge::default()).unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("decode {}", items(size, "signed extrinsic")),
+            iterations(size),
+            || table.rows(&inputs, &mut Charge::default()).unwrap(),
+        );
     }
 }
 
@@ -310,20 +328,22 @@ impl Arrow for Call {
                     let calls: Vec<(u8, &[u8], u128)> = values
                         .iter()
                         .map(|call| match call {
-                            Self::Balances(BalancesCall::TransferAllowDeath { dest, value }) => {
-                                (0, dest.as_ref(), *value)
-                            }
-                            Self::Balances(BalancesCall::TransferKeepAlive { dest, value }) => {
-                                (1, dest.as_ref(), *value)
-                            }
+                            Self::Balances(BalancesCall::TransferAllowDeath {
+                                dest: destination,
+                                value,
+                            }) => (0, destination.as_ref(), *value),
+                            Self::Balances(BalancesCall::TransferKeepAlive {
+                                dest: destination,
+                                value,
+                            }) => (1, destination.as_ref(), *value),
                             Self::System(_) => none,
                         })
                         .collect();
-                    let dests = accounts(calls.iter().map(|call| call.1));
+                    let destinations = accounts(calls.iter().map(|call| call.1));
                     let amounts = decimals(calls.iter().map(|call| call.2));
                     let tags = calls.iter().map(|call| call.0).collect();
                     vec![variants(inner, tags, |_, _| {
-                        vec![Arc::clone(&dests), Arc::clone(&amounts)]
+                        vec![Arc::clone(&destinations), Arc::clone(&amounts)]
                     })]
                 }
             }
@@ -342,10 +362,10 @@ fn structure(field: &Field, columns: Vec<ArrayRef>, nulls: Option<NullBuffer>) -
 
 /// An enum's column as the decoder lays it out: each row's variant index, and each variant's
 /// payload, `payload(arm, its field)`, null in the rows that chose another.
-fn variants(
+fn variants<F: Fn(usize, &Field) -> Vec<ArrayRef>>(
     field: &Field,
     tags: Vec<u8>,
-    payload: impl Fn(usize, &Field) -> Vec<ArrayRef>,
+    payload: F,
 ) -> ArrayRef {
     let arms = &members(field)[1];
     let payloads = members(arms)

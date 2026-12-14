@@ -18,16 +18,15 @@ use shukuzo_node::service;
 use shukuzo_test_support::{generated, history, runtime, spec};
 use sp_consensus::BlockOrigin;
 use sp_consensus_babe::digests::NextEpochDescriptor;
-use sp_consensus_babe::{AllowedSlots, BABE_ENGINE_ID, BabeConfiguration, ConsensusLog};
+use sp_consensus_babe::{AllowedSlots, BabeConfiguration, ConsensusLog};
+use sp_core::Pair as _;
 use sp_core::crypto::{ByteArray as _, key_types};
-use sp_core::{H256, Pair as _};
 use sp_runtime::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
 use crate::node;
-use crate::rpc::{Node, configured};
+use crate::rpc::Node;
 
 const ANSWER: Duration = Duration::from_secs(5);
 
@@ -67,9 +66,12 @@ fn document(slots: AllowedSlots) -> (Header, Vec<u8>, BabeConfiguration) {
         allowed_slots: slots,
     };
     let start = u64::from(claim(&configuration).slot());
-    let top = vec![(CODE.to_vec(), code(&configuration, start))];
-    let genesis =
-        history::header(0, H256::zero(), BlakeTwo256::trie_root(top.clone(), StateVersion::V1));
+    let top = vec![(sp_storage::well_known_keys::CODE.to_vec(), code(&configuration, start))];
+    let genesis = history::header(
+        0,
+        sp_core::H256::zero(),
+        BlakeTwo256::trie_root(top.clone(), StateVersion::V1),
+    );
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities =
         vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1)];
@@ -133,7 +135,7 @@ impl Started {
         let (mut config, command) =
             node::configuration(&document, path, &["--sync=full", policy], 32);
         config.keystore = keystore(path);
-        let node = configured(config, command, &document);
+        let node = crate::rpc::configured(config, command, &document);
         Self { node, genesis: header, configuration }
     }
 
@@ -141,18 +143,20 @@ impl Started {
         let pair = sp_consensus_babe::AuthorityPair::from_seed(&generated::SEED);
         let digest = claim(&self.configuration);
         let mut header = history::child(&self.genesis, self.genesis.state_root);
-        header.digest.logs[0] = DigestItem::PreRuntime(BABE_ENGINE_ID, digest.encode());
+        header.digest.logs[0] =
+            DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, digest.encode());
         header.digest.push(DigestItem::Consensus(
-            BABE_ENGINE_ID,
+            sp_consensus_babe::BABE_ENGINE_ID,
             ConsensusLog::NextEpochData(NextEpochDescriptor {
                 authorities: self.configuration.authorities.clone(),
                 randomness: [0; 32],
             })
             .encode(),
         ));
-        header
-            .digest
-            .push(DigestItem::Seal(BABE_ENGINE_ID, pair.sign(header.hash().as_ref()).encode()));
+        header.digest.push(DigestItem::Seal(
+            sp_consensus_babe::BABE_ENGINE_ID,
+            pair.sign(header.hash().as_ref()).encode(),
+        ));
         let mut block = BlockImportParams::new(BlockOrigin::NetworkBroadcast, header.clone());
         block.body = Some(Vec::new());
         let consensus = self.node.consensus.clone();

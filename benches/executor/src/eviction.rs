@@ -1,16 +1,15 @@
 //! Calls across runtime working sets below, at and above retained-cache capacity.
 
-use crate::runtime::call;
-use crate::versions::Code;
-use crate::{HEAP_PAGES, LIVE, versions};
 use core::num::NonZeroU32;
+
 use parity_scale_codec::Encode;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode};
 use sp_externalities::Externalities;
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
+
+use crate::versions::{self, Code};
 
 const WORK: usize = 16;
 
@@ -44,8 +43,8 @@ pub(crate) fn run() {
                     .collect();
                 let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
                 let executor = Executor::try_new(
-                    HEAP_PAGES,
-                    LIVE,
+                    crate::HEAP_PAGES,
+                    crate::LIVE,
                     NonZeroU32::new(kept as u32).unwrap(),
                     None,
                 )
@@ -90,7 +89,10 @@ fn measure(
 ) {
     let fetches = || fetchers.iter().map(Code::fetches).sum::<usize>();
     let mut cycle = || {
-        codes.iter().map(|code| call(executor, ext, code, "Core_version", &[])).collect::<Vec<_>>()
+        codes
+            .iter()
+            .map(|code| crate::runtime::call(executor, ext, code, "Core_version", &[]))
+            .collect::<Vec<_>>()
     };
     assert_eq!(cycle(), expected);
     let before = fetches();
@@ -98,7 +100,7 @@ fn measure(
     assert_eq!(fetches() - before, misses, "preparations in one primed cycle");
     let iterations = (WORK / codes.len()) as u32;
     let before = fetches();
-    bench(name, iterations, cycle);
+    shukuzo_test_utils::bench::bench(name, iterations, cycle);
     assert_eq!(
         fetches() - before,
         misses * (iterations as usize + 1),

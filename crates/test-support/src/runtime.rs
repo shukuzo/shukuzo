@@ -11,7 +11,7 @@ use frame_metadata::v14::{
 };
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Encode as _;
-use scale_info::{PortableRegistry, meta_type};
+use scale_info::PortableRegistry;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_version::RuntimeVersion;
 
@@ -298,7 +298,7 @@ pub(crate) fn build(
             let key = data.put(key);
             let input = data.put(input);
             imports.push_str(r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#);
-            // reason: Some<Vec<u8>> containing four bytes has a two-byte SCALE prefix.
+            // reason: the SCALE prefix of `Some` with four bytes is the tag and the compact length.
             body.push_str(&format!(
                 "(call $set (i64.const {key})
                 (i64.or (i64.const 17179869184)
@@ -370,11 +370,11 @@ pub fn pallets_metadata(pallets: Vec<PalletMetadata>) -> RuntimeMetadataPrefixed
     RuntimeMetadataV14::new(
         pallets,
         ExtrinsicMetadata {
-            ty: meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
+            ty: scale_info::meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
             version: 4,
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
     )
     .into()
 }

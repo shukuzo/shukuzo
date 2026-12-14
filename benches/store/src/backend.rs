@@ -7,16 +7,13 @@
 //! code, the same key again, 16 and 256 reads per call and a child trie's reads; at those and in
 //! the open range a page of 100 keys under a storage prefix, as `state_getKeysPaged` reads it.
 
-use crate::places;
-use crate::places::Place;
-use core::hint::black_box;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_store::{BlockTrie, Store};
-use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
+
+use crate::places::{self, Place};
 
 /// The keys a line reads one per call at its block.
 const KEYS: usize = 400;
@@ -37,15 +34,15 @@ fn reads<T>(
 ) {
     let beside = state(store, place.beside);
     for key in keys {
-        let _ = black_box(read(&beside, key));
+        let _ = core::hint::black_box(read(&beside, key));
     }
     drop(beside);
     let at = state(store, place.hash);
     let mut calls = keys.chunks_exact(per_call);
     let iterations = u32::try_from(keys.len() / per_call - 1).unwrap();
-    bench(&format!("{line} {}", place.name), iterations, || {
+    shukuzo_test_utils::bench::bench(&format!("{line} {}", place.name), iterations, || {
         for key in calls.next().unwrap() {
-            let _ = black_box(read(&at, key));
+            let _ = core::hint::black_box(read(&at, key));
         }
     });
 }
@@ -72,15 +69,21 @@ pub(crate) fn run() {
     let child = ChildInfo::new_default(child);
     let storage = |state: &BlockTrie, key: &[u8]| state.storage(key).unwrap();
     for place in &places.places {
-        bench(&format!("open and drop a state {}", place.name), 2_000, || state(store, place.hash));
+        shukuzo_test_utils::bench::bench(
+            &format!("open and drop a state {}", place.name),
+            2_000,
+            || state(store, place.hash),
+        );
         let line = "read written keys through a state";
         reads(store, line, place, &written[..KEYS], 1, storage);
         let line = "read unwritten keys through a state";
         reads(store, line, place, &unwritten[..KEYS], 1, storage);
         // As `Client::storage` reads a value: a state for the one read.
-        bench(&format!("open a state and read one key {}", place.name), 2_000, || {
-            state(store, place.hash).storage(written[0]).unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("open a state and read one key {}", place.name),
+            2_000,
+            || state(store, place.hash).storage(written[0]).unwrap(),
+        );
         let line = "next key after written keys";
         reads(store, line, place, &written[KEYS..2 * KEYS], 1, |state, key| {
             state.next_storage_key(key).unwrap()
@@ -93,15 +96,21 @@ pub(crate) fn run() {
             state.storage_hash(key).unwrap()
         });
         let at = state(store, place.hash);
-        bench(&format!("hash of the code through a state {}", place.name), 2_000, || {
-            at.storage_hash(CODE).unwrap()
-        });
-        bench(&format!("read the code through a state {}", place.name), 200, || {
-            at.storage(CODE).unwrap()
-        });
-        bench(&format!("read one key again through a state {}", place.name), 20_000, || {
-            at.storage(written[0]).unwrap()
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("hash of the code through a state {}", place.name),
+            2_000,
+            || at.storage_hash(sp_storage::well_known_keys::CODE).unwrap(),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("read the code through a state {}", place.name),
+            200,
+            || at.storage(sp_storage::well_known_keys::CODE).unwrap(),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("read one key again through a state {}", place.name),
+            20_000,
+            || at.storage(written[0]).unwrap(),
+        );
         let line = "read 16 written keys through a state";
         reads(store, line, place, sixteen, 16, storage);
         let line = "read 256 written keys through a state";
@@ -121,11 +130,15 @@ pub(crate) fn run() {
     let later = places.deep.state[&None].range(prefix.clone()..).nth(1_000).unwrap().0.clone();
     for name in ["at the head", "in the open range", "in the newest closed range"] {
         let place = places.place(name);
-        bench(&format!("first page of keys under a prefix {name}"), 500, || {
-            page(store, place.hash, &prefix, None)
-        });
-        bench(&format!("later page of keys under a prefix {name}"), 500, || {
-            page(store, place.hash, &prefix, Some(&later))
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("first page of keys under a prefix {name}"),
+            500,
+            || page(store, place.hash, &prefix, None),
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("later page of keys under a prefix {name}"),
+            500,
+            || page(store, place.hash, &prefix, Some(&later)),
+        );
     }
 }

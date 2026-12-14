@@ -1,4 +1,5 @@
-use crate::memory;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -6,8 +7,8 @@ use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::memory;
 
 pub(crate) const SQL: &str = "SELECT DISTINCT routine_name FROM information_schema.routines \
                        WHERE function_type = 'SCALAR'";
@@ -25,7 +26,7 @@ pub(crate) fn environment(pool: Arc<dyn MemoryPool>) -> Arc<RuntimeEnv> {
         .unwrap()
 }
 
-pub(crate) fn context(template: impl FnOnce() -> SessionStateBuilder) -> SessionContext {
+pub(crate) fn context<F: FnOnce() -> SessionStateBuilder>(template: F) -> SessionContext {
     let environment = environment(memory::pool());
     SessionContext::new_with_state(template().with_runtime_env(environment).build())
 }

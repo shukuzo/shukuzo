@@ -2,14 +2,15 @@
 //! batches and sinks. Each write starts with an empty writer; each close starts with one batch
 //! already written. Batches and the seventeen writers each operation consumes are prepared
 //! outside its count. Row count and text width vary independently; storage place is immaterial.
-use crate::output;
+use std::io::Write;
 
 use arrow::datatypes::SchemaRef;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use shukuzo_sql::export::Format;
-use std::io::Write;
+
+use crate::output;
 
 fn native<W: Write + Send>(sink: W, schema: SchemaRef) -> ArrowWriter<W> {
     ArrowWriter::try_new(

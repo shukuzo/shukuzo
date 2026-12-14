@@ -3,12 +3,11 @@
 //! plans and consumes its complete descending answer.
 //! Every size is checked against its independently generated descending integers before timing.
 
-use crate::memory::QUERY_BYTES;
-use crate::{query, small};
 use arrow::array::AsArray as _;
 use arrow::datatypes::Int64Type;
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
+
+use crate::{query, small};
 
 const ITERATIONS: u32 = 16;
 
@@ -18,7 +17,7 @@ pub(crate) fn run() {
     let runtime = query::runtime();
     let answer = |sql: &str| {
         let reader = runtime.block_on(async {
-            let session = owner.session(None, QUERY_BYTES).unwrap().unwrap();
+            let session = owner.session(None, crate::memory::QUERY_BYTES).unwrap().unwrap();
             query::execute(session, sql).await.unwrap()
         });
         query::drain(reader)
@@ -42,6 +41,8 @@ pub(crate) fn run() {
                     .copied())
                 .eq((1..=rows).rev())
         );
-        bench(&format!("answer sort {rows} rows"), ITERATIONS, || answer(&sql));
+        shukuzo_test_utils::bench::bench(&format!("answer sort {rows} rows"), ITERATIONS, || {
+            answer(&sql)
+        });
     }
 }

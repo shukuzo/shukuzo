@@ -3,20 +3,20 @@
 //! handler beside it; the root line uses the SDK trie directly. All parents hold the same 256
 //! generated keys and runtime code, with one, sixteen or 256 keys changed per block.
 
-use crate::finalization;
-use crate::finalization::{Held, Inputs};
+use std::sync::Arc;
+
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::{Materialized, prepare};
 use shukuzo_test_support::history;
-use shukuzo_test_utils::bench::bench;
 use sp_blockchain::HeaderBackend as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, StorageChanges, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
-use std::sync::Arc;
+
+use crate::finalization::{self, Held, Inputs};
 
 const CALLS: u32 = 1;
 
@@ -50,21 +50,26 @@ fn batches() {
     for blocks in [1_usize, 128] {
         let prepared = (0..=CALLS).map(|_| finalization::bootstrapped(&inputs)).collect::<Vec<_>>();
         let mut awaiting = prepared.iter();
-        bench(&format!("complete an SDK import batch of {blocks} blocks"), CALLS, || {
-            let held = awaiting.next().unwrap();
-            for (finalized, writes) in inputs.finalized[1..=blocks].iter().zip(&inputs.changes) {
-                let header = finalized.header();
-                let preparing = prepare::Backend::new(Arc::clone(&held.store));
-                let (changes, prepared) = prepare(&preparing, header, writes);
-                let _preparing = preparing.lock();
-                let _published = preparing.publish(&header.hash(), prepared);
-                let _import = held.store.import_lock().write();
-                import(&*held.store, header.clone(), changes, NewBlockState::Best);
-            }
-            held.store.finish_import_batch(blocks).unwrap();
-            assert_eq!(held.store.info().best_number, blocks as u32);
-            assert_eq!(held.store.info().finalized_number, 0);
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("complete an SDK import batch of {blocks} blocks"),
+            CALLS,
+            || {
+                let held = awaiting.next().unwrap();
+                for (finalized, writes) in inputs.finalized[1..=blocks].iter().zip(&inputs.changes)
+                {
+                    let header = finalized.header();
+                    let preparing = prepare::Backend::new(Arc::clone(&held.store));
+                    let (changes, prepared) = prepare(&preparing, header, writes);
+                    let _preparing = preparing.lock();
+                    let _published = preparing.publish(&header.hash(), prepared);
+                    let _import = held.store.import_lock().write();
+                    import(&*held.store, header.clone(), changes, NewBlockState::Best);
+                }
+                held.store.finish_import_batch(blocks).unwrap();
+                assert_eq!(held.store.info().best_number, blocks as u32);
+                assert_eq!(held.store.info().finalized_number, 0);
+            },
+        );
     }
 }
 
@@ -79,22 +84,26 @@ fn parent(inputs: &Inputs, blocks: usize, drained: bool) -> Held {
 
 fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
     let mut prepared = Vec::with_capacity(2);
-    bench(&format!("prepare imports of {changed} keys {place}"), 1, || {
-        let followed: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
-        let sdk_parent = || {
-            let backend = finalization::sdk(inputs, at);
-            if drained {
-                let mut operation = backend.begin_operation().unwrap();
-                for finalized in &inputs.finalized[1..=at] {
-                    operation.mark_finalized(finalized.hash(), None).unwrap();
+    shukuzo_test_utils::bench::bench(
+        &format!("prepare imports of {changed} keys {place}"),
+        1,
+        || {
+            let followed: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
+            let sdk_parent = || {
+                let backend = finalization::sdk(inputs, at);
+                if drained {
+                    let mut operation = backend.begin_operation().unwrap();
+                    for finalized in &inputs.finalized[1..=at] {
+                        operation.mark_finalized(finalized.hash(), None).unwrap();
+                    }
+                    backend.commit_operation(operation).unwrap();
                 }
-                backend.commit_operation(operation).unwrap();
-            }
-            backend
-        };
-        let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent()).collect();
-        prepared.push((followed, sdk));
-    });
+                backend
+            };
+            let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent()).collect();
+            prepared.push((followed, sdk));
+        },
+    );
     let (followed, sdk) = prepared.pop().unwrap();
     drop(prepared);
     let finalized = &inputs.finalized[at + 1];
@@ -108,14 +117,20 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
     }
     let trie = InMemoryBackend::<BlakeTwo256>::from((state, StateVersion::V1));
     let preparing = prepare::Backend::new(Arc::clone(&followed[0].store));
-    bench(&format!("prepare a followed root changing {changed} keys {place}"), 32, || {
-        prepare(&preparing, header, changes)
-    });
-    bench(&format!("compute the SDK trie root changing {changed} keys {place}"), 32, || {
-        let result = root(&trie, changes);
-        assert_eq!(result.0, header.state_root);
-        result
-    });
+    shukuzo_test_utils::bench::bench(
+        &format!("prepare a followed root changing {changed} keys {place}"),
+        32,
+        || prepare(&preparing, header, changes),
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("compute the SDK trie root changing {changed} keys {place}"),
+        32,
+        || {
+            let result = root(&trie, changes);
+            assert_eq!(result.0, header.state_root);
+            result
+        },
+    );
 
     let mut followed_inputs = followed
         .iter()
@@ -126,7 +141,7 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
         })
         .collect::<Vec<_>>()
         .into_iter();
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("commit a prepared followed block changing {changed} keys {place}"),
         CALLS,
         || {
@@ -150,7 +165,7 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
         })
         .collect::<Vec<_>>()
         .into_iter();
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("commit {changed} prepared keys in the SDK memory handler {place}"),
         CALLS,
         || {
@@ -170,38 +185,42 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
 
 fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
     let mut prepared = Vec::with_capacity(2);
-    bench(&format!("prepare direct finalized import of {changed} keys {place}"), 1, || {
-        let native: Vec<_> = (0..=CALLS)
-            .map(|_| {
-                let held = finalization::held(inputs, at);
-                finalization::finalize_held(&held, inputs, 1..=at);
-                if drained {
-                    held.store.close_all().unwrap();
-                }
-                held
-            })
-            .collect();
-        let sdk: Vec<_> = (0..=CALLS)
-            .map(|_| {
-                let backend = finalization::sdk(inputs, at);
-                if at != 0 {
-                    let mut operation = backend.begin_operation().unwrap();
-                    for finalized in &inputs.finalized[1..=at] {
-                        operation.mark_finalized(finalized.hash(), None).unwrap();
+    shukuzo_test_utils::bench::bench(
+        &format!("prepare direct finalized import of {changed} keys {place}"),
+        1,
+        || {
+            let native: Vec<_> = (0..=CALLS)
+                .map(|_| {
+                    let held = finalization::held(inputs, at);
+                    finalization::finalize_held(&held, inputs, 1..=at);
+                    if drained {
+                        held.store.close_all().unwrap();
                     }
-                    backend.commit_operation(operation).unwrap();
-                }
-                backend
-            })
-            .collect();
-        let changes: Vec<_> = (0..=CALLS).map(|_| inputs.changes[at].clone()).collect();
-        prepared.push((native, sdk, changes.clone(), changes));
-    });
+                    held
+                })
+                .collect();
+            let sdk: Vec<_> = (0..=CALLS)
+                .map(|_| {
+                    let backend = finalization::sdk(inputs, at);
+                    if at != 0 {
+                        let mut operation = backend.begin_operation().unwrap();
+                        for finalized in &inputs.finalized[1..=at] {
+                            operation.mark_finalized(finalized.hash(), None).unwrap();
+                        }
+                        backend.commit_operation(operation).unwrap();
+                    }
+                    backend
+                })
+                .collect();
+            let changes: Vec<_> = (0..=CALLS).map(|_| inputs.changes[at].clone()).collect();
+            prepared.push((native, sdk, changes.clone(), changes));
+        },
+    );
     let (native, sdk, blocks, changes) = prepared.pop().unwrap();
     drop(prepared);
     let finalized = &inputs.finalized[at + 1];
     let mut awaiting = native.iter().zip(blocks);
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("commit a finalized archive block changing {changed} keys {place}"),
         CALLS,
         || {
@@ -217,7 +236,7 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
         assert_eq!(held.store.state().unwrap().root(), &finalized.header().state_root);
     }
     let mut awaiting = sdk.iter().zip(changes);
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("update and finalize {changed} keys through the SDK memory handler {place}"),
         CALLS,
         || {

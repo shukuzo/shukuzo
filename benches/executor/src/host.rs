@@ -3,19 +3,19 @@
 //! and ten thousand storage reads, storage writes and allocations, each beside the same work on
 //! the externalities or the SDK's allocator directly, so the difference is the host functions'.
 
-use crate::runtime::{self, call};
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled};
-use core::hint::black_box;
+use std::borrow::Cow;
+
 use parity_scale_codec::Encode as _;
 use sc_allocator::FreeingBumpHeapAllocator;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Externalities as _;
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
+
+use crate::compiled;
+use crate::runtime::{self, call};
 
 /// The crafted runtime: each loop runs the count its input holds; keys are the 28 bytes at 0 and
 /// the loop's index after them, the value the 32 bytes at 32.
@@ -132,7 +132,8 @@ pub(crate) fn run() {
     let wasm = runtime(MODULE);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).expect("executor");
+    let executor =
+        Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).expect("executor");
     check_writes(&executor, &code);
     let mut ext = BasicExternalities::new_empty();
     for index in 0..WORK {
@@ -144,61 +145,91 @@ pub(crate) fn run() {
             let input = count.to_le_bytes();
             call(&executor, &mut ext, &code, method, &input)
         };
-        bench("call an empty runtime function", WORK, || call("empty", 0));
+        shukuzo_test_utils::bench::bench("call an empty runtime function", WORK, || {
+            call("empty", 0)
+        });
         for count in COUNTS {
             let calls = WORK / count;
             let read = format!("read {count} storage values");
-            bench(&format!("{read} in a runtime"), calls, || call("read", count));
+            shukuzo_test_utils::bench::bench(&format!("{read} in a runtime"), calls, || {
+                call("read", count)
+            });
             let write = format!("write {count} storage values");
-            bench(&format!("{write} in a runtime"), calls, || call("write", count));
+            shukuzo_test_utils::bench::bench(&format!("{write} in a runtime"), calls, || {
+                call("write", count)
+            });
             let allocate = format!("allocate and free {count} times");
-            bench(&format!("{allocate} in a runtime"), calls, || call("allocate", count));
+            shukuzo_test_utils::bench::bench(&format!("{allocate} in a runtime"), calls, || {
+                call("allocate", count)
+            });
         }
     }
 
     for count in COUNTS {
         let calls = WORK / count;
-        bench(&format!("read {count} storage values from the externalities"), calls, || {
-            for index in 0..count {
-                let _ = black_box(ext.storage(&key(index)));
-            }
-        });
-        bench(&format!("read {count} storage values with prebuilt keys"), calls, || {
-            for key in &keys[..count as usize] {
-                let _ = black_box(ext.storage(key));
-            }
-        });
-        bench(&format!("write {count} storage values to the externalities"), calls, || {
-            for index in 0..count {
-                ext.set_storage(key(index), vec![1; 32]);
-            }
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("read {count} storage values from the externalities"),
+            calls,
+            || {
+                for index in 0..count {
+                    let _ = core::hint::black_box(ext.storage(&key(index)));
+                }
+            },
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("read {count} storage values with prebuilt keys"),
+            calls,
+            || {
+                for key in &keys[..count as usize] {
+                    let _ = core::hint::black_box(ext.storage(key));
+                }
+            },
+        );
+        shukuzo_test_utils::bench::bench(
+            &format!("write {count} storage values to the externalities"),
+            calls,
+            || {
+                for index in 0..count {
+                    ext.set_storage(key(index), vec![1; 32]);
+                }
+            },
+        );
         let mut memory = Plain(vec![0; 2 * 65536]);
-        bench(&format!("allocate and free {count} times with the SDK allocator"), calls, || {
-            let mut heap = FreeingBumpHeapAllocator::new(1024);
-            for _ in 0..count {
-                let pointer = heap.allocate(&mut memory, 32).expect("allocation");
-                heap.deallocate(&mut memory, pointer).expect("free");
-            }
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("allocate and free {count} times with the SDK allocator"),
+            calls,
+            || {
+                let mut heap = FreeingBumpHeapAllocator::new(1024);
+                for _ in 0..count {
+                    let pointer = heap.allocate(&mut memory, 32).expect("allocation");
+                    heap.deallocate(&mut memory, pointer).expect("free");
+                }
+            },
+        );
     }
 
     let engine = wasmtime::Engine::default();
     let empty = wat::parse_str(r#"(module (func (export "empty")))"#).expect("empty module");
     let module = wasmtime::Module::new(&engine, empty).expect("module");
     let instance_pre = wasmtime::Linker::new(&engine).instantiate_pre(&module).expect("instance");
-    bench("instantiate and call an empty export with wasmtime", WORK, || {
-        let mut store = wasmtime::Store::new(&engine, ());
-        let instance = instance_pre.instantiate(&mut store).expect("instance");
-        let empty = instance.get_typed_func::<(), ()>(&mut store, "empty");
-        empty.expect("export").call(&mut store, ()).expect("call")
-    });
+    shukuzo_test_utils::bench::bench(
+        "instantiate and call an empty export with wasmtime",
+        WORK,
+        || {
+            let mut store = wasmtime::Store::new(&engine, ());
+            let instance = instance_pre.instantiate(&mut store).expect("instance");
+            let empty = instance.get_typed_func::<(), ()>(&mut store, "empty");
+            empty.expect("export").call(&mut store, ()).expect("call")
+        },
+    );
     let mut store = wasmtime::Store::new(&engine, ());
     let instance = instance_pre.instantiate(&mut store).expect("instance");
     let empty = instance.get_typed_func::<(), ()>(&mut store, "empty").expect("export");
-    bench("call an empty export of one instance with wasmtime", WORK, || {
-        empty.call(&mut store, ()).expect("call")
-    });
+    shukuzo_test_utils::bench::bench(
+        "call an empty export of one instance with wasmtime",
+        WORK,
+        || empty.call(&mut store, ()).expect("call"),
+    );
 
     pooled(&wasm);
 }
@@ -224,7 +255,7 @@ fn pooled(wasm: &[u8]) {
     let mut blob = RuntimeBlob::new(wasm).expect("runtime blob");
     blob.convert_memory_import_into_export().expect("memory");
     blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-        extra_pages: HEAP_PAGES,
+        extra_pages: crate::HEAP_PAGES,
     })
     .expect("static heap");
     let module = wasmtime::Module::new(&engine, blob.serialize()).expect("module");
@@ -242,13 +273,17 @@ fn pooled(wasm: &[u8]) {
     let _ =
         linker.func_wrap("env", "ext_allocator_free_version_1", |_: u32| ()).expect("free import");
     let instance_pre = linker.instantiate_pre(&module).expect("instance");
-    bench("instantiate and call with pooled memory and runtime imports", WORK, || {
-        let mut store = wasmtime::Store::new(&engine, ());
-        let instance = instance_pre.instantiate(&mut store).expect("instance");
-        let empty =
-            instance.get_typed_func::<(u32, u32), u64>(&mut store, "empty").expect("export");
-        empty.call(&mut store, (0, 0)).expect("call")
-    });
+    shukuzo_test_utils::bench::bench(
+        "instantiate and call with pooled memory and runtime imports",
+        WORK,
+        || {
+            let mut store = wasmtime::Store::new(&engine, ());
+            let instance = instance_pre.instantiate(&mut store).expect("instance");
+            let empty =
+                instance.get_typed_func::<(u32, u32), u64>(&mut store, "empty").expect("export");
+            empty.call(&mut store, (0, 0)).expect("call")
+        },
+    );
     let mut store = wasmtime::Store::new(&engine, ());
     let instance = instance_pre.instantiate(&mut store).expect("instance");
     let memory = instance.get_memory(&mut store, "memory").expect("memory");
@@ -256,8 +291,10 @@ fn pooled(wasm: &[u8]) {
         instance.get_typed_func::<(u32, u32), u64>(&mut store, "allocate").expect("export");
     for count in COUNTS {
         memory.data_mut(&mut store)[1024..1028].copy_from_slice(&count.to_le_bytes());
-        bench(&format!("call two empty host functions {count} times"), WORK / count, || {
-            allocate.call(&mut store, (1024, 4)).expect("call")
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("call two empty host functions {count} times"),
+            WORK / count,
+            || allocate.call(&mut store, (1024, 4)).expect("call"),
+        );
     }
 }

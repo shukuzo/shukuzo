@@ -3,6 +3,8 @@
 //! block, as an empty node's block-announces handshake does, so no sync requests anything of it,
 //! and accepts every block-announces substream.
 
+use std::sync::Arc;
+
 use sc_client_api::BlockBackend;
 use sc_network::config::{
     FullNetworkConfiguration, MultiaddrWithPeerId, NetworkConfiguration, NodeKeyConfig,
@@ -18,7 +20,6 @@ use sc_network_sync::service::network::NetworkServiceProvider;
 use shukuzo_core::block::Block;
 use sp_blockchain::HeaderBackend;
 use sp_core::H256;
-use std::sync::Arc;
 use tokio::task::JoinSet;
 
 /// A serving peer's dial address and tasks, which dropping the peer cancels.
@@ -28,7 +29,8 @@ pub(crate) struct Peer {
     pub connected: tokio::sync::watch::Receiver<Option<PeerId>>,
     tasks: JoinSet<&'static str>,
     chain: crate::node::Chain,
-    _executor: sc_service::TaskManager,
+    #[expect(dead_code, reason = "the executor keeps network tasks alive until the peer drops")]
+    executor: sc_service::TaskManager,
 }
 
 impl Peer {
@@ -186,6 +188,6 @@ pub(crate) fn peer<C: HeaderBackend<Block> + BlockBackend<Block> + Send + Sync +
         connected: opened,
         tasks,
         chain,
-        _executor: executor,
+        executor,
     }
 }

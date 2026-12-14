@@ -1,22 +1,21 @@
 //! Borrowed signers and preamble/account projections across signed, bare, general and mixed
 //! body rows, beside the codec, frame-decode and direct Arrow construction.
 
+use core::hint;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Fields};
-use core::hint::black_box;
-use frame_decode::extrinsics::{ExtrinsicType, decode_extrinsic};
+use frame_decode::extrinsics::ExtrinsicType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use scale_info::meta_type;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_test_utils::bench::bench;
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 type Address = MultiAddress<AccountId32, u32>;
 type Envelope = Preamble<Address, [u8; 64], u16>;
@@ -87,37 +86,41 @@ pub(crate) fn run() {
                 }
                 let iterations = (ROWS / count) as u32;
                 let name = format!("{count} {kind} body rows with {bytes} call bytes");
-                bench(&format!("read signed accounts from {name}"), iterations, || {
-                    let mut found = 0;
-                    for &input in inputs.iter().flatten() {
-                        if let Some(account) =
-                            black_box(table.signed_account(input, &mut Charge::default()).unwrap())
-                        {
-                            found += account.len();
-                        }
-                    }
-                    found
-                });
-                bench(
-                    &format!("read signed accounts from {name} with the codec"),
+                shukuzo_test_utils::bench::bench(
+                    &format!("read signed accounts from {name}"),
                     iterations,
                     || {
                         let mut found = 0;
                         for &input in inputs.iter().flatten() {
-                            if let Some(account) = black_box(codec_account(input)) {
+                            if let Some(account) = hint::black_box(
+                                table.signed_account(input, &mut Charge::default()).unwrap(),
+                            ) {
                                 found += account.len();
                             }
                         }
                         found
                     },
                 );
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("read signed accounts from {name} with the codec"),
+                    iterations,
+                    || {
+                        let mut found = 0;
+                        for &input in inputs.iter().flatten() {
+                            if let Some(account) = hint::black_box(codec_account(input)) {
+                                found += account.len();
+                            }
+                        }
+                        found
+                    },
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("read signed accounts from {name} with frame-decode"),
                     iterations,
                     || {
                         let mut found = 0;
                         for &input in inputs.iter().flatten() {
-                            if let Some(account) = black_box(frame_account(input, native)) {
+                            if let Some(account) = hint::black_box(frame_account(input, native)) {
                                 found += account.len();
                             }
                         }
@@ -140,9 +143,17 @@ pub(crate) fn run() {
                     };
                     assert_eq!(prepared().as_ref(), expected.as_ref());
                     assert_eq!(selected().as_ref(), expected.as_ref());
-                    bench(&format!("decode {name} selecting {member}"), iterations, prepared);
-                    bench(&format!("select and decode {member} from {name}"), iterations, selected);
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("decode {name} selecting {member}"),
+                        iterations,
+                        prepared,
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("select and decode {member} from {name}"),
+                        iterations,
+                        selected,
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("parse {name} selecting {member} with frame-decode and Arrow"),
                         iterations,
                         library,
@@ -175,7 +186,9 @@ fn account(mut address: &[u8]) -> Option<&[u8]> {
 }
 
 fn frame_account<'a>(bytes: &'a [u8], metadata: &v16::RuntimeMetadataV16) -> Option<&'a [u8]> {
-    let parsed = decode_extrinsic(&mut &bytes[..], metadata, &metadata.types).unwrap();
+    let parsed =
+        frame_decode::extrinsics::decode_extrinsic(&mut &bytes[..], metadata, &metadata.types)
+            .unwrap();
     parsed.signature_payload().and_then(|signature| account(&bytes[signature.address_range()]))
 }
 
@@ -192,7 +205,15 @@ fn library(
     };
     for &input in inputs {
         let parsed = input.map(|bytes| {
-            (bytes, decode_extrinsic(&mut &bytes[..], metadata, &metadata.types).unwrap())
+            (
+                bytes,
+                frame_decode::extrinsics::decode_extrinsic(
+                    &mut &bytes[..],
+                    metadata,
+                    &metadata.types,
+                )
+                .unwrap(),
+            )
         });
         match &mut values {
             Values::Preamble(headers) => {
@@ -236,13 +257,13 @@ pub(crate) fn call(bytes: usize) -> Vec<u8> {
 }
 
 pub(crate) fn metadata() -> Arc<RuntimeMetadataPrefixed> {
-    let unit = meta_type::<()>();
+    let unit = scale_info::meta_type::<()>();
     let metadata = v16::RuntimeMetadataV16::new(
         vec![v16::PalletMetadata {
             name: "System",
             storage: None,
             calls: Some(v16::PalletCallMetadata {
-                ty: meta_type::<SystemCall>(),
+                ty: scale_info::meta_type::<SystemCall>(),
                 deprecation_info: v16::EnumDeprecationInfo::nothing_deprecated(),
             }),
             event: None,
@@ -256,19 +277,19 @@ pub(crate) fn metadata() -> Arc<RuntimeMetadataPrefixed> {
         }],
         v16::ExtrinsicMetadata {
             versions: vec![4, 5],
-            address_ty: meta_type::<Address>(),
-            signature_ty: meta_type::<[u8; 64]>(),
-            call_ty: meta_type::<Call>(),
+            address_ty: scale_info::meta_type::<Address>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            call_ty: scale_info::meta_type::<Call>(),
             transaction_extensions_by_version: BTreeMap::from([(0, vec![Compact(0)])]),
             transaction_extensions: vec![v16::TransactionExtensionMetadata {
                 identifier: "Nonce",
-                ty: meta_type::<u16>(),
+                ty: scale_info::meta_type::<u16>(),
                 implicit: unit,
             }],
         },
         Vec::new(),
         v16::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
             event_enum_ty: unit,
             error_enum_ty: unit,
         },

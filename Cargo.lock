@@ -9458,8 +9458,6 @@ name = "shukuzo-node"
 version = "0.1.0"
 dependencies = [
  "array-bytes",
- "arrow",
- "arrow-flight",
  "async-channel",
  "bytes",
  "chrono",
@@ -9518,7 +9516,6 @@ dependencies = [
  "serde_json",
  "shukuzo-core",
  "shukuzo-executor",
- "shukuzo-sql",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",
@@ -9552,7 +9549,6 @@ dependencies = [
  "substrate-prometheus-endpoint",
  "tempfile",
  "tokio",
- "tonic",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::spec::Block;
 use futures::FutureExt as _;
 use sc_network::config::{
     FullNetworkConfiguration, NetworkConfiguration, NodeKeyConfig, Params, PeerStore as _,
@@ -11,6 +10,8 @@ use sc_network::config::{
 use sc_network::service::traits::NetworkService;
 use sc_network::{Litep2pNetworkBackend, NetworkBackend, ProtocolName};
 use sp_core::H256;
+
+use crate::spec::Block;
 
 /// The network; a task owns its block-announce service.
 pub struct Peer {

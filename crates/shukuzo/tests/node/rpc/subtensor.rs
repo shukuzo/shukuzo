@@ -11,10 +11,8 @@ use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::InMemoryBackend;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
-use crate::rpc::system::start_code;
-use crate::rpc::{Node, writes};
+use crate::rpc::{Node, system};
 
 mod bytes;
 mod results;
@@ -201,8 +199,10 @@ async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
             .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let cases = cases();
-    let node =
-        start_code(directory.path(), generated::runtime_calls(&APIS, &calls(&cases, u64::MAX)));
+    let node = system::start_code(
+        directory.path(),
+        generated::runtime_calls(&APIS, &calls(&cases, u64::MAX)),
+    );
     let best = node.client.info().best_hash;
     assert_eq!(request["params"][0], "BLOCK_HASH");
     request["params"][0] = json!(best);
@@ -242,10 +242,10 @@ async fn subtensor_numbers_use_the_named_historical_state() {
     initial.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
     initial.extend(results::calls(None, &[]));
     let original = generated::runtime_calls(&APIS, &initial);
-    let node = start_code(directory.path(), original.clone());
+    let node = system::start_code(directory.path(), original.clone());
     let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
-        BTreeMap::from([(CODE.to_vec(), original)]),
+        BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), original)]),
         StateVersion::V1,
     ));
     let mut updated = calls(&numbers, 200);
@@ -258,7 +258,7 @@ async fn subtensor_numbers_use_the_named_historical_state() {
     let head = node.import(
         &genesis,
         &mut state,
-        writes(None, &[(CODE, Some(&next))]),
+        crate::rpc::writes(None, &[(sp_storage::well_known_keys::CODE, Some(&next))]),
         NewBlockState::Best,
     );
     assert_eq!(node.client.info().best_hash, head.hash());
@@ -305,7 +305,7 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
     let mut valid = calls(&numbers, 100);
     valid.extend(results::calls(None, &[]));
     valid.extend(bytes::calls(&encoded, bytes::returns(None, 0)));
-    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &valid));
+    let node = system::start_code(directory.path(), generated::runtime_calls(&APIS, &valid));
     let error = AccountId32::decode(&mut &[1_u8, 2, 3][..]).unwrap_err();
     for method in ["delegateInfo_getDelegate", "delegateInfo_getDelegated"] {
         let refused = node.call(method, json!([[1, 2, 3]])).await;
@@ -355,7 +355,7 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         input.push(255);
         wrong.push((api, input, value));
     }
-    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &wrong));
+    let node = system::start_code(directory.path(), generated::runtime_calls(&APIS, &wrong));
     let best = node.client.info().best_hash;
     for case in numbers.iter().chain(encoded.iter().map(|(case, _)| case)) {
         check(&node, case, best, None).await;
@@ -366,7 +366,7 @@ async fn subtensor_numbers_preserve_parameter_and_runtime_errors() {
         numbers.iter().map(|case| (case.api, case.input.clone(), vec![])).collect::<Vec<_>>();
     malformed
         .extend([(optional[0].api, ().encode(), vec![2]), (optional[1].api, ().encode(), vec![3])]);
-    let node = start_code(directory.path(), generated::runtime_calls(&APIS, &malformed));
+    let node = system::start_code(directory.path(), generated::runtime_calls(&APIS, &malformed));
     for (case, (_, _, raw)) in numbers.iter().chain(&optional).zip(malformed) {
         let error = if case.api == optional[0].api {
             Option::<u16>::decode(&mut &raw[..]).unwrap_err()

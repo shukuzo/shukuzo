@@ -4,20 +4,19 @@
 //! Each operation captures sources and uses a fresh 64 MiB pool. The complete-read partner
 //! constructs physical operators directly; SQL session construction and planning are additional
 //! work. Importing, closing, declarations and the one-worker Tokio runtime are outside counts.
-use crate::{functions, memory, query, slice, small};
+use core::ops::RangeInclusive;
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryBuilder, UInt32Array};
-use arrow::compute::{SortOptions, concat_batches};
+use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use core::ops::RangeInclusive;
 use datafusion::catalog::TableProvider as _;
 use datafusion::datasource::MemTable;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion::physical_plan::collect;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use parity_scale_codec::Encode as _;
@@ -25,8 +24,8 @@ use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::{Finalized, Row};
 use shukuzo_store::import::{Direction, HeaderProof};
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::{functions, memory, query, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
@@ -127,7 +126,7 @@ pub(crate) fn run() {
             .unwrap();
             let sorted = Arc::new(SortExec::new(order, scan));
             let limited = Arc::new(GlobalLimitExec::new(sorted, 0, Some(count)));
-            collect(limited, state.task_ctx()).await.unwrap()
+            datafusion::physical_plan::collect(limited, state.task_ctx()).await.unwrap()
         })
     };
     let run = |place: &str| {
@@ -154,22 +153,23 @@ pub(crate) fn run() {
                     assert_eq!(native.num_rows(), count);
                     assert_eq!(native.columns(), expected.columns());
                     for batches in [answer(&sql), sorted(reverse, count, headers)] {
-                        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+                        let actual =
+                            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
                         assert_eq!(actual.schema().fields(), expected.schema().fields());
                         assert_eq!(actual.num_rows(), count);
                         assert_eq!(actual.columns(), expected.columns());
                     }
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("answer {direction} {count} block {projection} {place}"),
                         ITERATIONS,
                         || answer(&sql),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("read {direction} {count} native {projection} {place}"),
                         ITERATIONS,
                         || directional(reverse, count, headers),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("read all and sort {direction} {count} {projection} {place}"),
                         ITERATIONS,
                         || sorted(reverse, count, headers),

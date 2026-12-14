@@ -2,19 +2,18 @@
 //! construction. Both paths read identical ascending ranges with fresh 64 MiB pools. The
 //! recorded slice is built once, including its bootstrap, commits and complete-range closing;
 //! its store, declaration owner and one-worker Tokio runtime are shared by every line.
-use crate::{memory, query, slice};
+use core::ops::RangeInclusive;
+use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryBuilder, RecordBatch, UInt32Array};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
-use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, HeaderProof};
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::{memory, query, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
@@ -81,14 +80,17 @@ pub(crate) fn run() {
                      ORDER BY number"
                 );
                 let batches = answer(&sql);
-                let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+                let actual =
+                    arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
                 let expected = direct(&store, &head, from..=to, headers);
                 assert_eq!(actual.num_rows(), count as usize);
                 assert_eq!(actual.columns(), expected.columns());
-                bench(&format!("answer {count} block {columns} {place}"), ITERATIONS, || {
-                    answer(&sql)
-                });
-                bench(
+                shukuzo_test_utils::bench::bench(
+                    &format!("answer {count} block {columns} {place}"),
+                    ITERATIONS,
+                    || answer(&sql),
+                );
+                shukuzo_test_utils::bench::bench(
                     &format!("read {count} native {columns} into Arrow {place}"),
                     ITERATIONS,
                     || direct(&store, &head, from..=to, headers),

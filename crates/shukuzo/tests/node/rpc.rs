@@ -1,9 +1,6 @@
 //! The node's JSON-RPC over `Store`: the SDK's set as `spawn_tasks` mounts it, under sc-cli's
 //! configuration.
 
-use crate::node;
-use shukuzo_test_utils::wait;
-
 mod babe;
 pub(crate) mod differential;
 mod ethereum;
@@ -13,11 +10,17 @@ mod payment;
 mod read_proof_example;
 mod subtensor;
 mod system;
+
 use core::net::SocketAddr;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
 use frame_metadata::RuntimeMetadataPrefixed;
 use frame_metadata::v14::StorageEntryType;
 use futures::FutureExt as _;
+use jsonrpsee::client_transport::ws::WsTransportClientBuilder;
 use jsonrpsee::core::client::{ClientBuilder, ClientT as _, SubscriptionClientT as _};
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{RpcModule, rpc_params};
@@ -32,22 +35,24 @@ use sc_service::config::PrometheusConfig;
 use sc_service::{ChainSpec, RpcHandlers, TaskManager};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::Entry;
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
+use shukuzo_store::file::{self, Kind};
+use shukuzo_store::pruning::Count;
 use shukuzo_test_support::{generated, history, runtime};
+use shukuzo_test_utils::wait;
 use sp_core::traits::CallContext;
 use sp_core::{H256, OpaqueMetadata, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend};
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
-use sp_storage::{ChildInfo, StateVersion};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use substrate_prometheus_endpoint::Registry;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tracing_log::log;
+
+use crate::node;
 
 /// The chain input whose genesis holds only the generated runtime, finalized from its first hard
 /// fork `first`.
@@ -356,7 +361,6 @@ impl Node {
 /// The SDK's state and block pruning by which the node selects its JSON-RPC set over a new store
 /// started with `flags`.
 fn pruning(flags: &[&str]) -> (Option<sc_service::PruningMode>, sc_service::BlocksPruning) {
-    use shukuzo_store::pruning::Count;
     let line = ["shukuzo"].iter().chain(flags).map(std::ffi::OsString::from).collect::<Vec<_>>();
     let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("service command");
@@ -390,7 +394,10 @@ fn writes(trie: Option<&ChildInfo>, writes: Writes<'_>) -> Changes {
 
 /// The genesis state of the generated chain.
 fn genesis_state() -> InMemoryBackend<BlakeTwo256> {
-    InMemoryBackend::from((BTreeMap::from([(CODE.to_vec(), generated::code())]), StateVersion::V1))
+    InMemoryBackend::from((
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), generated::code())]),
+        StateVersion::V1,
+    ))
 }
 
 /// The state values the node has read, as its store times them.
@@ -632,12 +639,14 @@ fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
                 instant: now.instant - Duration::from_secs(5),
                 wall: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             };
-            let root =
-                BlakeTwo256::trie_root(vec![(Vec::from(CODE), code.clone())], StateVersion::V1);
+            let root = BlakeTwo256::trie_root(
+                vec![(Vec::from(well_known_keys::CODE), code.clone())],
+                StateVersion::V1,
+            );
             let genesis = history::header(0, H256::zero(), root);
             let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
                 "executing",
-                [(Vec::from(CODE), code.clone())],
+                [(Vec::from(well_known_keys::CODE), code.clone())],
                 &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
             ))
             .unwrap();
@@ -660,7 +669,7 @@ fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
 
             let state_root = BlakeTwo256::trie_root(
                 vec![
-                    (Vec::from(CODE), code),
+                    (Vec::from(well_known_keys::CODE), code),
                     (Vec::from(b"executing".as_slice()), Vec::from(b"done".as_slice())),
                 ],
                 StateVersion::V1,
@@ -801,37 +810,35 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
     }
 }
 
+struct Sync;
+
+#[jsonrpsee::core::async_trait]
+impl sc_network::NetworkStatusProvider for Sync {
+    async fn status(&self) -> Result<sc_network::NetworkStatus, ()> {
+        Err(())
+    }
+
+    async fn network_state(&self) -> Result<sc_network::network_state::NetworkState, ()> {
+        Err(())
+    }
+}
+
+#[jsonrpsee::core::async_trait]
+impl sc_network_sync::SyncStatusProvider<shukuzo_core::block::Block> for Sync {
+    async fn status(&self) -> Result<sc_network_sync::SyncStatus<shukuzo_core::block::Block>, ()> {
+        Ok(sc_network_sync::SyncStatus {
+            state: sc_network_sync::SyncState::Idle,
+            best_seen_block: None,
+            num_peers: 0,
+            queued_blocks: 0,
+            state_sync: None,
+            warp_sync: None,
+        })
+    }
+}
+
 #[tokio::test]
 async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
-    struct Sync;
-
-    #[jsonrpsee::core::async_trait]
-    impl sc_network::NetworkStatusProvider for Sync {
-        async fn status(&self) -> Result<sc_network::NetworkStatus, ()> {
-            Err(())
-        }
-
-        async fn network_state(&self) -> Result<sc_network::network_state::NetworkState, ()> {
-            Err(())
-        }
-    }
-
-    #[jsonrpsee::core::async_trait]
-    impl sc_network_sync::SyncStatusProvider<shukuzo_core::block::Block> for Sync {
-        async fn status(
-            &self,
-        ) -> Result<sc_network_sync::SyncStatus<shukuzo_core::block::Block>, ()> {
-            Ok(sc_network_sync::SyncStatus {
-                state: sc_network_sync::SyncState::Idle,
-                best_seen_block: None,
-                num_peers: 0,
-                queued_blocks: 0,
-                state_sync: None,
-                warp_sync: None,
-            })
-        }
-    }
-
     let registry = || {
         Registry::new_custom(
             None,
@@ -1147,7 +1154,7 @@ async fn documented_rpc_read_proof_checks_a_trusted_root() {
     assert_eq!(
         values,
         std::collections::HashMap::from([
-            (CODE.to_vec(), Some(generated::code())),
+            (well_known_keys::CODE.to_vec(), Some(generated::code())),
             (vec![0], None),
         ])
     );
@@ -1539,11 +1546,10 @@ async fn stopped(
 /// A real loopback WebSocket using the pinned public no-TLS transport and client.
 async fn websocket(node: &Node) -> jsonrpsee::core::client::Client {
     node.wait("the WebSocket handshake", async {
-        let (sender, receiver) =
-            jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
-                .build(format!("ws://{}", node.address()).parse().unwrap())
-                .await
-                .unwrap();
+        let (sender, receiver) = WsTransportClientBuilder::default()
+            .build(format!("ws://{}", node.address()).parse().unwrap())
+            .await
+            .unwrap();
         ClientBuilder::default()
             .request_timeout(Duration::from_secs(10))
             .build_with_tokio(sender, receiver)
@@ -1590,10 +1596,9 @@ async fn session(
     node: &Node,
 ) -> Result<jsonrpsee::core::client::Client, jsonrpsee::client_transport::ws::WsHandshakeError> {
     node.wait("the WebSocket session handshake", async {
-        let (sender, receiver) =
-            jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
-                .build(format!("ws://{}", node.address()).parse().unwrap())
-                .await?;
+        let (sender, receiver) = WsTransportClientBuilder::default()
+            .build(format!("ws://{}", node.address()).parse().unwrap())
+            .await?;
         Ok(ClientBuilder::default().build_with_tokio(sender, receiver))
     })
     .await
@@ -1986,8 +1991,12 @@ async fn storage_diff_answers_as_the_sdk() {
         "Core_version",
         runtime::version("diff-form", 2, 0, &[("Core", 5)]).encode(),
     )]);
-    let b6 =
-        node.import(&b5, &mut state, writes(None, &[(CODE, Some(&code_v0))]), NewBlockState::Best);
+    let b6 = node.import(
+        &b5,
+        &mut state,
+        writes(None, &[(well_known_keys::CODE, Some(&code_v0))]),
+        NewBlockState::Best,
+    );
     let b7 = node.import(
         &b6,
         &mut state,
@@ -2165,11 +2174,11 @@ async fn metadata_answers_as_the_sdk() {
     let mut blocks = vec![generated::genesis()];
     let chain: [&[StorageChange<'_>]; 6] = [
         &[(b"first", Some(b"a"))],
-        &[(CODE, Some(&typed))],
+        &[(well_known_keys::CODE, Some(&typed))],
         &[(b"first", Some(b"b"))],
-        &[(CODE, Some(&versioned))],
-        &[(CODE, Some(&unexported))],
-        &[(CODE, None)],
+        &[(well_known_keys::CODE, Some(&versioned))],
+        &[(well_known_keys::CODE, Some(&unexported))],
+        &[(well_known_keys::CODE, None)],
     ];
     for changes in chain {
         let parent = blocks.last().unwrap().clone();
@@ -2178,19 +2187,22 @@ async fn metadata_answers_as_the_sdk() {
     let hash = |number: usize| blocks[number].hash();
     node.client.finalize_block(hash(3), None, true).unwrap();
     let fork_state = &mut InMemoryBackend::from((
-        BTreeMap::from([(CODE.to_vec(), typed.clone()), (b"first".to_vec(), b"b".to_vec())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), typed.clone()),
+            (b"first".to_vec(), b"b".to_vec()),
+        ]),
         StateVersion::V1,
     ));
     let explicit = node.import(
         &blocks[3],
         &mut fork_state.clone(),
-        writes(None, &[(HEAP_PAGES, Some(&65536_u64.encode()))]),
+        writes(None, &[(well_known_keys::HEAP_PAGES, Some(&65536_u64.encode()))]),
         NewBlockState::Normal,
     );
     let malformed = node.import(
         &blocks[3],
         &mut fork_state.clone(),
-        writes(None, &[(HEAP_PAGES, Some(b"bad"))]),
+        writes(None, &[(well_known_keys::HEAP_PAGES, Some(b"bad"))]),
         NewBlockState::Normal,
     );
     let _ = node.client.state_at(explicit.hash()).unwrap();
@@ -2198,7 +2210,7 @@ async fn metadata_answers_as_the_sdk() {
     let fork = node.import(
         &blocks[3],
         fork_state,
-        writes(None, &[(CODE, Some(&versioned))]),
+        writes(None, &[(well_known_keys::CODE, Some(&versioned))]),
         NewBlockState::Normal,
     );
     let unknown = H256::repeat_byte(9);
@@ -2297,20 +2309,20 @@ async fn metadata_state_call() {
     let block = node.import(
         &generated::genesis(),
         &mut state,
-        writes(None, &[(CODE, Some(&runtime))]),
+        writes(None, &[(well_known_keys::CODE, Some(&runtime))]),
         NewBlockState::Final,
     );
     let mut heap_state = state.clone();
     let explicit_heap = node.import(
         &block,
         &mut heap_state,
-        writes(None, &[(HEAP_PAGES, Some(&65536_u64.encode()))]),
+        writes(None, &[(well_known_keys::HEAP_PAGES, Some(&65536_u64.encode()))]),
         NewBlockState::Normal,
     );
     let malformed_heap = node.import(
         &block,
         &mut state.clone(),
-        writes(None, &[(HEAP_PAGES, Some(b"bad"))]),
+        writes(None, &[(well_known_keys::HEAP_PAGES, Some(b"bad"))]),
         NewBlockState::Normal,
     );
     let trapping = sp_version::embed::embed_runtime_version(
@@ -2332,7 +2344,7 @@ async fn metadata_state_call() {
         node.import(
             &block,
             &mut state,
-            writes(None, &[(CODE, code.as_deref())]),
+            writes(None, &[(well_known_keys::CODE, code.as_deref())]),
             NewBlockState::Normal,
         )
     });
@@ -2353,7 +2365,7 @@ async fn metadata_state_call() {
             .attempt(
                 &block,
                 &mut state.clone(),
-                writes(None, &[(CODE, Some(&code))]),
+                writes(None, &[(well_known_keys::CODE, Some(&code))]),
                 NewBlockState::Normal,
                 Vec::new(),
                 sp_runtime::Digest::default(),
@@ -2460,7 +2472,7 @@ async fn metadata_surfaces_store_errors() {
     let upgraded = node.import(
         &generated::genesis(),
         &mut state,
-        writes(None, &[(CODE, Some(&typed))]),
+        writes(None, &[(well_known_keys::CODE, Some(&typed))]),
         NewBlockState::Final,
     );
     // reason: the best block runs the generated code again, so the node starts without reading
@@ -2468,7 +2480,7 @@ async fn metadata_surfaces_store_errors() {
     let _ = node.import(
         &upgraded,
         &mut state,
-        writes(None, &[(CODE, Some(&generated::code()))]),
+        writes(None, &[(well_known_keys::CODE, Some(&generated::code()))]),
         NewBlockState::Final,
     );
     let (answer, _) = node
@@ -2547,8 +2559,6 @@ const DIFF_KEYS: u32 = 100_000;
 /// its receiver still borrowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_diff_workers_end_with_their_subscriptions() {
-    use jsonrpsee::client_transport::ws::WsTransportClientBuilder;
-
     let directory = shukuzo_test_utils::directory::scratch();
     let registry = Registry::new();
     let node = start(
@@ -2787,12 +2797,10 @@ async fn archive_methods(node: &Node) -> BTreeSet<String> {
         .collect()
 }
 
+const BLOCKS_PER_FILE: u32 = 32;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
-    use shukuzo_core::merkle::Entry;
-    const BLOCKS_PER_FILE: u32 = 32;
-    use shukuzo_store::file::{self, Kind};
-
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let document = document(genesis());
@@ -2912,7 +2920,10 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
         assert_eq!(response["result"]["block"]["header"], json!(header));
         assert_eq!(response["result"]["block"]["extrinsics"], json!(body));
         let response = node
-            .call("state_getStorage", json!([format!("0x{}", hex::encode(CODE)), header.hash()]))
+            .call(
+                "state_getStorage",
+                json!([format!("0x{}", hex::encode(well_known_keys::CODE)), header.hash()]),
+            )
             .await;
         assert!(
             response["error"]["message"].as_str().unwrap().contains("State not yet validated"),
@@ -2960,7 +2971,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                 let hashes = blobs
                     .each_ref()
                     .map(|blob| sp_crypto_hashing::blake2_256(blob));
-                let (genesis, document) = crate::sync::aura_input(vec![(CODE.to_vec(), blobs[0].clone())]);
+                let (genesis, document) = crate::sync::aura_input(vec![(well_known_keys::CODE.to_vec(), blobs[0].clone())]);
                 let mut document: Value = serde_json::from_slice(&document).unwrap();
                 document["codeSubstitutes"] = json!({"2": format!("0x{}", hex::encode(&blobs[1]))});
                 let document = serde_json::to_vec(&document).unwrap();
@@ -2982,7 +2993,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                     let node = configured(config, command, &document);
                     if blocks.len() == 1 {
                         let mut state = InMemoryBackend::from((
-                            BTreeMap::from([(CODE.to_vec(), blobs[0].clone())]),
+                            BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
                             StateVersion::V1,
                         ));
                         for _ in 0..3 {
@@ -2996,7 +3007,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                     }
                     let revisited = if phase == "canonical" {
                         let mut state = InMemoryBackend::from((
-                            BTreeMap::from([(CODE.to_vec(), blobs[0].clone())]),
+                            BTreeMap::from([(well_known_keys::CODE.to_vec(), blobs[0].clone())]),
                             StateVersion::V1,
                         ));
                         node.import(
@@ -3057,7 +3068,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                             .client
                             .state_at(hash)
                             .unwrap()
-                            .storage_hash(CODE)
+                            .storage_hash(well_known_keys::CODE)
                             .unwrap();
                         let expected_metadata =
                             named_metadata(specifications[selected_index].3).encode();

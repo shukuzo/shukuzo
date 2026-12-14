@@ -1,12 +1,11 @@
-use crate::{calls, network};
-
 use jsonrpsee::core::params::ArrayParams;
 use sc_rpc_api::chain::ChainApiServer as _;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_blockchain::HeaderBackend as _;
 use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     calls::run(|calls| {
@@ -72,20 +71,32 @@ pub(crate) fn run() {
                     let local: serde_json::Value =
                         serde_json::from_str(&calls.local(&request)).unwrap();
                     assert_eq!(local["result"], json);
-                    bench(&format!("{method} {shape} {place}"), 200, || {
-                        calls.call(method, params())
-                    });
-                    bench(&format!("transportless {method} {shape} {place}"), 200, || {
-                        calls.local(&request)
-                    });
+                    shukuzo_test_utils::bench::bench(
+                        &format!("{method} {shape} {place}"),
+                        200,
+                        || calls.call(method, params()),
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("transportless {method} {shape} {place}"),
+                        200,
+                        || calls.local(&request),
+                    );
                 }
-                bench(&format!("SDK hashes for {shape} {place}"), 1_000, || {
-                    chain.block_hash(input.clone()).unwrap()
-                });
-                bench(&format!("store hashes for {shape} {place}"), 1_000, store);
-                bench(&format!("encode hashes for {shape} as JSON {place}"), 1_000, || {
-                    serde_json::to_vec(&expected).unwrap()
-                });
+                shukuzo_test_utils::bench::bench(
+                    &format!("SDK hashes for {shape} {place}"),
+                    1_000,
+                    || chain.block_hash(input.clone()).unwrap(),
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("store hashes for {shape} {place}"),
+                    1_000,
+                    store,
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("encode hashes for {shape} as JSON {place}"),
+                    1_000,
+                    || serde_json::to_vec(&expected).unwrap(),
+                );
             }
         }
     });

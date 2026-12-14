@@ -1,15 +1,14 @@
-use crate::{calls, network};
-
 use jsonrpsee::rpc_params;
 use sc_rpc_api::chain::ChainApiServer as _;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use shukuzo_test_support::runtime;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::StorageKey;
 use sp_core::traits::CallContext;
 use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
+
+use crate::{calls, network};
 
 pub(crate) fn run() {
     let codes: [_; network::CODES] = core::array::from_fn(|index| {
@@ -75,18 +74,26 @@ pub(crate) fn run() {
             assert_eq!(calls.call(method, rpc_params![hash]), json);
             let local: serde_json::Value = serde_json::from_str(&calls.local(&request)).unwrap();
             assert_eq!(local["result"], json);
-            bench(&format!("{method} of spec {spec} {place}"), 200, || {
-                calls.call(method, rpc_params![hash])
-            });
-            bench(&format!("transportless {method} of spec {spec} {place}"), 200, || {
-                calls.local(&request)
-            });
-            bench(&format!("select stored runtime of spec {spec} {place}"), 1_000, || {
-                calls.built.client.state_at(hash).unwrap().code(CallContext::Offchain).unwrap()
-            });
-            bench(&format!("select captured runtime of spec {spec} {place}"), 1_000, || {
-                state.code(CallContext::Offchain).unwrap()
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("{method} of spec {spec} {place}"),
+                200,
+                || calls.call(method, rpc_params![hash]),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("transportless {method} of spec {spec} {place}"),
+                200,
+                || calls.local(&request),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("select stored runtime of spec {spec} {place}"),
+                1_000,
+                || calls.built.client.state_at(hash).unwrap().code(CallContext::Offchain).unwrap(),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("select captured runtime of spec {spec} {place}"),
+                1_000,
+                || state.code(CallContext::Offchain).unwrap(),
+            );
         }
     });
 }

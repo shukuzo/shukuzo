@@ -1,15 +1,16 @@
 //! Cold runtime preparation of runtimes with an embedded version and of runtimes without one,
 //! whose version the SDK reads by calling `Core_version`.
 
-use crate::{HEAP_PAGES, KEPT, LIVE, versions};
+use std::borrow::Cow;
+
 use sc_executor::RuntimeVersionOf as _;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
+
+use crate::versions;
 
 const CALLS: u32 = 1;
 
@@ -34,7 +35,10 @@ pub(crate) fn run() {
                 let code = RuntimeCode { code_fetcher: &fetcher, hash: hash.clone(), heap_pages };
                 let form = if embedded { "embedded metadata" } else { "Core_version" };
                 let heap = match heap_pages {
-                    None => format!("the default {HEAP_PAGES} extra heap pages"),
+                    None => format!(
+                        "the default {HEAP_PAGES} extra heap pages",
+                        HEAP_PAGES = crate::HEAP_PAGES
+                    ),
                     Some(pages) => format!("{pages} declared extra heap pages"),
                 };
                 let name = format!(
@@ -42,17 +46,24 @@ pub(crate) fn run() {
                 );
                 let mut ext = BasicExternalities::new_empty();
                 let mut ours = || {
-                    Executor::try_new(HEAP_PAGES, LIVE, KEPT, None)
+                    Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None)
                         .unwrap()
                         .runtime_version(&mut ext, &code)
                         .unwrap()
                 };
                 assert_eq!(ours(), expected);
-                bench(&format!("{name} in the executor"), CALLS, ours);
-                let mut sdk =
-                    || versions::sdk(KEPT.get() as usize).runtime_version(&mut ext, &code).unwrap();
+                shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
+                let mut sdk = || {
+                    versions::sdk(crate::KEPT.get() as usize)
+                        .runtime_version(&mut ext, &code)
+                        .unwrap()
+                };
                 assert_eq!(sdk(), expected);
-                bench(&format!("{name} with the SDK executor"), CALLS, sdk);
+                shukuzo_test_utils::bench::bench(
+                    &format!("{name} with the SDK executor"),
+                    CALLS,
+                    sdk,
+                );
             }
         }
     }

@@ -1,6 +1,9 @@
-use crate::support::chain;
 #[path = "../../../store/tests/store/support/proof.rs"]
 mod vectors;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -9,21 +12,26 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use shukuzo_node::cli::proof::{ProofError, Verify};
 use shukuzo_node::cli::{self, Cli, Command};
+use shukuzo_store::chain::Request;
+use shukuzo_store::proof::Proof;
 use shukuzo_store::proof::kind::{Kind, Merkle};
-use shukuzo_store::proof::{Proof, VERIFY_BYTES};
+use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::wait;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
+use sp_state_machine::InMemoryBackend;
 use sp_storage::{ChildInfo, ChildType, PrefixedStorageKey, StateVersion, Storage, StorageChild};
 use sp_trie::{StorageProof, TrieConfiguration as _};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsString;
-use std::sync::Arc;
+
+use crate::support::chain;
 
 /// The command line `arguments` state, the program name first.
-fn parsed(arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Cli {
+fn parsed<Arguments: IntoIterator>(arguments: Arguments) -> Cli
+where
+    Arguments::Item: Into<OsString>,
+{
     cli::options::parse(&arguments.into_iter().map(Into::into).collect::<Vec<_>>()).unwrap()
 }
 
@@ -50,17 +58,17 @@ fn store_error(error: &ProofError) -> &shukuzo_store::StoreError {
 }
 
 /// `result` failed with the store error of `kind` that `expected` accepts.
-fn refused(
+fn refused<F: FnOnce(&shukuzo_store::StoreError) -> bool>(
     result: Result<(), ProofError>,
     kind: ErrorKind,
-    expected: impl FnOnce(&shukuzo_store::StoreError) -> bool,
+    expected: F,
 ) {
     let ProofError::Store(error) = result.unwrap_err() else { panic!("a store error") };
     assert_eq!(error.kind(), kind, "{error:?}");
     assert!(expected(&error), "{error:?}");
 }
 
-fn input(root: H256) -> (shukuzo_store::chain::Request, Header) {
+fn input(root: H256) -> (Request, Header) {
     let header = Header {
         number: 1,
         parent_hash: H256::zero(),
@@ -190,8 +198,6 @@ fn proof_commands_verify_raw_scope_without_a_store() {
 
 #[tokio::test]
 async fn proof_export_selects_kept_files() {
-    use shukuzo_store::pruning::Pruning;
-
     let key = b"unit".to_vec();
     let value = vec![7];
     let root = sp_trie::LayoutV1::<BlakeTwo256>::trie_root([(key.clone(), value.clone())]);
@@ -239,9 +245,12 @@ async fn proof_export_selects_kept_files() {
         prove
     };
     let prove = parse("1", &[&key, b"missing"]);
-    wait::completed("the proof command returns", prove.run(Arc::clone(&store), VERIFY_BYTES))
-        .await
-        .unwrap();
+    wait::completed(
+        "the proof command returns",
+        prove.run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES),
+    )
+    .await
+    .unwrap();
     let proof = Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
     let either::Either::Left(read) = proof
         .verify(store.chain(), &Arc::new(shukuzo_core::memory::Budget::new(256 << 20).unwrap()))
@@ -268,8 +277,11 @@ async fn proof_export_selects_kept_files() {
     assert_eq!(std::fs::read(&path).unwrap(), b"previous");
     let prove = parse("2", &[&key]);
     refused(
-        wait::completed("the proof command returns", prove.run(Arc::clone(&store), VERIFY_BYTES))
-            .await,
+        wait::completed(
+            "the proof command returns",
+            prove.run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES),
+        )
+        .await,
         ErrorKind::Unavailable,
         |error| matches!(error, shukuzo_store::StoreError::MissingHistory { block: 2 }),
     );
@@ -277,14 +289,15 @@ async fn proof_export_selects_kept_files() {
     // reason: a hash names the same finalized block as its number, so the proofs are equal.
     wait::completed(
         "the proof command returns",
-        parse("1", &[&key]).run(Arc::clone(&store), VERIFY_BYTES),
+        parse("1", &[&key]).run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES),
     )
     .await
     .unwrap();
     let numbered = std::fs::read(&path).unwrap();
     wait::completed(
         "the proof command returns",
-        parse(&format!("{:#x}", finalized.hash()), &[&key]).run(Arc::clone(&store), VERIFY_BYTES),
+        parse(&format!("{:#x}", finalized.hash()), &[&key])
+            .run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES),
     )
     .await
     .unwrap();
@@ -302,7 +315,8 @@ async fn proof_export_selects_kept_files() {
         refused(
             wait::completed(
                 "the proof command returns",
-                parse(&format!("{hash:#x}"), &[&key]).run(Arc::clone(&store), VERIFY_BYTES),
+                parse(&format!("{hash:#x}"), &[&key])
+                    .run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES),
             )
             .await,
             ErrorKind::Unavailable,
@@ -315,16 +329,14 @@ async fn proof_export_selects_kept_files() {
 
 #[tokio::test]
 async fn proof_export_covers_child_state_and_closed_intervals() {
-    use frame_decode::storage::encode_storage_key_prefix;
-    use shukuzo_store::chain::Request;
-    use sp_state_machine::InMemoryBackend;
-    use sp_storage::well_known_keys::CODE;
-
-    let key = encode_storage_key_prefix("Proof", "Value").to_vec();
+    let key = frame_decode::storage::encode_storage_key_prefix("Proof", "Value").to_vec();
     let child = ChildInfo::new_default(b"child");
     let storage = Storage {
         top: BTreeMap::from([
-            (CODE.to_vec(), runtime::metadata_code(1, 1, runtime::empty_metadata())),
+            (
+                sp_storage::well_known_keys::CODE.to_vec(),
+                runtime::metadata_code(1, 1, runtime::empty_metadata()),
+            ),
             (key.clone(), vec![7]),
         ]),
         children_default: HashMap::from([(
@@ -416,7 +428,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
             "--output".into(),
             path.to_str().unwrap().into(),
         ];
-        args.extend(scope.iter().map(|arg| (*arg).to_owned()));
+        args.extend(scope.iter().map(|argument| (*argument).to_owned()));
         let Command::Prove(prove) = parsed(args).command else {
             panic!("prove");
         };
@@ -426,7 +438,10 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     let key_name = format!("0x{}", hex::encode(&key));
     let interval = ["--from", "30", "--to", "31", "--entry", "Proof.Value", "--entry", &child_name];
     std::fs::write(&path, b"previous").unwrap();
-    let error = parse(&interval).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap_err();
+    let error = parse(&interval)
+        .run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES)
+        .await
+        .unwrap_err();
     assert_eq!(store_error(&error).kind(), ErrorKind::Unavailable);
     assert_eq!(
         error.to_string(),
@@ -441,7 +456,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         if trie.is_some() {
             scope.extend(["--trie", &child_name]);
         }
-        parse(&scope).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap();
+        parse(&scope).run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES).await.unwrap();
         let proof =
             Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
         let either::Either::Left(read) = proof.verify(store.chain(), &budget).unwrap() else {
@@ -451,7 +466,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         assert_eq!(read.values()[&key], Some(expected));
         assert_eq!(read.finalized(), &finalized[2]);
     }
-    parse(&interval).run(Arc::clone(&store), VERIFY_BYTES).await.unwrap();
+    parse(&interval).run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES).await.unwrap();
     let proof = Proof::read(&std::fs::read(&path).unwrap()[..], &mut Charge::default()).unwrap();
     let Kind::Interval { blocks, entries, files, merkle: _ } = &proof.kind else {
         panic!("interval");
@@ -472,7 +487,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
 
     std::fs::write(&path, b"previous").unwrap();
     let error = parse(&["--from", "30", "--to", "31", "--entry", "unknown::Type"])
-        .run(Arc::clone(&store), VERIFY_BYTES)
+        .run(Arc::clone(&store), shukuzo_store::proof::VERIFY_BYTES)
         .await
         .unwrap_err();
     assert_eq!(store_error(&error).kind(), ErrorKind::Unavailable);

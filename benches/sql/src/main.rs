@@ -40,8 +40,6 @@ mod statements;
 mod validation;
 mod versions;
 
-use shukuzo_store::testing::RANDOMNESS;
-
 /// The `System.Account` entries at the committed slice's final block: the accounts of its first
 /// state with every block's recorded changes applied.
 const ACCOUNTS: usize = 999;

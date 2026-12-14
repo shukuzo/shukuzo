@@ -1,23 +1,23 @@
 //! Complete runtime-shaped calls with independent input and output lengths and initialized
 //! memory sizes. The direct Wasmtime call uses the same heap, input allocation and output copy.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
+use std::borrow::Cow;
+
 use sc_allocator::FreeingBumpHeapAllocator;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 use wasmtime::{Engine, InstancePre, Store};
+
+use crate::{compiled, host, runtime};
 
 const PAGE: usize = 65536;
 const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let engine = compiled::engine(None);
     let mut ext = BasicExternalities::new_empty();
@@ -57,7 +57,7 @@ pub(crate) fn run() {
         let mut blob = RuntimeBlob::new(&wasm).unwrap();
         blob.convert_memory_import_into_export().unwrap();
         blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
-            extra_pages: HEAP_PAGES,
+            extra_pages: crate::HEAP_PAGES,
         })
         .unwrap();
         let module = wasmtime::Module::new(&engine, blob.serialize()).unwrap();
@@ -65,21 +65,28 @@ pub(crate) fn run() {
         let mut measure = |method: &str, input: &[u8], expected: &[u8], name: &str| {
             for _ in 0..2 {
                 if method == "dirty" {
-                    check_dirty(&call(&executor, &mut ext, &code, "dirty_pages", input), pages);
-                    check_dirty(&call(&sdk, &mut ext, &code, "dirty_pages", input), pages);
+                    check_dirty(
+                        &runtime::call(&executor, &mut ext, &code, "dirty_pages", input),
+                        pages,
+                    );
+                    check_dirty(&runtime::call(&sdk, &mut ext, &code, "dirty_pages", input), pages);
                     check_dirty(&direct(&engine, &pre, "dirty_pages", input), pages);
                 }
-                assert_eq!(call(&executor, &mut ext, &code, method, input), expected);
-                assert_eq!(call(&sdk, &mut ext, &code, method, input), expected);
+                assert_eq!(runtime::call(&executor, &mut ext, &code, method, input), expected);
+                assert_eq!(runtime::call(&sdk, &mut ext, &code, method, input), expected);
                 assert_eq!(direct(&engine, &pre, method, input), expected);
             }
-            bench(&format!("{name} in a runtime"), CALLS, || {
-                call(&executor, &mut ext, &code, method, input)
+            shukuzo_test_utils::bench::bench(&format!("{name} in a runtime"), CALLS, || {
+                runtime::call(&executor, &mut ext, &code, method, input)
             });
-            bench(&format!("{name} with the SDK executor"), CALLS, || {
-                call(&sdk, &mut ext, &code, method, input)
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} with the SDK executor"),
+                CALLS,
+                || runtime::call(&sdk, &mut ext, &code, method, input),
+            );
+            shukuzo_test_utils::bench::bench(&format!("{name} with Wasmtime"), CALLS, || {
+                direct(&engine, &pre, method, input)
             });
-            bench(&format!("{name} with Wasmtime"), CALLS, || direct(&engine, &pre, method, input));
         };
         measure("empty", &[], &[], &format!("call an empty export with {pages} initialized pages"));
         let byte = if pages == 0 { 0 } else { b'Z' };

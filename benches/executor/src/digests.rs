@@ -1,15 +1,14 @@
 //! Generated hashing host functions over the same guest bytes, beside identical SDK calls
 //! and each native digest primitive. One prepared module contains all seven exports.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
-use core::hint::black_box;
+use std::borrow::Cow;
+
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
-use std::borrow::Cow;
 use wasmtime::{Caller, Store};
+
+use crate::{compiled, host, runtime};
 
 const WORK: u32 = 4096;
 
@@ -85,7 +84,7 @@ pub(crate) fn run() {
     let checked = &host::Counted { engine: &engine, pre: &counted };
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure("keccak_256", sp_crypto_hashing::keccak_256, &code, &executor, &sdk, checked);
     measure("keccak_512", sp_crypto_hashing::keccak_512, &code, &executor, &sdk, checked);
@@ -112,23 +111,29 @@ fn measure<const N: usize>(
             let mut input = count.to_le_bytes().to_vec();
             input.extend_from_slice(&data);
             check(checked, algorithm, &input, &expected);
-            assert_eq!(call(executor, &mut ext, code, algorithm, &input), expected);
-            assert_eq!(call(sdk, &mut ext, code, algorithm, &input), expected);
+            assert_eq!(runtime::call(executor, &mut ext, code, algorithm, &input), expected);
+            assert_eq!(runtime::call(sdk, &mut ext, code, algorithm, &input), expected);
             let name = format!("hash {bytes} bytes {count} times with {algorithm}");
             let iterations = WORK / count;
-            bench(&format!("{name} in a runtime"), iterations, || {
-                call(executor, &mut ext, code, algorithm, &input)
+            shukuzo_test_utils::bench::bench(&format!("{name} in a runtime"), iterations, || {
+                runtime::call(executor, &mut ext, code, algorithm, &input)
             });
-            bench(&format!("{name} through the SDK host"), iterations, || {
-                call(sdk, &mut ext, code, algorithm, &input)
-            });
-            bench(&format!("{name} with sp-crypto-hashing"), iterations, || {
-                let mut digest = [0; N];
-                for _ in 0..count {
-                    digest = black_box(hash(black_box(&data)));
-                }
-                digest.to_vec()
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} through the SDK host"),
+                iterations,
+                || runtime::call(sdk, &mut ext, code, algorithm, &input),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} with sp-crypto-hashing"),
+                iterations,
+                || {
+                    let mut digest = [0; N];
+                    for _ in 0..count {
+                        digest = core::hint::black_box(hash(core::hint::black_box(&data)));
+                    }
+                    digest.to_vec()
+                },
+            );
         }
     }
 }

@@ -1,13 +1,12 @@
 //! Warm recorded version and metadata exports beside SDK execution and codec components.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, historical, versions};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
+
+use crate::{historical, runtime, versions};
 
 const CALLS: u32 = 16;
 
@@ -17,8 +16,9 @@ pub(crate) fn run() {
         let code_bytes = recorded.bytes.len();
         let source = versions::Code::new(recorded.bytes);
         let code = source.runtime();
-        let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
-        let sdk = versions::sdk(KEPT.get() as usize);
+        let executor =
+            Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
+        let sdk = versions::sdk(crate::KEPT.get() as usize);
         let mut ext = BasicExternalities::new_empty();
         let version = sdk.runtime_version(&mut ext, &code).unwrap();
         assert_eq!(version.spec_version, recorded.spec);
@@ -26,7 +26,7 @@ pub(crate) fn run() {
         let core_version = version.apis.iter().find(|(id, _)| *id == core_id).unwrap().1;
         let encoded_version = encode_version(&version, core_version);
         assert_eq!(RuntimeVersion::decode_all(&mut encoded_version.as_slice()).unwrap(), version);
-        let encoded_metadata = call(&sdk, &mut ext, &code, "Metadata_metadata", &[]);
+        let encoded_metadata = runtime::call(&sdk, &mut ext, &code, "Metadata_metadata", &[]);
         let metadata = Vec::<u8>::decode_all(&mut encoded_metadata.as_slice()).unwrap();
         assert_eq!(&metadata[..4], b"meta");
         assert_eq!(metadata.encode(), encoded_metadata);
@@ -40,12 +40,16 @@ pub(crate) fn run() {
                 recorded.form,
                 expected.len()
             );
-            let mut ours = || call(&executor, &mut ext, &code, method, &[]);
+            let mut ours = || runtime::call(&executor, &mut ext, &code, method, &[]);
             assert_eq!(ours(), *expected);
-            bench(&format!("{name} in the executor"), CALLS, ours);
-            let mut reference = || call(&sdk, &mut ext, &code, method, &[]);
+            shukuzo_test_utils::bench::bench(&format!("{name} in the executor"), CALLS, ours);
+            let mut reference = || runtime::call(&sdk, &mut ext, &code, method, &[]);
             assert_eq!(reference(), *expected);
-            bench(&format!("{name} with the SDK executor"), CALLS, reference);
+            shukuzo_test_utils::bench::bench(
+                &format!("{name} with the SDK executor"),
+                CALLS,
+                reference,
+            );
             let serialize = || {
                 if method == "Core_version" {
                     encode_version(&version, core_version)
@@ -54,7 +58,7 @@ pub(crate) fn run() {
                 }
             };
             assert_eq!(serialize(), *expected);
-            bench(
+            shukuzo_test_utils::bench::bench(
                 &format!(
                     "serialize the declared response component of {name} with the native codec"
                 ),

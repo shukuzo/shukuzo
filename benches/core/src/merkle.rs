@@ -6,22 +6,20 @@
 //! at one, a hundred and ten thousand changed entries. A one-entry state sits beside the bare
 //! hash of the one node it hashes.
 
-use core::hint::black_box;
-use hash_db::{AsHashDB, EMPTY_PREFIX, HashDB, Prefix};
+use core::hint;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use hash_db::{AsHashDB, HashDB, Prefix};
 use parity_scale_codec::DecodeAll;
 use shukuzo_core::block::Header;
-use shukuzo_core::merkle;
 use shukuzo_core::merkle::testing::RawRow;
-use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, StorageBytes};
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::StateVersion;
 use sp_trie::{LayoutV1, MemoryDB, NodeCodec, TrieDBMutBuilder};
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
 use trie_db::{
     ChildReference, DBValue, NodeCodec as _, ProcessEncodedNode as _, TrieMut as _, TrieRoot,
 };
@@ -37,7 +35,10 @@ const ITERATIONS: u32 = 2_000;
 const ENTRIES: usize = 20_000;
 
 fn part<T: DecodeAll>(name: &str) -> T {
-    let bytes = zstd::decode_all(protected(format!("slice/{name}")).as_slice()).unwrap();
+    let bytes = zstd::decode_all(
+        shukuzo_test_utils::vectors::protected(format!("slice/{name}")).as_slice(),
+    )
+    .unwrap();
     T::decode_all(&mut bytes.as_slice()).unwrap()
 }
 
@@ -65,7 +66,7 @@ fn element(
         Key::Short(_) => rows.into_iter().next().map(
             |RawRow { key: _, value: StorageBytes { hashed, bytes: value } }| {
                 let value = if hashed {
-                    db.insert(EMPTY_PREFIX, &value).as_bytes().to_vec()
+                    db.insert(hash_db::EMPTY_PREFIX, &value).as_bytes().to_vec()
                 } else {
                     value
                 };
@@ -74,15 +75,15 @@ fn element(
         ),
         Key::Prefix(_) | Key::ChildRoots => (!rows.is_empty()).then(|| {
             let root = merkle::testing::rebuild(db, &rows).unwrap();
-            StorageBytes::inline(db.get(&root, EMPTY_PREFIX).unwrap())
+            StorageBytes::inline(db.get(&root, hash_db::EMPTY_PREFIX).unwrap())
         }),
     }
 }
 
 /// Each entry of `entries`, in key order, with its merkle value in `trie`.
-pub(crate) fn delta(
+pub(crate) fn delta<Entries: Iterator<Item = Key<Box<[u8]>>>>(
     trie: &Trie,
-    entries: impl Iterator<Item = Key<Box<[u8]>>>,
+    entries: Entries,
     version: StateVersion,
 ) -> Delta {
     let mut db = MemoryDB::<BlakeTwo256>::new(NodeCodec::<BlakeTwo256>::empty_node());
@@ -134,10 +135,14 @@ pub(crate) fn run() {
     let mut updates = vec![update.clone(); ITERATIONS as usize + 2];
     let mut root = || parent.apply(updates.pop().unwrap(), |_, _| 0).unwrap().root();
     assert_eq!(root(), blocks[0].0.state_root);
-    bench(&format!("merkle root: {shape}"), ITERATIONS, root);
+    shukuzo_test_utils::bench::bench(&format!("merkle root: {shape}"), ITERATIONS, root);
     let sdk = || sdk_root(&nodes, parent_root, rows);
     assert_eq!(sdk(), blocks[0].0.state_root);
-    bench(&format!("SDK trie root: {shape}, {} changed keys", rows.len()), SERIES, sdk);
+    shukuzo_test_utils::bench::bench(
+        &format!("SDK trie root: {shape}, {} changed keys", rows.len()),
+        SERIES,
+        sdk,
+    );
     split(&parent, &next, &update, &shape);
 
     let mut sizes = Vec::with_capacity(changes.len());
@@ -167,16 +172,18 @@ pub(crate) fn run() {
 fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str) {
     let mut updates = vec![update.clone(); ITERATIONS as usize + 1];
     let mut successors = Vec::with_capacity(updates.len());
-    bench(&format!("merkle apply: {shape}"), ITERATIONS, || {
+    shukuzo_test_utils::bench::bench(&format!("merkle apply: {shape}"), ITERATIONS, || {
         successors.push(parent.apply(updates.pop().unwrap(), |_, _| 0).unwrap());
     });
-    bench(&format!("merkle root fold: {shape}"), ITERATIONS, || successors.pop().unwrap().root());
+    shukuzo_test_utils::bench::bench(&format!("merkle root fold: {shape}"), ITERATIONS, || {
+        successors.pop().unwrap().root()
+    });
 
     // An absent deletion isolates array copying from node validation and repositioning.
     let absent = vec![(Entry::of(&[0xFF; 31]).into_owned(), None)];
     assert!(parent.position(absent[0].0.bytes()).is_none());
     let mut deletions = vec![absent; ITERATIONS as usize + 1];
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!(
             "merkle array copy: recorded block, {} held entries, 0 changed entries",
             parent.elements().len()
@@ -184,7 +191,7 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
         ITERATIONS,
         || successors.push(parent.apply(deletions.pop().unwrap(), |_, _| 0).unwrap()),
     );
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!(
             "merkle root fold with carried boundaries: recorded block, {} held entries, 0 changed entries",
             parent.elements().len()
@@ -208,12 +215,12 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
         .filter(|(hash, _)| !old.contains_key(hash))
         .map(|(_, bytes)| bytes)
         .collect();
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("merkle hash floor: {shape}, {} new frontier nodes", changed.len()),
         ITERATIONS,
         || {
             for node in &changed {
-                let _ = black_box(sp_crypto_hashing::blake2_256(black_box(node)));
+                let _ = hint::black_box(sp_crypto_hashing::blake2_256(hint::black_box(node)));
             }
         },
     );
@@ -229,12 +236,12 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
             }
         })
         .collect();
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("merkle reposition changed boundaries: {shape}, {} nodes", moved.len()),
         ITERATIONS,
         || {
             for (key, depth, bytes) in &moved {
-                let _ = black_box(merkle::closest_descendant(key, 0, *depth, bytes).unwrap());
+                let _ = hint::black_box(merkle::closest_descendant(key, 0, *depth, bytes).unwrap());
             }
         },
     );
@@ -242,14 +249,14 @@ fn split(parent: &MerkleValues, next: &MerkleValues, update: &Delta, shape: &str
         .iter()
         .map(|(key, depth, bytes)| merkle::closest_descendant(key, 0, *depth, bytes).unwrap().0)
         .collect();
-    bench(
+    shukuzo_test_utils::bench::bench(
         &format!("merkle discarded reposition references: {shape}, {} nodes", positioned.len()),
         ITERATIONS,
         || {
             for bytes in &positioned {
                 let mut root = TrieRoot::<LayoutV1<BlakeTwo256>>::default();
-                let reference = root.process(EMPTY_PREFIX, bytes.clone(), false);
-                let _ = black_box(match reference {
+                let reference = root.process(hash_db::EMPTY_PREFIX, bytes.clone(), false);
+                let _ = hint::black_box(match reference {
                     ChildReference::Hash(hash) => trie_db::MerkleValue::Hash(hash),
                     ChildReference::Inline(bytes, length) => {
                         trie_db::MerkleValue::Node(bytes.as_bytes()[..length].to_vec())
@@ -342,14 +349,14 @@ fn series() {
         let mut updates = vec![update; SERIES as usize + 2];
         let mut ours = || parent.apply(updates.pop().unwrap(), |_, _| 0).unwrap().root();
         let expected = ours();
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("merkle root scale series: {ENTRIES} held entries, {entries}"),
             SERIES,
             ours,
         );
         let sdk = || sdk_root(&nodes, parent_root, &changes);
         assert_eq!(sdk(), expected);
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("SDK trie root scale series: {ENTRIES} held entries, {entries}, {keys}"),
             SERIES,
             sdk,
@@ -366,16 +373,22 @@ fn series() {
     let mut updates = vec![update; ITERATIONS as usize + 2];
     let mut root = || lone.apply(updates.pop().unwrap(), |_, _| 0).unwrap().root();
     let hashed = root();
-    bench("merkle root: 1 held entry, 1 changed entry", ITERATIONS, root);
+    shukuzo_test_utils::bench::bench(
+        "merkle root: 1 held entry, 1 changed entry",
+        ITERATIONS,
+        root,
+    );
     let StorageBytes { hashed: _, bytes: node } =
         delta(&changed, changed.keys().map(|key| Entry::of(key).into_owned()), version)
             .remove(0)
             .1
             .unwrap();
     assert_eq!(H256(sp_crypto_hashing::blake2_256(&node)), hashed);
-    bench("blake2_256: 1 held entry, 1 changed trie node", ITERATIONS, || {
-        sp_crypto_hashing::blake2_256(&node)
-    });
+    shukuzo_test_utils::bench::bench(
+        "blake2_256: 1 held entry, 1 changed trie node",
+        ITERATIONS,
+        || sp_crypto_hashing::blake2_256(&node),
+    );
 }
 
 /// Calls per line of the generated parent's series, each folding all its entries.

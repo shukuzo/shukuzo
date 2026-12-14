@@ -1,10 +1,10 @@
 //! A generated development runtime that builds one block from a timestamp and a value call.
 
-use crate::{generated, runtime, spec};
 use parity_scale_codec::Encode as _;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::transaction_validity::{TransactionValidity, ValidTransaction};
-use sp_storage::well_known_keys::CODE;
+
+use crate::{generated, runtime, spec};
 
 pub const VALUE: &[u8] = b"development:value";
 pub const TIMESTAMP: &[u8] = b"development:timestamp";
@@ -22,7 +22,8 @@ pub fn extrinsic(value: u32) -> OpaqueExtrinsic {
 
 /// Raw development genesis with the generated authority and no bootnodes.
 pub fn document() -> Vec<u8> {
-    let mut document = spec::document("development", [(CODE.to_vec(), code())], &[]);
+    let mut document =
+        spec::document("development", [(sp_storage::well_known_keys::CODE.to_vec(), code())], &[]);
     let _ = document.as_object_mut().unwrap().remove("shukuzo");
     serde_json::to_vec(&document).unwrap()
 }

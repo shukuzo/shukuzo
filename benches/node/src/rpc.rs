@@ -12,10 +12,10 @@
 //! runtime call at a block not yet called and again from the node's memo; and a subscription to
 //! its first notification. The first count covers every thread, the runtime's execution on the
 //! node's blocking threads included; the calling thread's is the client's work.
-use crate::slice;
+use core::num::NonZeroU32;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use core::num::NonZeroU32;
 use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
@@ -25,9 +25,9 @@ use jsonrpsee::rpc_params;
 use serde_json::{Value, json};
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 use tokio::net::TcpStream;
+
+use crate::slice;
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -102,20 +102,20 @@ pub(crate) fn run() {
     };
 
     let unknown = body("shukuzo_unknown", json!([]));
-    bench("unknown method", 2_000, || {
+    shukuzo_test_utils::bench::bench("unknown method", 2_000, || {
         runtime.block_on(client.request::<Value, _>("shukuzo_unknown", rpc_params![])).unwrap_err()
     });
-    bench("unknown method over HTTP", 2_000, || {
+    shukuzo_test_utils::bench::bench("unknown method over HTTP", 2_000, || {
         runtime.block_on(post(&mut http, &authority, unknown.clone()))
     });
-    bench("unknown method over a new HTTP connection", 200, || {
+    shukuzo_test_utils::bench::bench("unknown method over a new HTTP connection", 200, || {
         runtime.block_on(async {
             post(&mut connect(&authority).await, &authority, unknown.clone()).await
         })
     });
     let name = body("system_name", json!([]));
-    bench("system_name", 2_000, || ws("system_name", rpc_params![]));
-    bench("system_name over HTTP", 2_000, || {
+    shukuzo_test_utils::bench::bench("system_name", 2_000, || ws("system_name", rpc_params![]));
+    shukuzo_test_utils::bench::bench("system_name over HTTP", 2_000, || {
         runtime.block_on(post(&mut http, &authority, name.clone()))
     });
     for (key, entry) in [(&number, ""), (&account, " Account")] {
@@ -128,10 +128,12 @@ pub(crate) fn run() {
                 ws("state_getStorage", rpc_params![&key_hex, &at_hex]),
                 format!("0x{}", hex::encode(value)),
             );
-            bench(&format!("state_getStorage{entry}{place}"), 2_000, || {
-                ws("state_getStorage", rpc_params![&key_hex, &at_hex])
-            });
-            bench(&format!("store value{entry}{place}"), 10_000, || {
+            shukuzo_test_utils::bench::bench(
+                &format!("state_getStorage{entry}{place}"),
+                2_000,
+                || ws("state_getStorage", rpc_params![&key_hex, &at_hex]),
+            );
+            shukuzo_test_utils::bench::bench(&format!("store value{entry}{place}"), 10_000, || {
                 built.store.value(&at, key).unwrap()
             });
         }
@@ -140,16 +142,16 @@ pub(crate) fn run() {
         "state_getStorage",
         json!([format!("0x{}", hex::encode(&number)), format!("{:?}", hash(last))]),
     );
-    bench("state_getStorage over HTTP", 2_000, || {
+    shukuzo_test_utils::bench::bench("state_getStorage over HTTP", 2_000, || {
         runtime.block_on(post(&mut http, &authority, storage.clone()))
     });
-    bench("state_getStorage over a new HTTP connection", 200, || {
+    shukuzo_test_utils::bench::bench("state_getStorage over a new HTTP connection", 200, || {
         runtime.block_on(async {
             post(&mut connect(&authority).await, &authority, storage.clone()).await
         })
     });
     let (key, at) = (format!("0x{}", hex::encode(&number)), format!("{:?}", hash(last)));
-    bench("state_getStorage over a new WebSocket", 200, || {
+    shukuzo_test_utils::bench::bench("state_getStorage over a new WebSocket", 200, || {
         runtime.block_on(async {
             websocket(&authority)
                 .await
@@ -159,8 +161,12 @@ pub(crate) fn run() {
         })
     });
     // What a connection costs the server before its first request: accepted, then closed.
-    bench("open an HTTP connection and close it", 200, || runtime.block_on(connect(&authority)));
-    bench("open a WebSocket and close it", 200, || runtime.block_on(websocket(&authority)));
+    shukuzo_test_utils::bench::bench("open an HTTP connection and close it", 200, || {
+        runtime.block_on(connect(&authority))
+    });
+    shukuzo_test_utils::bench::bench("open a WebSocket and close it", 200, || {
+        runtime.block_on(websocket(&authority))
+    });
     // The methods Bittensor's tools call and the ones the node answers from the store, at each
     // place that takes a block, then over series of keys, blocks and batched calls.
     let accounts_hex = format!("0x{}", hex::encode(&accounts));
@@ -174,50 +180,60 @@ pub(crate) fn run() {
     let none = Option::<String>::None;
     for (place, block) in places {
         let at = format!("{:?}", hash(block));
-        bench(&format!("chain_getHeader{place}"), 2_000, || {
+        shukuzo_test_utils::bench::bench(&format!("chain_getHeader{place}"), 2_000, || {
             ws("chain_getHeader", rpc_params![&at])
         });
-        bench(&format!("chain_getBlockHash{place}"), 2_000, || {
+        shukuzo_test_utils::bench::bench(&format!("chain_getBlockHash{place}"), 2_000, || {
             ws("chain_getBlockHash", rpc_params![block])
         });
-        bench(&format!("chain_getBlock{place}"), 200, || ws("chain_getBlock", rpc_params![&at]));
-        bench(&format!("state_getRuntimeVersion{place}"), 2_000, || {
+        shukuzo_test_utils::bench::bench(&format!("chain_getBlock{place}"), 200, || {
+            ws("chain_getBlock", rpc_params![&at])
+        });
+        shukuzo_test_utils::bench::bench(&format!("state_getRuntimeVersion{place}"), 2_000, || {
             ws("state_getRuntimeVersion", rpc_params![&at])
         });
-        bench(&format!("state_getMetadata{place}"), 10, || {
+        shukuzo_test_utils::bench::bench(&format!("state_getMetadata{place}"), 10, || {
             ws("state_getMetadata", rpc_params![&at])
         });
-        bench(&format!("state_getKeysPaged of 100{place}"), 200, || {
+        shukuzo_test_utils::bench::bench(&format!("state_getKeysPaged of 100{place}"), 200, || {
             ws("state_getKeysPaged", rpc_params![&accounts_hex, 100, &none, &at])
         });
         let sixteen = keys(16);
-        bench(&format!("state_queryStorageAt of 16{place}"), 200, || {
-            ws("state_queryStorageAt", rpc_params![&sixteen, &at])
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("state_queryStorageAt of 16{place}"),
+            200,
+            || ws("state_queryStorageAt", rpc_params![&sixteen, &at]),
+        );
     }
-    bench("chain_getFinalizedHead", 2_000, || ws("chain_getFinalizedHead", rpc_params![]));
-    bench("chain_getHead", 2_000, || ws("chain_getHead", rpc_params![]));
-    bench("state_getStorageAt", 2_000, || ws("state_getStorageAt", rpc_params![&key, &at]));
-    bench("system_health", 2_000, || ws("system_health", rpc_params![]));
-    bench("rpc_methods", 500, || ws("rpc_methods", rpc_params![]));
+    shukuzo_test_utils::bench::bench("chain_getFinalizedHead", 2_000, || {
+        ws("chain_getFinalizedHead", rpc_params![])
+    });
+    shukuzo_test_utils::bench::bench("chain_getHead", 2_000, || ws("chain_getHead", rpc_params![]));
+    shukuzo_test_utils::bench::bench("state_getStorageAt", 2_000, || {
+        ws("state_getStorageAt", rpc_params![&key, &at])
+    });
+    shukuzo_test_utils::bench::bench("system_health", 2_000, || ws("system_health", rpc_params![]));
+    shukuzo_test_utils::bench::bench("rpc_methods", 500, || ws("rpc_methods", rpc_params![]));
     let head = format!("{:?}", hash(last));
     for count in [1, 1_000] {
-        bench(&format!("state_getKeysPaged of {count}"), 200, || {
+        shukuzo_test_utils::bench::bench(&format!("state_getKeysPaged of {count}"), 200, || {
             ws("state_getKeysPaged", rpc_params![&accounts_hex, count, &none, &head])
         });
     }
     for count in [1, 256] {
         let keys = keys(count);
-        bench(&format!("state_queryStorageAt of {count}"), 200, || {
+        shukuzo_test_utils::bench::bench(&format!("state_queryStorageAt of {count}"), 200, || {
             ws("state_queryStorageAt", rpc_params![&keys, &head])
         });
     }
     let numbers = vec![format!("0x{}", hex::encode(&number))];
     for span in [1, 16, 128] {
         let from = format!("{:?}", hash(last + 1 - span));
-        bench(&format!("state_queryStorage over {span} blocks"), 100, || {
-            ws("state_queryStorage", rpc_params![&numbers, &from, &head])
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("state_queryStorage over {span} blocks"),
+            100,
+            || ws("state_queryStorage", rpc_params![&numbers, &from, &head]),
+        );
     }
     for count in [1, 16, 256] {
         let calls: Vec<Value> = (0..count)
@@ -227,12 +243,14 @@ pub(crate) fn run() {
             })
             .collect();
         let batch: Bytes = serde_json::to_vec(&calls).unwrap().into();
-        bench(&format!("a batch of {count} state_getStorage over HTTP"), 200, || {
-            runtime.block_on(post(&mut http, &authority, batch.clone()))
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("a batch of {count} state_getStorage over HTTP"),
+            200,
+            || runtime.block_on(post(&mut http, &authority, batch.clone())),
+        );
     }
     // A subscription's first notification is the best head; dropping it unsubscribes.
-    bench("chain_subscribeNewHeads", 2_000, || {
+    shukuzo_test_utils::bench::bench("chain_subscribeNewHeads", 2_000, || {
         runtime.block_on(async {
             let mut subscription = client
                 .subscribe::<Value, _>(
@@ -248,7 +266,7 @@ pub(crate) fn run() {
     // The node keeps a runtime call's answer per block, so each call is at a block not yet called.
     let mut blocks = slice.blocks.iter().map(|block| format!("{:?}", block.header.hash()));
     let account = format!("0x{}", hex::encode([0; 32]));
-    bench("state_call", 100, || {
+    shukuzo_test_utils::bench::bench("state_call", 100, || {
         let block = blocks.next().unwrap();
         runtime
             .block_on(client.request::<Value, _>(
@@ -260,12 +278,14 @@ pub(crate) fn run() {
     // A call answered at a block answers again from the node's memo.
     for (place, block) in places {
         let at = format!("{:?}", hash(block));
-        bench(&format!("state_call from the memo{place}"), 2_000, || {
-            ws("state_call", rpc_params!["AccountNonceApi_account_nonce", &account, &at])
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("state_call from the memo{place}"),
+            2_000,
+            || ws("state_call", rpc_params!["AccountNonceApi_account_nonce", &account, &at]),
+        );
     }
     // A subscription's first notification is the finalized head; dropping it unsubscribes.
-    bench("chain_subscribeFinalizedHeads", 2_000, || {
+    shukuzo_test_utils::bench::bench("chain_subscribeFinalizedHeads", 2_000, || {
         runtime.block_on(async {
             let mut subscription = client
                 .subscribe::<Value, _>(

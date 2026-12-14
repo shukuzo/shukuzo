@@ -3,13 +3,13 @@
 //! `shukuzo query --output` writes a file, into a sink; beside the same answer read and not
 //! written, so the writer's share is the difference. Each answer starts a session at the head
 //! from the one owner of its declarations, plans the statement and reads every batch.
-use crate::{ACCOUNTS, query, slice};
+use std::sync::Arc;
 
 use arrow::record_batch::RecordBatchWriter as _;
 use shukuzo_sql::export::{Format, Writer};
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::{query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -40,14 +40,22 @@ pub(crate) fn run() {
         if let Some(writer) = writer {
             writer.close().unwrap();
         }
-        assert_eq!(rows, ACCOUNTS);
+        assert_eq!(rows, crate::ACCOUNTS);
     };
-    bench(&format!("answer {ACCOUNTS} System.Account rows"), 5, || export(None));
+    shukuzo_test_utils::bench::bench(
+        &format!("answer {ACCOUNTS} System.Account rows", ACCOUNTS = crate::ACCOUNTS),
+        5,
+        || export(None),
+    );
     for (name, format) in
         [("Parquet", Format::Parquet), ("JSON", Format::Json), ("CSV", Format::Csv)]
     {
-        bench(&format!("export {ACCOUNTS} System.Account rows to {name}"), 5, || {
-            export(Some(format));
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("export {ACCOUNTS} System.Account rows to {name}", ACCOUNTS = crate::ACCOUNTS),
+            5,
+            || {
+                export(Some(format));
+            },
+        );
     }
 }

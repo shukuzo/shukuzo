@@ -3,11 +3,11 @@
 //! one key of a map, `System.Account`, beside `SELECT 1`, the cost of a statement that reads no
 //! store. Each answer starts a session at the head from the one owner of its declarations, plans
 //! the statement and reads every batch.
-use crate::{query, slice};
+use std::sync::Arc;
 
 use shukuzo_sql::session::Head;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
+
+use crate::{query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
@@ -39,13 +39,15 @@ pub(crate) fn run() {
         let rows = query::rows(&runtime, reader);
         assert_eq!(rows, 1, "{sql}");
     };
-    bench("answer SELECT 1", 50, || answer("SELECT 1"));
+    shukuzo_test_utils::bench::bench("answer SELECT 1", 50, || answer("SELECT 1"));
     for (tier, block) in [("head", last), ("open", open), ("closed", closed), ("oldest", oldest)] {
         let number = format!(r#"SELECT value FROM "System"."Number" VERSION AS OF {block}"#);
-        bench(&format!("answer Number {tier}"), 50, || answer(&number));
+        shukuzo_test_utils::bench::bench(&format!("answer Number {tier}"), 50, || answer(&number));
         let account = format!(
             "SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = X'{account}'"
         );
-        bench(&format!("answer Account {tier}"), 50, || answer(&account));
+        shukuzo_test_utils::bench::bench(&format!("answer Account {tier}"), 50, || {
+            answer(&account)
+        });
     }
 }

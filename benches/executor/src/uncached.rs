@@ -1,23 +1,23 @@
 //! Uncached compilation, linking and calls consume independently prepared runtime blobs.
 
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE};
 use sc_executor::{HeapAllocStrategy, WasmExecutor};
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::{Executor, MissingImports};
-use shukuzo_test_utils::bench::bench;
 use sp_state_machine::BasicExternalities;
+
+use crate::HostFunctions;
 
 const CALLS: u32 = 1;
 
 pub(crate) fn run() {
-    for heap_pages in [0, HEAP_PAGES] {
-        let executor = Executor::try_new(heap_pages, LIVE, KEPT, None).unwrap();
+    for heap_pages in [0, crate::HEAP_PAGES] {
+        let executor = Executor::try_new(heap_pages, crate::LIVE, crate::KEPT, None).unwrap();
         let heap = HeapAllocStrategy::Static { extra_pages: heap_pages };
         let sdk = WasmExecutor::<HostFunctions>::builder()
             .with_onchain_heap_alloc_strategy(heap)
             .with_offchain_heap_alloc_strategy(heap)
-            .with_max_runtime_instances(LIVE.get() as usize)
-            .with_runtime_cache_size(KEPT.get() as u8)
+            .with_max_runtime_instances(crate::LIVE.get() as usize)
+            .with_runtime_cache_size(crate::KEPT.get() as u8)
             .build();
         for initialized in [0, 4096, 65536] {
             let data = "Z".repeat(initialized);
@@ -79,7 +79,11 @@ pub(crate) fn run() {
                                 .unwrap()
                         };
                         assert_eq!(ours(), expected);
-                        bench(&format!("{name} in the executor"), CALLS, ours);
+                        shukuzo_test_utils::bench::bench(
+                            &format!("{name} in the executor"),
+                            CALLS,
+                            ours,
+                        );
                         assert!(blobs.is_empty());
                         let mut blobs: Vec<_> = (0..CALLS + 2).map(|_| blob.clone()).collect();
                         let mut sdk_call = || {
@@ -93,7 +97,11 @@ pub(crate) fn run() {
                             .unwrap()
                         };
                         assert_eq!(sdk_call(), expected);
-                        bench(&format!("{name} with the SDK executor"), CALLS, sdk_call);
+                        shukuzo_test_utils::bench::bench(
+                            &format!("{name} with the SDK executor"),
+                            CALLS,
+                            sdk_call,
+                        );
                         assert!(blobs.is_empty());
                     }
                 }

@@ -1,13 +1,13 @@
-use crate::{calls, enumeration, network};
+use std::collections::HashMap;
 
 use sc_rpc_api::child_state::ChildStateApiServer as _;
 use serde_json::json;
 use sp_core::storage::{StorageData, StorageKey};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
 use sp_trie::StorageProof;
-use std::collections::HashMap;
+
+use crate::{calls, enumeration, network};
 
 pub(crate) fn run() {
     let child = ChildInfo::new_default(b"served");
@@ -48,7 +48,11 @@ pub(crate) fn run() {
                         StorageKey(enumeration::key(network::KEYS - 1, number)),
                         Some(StorageData(marker_value.clone())),
                     ),
-                    ("a main-only code key", StorageKey(CODE.to_vec()), None),
+                    (
+                        "a main-only code key",
+                        StorageKey(sp_storage::well_known_keys::CODE.to_vec()),
+                        None,
+                    ),
                 ] {
                     let expected = if selected == &child { value } else { None };
                     assert_eq!(

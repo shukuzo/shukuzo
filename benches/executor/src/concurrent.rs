@@ -1,17 +1,18 @@
 //! Concurrent first version reads join preparation before every caller returns.
 
-use crate::{HEAP_PAGES, LIVE, versions};
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::borrow::Cow;
+use std::sync::Barrier;
+
 use sc_executor::RuntimeVersionOf;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{FetchRuntimeCode, RuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
-use std::borrow::Cow;
-use std::sync::Barrier;
+
+use crate::versions;
 
 const CALLS: u32 = 1;
 
@@ -72,8 +73,8 @@ pub(crate) fn run() {
                 let states: Vec<_> = (0..CALLS + 2)
                     .map(|_| {
                         Executor::try_new(
-                            HEAP_PAGES,
-                            LIVE,
+                            crate::HEAP_PAGES,
+                            crate::LIVE,
                             NonZeroU32::new(identities as u32).unwrap(),
                             None,
                         )
@@ -110,7 +111,7 @@ fn measure<E: RuntimeVersionOf + Sync>(
     drop(prepared);
     assert_eq!(fetches() - before, sources.len(), "one preparation per identity");
     let before = fetches();
-    bench(name, CALLS, operation);
+    shukuzo_test_utils::bench::bench(name, CALLS, operation);
     assert_eq!(
         fetches() - before,
         sources.len() * (CALLS as usize + 1),

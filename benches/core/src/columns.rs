@@ -1,23 +1,22 @@
+use std::sync::Arc;
+
 use arrow::array::ArrayRef;
 use arrow::datatypes::Field;
-use core::hint::black_box;
 use frame_metadata::v14::{ExtrinsicMetadata, RuntimeMetadataV14};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
-use scale_decode::visitor::{IgnoreVisitor, decode_with_visitor};
-use scale_info::{PortableRegistry, Registry, TypeInfo, meta_type};
+use scale_decode::visitor::IgnoreVisitor;
+use scale_info::{PortableRegistry, Registry, TypeInfo};
 use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::encode;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
-use shukuzo_test_utils::bench::bench;
-use std::sync::Arc;
 
 const ROWS: usize = 4096;
 
 pub(crate) fn schema<T: TypeInfo + 'static>() -> Schema {
     let mut registry = Registry::new();
-    let id = registry.register_type(&meta_type::<T>()).id;
+    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
     portable(registry.into(), id)
 }
 
@@ -89,16 +88,22 @@ pub(crate) fn measure<T: Encode + Decode>(
         assert_eq!(encode(), encoded[..count]);
         let name = format!("{count} {shape}");
         let iterations = (ROWS / count) as u32;
-        bench(&format!("decode {name}"), iterations, decode);
-        bench(&format!("read {name} with parity-scale-codec into Arrow"), iterations, || {
-            let values: Vec<_> =
-                inputs.iter().map(|input| T::decode_all(&mut &input[..]).unwrap()).collect();
-            array(&values, field)
-        });
-        bench(&format!("encode {name}"), iterations, encode);
-        bench(&format!("write {name} with parity-scale-codec"), iterations, || {
-            values.iter().map(Encode::encode).collect::<Vec<_>>()
-        });
+        shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, decode);
+        shukuzo_test_utils::bench::bench(
+            &format!("read {name} with parity-scale-codec into Arrow"),
+            iterations,
+            || {
+                let values: Vec<_> =
+                    inputs.iter().map(|input| T::decode_all(&mut &input[..]).unwrap()).collect();
+                array(&values, field)
+            },
+        );
+        shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
+        shukuzo_test_utils::bench::bench(
+            &format!("write {name} with parity-scale-codec"),
+            iterations,
+            || values.iter().map(Encode::encode).collect::<Vec<_>>(),
+        );
         measure_pass(schema, &program, &inputs, &name, iterations);
     }
 }
@@ -116,7 +121,7 @@ pub(crate) fn measure_pass(
         for &input in inputs {
             let mut input = input;
             program.pass(&mut input, &mut Charge::default()).unwrap();
-            remaining += black_box(input).len();
+            remaining += core::hint::black_box(input).len();
         }
         remaining
     };
@@ -124,19 +129,19 @@ pub(crate) fn measure_pass(
         let mut remaining = 0;
         for &input in inputs {
             let mut input = input;
-            decode_with_visitor(
+            scale_decode::visitor::decode_with_visitor(
                 &mut input,
                 id,
                 schema.registry(),
                 IgnoreVisitor::<PortableRegistry>::new(),
             )
             .unwrap();
-            remaining += black_box(input).len();
+            remaining += core::hint::black_box(input).len();
         }
         remaining
     };
     assert_eq!(pass(), 0, "program consumed {name}");
     assert_eq!(skip(), 0, "scale-decode consumed {name}");
-    bench(&format!("pass over {name}"), iterations, pass);
-    bench(&format!("skip {name} with scale-decode"), iterations, skip);
+    shukuzo_test_utils::bench::bench(&format!("pass over {name}"), iterations, pass);
+    shukuzo_test_utils::bench::bench(&format!("skip {name} with scale-decode"), iterations, skip);
 }

@@ -1,18 +1,18 @@
 //! Prefix deletion through each host version, beside direct SDK externalities.
 //! An immutable backend is shared; each call owns a fresh deletion overlay.
 
-use crate::runtime::call;
-use crate::{HEAP_PAGES, KEPT, LIVE, host, runtime};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::StateVersion;
 use sp_core::traits::WrappedRuntimeCode;
 use sp_externalities::{Externalities, MultiRemovalResults};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Ext, InMemoryBackend, OverlayedChanges};
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+
+use crate::{host, runtime};
 
 const WORK: usize = 256;
 
@@ -59,7 +59,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::try_new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (count, width, bytes) in
         [(0, 4, 32), (1, 4, 32), (16, 4, 32), (256, 4, 32), (16, 4, 0), (16, 4, 4096), (16, 32, 32)]
@@ -144,7 +144,7 @@ pub(crate) fn run() {
                         &keys,
                         removed,
                         &expected,
-                        |ext| call(&executor, ext, &code, &method, &input),
+                        |ext| runtime::call(&executor, ext, &code, &method, &input),
                     );
                     measure(
                         &format!("{name} through the SDK host"),
@@ -153,7 +153,7 @@ pub(crate) fn run() {
                         &keys,
                         removed,
                         &expected,
-                        |ext| call(&sdk, ext, &code, &method, &input),
+                        |ext| runtime::call(&sdk, ext, &code, &method, &input),
                     );
                     measure(
                         &format!("{name} in the externalities"),
@@ -179,14 +179,14 @@ pub(crate) fn encode(version: u32, result: MultiRemovalResults) -> Vec<u8> {
     }
 }
 
-fn measure(
+fn measure<F: FnMut(&mut dyn Externalities) -> Vec<u8>>(
     name: &str,
     backend: &InMemoryBackend<BlakeTwo256>,
     mut states: Vec<OverlayedChanges<BlakeTwo256>>,
     keys: &[Vec<u8>],
     removed: usize,
     expected: &[u8],
-    mut operation: impl FnMut(&mut dyn Externalities) -> Vec<u8>,
+    mut operation: F,
 ) {
     let iterations = (states.len() - 2) as u32;
     let mut changes = states.pop().unwrap();
@@ -196,7 +196,7 @@ fn measure(
         assert_eq!(ext.storage(key).is_none(), index < removed);
     }
     assert_eq!(ext.storage(&[0xFE; 4]).as_deref(), Some([0x33].as_slice()));
-    bench(name, iterations, || {
+    shukuzo_test_utils::bench::bench(name, iterations, || {
         let mut changes = states.pop().unwrap();
         let output = operation(&mut Ext::new(&mut changes, backend, None));
         (changes, output)

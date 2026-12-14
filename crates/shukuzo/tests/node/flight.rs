@@ -1,5 +1,4 @@
 use core::time::Duration;
-use shukuzo_core::merkle::StorageBytes;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -7,12 +6,13 @@ use std::sync::Arc;
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BooleanArray, Decimal128Array,
     DictionaryArray, FixedSizeListArray, Float64Array, Int32Array, ListArray, NullArray,
-    RecordBatch, RunArray, StringArray, StringViewArray, StructArray, UnionArray, new_empty_array,
+    RecordBatch, RunArray, StringArray, StringViewArray, StructArray, UnionArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, UInt32Type, UInt64Type, UnionFields};
 use arrow::ipc::CompressionType;
 use arrow::ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::client::FlightSqlServiceClient;
@@ -25,29 +25,27 @@ use arrow_flight::{
     Action, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, FlightData,
     FlightDescriptor, FlightInfo, Ticket,
 };
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14;
 use futures::{FutureExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode;
 use prost::Message;
 use scale_info::TypeInfo;
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_flight::flight;
-use shukuzo_sql::flight::{Connection, MAX_HANDLES, MAX_MESSAGE_BYTES, SLOTS, Server};
+use shukuzo_sql::flight::{Connection, Server};
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_test_support::{history, runtime, spec};
-use sp_core::H256;
+use shukuzo_test_utils::wait;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 
 use crate::flight::variants::{Choice, Tree};
-use shukuzo_test_utils::wait;
 
 #[expect(trivial_numeric_casts, reason = "the derived Encode and TypeInfo cast each variant index")]
 mod variants;
@@ -71,8 +69,11 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
             value: scale_info::meta_type::<Packet>(),
         },
     );
-    let mut state = BTreeMap::from([(CODE.to_vec(), runtime::metadata_code(1, 1, metadata))]);
-    let prefix = encode_storage_key_prefix("Ledger", "Packets");
+    let mut state = BTreeMap::from([(
+        sp_storage::well_known_keys::CODE.to_vec(),
+        runtime::metadata_code(1, 1, metadata),
+    )]);
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Packets");
     for (key, packet) in [
         Packet {
             wide: u128::MAX,
@@ -91,7 +92,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
     // reason: history begins after the bootstrap block, so 99 bootstraps the state 100 keeps.
     let headers = history::chain(
         99,
-        H256::zero(),
+        sp_core::H256::zero(),
         core::iter::repeat_n(LayoutV1::<BlakeTwo256>::trie_root(&state), 4),
     );
     let forks: Vec<_> = headers
@@ -148,24 +149,21 @@ struct Image {
     files: Vec<(std::path::PathBuf, Vec<u8>)>,
 }
 
-fn image() -> &'static Image {
-    static IMAGE: std::sync::LazyLock<Image> = std::sync::LazyLock::new(|| {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, chain, heads) = build_store(directory.path());
-        drop(store);
-        let files = crate::setup::store_files(directory.path(), directory.path());
-        eprintln!(
-            "Flight store: {} files, {} bytes per private copy",
-            files.len(),
-            files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
-        );
-        Image { chain, heads, files }
-    });
-    &IMAGE
-}
+static IMAGE: std::sync::LazyLock<Image> = std::sync::LazyLock::new(|| {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, chain, heads) = build_store(directory.path());
+    drop(store);
+    let files = crate::setup::store_files(directory.path(), directory.path());
+    eprintln!(
+        "Flight store: {} files, {} bytes per private copy",
+        files.len(),
+        files.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+    );
+    Image { chain, heads, files }
+});
 
 fn restored(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
-    let image = image();
+    let image = &*IMAGE;
     crate::setup::copy_store(path, &image.files);
     let store = shukuzo_store::testing::open(
         path,
@@ -185,7 +183,7 @@ struct Serving {
 }
 
 impl Serving {
-    fn new(event: impl Future<Output = ()> + Send + 'static) -> Self {
+    fn new<Event: Future<Output = ()> + Send + 'static>(event: Event) -> Self {
         let task = tokio::spawn(event);
         let abort = task.abort_handle();
         Self { abort, ended: async move { task.await.map_err(Arc::new) }.boxed().shared() }
@@ -619,11 +617,14 @@ async fn flight_sql() {
     assert_eq!(rows(&mut fresh, info, &task).await[0].num_rows(), 1);
 
     let mut statements = Vec::new();
-    for _ in 0..MAX_HANDLES {
+    for _ in 0..shukuzo_sql::flight::MAX_HANDLES {
         statements.push(prepare(&mut fresh, "SELECT $1".into(), &task).await.unwrap());
     }
     let error = prepare(&mut fresh, "SELECT 1".into(), &task).await.unwrap_err();
-    assert!(error.to_string().contains(&format!("at most {MAX_HANDLES}")), "{error}");
+    assert!(
+        error.to_string().contains(&format!("at most {}", shukuzo_sql::flight::MAX_HANDLES)),
+        "{error}"
+    );
     task.wait("the prepared statement closes", statements.pop().unwrap().close()).await.unwrap();
     task.wait(
         "the prepared statement closes",
@@ -639,9 +640,9 @@ async fn flight_sql() {
     assert!(task.stopped().await.unwrap_err().is_cancelled());
 }
 
-async fn connection_ended(
+async fn connection_ended<Probe: AsyncFnMut() -> Result<(), FlightError>>(
     task: &Serving,
-    mut probe: impl AsyncFnMut() -> Result<(), FlightError>,
+    mut probe: Probe,
 ) -> String {
     wait::value(
         "maximum connection age ends the connection",
@@ -761,7 +762,7 @@ async fn flight_parameters_are_flat_scalars() {
         .unwrap(),
         vec![1_i8].into(),
         Some(vec![0_i32].into()),
-        vec![new_empty_array(&wide), Arc::new(NullArray::new(1))],
+        vec![arrow::array::new_empty_array(&wide), Arc::new(NullArray::new(1))],
     )
     .unwrap();
     let struct_column: ArrayRef = Arc::new(StructArray::new(
@@ -998,8 +999,8 @@ async fn flight_new_statements_take_the_oldest_unused_ticket() {
     let (store, _) = restored(directory.path());
     let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
-    let mut tickets = Vec::with_capacity(SLOTS + 1);
-    for _ in 0..=SLOTS {
+    let mut tickets = Vec::with_capacity(shukuzo_sql::flight::SLOTS + 1);
+    for _ in 0..=shukuzo_sql::flight::SLOTS {
         tickets.push(
             task.wait("the Flight query executes", client.execute("SELECT 1".into(), None))
                 .await
@@ -1052,7 +1053,7 @@ async fn wire_errors_preserve_class() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, _) = store(directory.path());
     let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
-    let unknown = H256::repeat_byte(0xAB);
+    let unknown = sp_core::H256::repeat_byte(0xAB);
     for (at, sql, code) in [
         (None, "SELEC 1", Code::InvalidArgument),
         (Some(format!("{unknown:#x}")), "SELECT 1", Code::NotFound),
@@ -1261,11 +1262,14 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
 
         let mut wire = messages(b"wire");
         for message in &mut wire {
-            message.app_metadata = vec![0; MAX_MESSAGE_BYTES / 2].into();
+            message.app_metadata = vec![0; shukuzo_sql::flight::MAX_MESSAGE_BYTES / 2].into();
         }
-        assert!(wire.iter().map(Message::encoded_len).sum::<usize>() > MAX_MESSAGE_BYTES);
+        assert!(
+            wire.iter().map(Message::encoded_len).sum::<usize>()
+                > shukuzo_sql::flight::MAX_MESSAGE_BYTES
+        );
 
-        let mut decoded = messages(&vec![7; 3 * MAX_MESSAGE_BYTES / 4]);
+        let mut decoded = messages(&vec![7; 3 * shukuzo_sql::flight::MAX_MESSAGE_BYTES / 4]);
         let mut header = decoded[1].data_header.to_vec();
         let message = arrow::ipc::root_as_message(&header).unwrap();
         let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
@@ -1277,16 +1281,23 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
         let values = buffers.get(2).0;
         header[at..at + values.len()].copy_from_slice(&values);
         decoded[1].data_header = header.into();
-        assert!(decoded.iter().map(Message::encoded_len).sum::<usize>() < MAX_MESSAGE_BYTES);
+        assert!(
+            decoded.iter().map(Message::encoded_len).sum::<usize>()
+                < shukuzo_sql::flight::MAX_MESSAGE_BYTES
+        );
         let message = arrow::ipc::root_as_message(&decoded[1].data_header).unwrap();
         let buffers = message.header_as_record_batch().unwrap().buffers().unwrap();
         assert!(
             buffers.iter().map(|buffer| buffer.length() as usize).sum::<usize>()
-                > MAX_MESSAGE_BYTES
+                > shukuzo_sql::flight::MAX_MESSAGE_BYTES
         );
 
         for (messages, refused) in [(wire, "wire bytes"), (decoded, "decoded buffer bytes")] {
-            assert!(messages.iter().all(|message| message.encoded_len() < MAX_MESSAGE_BYTES));
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.encoded_len() < shukuzo_sql::flight::MAX_MESSAGE_BYTES)
+            );
             let error = task
                 .wait(
                     "the oversized parameter binding is refused",
@@ -1317,16 +1328,14 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
     .unwrap();
 }
 
+fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
+    let mut request = Request::new(value);
+    let _ = request.extensions_mut().insert(Arc::clone(connection));
+    request
+}
+
 #[tokio::test]
 async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
-    use arrow_flight::decode::FlightRecordBatchStream;
-
-    fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-        let mut request = Request::new(value);
-        let _ = request.extensions_mut().insert(Arc::clone(connection));
-        request
-    }
-
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());
@@ -1445,29 +1454,23 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
     .unwrap();
 }
 
+fn checked<T>(result: Result<T, Status>, transactional: bool) {
+    match (result, transactional) {
+        (Ok(_), false) => {}
+        (Err(error), true) => {
+            assert_eq!(error.code(), Code::Unimplemented);
+            assert_eq!(
+                error.message(),
+                "the node's tables are read-only; there are no transactions."
+            );
+        }
+        (Ok(_), true) => panic!("statement accepted a transaction"),
+        (Err(error), false) => panic!("statement without a transaction was refused: {error}"),
+    }
+}
+
 #[tokio::test]
 async fn flight_refuses_present_transaction_ids_at_every_statement_entry() {
-    fn connected<T>(value: T, connection: &Arc<Connection>) -> Request<T> {
-        let mut request = Request::new(value);
-        let _ = request.extensions_mut().insert(Arc::clone(connection));
-        request
-    }
-
-    fn checked<T>(result: Result<T, Status>, transactional: bool) {
-        match (result, transactional) {
-            (Ok(_), false) => {}
-            (Err(error), true) => {
-                assert_eq!(error.code(), Code::Unimplemented);
-                assert_eq!(
-                    error.message(),
-                    "the node's tables are read-only; there are no transactions."
-                );
-            }
-            (Ok(_), true) => panic!("statement accepted a transaction"),
-            (Err(error), false) => panic!("statement without a transaction was refused: {error}"),
-        }
-    }
-
     tokio::time::timeout(wait::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, _) = store(directory.path());

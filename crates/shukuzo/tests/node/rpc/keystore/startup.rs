@@ -1,15 +1,16 @@
-use crate::node;
-use crate::rpc::{configured, document, genesis};
 use core::time::Duration;
+
 use sc_service::KeystoreContainer;
 use sc_service::config::KeystoreConfig;
 use serde_json::json;
 use sp_core::crypto::{KeyTypeId, SecretString};
 
+use crate::node;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_keys_copy_missing_aura_records_to_babe_without_overwriting() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let document = document(genesis());
+    let document = crate::rpc::document(crate::rpc::genesis());
     let args = ["--sync=full", "--rpc-methods=unsafe"];
     let root = directory.path().join("custom-keystore");
     let configuration = KeystoreConfig::Path {
@@ -29,7 +30,7 @@ async fn startup_keys_copy_missing_aura_records_to_babe_without_overwriting() {
     for _ in 0..2 {
         let (mut config, command) = node::configuration(&document, directory.path(), &args, 32);
         config.keystore = configuration.clone();
-        let node = configured(config, command, &document);
+        let node = crate::rpc::configured(config, command, &document);
         for (public, present) in [(vec![7; 32], true), (vec![8; 32], true), (Vec::new(), false)] {
             let answer = tokio::time::timeout(
                 Duration::from_secs(3),

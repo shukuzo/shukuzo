@@ -1,11 +1,10 @@
-use crate::{calls, changes, network};
-
 use jsonrpsee::{Extensions, rpc_params};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
+
+use crate::{calls, changes, network};
 
 pub(crate) fn run() {
     calls::run_changes(value, |calls| {
@@ -127,30 +126,32 @@ pub(crate) fn run() {
                     assert_eq!(response["result"], json);
                     let shape = format!("{span} blocks and {count} keys {place}");
                     let iterations = (1_024 / (span * count)).clamp(2, 100);
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("state_queryStorage with sparse writes over {shape}"),
                         iterations,
                         || calls.call("state_queryStorage", rpc_params![&keys, from, to]),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("transportless sparse changes over {shape}"),
                         iterations,
                         || calls.local(&request),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("SDK sparse changes by value walk over {shape}"),
                         iterations,
                         || sdk.query_storage(&extensions, keys.clone(), from, Some(to)).unwrap(),
                     );
-                    bench(&format!("read captured sparse states over {shape}"), iterations, || {
-                        changes::read(&states, &keys)
-                    });
-                    bench(
+                    shukuzo_test_utils::bench::bench(
+                        &format!("read captured sparse states over {shape}"),
+                        iterations,
+                        || changes::read(&states, &keys),
+                    );
+                    shukuzo_test_utils::bench::bench(
                         &format!("collect sparse transition candidates over {shape}"),
                         iterations,
                         || changes::transitions(last, &keys, first + 1, number),
                     );
-                    bench(
+                    shukuzo_test_utils::bench::bench(
                         &format!("encode sparse changes over {shape} as JSON"),
                         iterations,
                         || serde_json::to_vec(&expected).unwrap(),

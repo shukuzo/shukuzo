@@ -1,19 +1,18 @@
-use frame_metadata::v14;
-use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
-use shukuzo_core::block::Header;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
-use shukuzo_store::Store;
-use shukuzo_store::chain::Request;
-use shukuzo_test_support::{history, runtime, spec};
-use sp_core::{H256, Pair as _};
-use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
-use sp_trie::{LayoutV0, PrefixedMemoryDB};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use frame_metadata::v14;
+use parity_scale_codec::Encode as _;
+use shukuzo_core::block::Header;
+use shukuzo_core::merkle::StorageBytes;
+use shukuzo_store::Store;
+use shukuzo_store::chain::Request;
+use shukuzo_test_support::{history, runtime, spec};
+use sp_core::Pair as _;
+use sp_runtime::traits::BlakeTwo256;
+use sp_trie::{LayoutV0, PrefixedMemoryDB};
 
 pub(crate) fn chain(document: &[u8], blocks_per_file: u32) -> Request {
     Request::new(
@@ -82,14 +81,15 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
         ("Public", 0),
         "Physical",
         "Item",
-        v14::StorageEntryType::Plain(meta_type::<u32>()),
+        v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Item");
     let top = [
-        (CODE.to_vec(), runtime::metadata_code(1, 0, metadata)),
+        (sp_storage::well_known_keys::CODE.to_vec(), runtime::metadata_code(1, 0, metadata)),
         (prefix.to_vec(), value(first, first)),
     ];
-    let mut document = spec::document("generated", top, &[spec::fork(0, (H256::zero(), first))]);
+    let mut document =
+        spec::document("generated", top, &[spec::fork(0, (sp_core::H256::zero(), first))]);
     let (initial, storage) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
         &runtime::executor(),
@@ -100,7 +100,7 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
     let mut memory = PrefixedMemoryDB::<BlakeTwo256>::default();
     let root = sp_trie::delta_trie_root::<LayoutV0<BlakeTwo256>, _, _, _, _, _>(
         &mut memory,
-        EMPTY_TRIE_ROOT,
+        shukuzo_core::merkle::EMPTY_TRIE_ROOT,
         storage.top.iter().map(|(key, value)| (key.as_slice(), Some(value.as_slice()))),
         None,
         None,
@@ -145,11 +145,11 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
 }
 
 /// Generated history built at `path` through verified commits with `open`'s pruning, reopened.
-pub(crate) fn native(
+pub(crate) fn native<F: Fn(&Path, &[u8]) -> Arc<Store>>(
     path: &Path,
     first: u32,
     last: u32,
-    open: impl Fn(&Path, &[u8]) -> Arc<Store>,
+    open: F,
 ) -> (Arc<Store>, Generated) {
     let generated = blocks(first, last);
     {

@@ -3,23 +3,22 @@
 //! extrinsic bytes. Earlier ranges are already filed; closing only moves the final complete
 //! range. Each operation captures sources and charges fresh 64 MiB pools. Store, declarations
 //! and one-worker Tokio runtime are shared; importing and closing stay outside measurement.
-use crate::{memory, query, slice, small};
-
-use arrow::array::{ArrayRef, BinaryBuilder, ListBuilder, UInt32Array};
-use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, BinaryBuilder, ListBuilder, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::Encode;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{BATCH_BYTES, Direction, HeaderProof};
-use shukuzo_test_utils::bench::bench;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use shukuzo_store::import::{Direction, HeaderProof};
+
+use crate::{memory, query, slice, small};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
@@ -81,7 +80,7 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
                 from..=*range.end(),
                 Direction::Forward,
                 NonZeroUsize::new(headers.len()).unwrap(),
-                NonZeroUsize::new(BATCH_BYTES).unwrap(),
+                NonZeroUsize::new(shukuzo_store::import::BATCH_BYTES).unwrap(),
                 &mut admit,
                 None,
             )
@@ -135,14 +134,20 @@ pub(crate) fn run() {
             let native = direct(&store, &head, range.clone());
             assert_eq!(native.columns(), expected.columns());
             let batches = answer(&sql);
-            let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
             assert_eq!(actual.schema().fields(), expected.schema().fields());
             assert_eq!(actual.num_rows(), expected.num_rows());
             assert_eq!(actual.columns(), expected.columns());
-            bench(&format!("answer {count} block bodies {place}"), ITERATIONS, || answer(&sql));
-            bench(&format!("read {count} native bodies into Arrow {place}"), ITERATIONS, || {
-                direct(&store, &head, range.clone())
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("answer {count} block bodies {place}"),
+                ITERATIONS,
+                || answer(&sql),
+            );
+            shukuzo_test_utils::bench::bench(
+                &format!("read {count} native bodies into Arrow {place}"),
+                ITERATIONS,
+                || direct(&store, &head, range.clone()),
+            );
         }
     };
     small::places(&store, unclosed.clone(), run);

@@ -1,21 +1,24 @@
 //! Historical execution runs the authenticated pre-seal header over its own state.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use parity_scale_codec::{Compact, Encode as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{Finalizer as _, HeaderBackend as _};
+use sc_network::service::traits::RequestResponseConfig as _;
+use sc_network::{IfDisconnected, Litep2pNetworkBackend};
+use sc_rpc_spec_v2::archive::{Archive, ArchiveApiServer as _};
 use shukuzo_core::block::Block;
 use shukuzo_node::{execution, service};
 use shukuzo_test_support::{generated, history, runtime, spec};
 use shukuzo_test_utils::wait;
-use sp_core::{H256, Pair as _};
+use sp_core::Pair as _;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
 use crate::{client, node};
 
@@ -74,7 +77,9 @@ async fn sealed_header(missing_method: bool) {
     let version = runtime::version("pre-seal", 1, 1, &[("Core", 5), ("Metadata", 1)]).encode();
     let metadata = runtime::empty_metadata().encode().encode();
     let bytes = |bytes: &[u8]| bytes.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
-    let digest = (H256::zero(), Compact(1_u32), H256::zero(), H256::zero()).encoded_size();
+    let digest =
+        (sp_core::H256::zero(), Compact(1_u32), sp_core::H256::zero(), sp_core::H256::zero())
+            .encoded_size();
     let code = wat::parse_str(format!(
         r#"(module
         (memory (export "memory") 2)
@@ -96,11 +101,14 @@ async fn sealed_header(missing_method: bool) {
             sp_runtime_interface::pack_ptr_and_len(version.len() as u32, metadata.len() as u32),
     ))
     .unwrap();
-    let root = BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.clone())], StateVersion::V1);
-    let genesis = history::header(0, H256::zero(), root);
+    let root = BlakeTwo256::trie_root(
+        vec![(well_known_keys::CODE.to_vec(), code.clone())],
+        StateVersion::V1,
+    );
+    let genesis = history::header(0, sp_core::H256::zero(), root);
     let document = serde_json::to_vec(&spec::document(
         "pre-seal",
-        [(CODE.to_vec(), code)],
+        [(well_known_keys::CODE.to_vec(), code)],
         &[spec::fork(0, (genesis.hash(), 0))],
     ))
     .unwrap();
@@ -162,7 +170,6 @@ fn seed(
 
 /// Upper files are readable through state, archive RPC and history points only when the lower execution joins.
 pub(crate) async fn joined_ranges() {
-    use sc_rpc_spec_v2::archive::{Archive, ArchiveApiServer as _};
     let directory = shukuzo_test_utils::directory::scratch();
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
@@ -253,7 +260,10 @@ pub(crate) async fn joined_ranges() {
         let state = service.parts.client.state_at(probe.hash());
         assert_eq!(state.is_ok(), joined);
         if let Ok(state) = state {
-            assert_eq!(state.storage(CODE).unwrap(), storage.top.get(CODE).cloned());
+            assert_eq!(
+                state.storage(well_known_keys::CODE).unwrap(),
+                storage.top.get(well_known_keys::CODE).cloned()
+            );
         }
         let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storage","params":[probe.hash(),[{"key":"0x3a636f6465","type":"value"}]]}).to_string();
         let (response, mut events) =
@@ -287,22 +297,26 @@ pub(crate) async fn joined_ranges() {
         .await;
         assert_eq!(error, !joined);
         if joined {
-            assert_eq!(value, Some(format!("0x{}", hex::encode(&storage.top[CODE]))));
+            assert_eq!(
+                value,
+                Some(format!("0x{}", hex::encode(&storage.top[well_known_keys::CODE])))
+            );
         }
         let head = store.finalized(None).unwrap().unwrap();
-        let entry =
-            shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(CODE).into_owned());
+        let entry = shukuzo_core::merkle::Entry::Main(
+            shukuzo_core::merkle::Entry::of(well_known_keys::CODE).into_owned(),
+        );
         let read = store.require_point(&head, &entry, probe.number);
         if joined {
             let (row, _) = read.unwrap().row(
-                CODE,
+                well_known_keys::CODE,
                 shukuzo_store::availability::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );
             let row = row.unwrap().unwrap();
             assert_eq!(
                 shukuzo_store::file::storage(row.payload()).unwrap().unwrap().bytes,
-                storage.top[CODE]
+                storage.top[well_known_keys::CODE]
             );
         } else {
             let error = read.err().unwrap();
@@ -323,9 +337,6 @@ pub(crate) async fn joined_ranges() {
 )]
 fn restart_never_sends_a_third_identical_state_request() {
     node::run(async {
-        use sc_network::service::traits::RequestResponseConfig as _;
-        use sc_network::{IfDisconnected, Litep2pNetworkBackend};
-        use std::collections::{BTreeMap, BTreeSet};
         let directory = shukuzo_test_utils::directory::scratch();
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
         let (store, service) = client::start(directory.path(), &document);
@@ -600,9 +611,9 @@ fn babe_execution_restarts_inside_a_later_epoch() {
 #[tokio::test]
 async fn historical_root_mismatch_refuses_the_block_without_recording_changes() {
     let code = generated::copying(b"input", b"output");
-    let top = vec![(CODE.to_vec(), code), (b"input".to_vec(), vec![1, 2, 3, 4])];
+    let top = vec![(well_known_keys::CODE.to_vec(), code), (b"input".to_vec(), vec![1, 2, 3, 4])];
     let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
-    let genesis = history::header(0, H256::zero(), root);
+    let genesis = history::header(0, sp_core::H256::zero(), root);
     let document = serde_json::to_vec(&spec::document(
         "historical",
         top,
@@ -646,11 +657,7 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
     let state =
         backend.state_at(genesis.hash(), sc_client_api::TrieCacheContext::Untrusted).unwrap();
     assert_eq!(
-        state
-            .pairs(Default::default())
-            .unwrap()
-            .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
-            .unwrap(),
+        state.pairs(Default::default()).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap(),
         expected
     );
     drop(state);

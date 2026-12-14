@@ -16,7 +16,6 @@ use datafusion::logical_expr::logical_plan::{Extension, InvariantLevel};
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::optimizer::analyzer::Analyzer;
 use datafusion::optimizer::optimizer::Optimizer;
-use shukuzo_test_utils::bench::bench;
 
 #[derive(Debug)]
 struct Counted {
@@ -154,9 +153,11 @@ pub(crate) fn run() {
                 shape.nodes
             );
             let iterations = if depth < 12 { 32 } else { 4 };
-            bench(&format!("validate depth {depth} terms {terms}"), iterations, || {
-                plan.check_invariants(InvariantLevel::Executable).unwrap()
-            });
+            shukuzo_test_utils::bench::bench(
+                &format!("validate depth {depth} terms {terms}"),
+                iterations,
+                || plan.check_invariants(InvariantLevel::Executable).unwrap(),
+            );
         }
     }
 }
@@ -187,10 +188,10 @@ pub(crate) fn budget() {
          {one} callbacks per validation, {three} callbacks across analyzer and optimizer",
         shape.nodes
     );
-    bench("validate budget one pass", 16, || {
+    shukuzo_test_utils::bench::bench("validate budget one pass", 16, || {
         plan.check_invariants(InvariantLevel::Executable).unwrap();
     });
-    bench("validate budget analyzer and optimizer", 16, || {
+    shukuzo_test_utils::bench::bench("validate budget analyzer and optimizer", 16, || {
         let analyzed =
             analyzer.execute_and_check(plan.clone(), state.config_options(), |_, _| {}).unwrap();
         optimizer.optimize(analyzed, &state, |_, _| {}).unwrap()

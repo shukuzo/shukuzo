@@ -8,11 +8,9 @@ use sc_service::KeystoreContainer;
 use sc_service::config::KeystoreConfig;
 use serde_json::{Value, json};
 use shukuzo_test_support::{history, runtime, spec};
-use sp_core::H256;
 use sp_core::crypto::KeyTypeId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
 use crate::node;
 use crate::rpc::{self, Node};
@@ -75,9 +73,9 @@ fn document(seed: Option<&str>, fail: bool) -> Vec<u8> {
             trap = if fail { "unreachable" } else { "" },
         ),
     );
-    let top = vec![(CODE.to_vec(), code)];
+    let top = vec![(sp_storage::well_known_keys::CODE.to_vec(), code)];
     let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
-    let genesis = history::header(0, H256::zero(), root);
+    let genesis = history::header(0, sp_core::H256::zero(), root);
     serde_json::to_vec(&spec::document("session", top, &[spec::fork(0, (genesis.hash(), 0))]))
         .unwrap()
 }
@@ -282,9 +280,9 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
             ("AuraApi_slot_duration", sp_consensus_aura::SlotDuration::from_millis(6000).encode()),
             ("SessionKeys_decode_session_keys", decoded.encode()),
         ]);
-        let top = vec![(CODE.to_vec(), code)];
+        let top = vec![(sp_storage::well_known_keys::CODE.to_vec(), code)];
         let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
-        let genesis = history::header(0, H256::zero(), root);
+        let genesis = history::header(0, sp_core::H256::zero(), root);
         let document = serde_json::to_vec(&spec::document(
             "session",
             top,

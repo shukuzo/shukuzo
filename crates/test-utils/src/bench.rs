@@ -4,10 +4,10 @@
 //! inherited instruction counter before starting the group's workers and warms
 //! each operation once before measuring it.
 
-use crate::allocations;
 use core::cell::Cell;
-use core::hint::black_box;
-use std::io;
+use std::io::{self, Read as _};
+
+use crate::allocations;
 
 pub mod counts;
 
@@ -74,14 +74,14 @@ impl Scope {
     /// Measures a subject with the scope its fixture imposes.
     pub fn measure<T>(self, name: &str, iterations: u32, mut operation: impl FnMut() -> T) {
         assert!(!name.contains(['\t', '\n', '\r']), "operation name must fit one field");
-        let _ = black_box(operation());
+        let _ = core::hint::black_box(operation());
 
         let (reads_before, writes_before) = io_counts().expect("the process I/O counters");
         let calls_before = allocations::process().expect("the counting allocator");
         let (instructions_before, start_reads) =
             counter::subject().expect("the subject instruction counter");
         for _ in 0..iterations {
-            let _ = black_box(operation());
+            let _ = core::hint::black_box(operation());
         }
         let (instructions, end_reads) =
             counter::subject().expect("the subject instruction counter");
@@ -105,7 +105,6 @@ impl Scope {
 /// The read and write calls of every thread of the process from `/proc/self/io`.
 /// Mapped pages do not count. Child processes' counts join when they are waited for.
 fn io_counts() -> io::Result<(u64, u64)> {
-    use std::io::Read as _;
     let mut content = [0; 512];
     let length = std::fs::File::open("/proc/self/io")
         .and_then(|mut file| file.read(&mut content))

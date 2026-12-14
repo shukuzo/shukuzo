@@ -2,9 +2,9 @@
 //! bytes. Input encoding and trailing bytes are prepared once per size.
 
 use core::fmt::Debug;
+
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use shukuzo_core::block::Header;
-use shukuzo_test_utils::bench::bench;
 use sp_runtime::{Digest, DigestItem, OpaqueExtrinsic};
 
 pub(crate) fn run() {
@@ -49,20 +49,30 @@ fn value<T: Decode + Encode + PartialEq + Debug>(name: &str, value: &T, iteratio
     assert_eq!(&T::decode(&mut input).unwrap(), value);
     assert_eq!(input, tail);
 
-    bench(&format!("decode {name}"), iterations, || {
+    shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, || {
         shukuzo_core::scale::decode_all::<T>(&bytes).unwrap()
     });
-    bench(&format!("decode {name} with parity-scale-codec"), iterations, || {
-        T::decode_all(&mut bytes.as_slice()).unwrap()
-    });
-    bench(&format!("decode a prefix holding {name}"), iterations, || {
-        let mut input = prefix.as_slice();
-        let value = shukuzo_core::scale::decode_prefix::<T>(&mut input).unwrap();
-        (value, input)
-    });
-    bench(&format!("decode a prefix holding {name} with parity-scale-codec"), iterations, || {
-        let mut input = prefix.as_slice();
-        let value = T::decode(&mut input).unwrap();
-        (value, input)
-    });
+    shukuzo_test_utils::bench::bench(
+        &format!("decode {name} with parity-scale-codec"),
+        iterations,
+        || T::decode_all(&mut bytes.as_slice()).unwrap(),
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("decode a prefix holding {name}"),
+        iterations,
+        || {
+            let mut input = prefix.as_slice();
+            let value = shukuzo_core::scale::decode_prefix::<T>(&mut input).unwrap();
+            (value, input)
+        },
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("decode a prefix holding {name} with parity-scale-codec"),
+        iterations,
+        || {
+            let mut input = prefix.as_slice();
+            let value = T::decode(&mut input).unwrap();
+            (value, input)
+        },
+    );
 }

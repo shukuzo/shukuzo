@@ -3,22 +3,22 @@
 //! before that boundary is beside direct writes of its output bytes, excluding encoding, catalogue
 //! and scratch transactions. The pre-boundary case has backfilled bodies without state history;
 //! the other cases reuse it.
-use crate::network;
-use shukuzo_core::merkle::StorageBytes;
-
 use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Block;
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::{execution, service};
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::testing::persisted;
-use shukuzo_test_support::justification::justification;
-use shukuzo_test_support::{generated, history, spec};
-use shukuzo_test_utils::bench::bench;
+use shukuzo_test_support::{generated, history, justification, spec};
+use shukuzo_test_utils::bench;
 use sp_api::{ApiExt as _, Core as _, ProvideRuntimeApi as _};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
@@ -27,9 +27,8 @@ use sp_runtime::DigestItem;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::network;
 
 const LAST: u32 = 130;
 const BLOCKS_PER_FILE: u32 = 64;
@@ -39,7 +38,7 @@ pub(crate) fn run() {
     let _entered = runtime.enter();
     let aura = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let grandpa = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    let top = BTreeMap::from([(CODE.to_vec(), code())]);
+    let top = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code())]);
     let genesis = history::header(
         0,
         Default::default(),
@@ -77,10 +76,12 @@ pub(crate) fn run() {
     }
     let proofs: Vec<_> = headers
         .iter()
-        .map(|header| justification(header, core::slice::from_ref(&grandpa), 1, 0).encode())
+        .map(|header| {
+            justification::justification(header, core::slice::from_ref(&grandpa), 1, 0).encode()
+        })
         .collect();
     let mut prepared = Vec::new();
-    bench("prepare historical serving of 130 blocks", 1, || {
+    bench::bench("prepare historical serving of 130 blocks", 1, || {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             &directory.path().join("state"),
@@ -92,7 +93,7 @@ pub(crate) fn run() {
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let mut authorities = store.authority_set();
@@ -149,7 +150,7 @@ pub(crate) fn run() {
     let mut backfill_storage = storage.clone();
     backfill_storage.top = state;
     let mut prepared = Vec::new();
-    bench("prepare historical backfill of 130 blocks", 1, || {
+    bench::bench("prepare historical backfill of 130 blocks", 1, || {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             &directory.path().join("state"),
@@ -161,11 +162,12 @@ pub(crate) fn run() {
                 budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let target = &headers[LAST as usize];
-        let fragments = [(target, justification(target, core::slice::from_ref(&grandpa), 1, 0))];
+        let fragments =
+            [(target, justification::justification(target, core::slice::from_ref(&grandpa), 1, 0))];
         let proof = (fragments.as_slice(), true).encode();
         store.warp_encoded(WarpSyncProof::new(&proof).unwrap(), 0).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -201,7 +203,7 @@ pub(crate) fn run() {
         ("at the head", LAST, directory.path()),
     ] {
         let mut contexts = Vec::new();
-        bench(&format!("prepare historical parent {place}"), 2, || {
+        bench::bench(&format!("prepare historical parent {place}"), 2, || {
             let local = shukuzo_test_utils::directory::scratch();
             shukuzo_test_utils::directory::copy(&source.join("state"), &local.path().join("state"));
             let store = Store::open(
@@ -214,7 +216,7 @@ pub(crate) fn run() {
                     budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
                 },
                 None,
-                &crate::RANDOMNESS,
+                &shukuzo_store::testing::RANDOMNESS,
             )
             .unwrap();
             let config = network::configuration(&document, local.path(), &runtime);
@@ -234,7 +236,7 @@ pub(crate) fn run() {
             contexts.push((recording, client_config, backend, store, local));
         });
         let mut native = contexts[..2].iter();
-        bench(&format!("execute one historical block {place}"), 1, || {
+        bench::bench(&format!("execute one historical block {place}"), 1, || {
             let (recording, _, _, store, _) = native.next().unwrap();
             assert!(execution::worker::import(store, recording, number).unwrap());
         });
@@ -261,7 +263,7 @@ pub(crate) fn run() {
             .state_at(header.parent_hash, sc_client_api::TrieCacheContext::Untrusted)
             .unwrap();
         let expected = vec![(b"executed".to_vec(), Some(number.to_le_bytes().to_vec()))];
-        bench(&format!("prepare the same runtime block {place}"), 100, || {
+        bench::bench(&format!("prepare the same runtime block {place}"), 100, || {
             let mut api = client.runtime_api();
             api.set_call_context(CallContext::Onchain);
             api.execute_block(header.parent_hash, block.clone()).unwrap();
@@ -274,7 +276,7 @@ pub(crate) fn run() {
             let directory = contexts[1].4.path().join("state");
             let before = persisted::names(&directory);
             let mut pending = contexts[..2].iter();
-            bench(
+            bench::bench(
                 &format!("record historical range through block {number} and checkpoint"),
                 1,
                 || {
@@ -285,10 +287,9 @@ pub(crate) fn run() {
             let files = persisted::produced(&directory, &before);
             assert_ne!(files, []);
             let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
-            let directories: Vec<_> =
-                (0..2).map(|_| shukuzo_test_utils::bench::store_directory()).collect();
+            let directories: Vec<_> = (0..2).map(|_| bench::store_directory()).collect();
             let mut pending = directories.iter();
-            bench(
+            bench::bench(
                 &format!(
                     "write the historical range's {} files and {bytes} bytes directly",
                     files.len()

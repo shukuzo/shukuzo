@@ -4,9 +4,11 @@
 //! of held blocks. Chain inputs and authenticated headers are shared across every size.
 //! The SDK memory database has no trie cache, avoiding a process scan each time a database opens.
 
-use crate::{generated, ingestion};
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::{Block, Header};
@@ -15,19 +17,17 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Store, prepare};
-use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{history, runtime, spec};
-use shukuzo_test_utils::bench::{Scope, bench};
+use shukuzo_test_utils::bench::Scope;
 use shukuzo_test_utils::directory::Scratch;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
 use sp_state_machine::{Backend as _, StorageCollection};
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{StateVersion, Storage};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::{generated, ingestion};
 
 const CALLS: u32 = 1;
 
@@ -47,11 +47,15 @@ pub(crate) fn run() {
     let inputs = prepare_inputs("prepare the shared finality inputs", || inputs(16, 1, 256, true));
     for blocks in [1, 16, 256] {
         let mut prepared = Vec::with_capacity(2);
-        bench(&format!("prepare finality over {blocks} held blocks"), 1, || {
-            let followed: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
-            let sdk: Vec<_> = (0..=CALLS).map(|_| sdk(&inputs, blocks)).collect();
-            prepared.push((followed, sdk));
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("prepare finality over {blocks} held blocks"),
+            1,
+            || {
+                let followed: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
+                let sdk: Vec<_> = (0..=CALLS).map(|_| sdk(&inputs, blocks)).collect();
+                prepared.push((followed, sdk));
+            },
+        );
         let (followed, sdk) = prepared.pop().unwrap();
         drop(prepared);
         let headers: Vec<_> = inputs.finalized[1..=blocks]
@@ -60,13 +64,17 @@ pub(crate) fn run() {
             .collect();
         let hashes: Vec<_> = headers.iter().map(Header::hash).collect();
         let mut awaiting = followed.iter();
-        bench(&format!("finalize {blocks} held blocks through the store backend"), CALLS, || {
-            let held = awaiting.next().unwrap();
-            let _import = held.store.import_lock().write();
-            finalize(&*held.store, &hashes);
-        });
+        shukuzo_test_utils::bench::bench(
+            &format!("finalize {blocks} held blocks through the store backend"),
+            CALLS,
+            || {
+                let held = awaiting.next().unwrap();
+                let _import = held.store.import_lock().write();
+                finalize(&*held.store, &hashes);
+            },
+        );
         let mut awaiting = sdk.iter();
-        bench(
+        shukuzo_test_utils::bench::bench(
             &format!("finalize {blocks} blocks in the SDK memory database handler"),
             CALLS,
             || finalize(awaiting.next().unwrap(), &hashes),
@@ -87,7 +95,7 @@ pub(crate) fn run() {
 }
 
 /// Loading the input runtime can schedule the Wasmtime cache statistics worker.
-pub(crate) fn prepare_inputs(name: &str, mut prepare: impl FnMut() -> Inputs) -> Inputs {
+pub(crate) fn prepare_inputs<F: FnMut() -> Inputs>(name: &str, mut prepare: F) -> Inputs {
     let mut prepared = Vec::with_capacity(2);
     Scope::SharedProcess.measure(name, 1, || prepared.push(prepare()));
     prepared.pop().unwrap()
@@ -107,7 +115,10 @@ pub(crate) fn inputs_at(
 ) -> Inputs {
     let mut state: BTreeMap<_, _> =
         (0..keys).map(|index| (generated::key(index), 0_u32.encode())).collect();
-    let _ = state.insert(CODE.to_vec(), runtime::metadata_code(1, 1, runtime::empty_metadata()));
+    let _ = state.insert(
+        sp_storage::well_known_keys::CODE.to_vec(),
+        runtime::metadata_code(1, 1, runtime::empty_metadata()),
+    );
     let initial = state.clone();
     let mut roots = vec![LayoutV1::<sp_runtime::traits::BlakeTwo256>::trie_root(&state)];
     let changes: Vec<_> = (1_u32..=blocks)
@@ -150,7 +161,9 @@ pub(crate) fn inputs_at(
     .unwrap();
     let mut authorities = store.authority_set();
     let first = authorities.advance(&headers[..1], None).unwrap().unwrap();
-    let proof = justification(headers.last().unwrap(), &[pair], 1, 0).encode();
+    let proof =
+        shukuzo_test_support::justification::justification(headers.last().unwrap(), &[pair], 1, 0)
+            .encode();
     let last = authorities.advance(&headers[1..], Some(&proof)).unwrap().unwrap();
     let mut route = vec![last];
     for header in headers[1..].iter().rev().skip(1) {

@@ -1,5 +1,7 @@
 //! The public SDK block builder over the node's client, pool and ordinary own-block import.
 
+use std::sync::Arc;
+
 use parity_scale_codec::Encode;
 use sc_block_builder::BlockBuilderBuilder;
 use sc_client_api::{
@@ -17,7 +19,6 @@ use shukuzo_test_support::generated::development;
 use shukuzo_test_support::history;
 use shukuzo_test_utils::{process, wait};
 use sp_consensus::BlockOrigin;
-use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_inherents::InherentDataProvider as _;
 use sp_runtime::ExtrinsicInclusionMode;
@@ -25,8 +26,6 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::TransactionSource;
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
-use std::sync::Arc;
 
 use crate::node::Mortal as _;
 
@@ -131,13 +130,19 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
                     built.storage_changes.transaction_storage_root,
                     built.block.header.state_root
                 );
-                let code =
-                    partial.parts.client.state_at(parent).unwrap().storage(CODE).unwrap().unwrap();
+                let code = partial
+                    .parts
+                    .client
+                    .state_at(parent)
+                    .unwrap()
+                    .storage(sp_storage::well_known_keys::CODE)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     built.block.header.state_root,
                     BlakeTwo256::trie_root(
                         vec![
-                            (CODE.to_vec(), code),
+                            (sp_storage::well_known_keys::CODE.to_vec(), code),
                             (development::TIMESTAMP.to_vec(), timestamp.encode()),
                             (development::VALUE.to_vec(), value.encode()),
                         ],
@@ -151,7 +156,9 @@ async fn sdk_proposed_block_imports_its_header_body_and_extrinsic_state() {
             assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
             let original = built.block.clone();
             match change {
-                Some(Change::HeaderRoot) => built.block.header.state_root = H256::repeat_byte(42),
+                Some(Change::HeaderRoot) => {
+                    built.block.header.state_root = sp_core::H256::repeat_byte(42)
+                }
                 Some(Change::Storage) => {
                     built
                         .storage_changes

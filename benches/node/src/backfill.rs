@@ -1,6 +1,8 @@
 //! One completed backfill window through the node's downloader boundary, beside the same
 //! ancestry verification, recording and settlement without scheduling, and response decoding.
 use core::num::NonZeroU32;
+use std::sync::Arc;
+
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use parity_scale_codec::Encode as _;
@@ -16,13 +18,11 @@ use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncProof;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{generated, history};
-use shukuzo_test_utils::bench::bench;
+use shukuzo_test_utils::bench;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::Pair as _;
 use sp_storage::StateVersion;
-use std::sync::Arc;
 
 #[derive(Debug)]
 struct Response {
@@ -90,10 +90,18 @@ pub(crate) fn run() {
     let peer = PeerId::random();
     for count in [1_u32, 16, 128] {
         let target = &headers[count as usize];
-        let fragments = [(target, justification(target, core::slice::from_ref(&signer), 1, 0))];
+        let fragments = [(
+            target,
+            shukuzo_test_support::justification::justification(
+                target,
+                core::slice::from_ref(&signer),
+                1,
+                0,
+            ),
+        )];
         let proof = (fragments.as_slice(), true).encode();
         let mut stores = Vec::new();
-        bench(&format!("prepare backfill at block {count}"), 4, || {
+        bench::bench(&format!("prepare backfill at block {count}"), 4, || {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = Store::open(
                 directory.path(),
@@ -105,7 +113,7 @@ pub(crate) fn run() {
                     budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
                 },
                 None,
-                &crate::RANDOMNESS,
+                &shukuzo_store::testing::RANDOMNESS,
             )
             .unwrap();
             {
@@ -129,7 +137,7 @@ pub(crate) fn run() {
         });
         let mut inputs = stores[..2].iter();
         let mut requests = Vec::with_capacity(2);
-        bench(&format!("prepare downloader request counts at block {count}"), 1, || {
+        bench::bench(&format!("prepare downloader request counts at block {count}"), 1, || {
             let (store, _) = inputs.next().unwrap();
             requests.push(Arc::new(
                 shukuzo_store::execution::Requests::open(
@@ -170,7 +178,7 @@ pub(crate) fn run() {
             blocks: count,
         });
         let mut node = stores[..2].iter().zip(&requests);
-        bench(&format!("backfill one window of {count} blocks"), 1, || {
+        bench::bench(&format!("backfill one window of {count} blocks"), 1, || {
             let ((store, _), requests) = node.next().unwrap();
             let (counts, received) = tokio::sync::watch::channel(Counts::default());
             let connected = futures::stream::iter([SyncEvent::PeerConnected(peer)])
@@ -205,7 +213,7 @@ pub(crate) fn run() {
         });
         drop(requests);
         let mut direct = stores[2..4].iter();
-        bench(&format!("record and settle {count} ancestors directly"), 1, || {
+        bench::bench(&format!("record and settle {count} ancestors directly"), 1, || {
             let (store, _) = direct.next().unwrap();
             let mut ancestry = store.ancestry(0).unwrap();
             ancestry.push(blocks.clone()).unwrap();
@@ -225,13 +233,13 @@ pub(crate) fn run() {
                 assert_eq!(store.body(header.hash()).unwrap(), Some(Vec::new()));
             }
         }
-        bench(&format!("authenticate {count} ancestors without recording"), 100, || {
+        bench::bench(&format!("authenticate {count} ancestors without recording"), 100, || {
             let mut ancestry = stores[4].0.ancestry(0).unwrap();
             ancestry.push(blocks.clone()).unwrap();
             assert_eq!(ancestry.lowest(), &headers[0]);
             ancestry
         });
-        bench(&format!("decode a backfill response of {count} blocks"), 100, || {
+        bench::bench(&format!("decode a backfill response of {count} blocks"), 100, || {
             <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice())
                 .unwrap()
         });

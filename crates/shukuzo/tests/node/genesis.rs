@@ -1,19 +1,22 @@
 use core::num::NonZeroU32;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_chain_spec::{ChainSpec as _, ChainType, GenericChainSpec, NoExtension, Properties};
 use sc_client_api::backend::BlockImportOperation as _;
 use sc_client_api::{HeaderBackend as _, ProofProvider as _};
+use sc_service::BuildGenesisBlock as _;
 use shukuzo_core::block::Block;
 use shukuzo_node::service;
 use shukuzo_store::BlockImportOperation;
 use shukuzo_test_support::{generated, history};
-use sp_core::H256;
-use sp_core::{Pair as _, crypto::AccountId32, ed25519, sr25519};
+use sp_core::crypto::AccountId32;
+use sp_core::{Pair as _, ed25519, sr25519};
 use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend};
-use sp_storage::{ChildInfo, StateVersion, well_known_keys::CODE};
-use std::collections::HashMap;
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 /// The Subtensor single-authority genesis patch, applied by the supplied runtime.
 const DEVELOPMENT: &str = include_str!("../../../../vectors/development/development.json");
@@ -27,12 +30,12 @@ async fn child_storage_starts_through_the_sdk_client() {
     let value = b"value".to_vec();
     let sdk = InMemoryBackend::<BlakeTwo256>::from((
         generated::storage(
-            [(CODE.to_vec(), generated::code())],
+            [(well_known_keys::CODE.to_vec(), generated::code())],
             [(child.clone(), vec![(key.clone(), value.clone())]), (empty.clone(), Vec::new())],
         ),
         StateVersion::V1,
     ));
-    let genesis = history::header(0, H256::zero(), *sdk.root());
+    let genesis = history::header(0, sp_core::H256::zero(), *sdk.root());
     let mut document: serde_json::Value =
         serde_json::from_slice(&generated::document(&[(genesis.hash(), 0)])).unwrap();
     document["genesis"]["raw"]["childrenDefault"] = serde_json::json!({
@@ -78,9 +81,6 @@ async fn child_storage_starts_through_the_sdk_client() {
 
 #[tokio::test]
 async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots() {
-    use sc_service::BuildGenesisBlock as _;
-    use std::sync::Arc;
-
     let child = ChildInfo::new_default(b"light");
     let root_key = child.prefixed_storage_key().into_inner();
     for populated in [true, false] {
@@ -110,7 +110,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
         .unwrap();
         document["shukuzo"]["hardForks"][0]["block"] = serde_json::json!([sdk.header.hash(), 0]);
         let directory = shukuzo_test_utils::directory::scratch();
-        for supplied in [None, Some(H256::repeat_byte(9))] {
+        for supplied in [None, Some(sp_core::H256::repeat_byte(9))] {
             let mut document = document.clone();
             if let Some(root) = supplied {
                 document["genesis"]["raw"]["top"][format!("0x{}", hex::encode(&root_key))] =
@@ -151,7 +151,7 @@ fn development_genesis_matches_node_subtensor() {
     assert_eq!(expected.top.len(), 113);
     assert!(expected.children_default.is_empty());
     assert_eq!(
-        hex::encode(sp_crypto_hashing::blake2_256(&expected.top[CODE])),
+        hex::encode(sp_crypto_hashing::blake2_256(&expected.top[well_known_keys::CODE])),
         "2ac850cd714946f74ae9d57c21eefad35531705b44fc3dc61984a55e1f2632a0",
     );
     let patch: serde_json::Value = serde_json::from_str(DEVELOPMENT).unwrap();
@@ -162,11 +162,12 @@ fn development_genesis_matches_node_subtensor() {
     ]
     .into_iter()
     .collect();
-    let builder = GenericChainSpec::<NoExtension>::builder(&expected.top[CODE], None)
-        .with_name("Bittensor")
-        .with_id("bittensor")
-        .with_protocol_id("bittensor")
-        .with_chain_type(ChainType::Local);
+    let builder =
+        GenericChainSpec::<NoExtension>::builder(&expected.top[well_known_keys::CODE], None)
+            .with_name("Bittensor")
+            .with_id("bittensor")
+            .with_protocol_id("bittensor")
+            .with_chain_type(ChainType::Local);
     let raw = builder
         .with_properties(properties)
         .with_genesis_config_patch(patch.clone())
@@ -299,9 +300,10 @@ fn genesis_refuses_incorrect_or_orphaned_child_roots() {
         for rows in [vec![(b"key".to_vec(), b"value".to_vec())], Vec::new()] {
             let child_root = BlakeTwo256::trie_root(rows.clone(), version);
             let mut supplied = generated::storage([], [(child.clone(), rows)]);
-            let _ = supplied
-                .top
-                .insert(child.prefixed_storage_key().into_inner(), H256::repeat_byte(9).encode());
+            let _ = supplied.top.insert(
+                child.prefixed_storage_key().into_inner(),
+                sp_core::H256::repeat_byte(9).encode(),
+            );
             let mut orphaned =
                 sp_storage::Storage { children_default: Default::default(), ..supplied.clone() };
             let _ =

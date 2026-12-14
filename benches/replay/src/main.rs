@@ -25,24 +25,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parity_scale_codec::Encode as _;
-use rustix::time::{ClockId, clock_gettime};
+use rustix::time::ClockId;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_executor_common::error::WasmError;
-use sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES;
 use shukuzo_core::merkle::Entry;
 use shukuzo_executor::Executor;
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind, Range};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::replay::{BLOCK_BYTES, REPLAY_BYTES, Received};
+use shukuzo_store::replay::{self, Received};
 use shukuzo_store::testing::Snapshot;
 use shukuzo_store::{
     Budgets, File, Materialized, Resources, SeedableRandomState, Store, StoreError,
 };
 use sp_runtime::generic::BlockId;
 use sp_storage::Storage;
-use sp_storage::well_known_keys::CODE;
 
 /// The node's allocator, so the peak resident size is the one a node replaying the files reaches.
 #[global_allocator]
@@ -77,8 +75,9 @@ enum RunError {
     Client(Box<sp_blockchain::Error>),
     Closed { blocks: RangeInclusive<u32>, closed: Option<RangeInclusive<u32>> },
     Descriptors(fdlimit::Error),
-    Executor(WasmError),
     Differing { ranges: usize },
+    Executor(WasmError),
+    MalformedStatus,
     Output(io::Error),
     Read { path: PathBuf, source: io::Error },
     Store(StoreError),
@@ -286,6 +285,11 @@ fn report<W: Write>(failure: &RunError, diagnostics: &mut W) -> ExitCode {
             writeln!(diagnostics, "shukuzo-replay: cannot read {}: {source}", path.display()),
             ExitCode::FAILURE,
         ),
+        RunError::MalformedStatus => {
+            let source = io::ErrorKind::InvalidData;
+            let written = writeln!(diagnostics, "shukuzo-replay: cannot read {STATUS}: {source}");
+            (written, ExitCode::FAILURE)
+        }
         RunError::Executor(source) => (
             writeln!(diagnostics, "shukuzo-replay: the executor does not start: {source}"),
             ExitCode::FAILURE,
@@ -349,8 +353,12 @@ impl Replay {
     /// chain `document` types and the source's file length, pruned to [`WINDOW`]; with the
     /// genesis storage the target commits first.
     fn open(document: &[u8], from: &Path, into: &Path) -> Result<(Self, Storage), RunError> {
-        let executor =
-            Executor::try_new(DEFAULT_HEAP_ALLOC_PAGES, NonZeroU32::MIN, NonZeroU32::MIN, None)?;
+        let executor = Executor::try_new(
+            sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES,
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+            None,
+        )?;
         let admission = Store::admit_directory(from, CACHE_BYTES)?;
         let (existing, _) = Request::new(document, &executor, None, admission.chain())?;
         let source = admission.open_existing(existing, resources())?;
@@ -502,7 +510,10 @@ impl Figures {
         }
         let rows = u64::try_from(block.rows).expect("a count fits in 64 bits");
         self.rows = self.rows.saturating_add(rows);
-        self.preparations += main.iter().filter(|(key, _)| key.as_slice() == CODE).count();
+        self.preparations += main
+            .iter()
+            .filter(|(key, _)| key.as_slice() == sp_storage::well_known_keys::CODE)
+            .count();
         self.longest = Some(larger(self.longest, block, |kept| kept.rows));
         self.heaviest = Some(larger(self.heaviest, block, |kept| kept.bytes));
     }
@@ -555,7 +566,7 @@ fn resources() -> Resources {
 }
 
 /// `work`, adding the process CPU time it took to `spent`.
-fn timed<T>(spent: &mut Duration, work: impl FnOnce() -> T) -> T {
+fn timed<T, F: FnOnce() -> T>(spent: &mut Duration, work: F) -> T {
     let started = cpu();
     let done = work();
     *spent = spent.saturating_add(cpu().saturating_sub(started));
@@ -582,24 +593,24 @@ fn bounded(path: &Path, limit: u64) -> Result<Vec<u8>, RunError> {
 /// The size in KiB the process status gives `field`, such as [`PEAK`].
 fn status(field: &[u8]) -> Result<u64, RunError> {
     let status = bounded(Path::new(STATUS), STATUS_BYTES)?;
-    let kib = status
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(field))
+    parse_status(&status, field)
+}
+
+/// Returns the size in KiB from the first line starting with `field`, or an error
+/// if that line is missing or malformed.
+fn parse_status(status: &[u8], field: &[u8]) -> Result<u64, RunError> {
+    let lines = status.split(|&byte| byte == b'\n');
+    let value = lines.filter_map(|line| line.strip_prefix(field)).next();
+    value
         .and_then(|kib| kib.strip_suffix(b"kB"))
         .and_then(|kib| str::from_utf8(kib.trim_ascii()).ok())
-        .and_then(|kib| kib.parse().ok());
-    match kib {
-        Some(kib) => Ok(kib),
-        None => Err(RunError::Read {
-            path: PathBuf::from(STATUS),
-            source: io::Error::from(io::ErrorKind::InvalidData),
-        }),
-    }
+        .and_then(|kib| kib.parse().ok())
+        .ok_or(RunError::MalformedStatus)
 }
 
 /// The process's CPU time.
 fn cpu() -> Duration {
-    Duration::try_from(clock_gettime(ClockId::ProcessCPUTime))
+    Duration::try_from(rustix::time::clock_gettime(ClockId::ProcessCPUTime))
         .expect("a process's CPU time is not negative")
 }
 
@@ -619,11 +630,11 @@ impl core::fmt::Display for Figures {
             write!(f, "\nlargest Changes file: {bytes} bytes, blocks {}", Blocks(blocks))?;
         }
         if let Some(Measured { bytes, blocks }) = workspace {
-            let budget = REPLAY_BYTES;
+            let budget = replay::REPLAY_BYTES;
             let blocks = Blocks(blocks);
             write!(f, "\nlargest reader workspace: {bytes} of {budget} bytes, blocks {blocks}")?;
         }
-        write!(f, "\nblock bound: {BLOCK_BYTES} bytes")?;
+        write!(f, "\nblock bound: {} bytes", replay::BLOCK_BYTES)?;
         if let Some(block) = longest {
             write!(f, "\nlargest block in rows: {block}")?;
         }

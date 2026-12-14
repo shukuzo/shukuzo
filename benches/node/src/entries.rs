@@ -1,15 +1,14 @@
-use crate::{calls, cases, enumeration, network};
+use std::collections::HashMap;
 
 use jsonrpsee::rpc_params;
 use sc_client_api::StorageProvider as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
 use serde_json::json;
-use shukuzo_test_utils::bench::bench;
 use sp_core::storage::{StorageData, StorageKey};
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
-use std::collections::HashMap;
+
+use crate::{calls, cases, enumeration, network};
 
 pub(crate) fn run() {
     let child = ChildInfo::new_default(b"served");
@@ -59,7 +58,10 @@ pub(crate) fn run() {
                     )
                 })
                 .collect();
-            requests.push(("1 main-only key".to_owned(), vec![StorageKey(CODE.to_vec())]));
+            requests.push((
+                "1 main-only key".to_owned(),
+                vec![StorageKey(sp_storage::well_known_keys::CODE.to_vec())],
+            ));
             for (child_name, selected) in [("present child", &child), ("absent child", &missing)] {
                 let storage_key = selected.prefixed_storage_key();
                 for (shape, keys) in &requests {
@@ -109,23 +111,44 @@ pub(crate) fn run() {
                     assert_eq!(response["result"], json);
                     let shape = format!("{shape} in a {child_name} {place}");
                     let iterations = (1_024 / keys.len().max(1) as u32).clamp(4, 200);
-                    bench(&format!("childstate_getStorageEntries of {shape}"), iterations, || {
-                        calls.call(
-                            "childstate_getStorageEntries",
-                            rpc_params![&storage_key, keys, hash],
-                        )
-                    });
-                    bench(&format!("transportless child entries of {shape}"), iterations, || {
-                        calls.local(&request)
-                    });
-                    bench(&format!("SDK child entries of {shape}"), iterations, || {
-                        sdk.storage_entries(storage_key.clone(), keys.clone(), Some(hash)).unwrap()
-                    });
-                    bench(&format!("client child entries of {shape}"), iterations, client);
-                    bench(&format!("captured child entries of {shape}"), iterations, captured);
-                    bench(&format!("encode child entries of {shape} as JSON"), iterations, || {
-                        serde_json::to_vec(&expected).unwrap()
-                    });
+                    shukuzo_test_utils::bench::bench(
+                        &format!("childstate_getStorageEntries of {shape}"),
+                        iterations,
+                        || {
+                            calls.call(
+                                "childstate_getStorageEntries",
+                                rpc_params![&storage_key, keys, hash],
+                            )
+                        },
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("transportless child entries of {shape}"),
+                        iterations,
+                        || calls.local(&request),
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("SDK child entries of {shape}"),
+                        iterations,
+                        || {
+                            sdk.storage_entries(storage_key.clone(), keys.clone(), Some(hash))
+                                .unwrap()
+                        },
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("client child entries of {shape}"),
+                        iterations,
+                        client,
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("captured child entries of {shape}"),
+                        iterations,
+                        captured,
+                    );
+                    shukuzo_test_utils::bench::bench(
+                        &format!("encode child entries of {shape} as JSON"),
+                        iterations,
+                        || serde_json::to_vec(&expected).unwrap(),
+                    );
                 }
             }
         }

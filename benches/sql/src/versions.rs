@@ -2,19 +2,18 @@
 //! Both paths prepare all intervals, order them by context and start, and return one or all rows.
 //! The corpus has its recorded code transitions; no additional upgrade is generated. Its store,
 //! declaration owner and one-worker Tokio runtime are shared, outside the measured operations.
-use crate::{memory, query, slice};
+use std::sync::Arc;
 
 use arrow::array::{FixedSizeBinaryBuilder, RecordBatch, StringArray, UInt64Array};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, code};
-use shukuzo_test_utils::bench::bench;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
-use std::sync::Arc;
+
+use crate::{memory, query, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
@@ -106,14 +105,16 @@ pub(crate) fn run() {
                  ORDER BY context, from_block LIMIT {count}"
             );
             let batches = answer(&at, &sql);
-            let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+            let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
             let expected = direct(&store, &at, count);
             assert_eq!(actual.num_rows(), count);
             assert_eq!(actual.columns(), expected.columns());
-            bench(&format!("answer {count} runtime history rows {place}"), ITERATIONS, || {
-                answer(&at, &sql)
-            });
-            bench(
+            shukuzo_test_utils::bench::bench(
+                &format!("answer {count} runtime history rows {place}"),
+                ITERATIONS,
+                || answer(&at, &sql),
+            );
+            shukuzo_test_utils::bench::bench(
                 &format!("construct {count} code intervals in Arrow {place}"),
                 ITERATIONS,
                 || direct(&store, &at, count),

@@ -1,5 +1,6 @@
 //! A recorded block's changes and the state they apply to, as the slice keeps them.
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 /// One trie's changed keys with their new values, `None` for a removed key.
 pub type Rows = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -35,7 +36,6 @@ pub fn apply(tries: &mut Tries, changes: Changes) {
 /// version, its `state_getMetadata` bytes and the extrinsics of its recorded blocks, each with
 /// its length prefix.
 pub fn v14_bodies() -> Vec<(u64, Vec<u8>, Vec<Vec<u8>>)> {
-    use std::io::Read as _;
     let document: serde_json::Value =
         serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
             .unwrap();

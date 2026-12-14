@@ -1,11 +1,10 @@
-use crate::{calls, enumeration, network};
-
 use jsonrpsee::rpc_params;
 use sc_client_api::StorageProvider as _;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
 use sp_core::storage::StorageKey;
-use sp_core::storage::well_known_keys::CODE;
+
+use crate::{calls, enumeration, network};
 
 pub(crate) fn run() {
     calls::run_keys(enumeration::key, |calls| {
@@ -22,13 +21,13 @@ pub(crate) fn run() {
             let generated = StorageKey(marker.0[..32].to_vec());
             let single = StorageKey(marker.0[..37].to_vec());
             let empty = StorageKey(Vec::new());
-            let mut all = vec![StorageKey(CODE.to_vec())];
+            let mut all = vec![StorageKey(sp_core::storage::well_known_keys::CODE.to_vec())];
             all.extend((0..network::KEYS).map(|index| StorageKey(enumeration::key(index, number))));
             all.sort();
             let mut pages = Vec::new();
             for count in [1, 16, 256] {
                 let before = if count == network::KEYS {
-                    StorageKey(CODE.to_vec())
+                    StorageKey(sp_core::storage::well_known_keys::CODE.to_vec())
                 } else {
                     StorageKey(enumeration::key(network::KEYS - count - 1, number))
                 };

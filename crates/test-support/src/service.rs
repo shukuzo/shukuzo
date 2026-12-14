@@ -1,18 +1,19 @@
 //! SDK task shutdown observed by node tests.
 
 use core::time::Duration;
-use shukuzo_test_utils::process::INTERVAL;
 
-use shukuzo_test_utils::wait::{STOP, completed, value};
+use shukuzo_test_utils::wait;
 
 /// Returns once the store's database has closed, as the binary waits for it before it exits: a
 /// task the registry no longer lists may still be dropping its captures, the store among them.
 pub async fn closed<W: FnOnce(Duration) -> bool + Send + 'static>(wait: W) {
-    let ended =
-        completed("the store's database closes", tokio::task::spawn_blocking(move || wait(STOP)))
-            .await
-            .expect("the closing task is not cancelled");
-    assert!(ended, "the store's database is still open after {STOP:?}");
+    let ended = wait::completed(
+        "the store's database closes",
+        tokio::task::spawn_blocking(move || wait(wait::STOP)),
+    )
+    .await
+    .expect("the closing task is not cancelled");
+    assert!(ended, "the store's database is still open after {:?}", wait::STOP);
 }
 
 /// Ends a node's tasks as sc-cli's `Runner` ends them at exit, `TaskManager::into_task_registry`
@@ -25,9 +26,9 @@ pub async fn closed<W: FnOnce(Duration) -> bool + Send + 'static>(wait: W) {
 /// The pinned SDK has no `clean_shutdown`.
 pub async fn shutdown(tasks: sc_service::TaskManager) {
     let registry = tasks.into_task_registry();
-    value(
+    wait::value(
         "the node's tasks end",
-        STOP,
+        wait::STOP,
         || {
             let running = registry
                 .running_tasks()
@@ -40,7 +41,7 @@ pub async fn shutdown(tasks: sc_service::TaskManager) {
         async {
             // reason: the SDK task registry has no notification for its last task ending.
             while !registry.running_tasks().is_empty() {
-                tokio::time::sleep(INTERVAL).await;
+                tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
             }
         },
     )
