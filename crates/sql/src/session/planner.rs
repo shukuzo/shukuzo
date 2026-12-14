@@ -17,7 +17,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType}
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Spanned as _, TableAlias, TableFactor};
+use datafusion::sql::sqlparser::ast::{Spanned as _, TableFactor};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -235,30 +235,8 @@ impl RelationPlanner for Calls {
             call.name.clone()
         };
         let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
-        let aliases = alias.filter(|_| call.body).and_then(|alias| body_alias(alias, &plan));
-        let alias = aliases.or_else(|| alias.cloned());
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
+        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias.cloned()))))
     }
-}
-
-/// Keeps the aliases in their authored positions when the view omits unused outcome columns.
-fn body_alias(alias: &TableAlias, plan: &LogicalPlan) -> Option<TableAlias> {
-    let names = &arguments::EXTRINSIC_COLUMNS;
-    if alias.columns.len() != names.len() || plan.schema().fields().len() == names.len() {
-        return None;
-    }
-    let mut distinct = BTreeSet::new();
-    if !alias.columns.iter().all(|column| distinct.insert(&column.name.value)) {
-        return None;
-    }
-    let mut columns = Vec::new();
-    for field in plan.schema().fields() {
-        let position = names.iter().position(|name| *name == field.name())?;
-        columns.push(alias.columns.get(position)?.clone());
-    }
-    let mut projected = alias.clone();
-    projected.columns = columns;
-    Some(projected)
 }
 
 #[derive(Debug)]

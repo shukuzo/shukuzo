@@ -767,7 +767,6 @@ async fn dropped_stream_stops_producer() {
     let owner = Arc::downgrade(&history);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
-        outcomes: None,
         inputs: vec![history::Input {
             typed: None,
             read: history::Read::File {

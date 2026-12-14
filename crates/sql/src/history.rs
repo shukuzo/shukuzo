@@ -92,7 +92,7 @@ pub(crate) fn changes(
         reads.extend(inputs(&captured, entry, &span, typed.as_ref(), files, open, &allocation));
     }
     // Each run's rows decode under its own declaration; one scan reads them all.
-    let plan = scan(statement, &table::views(&aligned.fields()), reads, None)?;
+    let plan = scan(statement, &table::views(&aligned.fields()), reads)?;
     status::table(statement, plan, Some(entries), blocks)
 }
 
@@ -107,8 +107,6 @@ pub(crate) enum Relation {
     BodyPositions,
     /// The envelope members requested by a body statement, aligned across its code runs.
     AlignedBodies(Arc<crate::storage::Aligned>),
-    /// Body rows extended by the events of the same pinned block.
-    Outcomes { aligned: Option<Arc<crate::storage::Aligned>>, plan: Arc<crate::outcome::Plan> },
     /// Committed whole-item writes, optionally for one encoded suffix.
     Changes { aligned: Arc<crate::storage::Aligned>, prefix: Vec<u8>, removed: Option<Arc<str>> },
 }
@@ -126,17 +124,7 @@ impl Relation {
             Self::Changes { aligned, prefix: _, removed: _ } | Self::AlignedBodies(aligned) => {
                 table::views(&aligned.fields())
             }
-            Self::Outcomes { aligned, plan } => {
-                let body = match aligned {
-                    Some(aligned) => table::views(&aligned.fields()),
-                    None => Self::BodyPositions.fields(),
-                };
-                plan.schema(&body)
-            }
         }
-    }
-    fn outcomes(&self) -> Option<Arc<crate::outcome::Plan>> {
-        if let Self::Outcomes { aligned: _, plan } = self { Some(Arc::clone(plan)) } else { None }
     }
 
     /// The versions a read of this relation captures: the writes for committed changes, every
@@ -144,9 +132,7 @@ impl Relation {
     const fn input_history(&self) -> InputHistory {
         match self {
             Self::Changes { aligned: _, prefix: _, removed: _ } => InputHistory::Writes,
-            Self::BodyPositions
-            | Self::AlignedBodies(_)
-            | Self::Outcomes { aligned: _, plan: _ } => InputHistory::All,
+            Self::BodyPositions | Self::AlignedBodies(_) => InputHistory::All,
             #[cfg(test)]
             Self::Typed(_) | Self::Raw => InputHistory::All,
         }
@@ -189,13 +175,7 @@ pub(crate) fn point(
             provenance: shukuzo_store::availability::Provenance::Reported,
             _inputs: Arc::new(inputs),
         };
-        HistoryTable {
-            inputs: vec![Input { typed, read }],
-            outcomes: None,
-            schema,
-            selection: None,
-            pool,
-        }
+        HistoryTable { inputs: vec![Input { typed, read }], schema, selection: None, pool }
     };
     LogicalPlanBuilder::scan("point", provider_as_source(Arc::new(table)), None)?.build()
 }
@@ -252,7 +232,6 @@ impl Slots {
         };
         Ok(HistoryTable {
             inputs: vec![Input { typed, read }],
-            outcomes: None,
             schema: Arc::clone(&self.schema),
             selection: None,
             pool: Arc::clone(&self.pool),
@@ -368,11 +347,8 @@ pub(crate) fn read(
     for input in &mut main {
         input.typed.clone_from(&typed);
     }
-    let plan = if main.is_empty() {
-        table::empty(schema)?
-    } else {
-        scan(statement, &schema, main, relation.outcomes())?
-    };
+    let plan =
+        if main.is_empty() { table::empty(schema)? } else { scan(statement, &schema, main)? };
     Ok((blocks, plan))
 }
 
@@ -421,7 +397,6 @@ fn typed(
             true
         }
         Relation::BodyPositions => false,
-        Relation::Outcomes { aligned, plan: _ } => aligned.is_some(),
         #[cfg(test)]
         Relation::Typed(_) => true,
         #[cfg(test)]
@@ -474,7 +449,6 @@ fn typed(
             (Some(Arc::clone(aligned)), prefix.clone(), removed.clone())
         }
         Relation::AlignedBodies(aligned) => (Some(Arc::clone(aligned)), Vec::new(), None),
-        Relation::Outcomes { aligned, plan: _ } => (aligned.clone(), Vec::new(), None),
         Relation::BodyPositions => (None, Vec::new(), None),
         #[cfg(test)]
         Relation::Raw | Relation::Typed(_) => (None, Vec::new(), None),
@@ -547,15 +521,9 @@ fn append(
 }
 
 /// A scan of `inputs` under `schema`.
-fn scan(
-    statement: &Statement,
-    schema: &SchemaRef,
-    inputs: Vec<Input>,
-    outcomes: Option<Arc<crate::outcome::Plan>>,
-) -> Result<LogicalPlan> {
+fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result<LogicalPlan> {
     let source = Arc::new(HistoryTable {
         inputs,
-        outcomes,
         schema: Arc::clone(schema),
         selection: None,
         pool: Arc::clone(&statement.pool),
@@ -712,7 +680,6 @@ struct Selection {
 #[derive(Clone)]
 struct HistoryTable {
     inputs: Vec<Input>,
-    outcomes: Option<Arc<crate::outcome::Plan>>,
     schema: SchemaRef,
     /// The `value` paths the statement reads, which `schema` declares; none decodes the whole value.
     selection: Option<Selection>,
@@ -849,28 +816,16 @@ impl HistoryTable {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let decoded = self.inputs.iter().all(declares_value);
         let projection_memory = projection::memory(projection, pool)?;
-        let body = if decoded { crate::outcome::Body::Typed } else { crate::outcome::Body::Raw };
-        let outcomes = self.project_outcomes(pool, projection, body)?;
-        let schema = match (&outcomes, projection.filter(|_| decoded)) {
-            (Some(outcomes), _) => Arc::clone(outcomes.body()),
-            (None, Some(columns)) => Arc::new(self.schema.project(columns)?),
-            (None, None) => Arc::clone(&self.schema),
-        };
-        let selection = projection.filter(|_| !decoded && outcomes.is_none());
-        let source_projection = match &outcomes {
-            Some(outcomes) => outcomes.source(),
-            None => projection,
-        };
         let typed_columns: Option<Arc<[usize]>> =
-            source_projection.filter(|_| decoded).map(|columns| Arc::from(columns.as_slice()));
+            projection.filter(|_| decoded).map(|columns| Arc::from(columns.as_slice()));
         let mut inputs =
-            self.prepared(source_projection, filters, typed_columns.as_ref(), &projection_memory)?;
+            self.prepared(projection, filters, typed_columns.as_ref(), &projection_memory)?;
+        let schema = match projection.filter(|_| decoded || inputs.is_empty()) {
+            Some(columns) => Arc::new(self.schema.project(columns)?),
+            None => Arc::clone(&self.schema),
+        };
         if inputs.is_empty() {
-            let empty_schema = match projection {
-                Some(columns) => Arc::new(self.schema.project(columns)?),
-                None => Arc::clone(&self.schema),
-            };
-            return Ok(Arc::new(EmptyExec::new(empty_schema)));
+            return Ok(Arc::new(EmptyExec::new(schema)));
         }
         #[expect(
             clippy::disallowed_methods,
@@ -879,25 +834,22 @@ impl HistoryTable {
         inputs.sort_by_key(|input| input.blocks().map(|blocks| *blocks.start()));
         let source = Arc::new(Self {
             inputs,
-            outcomes: None,
             schema,
             selection: self.selection.clone(),
             pool: Arc::clone(&self.pool),
         });
-        let fields = outcomes.as_ref().map(|outcomes| outcomes.fields()).unwrap_or(&source.schema);
-        let properties = source.properties(fields);
+        let properties = source.properties();
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
-            outcomes,
             projection_memory,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
-            exclude_empty: self.excludes_empty(filters),
+            exclude_empty: filters.iter().any(present_index) && self.drops_absent(),
             reverse: shukuzo_store::import::Direction::Forward,
             pruning: Vec::new(),
         });
-        match selection {
+        match projection.filter(|_| !decoded) {
             Some(columns) => self.select(plan, columns),
             None => Ok(plan),
         }
@@ -916,20 +868,6 @@ impl HistoryTable {
             expressions.push((expression, name.clone()));
         }
         Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
-    }
-
-    fn project_outcomes(
-        &self,
-        pool: &Arc<dyn MemoryPool>,
-        projection: Option<&Vec<usize>>,
-        body: crate::outcome::Body,
-    ) -> Result<Option<Arc<crate::outcome::Projection>>> {
-        let Some(plan) = &self.outcomes else { return Ok(None) };
-        let memory = MemoryConsumer::new("extrinsic outcome projection").register(pool);
-        let charge = table::charge(Arc::new(memory))?;
-        let projected =
-            crate::outcome::Projection::new(plan, &self.schema, projection, body, charge)?;
-        Ok(Some(Arc::new(projected)))
     }
 
     /// The inputs read under `projection` and `filters`, without those whose blocks are all
@@ -1103,12 +1041,6 @@ impl HistoryTable {
         self.extrinsics()
     }
 
-    /// Whether a scan drops the markers of empty bodies. Outcomes join extrinsics, and a marker
-    /// is none.
-    fn excludes_empty(&self, filters: &[Expr]) -> bool {
-        self.outcomes.is_some() || (filters.iter().any(present_index) && self.drops_absent())
-    }
-
     fn ordered(&self) -> Option<RangeInclusive<u32>> {
         let mut blocks: Option<RangeInclusive<u32>> = None;
         for input in &self.inputs {
@@ -1124,8 +1056,8 @@ impl HistoryTable {
 
     /// Body windows keep each block's native ordinal, and disjoint inputs never restart
     /// the ordinal in the same block at an input boundary.
-    fn body_index(&self, schema: &SchemaRef) -> Option<usize> {
-        let index = schema.fields().iter().position(|field| field.name() == "index")?;
+    fn body_index(&self) -> Option<usize> {
+        let index = self.schema.fields().iter().position(|field| field.name() == "index")?;
         let disjoint = self.extrinsics()
             && self.inputs.array_windows().all(|[left, right]| {
                 matches!((left.blocks(), right.blocks()), (Some(left), Some(right)) if left.end() < right.start())
@@ -1133,13 +1065,13 @@ impl HistoryTable {
         if disjoint { Some(index) } else { None }
     }
 
-    fn properties(&self, schema: &SchemaRef) -> Arc<PlanProperties> {
+    fn properties(&self) -> Arc<PlanProperties> {
         let ordered = self.ordered();
-        let block = schema.fields().iter().position(|field| field.name() == "block");
+        let block = self.schema.fields().iter().position(|field| field.name() == "block");
         let block = block.filter(|_| ordered.is_some());
         let ascending = SortOptions { descending: false, nulls_first: false };
         let ordinal = block
-            .and_then(|_| self.body_index(schema))
+            .and_then(|_| self.body_index())
             .map(|index| PhysicalSortExpr::new(Arc::new(Column::new("index", index)), ascending));
         let order = block.map(|block| {
             core::iter::once(PhysicalSortExpr::new(
@@ -1149,7 +1081,7 @@ impl HistoryTable {
             .chain(ordinal)
         });
         Arc::new(PlanProperties::new(
-            EquivalenceProperties::new_with_orderings(Arc::clone(schema), order),
+            EquivalenceProperties::new_with_orderings(Arc::clone(&self.schema), order),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -1161,39 +1093,15 @@ impl HistoryTable {
         context: Arc<TaskContext>,
         scan: Option<&Scan>,
         counters: Option<native::Counters>,
-        partition: usize,
     ) -> SendableRecordBatchStream {
-        let fields = match scan {
-            Some(scan) => Arc::clone(scan.properties.eq_properties.schema()),
-            None => Arc::clone(&self.schema),
-        };
+        let fields = Arc::clone(&self.schema);
         let source = Arc::clone(self);
         let scan = scan.cloned();
-        if let Some((projection, reads)) =
-            scan.as_ref().and_then(|scan| scan.outcome_read(partition))
-        {
-            return table::published_stream(
-                "extrinsic outcomes",
-                fields,
-                Arc::clone(&context),
-                move |output, active| {
-                    let (body, charge) = outcome_output(output)?;
-                    let bodies = batches::batches(source, context, scan, counters, body, active)?;
-                    Ok(crate::outcome::Batches::new(bodies, projection, charge, reads))
-                },
-            );
-        }
         table::published_stream("history", fields, Arc::clone(&context), move |output, active| {
             let charge = table::charge(Arc::clone(output))?;
             batches::batches(source, context, scan, counters, charge, active)
         })
     }
-}
-
-/// Body batches and outcome columns share one absolute reservation for the stream.
-fn outcome_output(output: &Arc<MemoryReservation>) -> Result<(Charge, Charge)> {
-    let mut outcomes = table::charge(Arc::clone(output))?;
-    Ok((outcomes.split(0), outcomes))
 }
 
 /// Whether `input` decodes its values under a declared storage or extrinsic table.
@@ -1233,7 +1141,7 @@ impl PartitionStream for HistoryTable {
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        Arc::new(self.clone()).stream(ctx, None, None, 0)
+        Arc::new(self.clone()).stream(ctx, None, None)
     }
 }
 
@@ -1349,7 +1257,6 @@ fn compiled(
 #[derive(Debug, Clone)]
 struct Scan {
     source: Arc<HistoryTable>,
-    outcomes: Option<Arc<crate::outcome::Projection>>,
     projection_memory: Arc<MemoryReservation>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -1357,18 +1264,6 @@ struct Scan {
     exclude_empty: bool,
     reverse: shukuzo_store::import::Direction,
     pruning: Vec<Arc<dyn PhysicalExpr>>,
-}
-
-impl Scan {
-    fn outcome_read(
-        &self,
-        partition: usize,
-    ) -> Option<(Arc<crate::outcome::Projection>, Option<datafusion::physical_plan::metrics::Count>)>
-    {
-        let projection = self.outcomes.as_ref()?;
-        let reads = MetricBuilder::new(&self.metrics).counter("event_blocks_read", partition);
-        Some((Arc::clone(projection), Some(reads)))
-    }
 }
 
 impl DisplayAs for Scan {
@@ -1464,7 +1359,6 @@ impl ExecutionPlan for Scan {
             ));
             Arc::new(Self {
                 source: Arc::clone(&self.source),
-                outcomes: self.outcomes.clone(),
                 projection_memory: Arc::clone(&self.projection_memory),
                 properties,
                 metrics: self.metrics.clone(),
@@ -1507,7 +1401,6 @@ impl ExecutionPlan for Scan {
         // A reset TopK owns a fresh filter; an old bound must not prune its next execution.
         Ok(Arc::new(Self {
             source: Arc::clone(&self.source),
-            outcomes: self.outcomes.clone(),
             projection_memory: Arc::clone(&self.projection_memory),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -1556,7 +1449,7 @@ impl ExecutionPlan for Scan {
         // probe side only once its build side has resolved the filter.
         let scan = self.clone();
         let stream = futures::StreamExt::flatten(futures::stream::once(async move {
-            scan.source.stream(context, Some(&scan), Some(counters), partition)
+            scan.source.stream(context, Some(&scan), Some(counters))
         }));
         Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
             fields,

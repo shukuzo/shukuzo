@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 mod reader;
 
-pub(crate) use reader::{Encoded, Reader, Record, Witness};
+pub(crate) use reader::{Reader, Record, Witness};
 
 const IDENTITY: i32 = 32;
 

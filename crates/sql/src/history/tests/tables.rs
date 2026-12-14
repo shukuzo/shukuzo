@@ -1347,19 +1347,14 @@ async fn table_columns_do_not_read_history() {
         for name in declarations.table_names() {
             let fields = declarations.table(&name).await.unwrap().unwrap().schema();
             let relation = TableReference::partial(schema, name.as_str()).to_quoted_string();
-            let (columns, filter, expected) = match name.as_str() {
+            let (columns, filter) = match name.as_str() {
                 "extrinsics" => {
-                    let body: arrow::datatypes::Fields = fields
-                        .fields()
-                        .iter()
-                        .filter(|field| !crate::outcome::is_column(field.name()))
-                        .cloned()
-                        .collect();
-                    let columns: Vec<_> = body.iter().map(|field| field.name().as_str()).collect();
-                    (columns.join(", "), " WHERE block BETWEEN 1 AND 2", body)
+                    let columns: Vec<_> =
+                        fields.fields().iter().map(|field| field.name().as_str()).collect();
+                    (columns.join(", "), " WHERE block BETWEEN 1 AND 2")
                 }
-                "events" => (String::from("*"), " WHERE block < 0", fields.fields().clone()),
-                _ => (String::from("*"), "", fields.fields().clone()),
+                "events" => (String::from("*"), " WHERE block < 0"),
+                _ => (String::from("*"), ""),
             };
             let plan = session
                 .prepare(
@@ -1370,7 +1365,7 @@ async fn table_columns_do_not_read_history() {
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap();
-            assert_eq!(&expected, plan.schema().fields(), "{relation}");
+            assert_eq!(fields.fields(), plan.schema().fields(), "{relation}");
         }
     }
 }

@@ -686,7 +686,6 @@ async fn native_reads_partition_and_order() {
             .into_iter()
             .map(|(kind, blocks)| -> Arc<dyn PartitionStream> {
                 Arc::new(history::HistoryTable {
-                    outcomes: None,
                     inputs: vec![history::Input {
                         typed: None,
                         read: history::Read::File {

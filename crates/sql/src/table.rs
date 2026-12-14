@@ -286,13 +286,6 @@ pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
     } else {
         columns.push(col("value"));
     }
-    columns.extend(
-        plan.schema()
-            .fields()
-            .iter()
-            .filter(|extra| crate::outcome::is_column(extra.name()))
-            .map(|extra| col(extra.name())),
-    );
     let plan = LogicalPlanBuilder::from(plan)
         .filter(col("index").is_not_null())?
         .project(columns)?

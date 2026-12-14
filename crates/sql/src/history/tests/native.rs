@@ -51,7 +51,6 @@ async fn reader_preserves_pool_and_logical_lease() {
     let block = schema.index_of("block").unwrap();
     let remaining = file::READ_BYTES / 2;
     let source = history::HistoryTable {
-        outcomes: None,
         inputs: vec![history::Input {
             typed: None,
             read: history::Read::File {

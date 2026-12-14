@@ -180,11 +180,7 @@ fn narrow(
     }
     Ok(Some(HistoryTable {
         inputs: raw.inputs.clone(),
-        outcomes: raw.outcomes.clone(),
-        schema: match &raw.outcomes {
-            Some(outcomes) => outcomes.schema(&fields),
-            None => fields,
-        },
+        schema: fields,
         selection: Some(Selection { _memory: memory, programs }),
         pool: Arc::clone(&raw.pool),
     }))

@@ -179,80 +179,11 @@ pub(crate) struct Function {
     pub calls: Arc<[PreparedCall]>,
 }
 
-/// The metadata source retained once by all the providers in a catalogue.
+/// The store and head shared by a catalogue's pallet schemas.
 #[derive(Debug)]
 struct CatalogSource {
     store: Arc<Store>,
-    metadata: Option<Metadata>,
-    /// The block that supplied this metadata when the catalogue was created.
     declared_at: u32,
-}
-
-/// The fixed relations and the extrinsic declaration built when its schema is requested.
-#[derive(Debug)]
-struct FixedSchema {
-    fixed: MemorySchemaProvider,
-    source: Arc<CatalogSource>,
-    body: SchemaRef,
-    extrinsics: parking_lot::Mutex<Option<Arc<dyn TableProvider>>>,
-}
-
-impl FixedSchema {
-    fn extrinsics(&self) -> Result<Arc<dyn TableProvider>> {
-        let mut cached = self.extrinsics.lock();
-        if let Some(table) = &*cached {
-            return Ok(Arc::clone(table));
-        }
-        let body = table::views(&self.body);
-        let fields =
-            crate::outcome::declared(&self.source.store, self.source.metadata.as_ref(), &body)?;
-        let fields = table::extrinsics(table::empty(fields)?)?.schema();
-        let table: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(block::time::fields(&fields)));
-        *cached = Some(Arc::clone(&table));
-        Ok(table)
-    }
-}
-
-#[tonic::async_trait]
-impl SchemaProvider for FixedSchema {
-    fn table_names(&self) -> Vec<String> {
-        let mut names = self.fixed.table_names();
-        names.push(String::from("extrinsics"));
-        names
-    }
-
-    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if name == "extrinsics" {
-            return self.extrinsics().map(Some);
-        }
-        self.fixed.table(name).await
-    }
-
-    async fn table_type(&self, name: &str) -> Result<Option<TableType>> {
-        if name == "extrinsics" {
-            return Ok(Some(TableType::View));
-        }
-        self.fixed.table_type(name).await
-    }
-
-    fn table_exist(&self, name: &str) -> bool {
-        name == "extrinsics" || self.fixed.table_exist(name)
-    }
-
-    fn register_table(
-        &self,
-        name: String,
-        table: Arc<dyn TableProvider>,
-    ) -> Result<Option<Arc<dyn TableProvider>>> {
-        if name == "extrinsics" {
-            return Err(DataFusionError::Execution(format!("The table {name} already exists")));
-        }
-        self.fixed.register_table(name, table)
-    }
-
-    fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        self.fixed.deregister_table(name)
-    }
 }
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.
@@ -438,19 +369,18 @@ pub(crate) fn declare(
     {
         let _ = fixed.register_table(String::from(name), Arc::new(EmptyTable::new(fields)))?;
     }
+    let body = table::extrinsics(table::empty(table::views(&tables.extrinsic.1))?)?;
+    let fields = block::time::fields(&body.schema());
+    let _ = fixed.register_table(
+        String::from("extrinsics"),
+        Arc::new(ViewTable::new(table::empty(fields)?, None)),
+    )?;
     let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
     let code = if tables.code.is_some() { Some(tables.code()?) } else { None };
     let source = Arc::new(CatalogSource {
         store: Arc::clone(&tables.store),
-        metadata: code.map(|code| code.metadata.clone()),
         declared_at: tables.head.header().number,
     });
-    let fixed = FixedSchema {
-        fixed,
-        source: Arc::clone(&source),
-        body: Arc::clone(&tables.extrinsic.1),
-        extrinsics: parking_lot::Mutex::default(),
-    };
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
     let reserved =
@@ -881,13 +811,8 @@ impl Statement {
         signer: Option<&ScalarValue>,
     ) -> Result<ViewTable> {
         let entry = Entry::Extrinsics;
-        let outcomes = crate::outcome::Requested::read(columns);
         if blocks.is_empty() {
             let fields = table::views(&self.tables.extrinsic.1);
-            let fields = match outcomes {
-                Some(outcomes) => outcomes.empty(&fields),
-                None => fields,
-            };
             return table::extrinsics(table::empty(fields)?);
         }
         let visible = *blocks.start()..=(*blocks.end()).min(self.tables.head.header().number);
@@ -899,7 +824,7 @@ impl Statement {
             captured.kept(&entry, visible).map_err(external("extrinsics"))?
         };
         availability::require_kept(&held, &blocks).map_err(external("extrinsics"))?;
-        let (aligned, postings) = if signer.is_some()
+        let (relation, postings) = if signer.is_some()
             || reads_body_layout(columns)
             || columns.alias_count() > FIXED_COLUMNS
         {
@@ -919,17 +844,9 @@ impl Statement {
                 }
                 None => Vec::new(),
             };
-            (Some(Arc::new(aligned)), postings)
+            (history::Relation::AlignedBodies(Arc::new(aligned)), postings)
         } else {
-            (None, Vec::new())
-        };
-        let relation = match (aligned, outcomes) {
-            (aligned, Some(outcomes)) => history::Relation::Outcomes {
-                aligned,
-                plan: Arc::new(crate::outcome::Plan::new(self, blocks.clone(), &outcomes)?),
-            },
-            (Some(aligned), None) => history::Relation::AlignedBodies(aligned),
-            (None, None) => history::Relation::BodyPositions,
+            (history::Relation::BodyPositions, Vec::new())
         };
         let first = *blocks.start();
         let plan = history::read(self, &entry, blocks.clone(), first, &relation, None, postings)?.1;
@@ -1220,16 +1137,10 @@ impl Statement {
 }
 
 fn collect_lookups(call: &Call, blocks: &RangeInclusive<u32>, lookups: &mut Vec<LookupSource>) {
-    let outcome = matches!(
+    if matches!(
         call,
-        Call::Extrinsics { blocks: _, columns, signer: _ } if crate::outcome::used(columns)
-    );
-    if outcome
-        || matches!(
-            call,
-            Call::Events(_) | Call::Lookup { events: Some(_), entry: _, value: _, blocks: _ }
-        )
-    {
+        Call::Events(_) | Call::Lookup { events: Some(_), entry: _, value: _, blocks: _ }
+    ) {
         lookups.push(LookupSource::Events(blocks.clone()));
     }
     if let Call::Extrinsics { blocks: _, columns: _, signer: Some(_) } = call {

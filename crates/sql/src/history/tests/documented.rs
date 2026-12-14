@@ -314,8 +314,9 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let last = head.header().number;
     let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
-    let wide =
-        format!("SELECT block, index, call.name AS name, success {body} ORDER BY block, index");
+    let wide = format!(
+        "SELECT block, index, call.name AS name, call.pallet AS pallet {body} ORDER BY block, index"
+    );
     let events = format!(
         "SELECT block, index, event.name AS name FROM events WHERE block BETWEEN {first} AND {last} ORDER BY block, index"
     );
@@ -348,7 +349,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         }
     }
     let descending = format!(
-        "SELECT block, index, call.name AS name, success {body} ORDER BY block DESC, index DESC LIMIT 4 OFFSET 2"
+        "SELECT block, index, call.name AS name, call.pallet AS pallet {body} ORDER BY block DESC, index DESC LIMIT 4 OFFSET 2"
     );
     let (limited, _) = answer(&session, &descending).await;
     assert_eq!(limited, ordered.into_iter().rev().skip(2).take(4).collect::<Vec<_>>());

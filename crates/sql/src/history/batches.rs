@@ -1,15 +1,16 @@
-use crate::history::decode::{self, Emptiness};
-use crate::history::native::{self, Counters};
-use crate::history::{self, HistoryTable, Input, Read, Scan};
-use arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
-use arrow::datatypes::SchemaRef;
 use core::num::NonZeroUsize;
+use std::sync::Arc;
+
+use arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::file::{Row, Storage, Version};
 use shukuzo_store::import::Direction;
-use std::sync::Arc;
+
+use crate::history::decode::{self, Emptiness};
+use crate::history::native::{self, Counters};
+use crate::history::{self, HistoryTable, Input, Read, Scan};
 
 struct Projection {
     source: Arc<HistoryTable>,
@@ -20,7 +21,6 @@ struct Projection {
     active: Arc<dyn Fn() -> bool + Send + Sync>,
     batch_size: NonZeroUsize,
     remaining: Option<usize>,
-    fields: SchemaRef,
     reverse: Direction,
     next_input: usize,
     rows: Option<native::Source>,
@@ -36,7 +36,7 @@ fn unwritten(batch: RecordBatch) -> Result<RecordBatch> {
     // reason: a batch holds one column for each field of its schema.
     for (column, field) in columns.iter_mut().zip(schema.fields()) {
         if matches!(field.name().as_str(), "block" | "hashed") {
-            *column = new_null_array(field.data_type(), rows);
+            *column = arrow::array::new_null_array(field.data_type(), rows);
         }
     }
     let options = RecordBatchOptions::new().with_row_count(Some(rows));
@@ -108,7 +108,7 @@ impl Projection {
             entry,
             input.typed.as_deref(),
             decode::Decoding {
-                fields: &self.fields,
+                fields: &self.source.schema,
                 value_paths: self.source.selection.as_ref().map(|selection| &selection.programs),
                 decoded: self.output.split(0),
                 batch_size: bound,
@@ -160,7 +160,6 @@ impl Projection {
         rows: &mut native::FileRows,
         source: &HistoryTable,
         scan: Option<&Scan>,
-        fields: &SchemaRef,
         bound: NonZeroUsize,
         output: &mut Charge,
     ) -> Result<Option<decode::Batches>> {
@@ -178,7 +177,7 @@ impl Projection {
         };
         let excluded = scan.is_some_and(|scan| scan.exclude_empty);
         let empty = if excluded { Emptiness::Excluded } else { Emptiness::Kept };
-        let limit = shukuzo_store::schema::batch_rows(fields);
+        let limit = shukuzo_store::schema::batch_rows(&source.schema);
         let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
         rows.visit(bound.min(limit), |versions| {
             decode::versions(
@@ -186,7 +185,7 @@ impl Projection {
                 entry,
                 input.typed.as_deref(),
                 decode::Decoding {
-                    fields,
+                    fields: &source.schema,
                     value_paths: source.selection.as_ref().map(|selection| &selection.programs),
                     decoded: output.split(0),
                     batch_size: bound,
@@ -202,7 +201,6 @@ impl Projection {
     fn indexed(
         rows: &mut native::IndexedRows,
         source: &HistoryTable,
-        fields: &SchemaRef,
         bound: NonZeroUsize,
         output: &mut Charge,
     ) -> Result<Option<decode::Batches>> {
@@ -214,12 +212,12 @@ impl Projection {
             .is_some_and(|typed| typed.columns.as_ref().is_some_and(|columns| columns.is_empty()))
         {
             let count = rows.count(bound);
-            return Ok(count.map(|count| decode::counted(count, Arc::clone(fields), bound)));
+            return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
         let mut raw = output.split(0);
         let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
         let decoding = decode::Decoding {
-            fields,
+            fields: &source.schema,
             value_paths: source.selection.as_ref().map(|selection| &selection.programs),
             decoded: output.split(0),
             batch_size: bound,
@@ -270,28 +268,26 @@ impl Projection {
             }
             match &mut self.rows {
                 Some(native::Source::File(rows))
-                    if rows.countable() && self.fields.fields().is_empty() =>
+                    if rows.countable() && self.source.schema.fields().is_empty() =>
                 {
                     if let Some(count) = rows.count_versions(bound)? {
                         self.decoder =
-                            Some(decode::counted(count, Arc::clone(&self.fields), bound));
+                            Some(decode::counted(count, Arc::clone(&self.source.schema), bound));
                         continue;
                     }
                 }
                 Some(native::Source::File(rows)) => {
                     let scan = self.scan.as_ref();
-                    let (source, fields) = (&self.source, &self.fields);
                     if let Some(batches) =
-                        Self::file(rows, source, scan, fields, bound, &mut self.output)?
+                        Self::file(rows, &self.source, scan, bound, &mut self.output)?
                     {
                         self.decoder = Some(batches);
                         continue;
                     }
                 }
                 Some(native::Source::Indexed(rows)) => {
-                    let (source, fields) = (&self.source, &self.fields);
                     if let Some(batches) =
-                        Self::indexed(rows, source, fields, bound, &mut self.output)?
+                        Self::indexed(rows, &self.source, bound, &mut self.output)?
                     {
                         self.decoder = Some(batches);
                         continue;
@@ -331,16 +327,6 @@ pub(crate) fn batches(
     let configured = NonZeroUsize::new(context.session_config().batch_size());
     let Some(batch_size) = configured else { return Err(empty_batch_size()) };
     let remaining = scan.as_ref().and_then(|scan| scan.fetch);
-    let fields = match &scan {
-        Some(scan) => {
-            let schema = match &scan.outcomes {
-                Some(outcomes) => outcomes.body(),
-                None => scan.properties.eq_properties.schema(),
-            };
-            Arc::clone(schema)
-        }
-        None => Arc::clone(&source.schema),
-    };
     let reverse = scan.as_ref().map(|scan| scan.reverse).unwrap_or(Direction::Forward);
     Ok(Projection {
         source,
@@ -351,7 +337,6 @@ pub(crate) fn batches(
         active,
         batch_size,
         remaining,
-        fields,
         reverse,
         next_input: 0,
         rows: None,

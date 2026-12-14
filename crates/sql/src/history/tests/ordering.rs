@@ -48,7 +48,6 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         SortOptions { descending: true, nulls_first: false },
     )];
     let ordered = history::HistoryTable {
-        outcomes: None,
         inputs: vec![input(4093..=4094), input(4095..=4095)],
         schema: Arc::clone(&schema),
         selection: None,
@@ -64,7 +63,6 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         shukuzo_store::import::Direction::Reverse
     );
     let overlap = history::HistoryTable {
-        outcomes: None,
         inputs: vec![input(4093..=4095), input(4094..=4095)],
         schema,
         selection: None,

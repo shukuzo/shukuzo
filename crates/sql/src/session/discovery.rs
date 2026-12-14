@@ -37,7 +37,7 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "extrinsics",
-        "One row per extrinsic: block, timestamp, index, preamble, address, signature, call, extensions, signed_account, success, error, fee and tip. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
+        "One row per extrinsic: block, timestamp, index, preamble, address, signature, call, extensions and signed_account. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
     ),
     (
         "runtime_history",

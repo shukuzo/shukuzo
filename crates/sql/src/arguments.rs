@@ -290,19 +290,6 @@ impl Columns {
         })
     }
 
-    pub(crate) fn root_paths(&self, column: &str) -> Vec<Vec<String>> {
-        let Some(paths) = &self.paths else { return Vec::new() };
-        let mut selected = Vec::new();
-        for path in paths {
-            if let Some((name, members)) = path.split_first()
-                && name == column
-            {
-                selected.push(Vec::from(members));
-            }
-        }
-        selected
-    }
-
     pub(crate) const fn alias_count(&self) -> usize {
         self.aliases.len()
     }
@@ -364,7 +351,7 @@ impl Columns {
     }
 }
 
-pub(crate) const EXTRINSIC_COLUMNS: [&str; 13] = [
+const EXTRINSIC_COLUMNS: [&str; 9] = [
     "block",
     "timestamp",
     "index",
@@ -374,10 +361,6 @@ pub(crate) const EXTRINSIC_COLUMNS: [&str; 13] = [
     "call",
     "extensions",
     "signed_account",
-    "success",
-    "error",
-    "fee",
-    "tip",
 ];
 
 fn source_path(

@@ -31,12 +31,12 @@ pub(crate) struct Record<'record> {
 }
 
 /// One checked event encoding and its application position.
-pub(crate) struct Encoded<'record> {
-    pub extrinsic_index: Option<u32>,
-    pub encoded: &'record [u8],
-    pub payload: &'record [u8],
-    pub phase: u8,
-    pub topics: &'record [u8],
+struct Encoded<'record> {
+    extrinsic_index: Option<u32>,
+    encoded: &'record [u8],
+    payload: &'record [u8],
+    phase: u8,
+    topics: &'record [u8],
 }
 
 /// One event an index posting names in its block: its position and its pallet and variant
@@ -54,9 +54,6 @@ pub(crate) struct Reader {
     _allocation: Charge,
 }
 
-const WRAPPER_WORDS: usize = 4;
-const WORD_BITS: usize = 64;
-
 pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
     identity: [u8; IDENTITY_LEN],
@@ -65,7 +62,6 @@ pub(crate) struct Run {
     topics: u32,
     phase: u32,
     source: Entry,
-    wrappers: [u64; WRAPPER_WORDS],
     scan: Program,
 }
 
@@ -76,7 +72,6 @@ const _: () = assert!(
             + size_of::<Arc<Storage>>()
             + size_of::<Entry>()
             + size_of::<Program>()
-            + size_of::<[u64; WRAPPER_WORDS]>()
             + 4 * size_of::<u32>(),
     "an event run keeps its source, compilation and three portable type IDs",
 );
@@ -140,11 +135,6 @@ impl Reader {
         Ok(Self { history, runs, _allocation: allocation })
     }
 
-    /// Declarations are exposed without loading event records.
-    pub(crate) fn declarations(&self) -> impl Iterator<Item = (u32, &[u8; IDENTITY_LEN], u32)> {
-        self.runs.iter().map(|run| (*run.blocks.start(), &run.identity, run.outer))
-    }
-
     pub(crate) fn runs(&self) -> &[Run] {
         &self.runs
     }
@@ -191,21 +181,6 @@ impl Reader {
             Some((_, witness)) => Err(mismatch(block, witness.index)),
             None => Ok(()),
         }
-    }
-
-    /// Visits checked event encodings without looking up names or payload fields.
-    pub(crate) fn visit_encoded(
-        &self,
-        block: u32,
-        charge: &mut Charge,
-        mut each: impl FnMut(Encoded<'_>, &mut Charge) -> Result<()>,
-    ) -> Result<()> {
-        self.pass(block, None, charge, |run, index, encoded, charge| {
-            run.check_wrapper(&encoded)
-                .map_err(at_record(block, index))
-                .and_then(|()| each(encoded, charge))
-                .map(|()| true)
-        })
     }
 
     /// Walks the events of `block` in order while `each` asks for the next. A walk reads a block
@@ -289,18 +264,7 @@ impl Run {
         work.grow(12 * (size_of::<u32>() + 2 * size_of::<usize>()))?;
         let scan = Program::scanner_item(types, 0, &BTreeSet::from([outer, topics]), &mut work)?;
         charge.absorb(work.split(scan.retained_bytes()));
-        let wrappers = wrappers(types.registry(), outer);
-        Ok(Self {
-            blocks,
-            identity: *identity,
-            storage,
-            outer,
-            topics,
-            phase,
-            source,
-            wrappers,
-            scan,
-        })
+        Ok(Self { blocks, identity: *identity, storage, outer, topics, phase, source, scan })
     }
 
     fn encoded<'record>(
@@ -333,16 +297,6 @@ impl Run {
         let payload = encoded.get(2..).ok_or(StoreError::UnsupportedEventShape)?;
         let topics = bytes.get(topics.range().clone()).ok_or(StoreError::UnsupportedEventShape)?;
         Ok(Encoded { extrinsic_index, encoded, payload, phase, topics })
-    }
-
-    fn check_wrapper(&self, encoded: &Encoded<'_>) -> Result<(), StoreError> {
-        let [pallet, _] = encoded.encoded.first_chunk().expect("encoded events keep two tags");
-        let (slot, bit) = wrapper_bit(*pallet);
-        if self.wrappers.get(slot).is_some_and(|word| word & bit != 0) {
-            Ok(())
-        } else {
-            Err(StoreError::UnsupportedEventShape)
-        }
     }
 
     fn describe<'record>(
@@ -387,37 +341,6 @@ impl Run {
     pub(crate) fn phase_name(&self, index: u8) -> Result<&str, StoreError> {
         Ok(&variant(self.storage.types().registry(), self.phase, index)?.name)
     }
-}
-
-/// Arms whose payload is an event enum. The checked walker has validated its chosen arm.
-fn wrappers(registry: &PortableRegistry, outer: u32) -> [u64; WRAPPER_WORDS] {
-    let mut allowed = [0_u64; WRAPPER_WORDS];
-    let Some(TypeDef::Variant(declaration)) = registry.resolve(outer).map(|item| &item.type_def)
-    else {
-        return allowed;
-    };
-    let mut observed = [0_u64; WRAPPER_WORDS];
-    for pallet in &declaration.variants {
-        let (index, bit) = wrapper_bit(pallet.index);
-        let slot = observed.get_mut(index).expect("a tag is eight bits");
-        let first = *slot & bit == 0;
-        *slot |= bit;
-        let [wrapped] = pallet.fields.as_slice() else { continue };
-        if first
-            && registry
-                .resolve(wrapped.ty.id)
-                .is_some_and(|ty| matches!(ty.type_def, TypeDef::Variant(_)))
-        {
-            *allowed.get_mut(index).expect("a tag is eight bits") |= bit;
-        }
-    }
-    allowed
-}
-
-fn wrapper_bit(tag: u8) -> (usize, u64) {
-    let index = usize::from(tag) / WORD_BITS;
-    let bit = 1_u64.unbounded_shl(u32::from(tag) % u64::BITS);
-    (index, bit)
 }
 
 fn variant(

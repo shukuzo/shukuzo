@@ -94,7 +94,6 @@ mod history;
 mod index;
 mod lookup;
 mod order;
-mod outcome;
 mod preparation;
 mod probe;
 mod relation;
