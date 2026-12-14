@@ -1,28 +1,23 @@
 //! The SDK's own JSON-RPC server (`sc_rpc_server::start_server`) and the node's server over the
-//! same method handlers and store, sent the same bytes over raw sockets: HTTP answers compare by
-//! status, the named headers and the body's bytes; WebSocket sessions compare by the server's frames in
-//! order. Subscription ids come from one `Sequence` per server, so both hand out the same ids.
+//! same store, sent the same bytes over raw sockets. HTTP answers compare by status, the named
+//! headers and the body's bytes. WebSocket sessions compare by the server's frames in order.
+//! Subscription ids come from one `Sequence` per server, so both hand out the same ids.
 
 #[path = "../../../../node/src/rpc/server/tests/wire.rs"]
-#[expect(
-    dead_code,
-    reason = "These comparisons replace the shared connection and exchange with calls bounded by one deadline."
-)]
 mod wire;
 
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Instant;
 
 use jsonrpsee::core::traits::IdProvider;
 use jsonrpsee::types::SubscriptionId;
 use sc_client_api::Finalizer as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_server::RpcEndpoint;
+use sc_rpc_spec_v2::chain_head::{ChainHead, ChainHeadApiServer as _, ChainHeadConfig};
 use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
@@ -82,7 +77,7 @@ const ABSENT: &[u8] = b"absent";
 const LARGE: &[u8] = b"large";
 const PREFIX: &[u8] = b"pk";
 
-/// A node over a finalized generated chain and the SDK's server over the node's own module.
+/// A node and the SDK's server over the same finalized generated chain.
 struct Pair {
     node: Node,
     sdk: sc_rpc_server::Server,
@@ -187,9 +182,21 @@ fn endpoint(rpc: &sc_service::config::RpcConfiguration) -> RpcEndpoint {
     }
 }
 
-/// The SDK's own server on `endpoint` over `node`'s method handlers.
+/// The SDK's own server on `endpoint` with its own chainHead subscriptions.
 async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
     let mut rpc_api = (*node.rpc.handle()).clone();
+    // Cloned handlers share a follow map keyed only by id, and both servers issue the same ids.
+    let chain_head = ChainHead::new(
+        Arc::clone(&node.client),
+        Arc::clone(&node.store),
+        Arc::new(node.tasks.lock().spawn_handle()),
+        ChainHeadConfig::default(),
+    )
+    .into_rpc();
+    for name in chain_head.method_names() {
+        assert!(rpc_api.remove_method(name).is_some(), "{name}");
+    }
+    rpc_api.merge(chain_head).unwrap();
     // reason: the SDK server installs discovery itself, and Aura assemblies omit BABE.
     assert!(rpc_api.remove_method("rpc_methods").is_some());
     if matches!(
@@ -212,77 +219,6 @@ async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
 /// `bytes` as a `0x` hex string.
 fn hex(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
-}
-
-/// A connection to `address`, with the socket's connect, read and write waits bounded.
-fn connect(address: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect_timeout(&address, wait::ANSWER).unwrap();
-    stream.set_nodelay(true).unwrap();
-    stream.set_read_timeout(Some(wait::ANSWER)).unwrap();
-    stream.set_write_timeout(Some(wait::ANSWER)).unwrap();
-    stream
-}
-
-#[expect(clippy::disallowed_methods, reason = "the raw RPC waits own their deadline clock")]
-fn deadline() -> Instant {
-    Instant::now() + wait::ANSWER
-}
-
-#[expect(clippy::disallowed_methods, reason = "the raw RPC waits own their deadline clock")]
-fn remaining(deadline: Instant) -> Duration {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .expect("raw RPC exchange exceeded its deadline")
-}
-
-/// Takes the result of bounding a socket's next wait. macOS refuses a socket option with
-/// `EINVAL` once both directions of the connection are shut, where a read or write no longer waits.
-fn bound(set: std::io::Result<()>) {
-    if let Err(error) = set {
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-    }
-}
-
-/// What the server at `address` writes when `pieces` are written in turn, `pause` apart, read
-/// until `done` holds of what arrived or the server closes.
-fn exchange<F: Fn(&Answer) -> bool>(
-    address: SocketAddr,
-    pieces: &[&[u8]],
-    pause: Duration,
-    done: F,
-) -> Answer {
-    let deadline = deadline();
-    let mut stream = connect(address);
-    for (index, piece) in pieces.iter().enumerate() {
-        if index > 0 {
-            let (_gate, wait) = std::sync::mpsc::channel::<()>();
-            assert_eq!(wait.recv_timeout(pause), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
-        }
-        bound(stream.set_write_timeout(Some(remaining(deadline))));
-        // reason: a server that refuses early may close before the client wrote everything.
-        if stream.write_all(&wire::hosted(piece, &address)).is_err() {
-            break;
-        }
-    }
-    let mut received = Vec::new();
-    let mut chunk = [0_u8; 1 << 14];
-    loop {
-        let answer = wire::parse(&received, Connection::Open);
-        if done(&answer) {
-            return answer;
-        }
-        bound(stream.set_read_timeout(Some(remaining(deadline))));
-        match stream.read(&mut chunk) {
-            Ok(0) => return wire::parse(&received, Connection::Closed),
-            Ok(read) => received.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                return wire::parse(&received, Connection::Closed);
-            }
-            Err(error) => panic!("{address}: {error} after {}", String::from_utf8_lossy(&received)),
-        }
-    }
 }
 
 /// The block and state reads at each point the served chain reaches: its oldest block (genesis), a
@@ -808,33 +744,35 @@ fn ws_sessions(hashes: &[sp_core::H256]) -> Vec<(String, Vec<Step>)> {
 /// The server's frames in one session of `steps` on `address`, the handshake's response first,
 /// then the frames after the client's close.
 fn session(address: SocketAddr, steps: &[Step]) -> Answer {
-    let deadline = deadline();
-    let mut stream = connect(address);
-    let write = |stream: &mut TcpStream, bytes: &[u8]| {
-        bound(stream.set_write_timeout(Some(remaining(deadline))));
-        stream.write_all(bytes).unwrap();
-    };
-    write(&mut stream, &wire::hosted(wire::UPGRADE.as_bytes(), &address));
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream.write_all(&wire::hosted(wire::UPGRADE.as_bytes(), &address)).unwrap();
     let mut received = Vec::new();
     let mut chunk = [0_u8; 1 << 14];
-    let mut read = |stream: &mut TcpStream, received: &mut Vec<u8>| {
-        bound(stream.set_read_timeout(Some(remaining(deadline))));
-        match stream.read(&mut chunk) {
-            Ok(0) => false,
-            Ok(read) => {
-                received.extend_from_slice(&chunk[..read]);
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => true,
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
-            Err(error) => {
-                panic!("{address}: {error} after {:?}", wire::parse(received, Connection::Open))
-            }
+    let mut read = |stream: &mut TcpStream, received: &mut Vec<u8>| match stream.read(&mut chunk) {
+        Ok(0) => false,
+        Ok(read) => {
+            received.extend_from_slice(&chunk[..read]);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => true,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => false,
+        Err(error) => {
+            panic!("{address}: {error} after {:?}", wire::parse(received, Connection::Open))
         }
     };
-    while wire::parse(&received, Connection::Open).responses.is_empty() {
+    while !wire::parse(&received, Connection::Open).has_responses() {
         assert!(read(&mut stream, &mut received), "{address}: no upgrade");
     }
+    let mut next = |stream: &mut TcpStream, received: &mut Vec<u8>, seen: usize| {
+        while wire::parse(received, Connection::Open).frame_count() < seen {
+            assert!(
+                read(stream, received),
+                "{address}: closed waiting for frame {seen}: {:?}",
+                wire::parse(received, Connection::Closed)
+            );
+        }
+    };
     let mut seen = 0;
     let mut paired = Vec::new();
     let mut refused = Vec::new();
@@ -845,16 +783,10 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
                     .iter()
                     .flat_map(|text| wire::frame(Fin::Final, 0x1, text.as_bytes()))
                     .collect::<Vec<_>>();
-                write(&mut stream, &frames);
+                stream.write_all(&frames).unwrap();
                 paired.push(seen..seen + texts.len());
                 seen += texts.len();
-                while wire::parse(&received, Connection::Open).frames.len() < seen {
-                    assert!(
-                        read(&mut stream, &mut received),
-                        "{address}: closed waiting for frame {seen}: {:?}",
-                        wire::parse(&received, Connection::Closed)
-                    );
-                }
+                next(&mut stream, &mut received, seen);
             }
             Step::Text(text) => {
                 let mut text = text.clone();
@@ -873,19 +805,13 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
                         .to_owned();
                     text.replace_range(start..=end, &result);
                 }
-                write(&mut stream, &wire::frame(Fin::Final, 0x1, text.as_bytes()));
+                stream.write_all(&wire::frame(Fin::Final, 0x1, text.as_bytes())).unwrap();
             }
-            Step::Raw(bytes) => write(&mut stream, bytes),
+            Step::Raw(bytes) => stream.write_all(bytes).unwrap(),
             Step::Subscribe(text) => loop {
-                write(&mut stream, &wire::frame(Fin::Final, 0x1, text.as_bytes()));
+                stream.write_all(&wire::frame(Fin::Final, 0x1, text.as_bytes())).unwrap();
                 seen += 1;
-                while wire::parse(&received, Connection::Open).frames.len() < seen {
-                    assert!(
-                        read(&mut stream, &mut received),
-                        "{address}: closed waiting for frame {seen}: {:?}",
-                        wire::parse(&received, Connection::Closed)
-                    );
-                }
+                next(&mut stream, &mut received, seen);
                 let answer: Value = serde_json::from_slice(
                     &wire::parse(&received, Connection::Open).frames[seen - 1].payload,
                 )
@@ -897,17 +823,11 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
             },
             Step::Next(count) => {
                 seen += count;
-                while wire::parse(&received, Connection::Open).frames.len() < seen {
-                    assert!(
-                        read(&mut stream, &mut received),
-                        "{address}: closed waiting for frame {seen}: {:?}",
-                        wire::parse(&received, Connection::Closed)
-                    );
-                }
+                next(&mut stream, &mut received, seen);
             }
         }
     }
-    write(&mut stream, &wire::frame(Fin::Final, 0x8, &1000_u16.to_be_bytes()));
+    stream.write_all(&wire::frame(Fin::Final, 0x8, &1000_u16.to_be_bytes())).unwrap();
     while read(&mut stream, &mut received) {}
     let mut answer = wire::parse(&received, Connection::Closed);
     for range in paired {
@@ -942,14 +862,14 @@ fn differences(
                     String::from_utf8_lossy(piece).replace("{port}", &port).into_bytes()
                 })
                 .collect::<Vec<_>>();
-            exchange(
-                address,
+            wire::exchange(
+                &address,
                 &pieces.iter().map(Vec::as_slice).collect::<Vec<_>>(),
                 wire::PAUSE,
                 wire::closed,
             )
         });
-        assert!(!sdk.responses.is_empty(), "{name}: the SDK's server answered nothing: {sdk:?}");
+        assert!(sdk.has_responses(), "{name}: the SDK's server answered nothing: {sdk:?}");
         if sdk != node {
             eprintln!("HTTP {name}:\n  sdk  {sdk:?}\n  node {node:?}");
             differ.push(format!("HTTP {name}"));
@@ -957,7 +877,7 @@ fn differences(
     }
     for (name, steps) in ws {
         let [sdk, node] = pair.servers().map(|(_, address)| session(address, steps));
-        assert_eq!(sdk.responses[0].status, 101, "{name}: {sdk:?}");
+        assert_eq!(sdk.first_status(), 101, "{name}: {sdk:?}");
         if sdk != node {
             eprintln!("WebSocket {name}:\n  sdk  {sdk:?}\n  node {node:?}");
             differ.push(format!("WebSocket {name}"));
@@ -966,8 +886,8 @@ fn differences(
     differ
 }
 
-/// The node's server answers every case as the SDK's own server answers it over the same module
-/// and store: each block and state read at each point the chain reaches, over HTTP and WebSocket;
+/// The node's server answers every case as the SDK's own server answers it over the same store:
+/// each block and state read at each point the chain reaches, over HTTP and WebSocket;
 /// malformed and invalid requests, every id form, notifications and batches; oversized requests
 /// and responses; subscriptions, their limit and a chainHead operation; CORS, Host, health,
 /// HTTP/1.0, `Expect`, chunked bodies, pipelining, fragmentation, ping and close.
@@ -1033,7 +953,7 @@ async fn node_server_answers_as_the_sdk_server() {
         };
         for (name, pieces) in http.iter().filter(|(name, _)| name.contains('@')) {
             let pieces = pieces.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let answer = exchange(pair.servers()[0].1, &pieces, wire::PAUSE, wire::closed);
+            let answer = wire::exchange(&pair.servers()[0].1, &pieces, wire::PAUSE, wire::closed);
             let body: Value = serde_json::from_slice(&answer.responses[0].body).unwrap();
             assert!(body.get("result").is_some(), "{name}: {body}");
         }
@@ -1097,7 +1017,7 @@ const WARPED: u32 = 8;
 impl Pair {
     /// A node warp-synced to block `WARPED`, whose state holds `FIRST`, with every block below it
     /// backfilled as SDK backfill keeps it (header, body and justification) and none executed,
-    /// and the SDK's server over its module: the blocks that exist below the warp target before
+    /// and the SDK's server over its store: the blocks that exist below the warp target before
     /// execution reaches them.
     async fn warped(path: &std::path::Path) -> Self {
         let document = rpc::document(rpc::genesis());

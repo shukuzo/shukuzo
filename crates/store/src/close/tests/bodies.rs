@@ -52,19 +52,12 @@ fn encoded(
 /// A committed native test block; recorded inputs keep their original headers.
 fn stored(rows: &[(Header, Vec<u8>)], chain: crate::chain::Request) -> (Scratch, Arc<Store>) {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let write = store.core().db.begin_write().unwrap();
     {
         let mut table = write.open_table(BLOCKS).unwrap();

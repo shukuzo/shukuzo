@@ -259,7 +259,6 @@ impl Drop for Open {
 
 /// One accepted connection's socket and buffers, and what it answers from.
 pub(crate) struct Connection {
-    pub stream: TcpStream,
     pub read: Buffer,
     pub out: Output,
     pub endpoint: Arc<Endpoint>,
@@ -272,6 +271,8 @@ pub(crate) struct Connection {
     pub parking: Parking,
     /// The socket's places, taken at accept, and its first-request deadline.
     pub socket: crate::sockets::Socket,
+    /// Dropped after `socket`, so its place is free before the peer sees EOF.
+    pub stream: TcpStream,
     pub _open: Open,
 }
 

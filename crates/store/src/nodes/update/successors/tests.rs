@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use hash_db::HashDB as _;
 use sp_trie::{LayoutV1, PrefixedMemoryDB, Trie as _, TrieConfiguration as _, TrieDBBuilder};
@@ -7,18 +7,16 @@ use super::{BlakeTwo256, H256, Prefix, Successors};
 
 #[test]
 fn sorted_seeks_reuse_the_decoded_trail_and_match_the_sdk() {
-    let rows = (0..=17_u8)
-        .flat_map(|slot| {
-            [
-                (vec![slot, 0x12], vec![3; 33]),
-                (vec![slot, 0x12, 0xAB], vec![1; 35]),
-                (vec![slot, 0x12, 0xB0], vec![2; 3]),
-                (vec![slot, 0x12, 0xC0, 0x01], vec![4; 6]),
-            ]
-        })
-        .collect::<BTreeMap<_, _>>();
+    let rows = (0..=17_u8).flat_map(|slot| {
+        [
+            (vec![slot, 0x12], vec![3; 33]),
+            (vec![slot, 0x12, 0xAB], vec![1; 35]),
+            (vec![slot, 0x12, 0xB0], vec![2; 3]),
+            (vec![slot, 0x12, 0xC0, 0x01], vec![4; 6]),
+        ]
+    });
     let mut nodes = PrefixedMemoryDB::<BlakeTwo256>::default();
-    let root = LayoutV1::<BlakeTwo256>::trie_build(&mut nodes, &rows);
+    let root = LayoutV1::<BlakeTwo256>::trie_build(&mut nodes, rows);
     let reads = parking_lot::Mutex::new(BTreeSet::new());
     let read = |hash: &H256, prefix: Prefix<'_>| {
         assert!(reads.lock().insert((*hash, prefix.0.to_vec(), prefix.1)));

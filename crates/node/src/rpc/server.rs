@@ -457,7 +457,7 @@ pub(crate) fn start(
         addresses.push(item.address);
         let maximum = widen(item.endpoint.max_connections);
         let sockets = crate::sockets::Sockets::new(maximum, first_request);
-        serve_endpoint(store, runtime, &methods, &threads, &stopping, item, sockets)?;
+        serve_endpoint(store, &shared, &methods, &threads, &stopping, item, sockets)?;
     }
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
 }
@@ -540,7 +540,7 @@ fn spawn_threads(
 )]
 fn serve_endpoint(
     store: &Weak<shukuzo_store::Store>,
-    runtime: &tokio::runtime::Handle,
+    shared: &Shared,
     methods: &Arc<Methods>,
     threads: &Arc<[Thread]>,
     stopping: &watch::Receiver<bool>,
@@ -577,10 +577,17 @@ fn serve_endpoint(
         clippy::disallowed_types,
         reason = "the supervised endpoints must not keep the store alive past its owner"
     )]
-    drop(runtime.spawn(crate::service::supervised(
+    drop(shared.node.spawn(crate::service::supervised(
         Weak::clone(store),
         "json-rpc",
-        accept(listener, endpoint, Arc::downgrade(methods), Arc::clone(threads), stopping.clone()),
+        accept(
+            listener,
+            endpoint,
+            Arc::downgrade(methods),
+            Arc::clone(threads),
+            shared.metrics.clone(),
+            stopping.clone(),
+        ),
     )));
     Ok(())
 }
@@ -615,6 +622,7 @@ async fn accept(
     endpoint: Arc<Endpoint>,
     methods: Weak<Methods>,
     threads: Arc<[Thread]>,
+    metrics: Option<Arc<metrics::Metrics>>,
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::from_std(listener)?;
@@ -628,7 +636,14 @@ async fn accept(
             Some(socket) => socket,
             None => match endpoint.replace(&peer.ip(), &mut stopping).await {
                 Some(socket) => socket,
-                None => continue,
+                None => {
+                    if let Some(metrics) = &metrics
+                        && !*stopping.borrow()
+                    {
+                        metrics.connection_rejected();
+                    }
+                    continue;
+                }
             },
         };
         // reason: `start` spawns at least one serving thread; the open counts only balance load,
@@ -674,7 +689,6 @@ fn serve(
             accepted.stream.set_nodelay(true).unwrap_or(());
             drop(tokio::task::spawn_local(
                 connection::Connection {
-                    stream: accepted.stream,
                     read: input::Buffer::default(),
                     out: connection::Output::default(),
                     endpoint: accepted.endpoint,
@@ -685,6 +699,7 @@ fn serve(
                     last: framing::Last::default(),
                     parking: idle::Parking::default(),
                     socket: accepted.socket,
+                    stream: accepted.stream,
                     _open: accepted.open,
                 }
                 .serve(),

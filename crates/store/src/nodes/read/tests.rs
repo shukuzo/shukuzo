@@ -1,15 +1,15 @@
 use core::iter;
-use std::io::Write as _;
 
-use crate::StoreError;
-use crate::nodes::read::{self, Read};
-use crate::nodes::stored::StoredRow;
 use hash_db::EMPTY_PREFIX;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_core::merkle::testing::RawRow;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::MemoryDB;
+
+use crate::StoreError;
+use crate::nodes::read;
+use crate::nodes::stored::StoredRow;
 
 #[test]
 fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
@@ -25,16 +25,11 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
             RawRow { key: b"pcx".to_vec(), value: StorageBytes::hashed(vec![4; 64]) },
         ],
     ];
+    let stored = |RawRow { key, value }| Ok(StoredRow { key, value });
     for rows in cases {
         let mut reference = MemoryDB::<BlakeTwo256>::default();
         let root = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
-        let input =
-            rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
-                Ok(StoredRow {
-                    key: key.clone(),
-                    value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-                })
-            });
+        let input = rows.iter().cloned().map(stored);
         let (actual, root_node) = read::rebuild(&root, 0, input, None).unwrap();
         let root_node = root_node.unwrap();
         assert_eq!(actual, root);
@@ -45,13 +40,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
             if count <= 0 {
                 continue;
             }
-            let input =
-                rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
-                    Ok(StoredRow {
-                        key: key.clone(),
-                        value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-                    })
-                });
+            let input = rows.iter().cloned().map(stored);
             let actual = read::rebuild(hash, 0, input, None).unwrap().1.unwrap();
             assert_eq!(&actual, expected);
         }
@@ -64,14 +53,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
                     shukuzo_core::merkle::testing::rebuild(&mut reference, &selected).unwrap();
                 let encoded = &reference.raw(&root, EMPTY_PREFIX).unwrap().0;
                 let expected = shukuzo_core::merkle::reposition(encoded, 3).unwrap();
-                let input = selected.iter().map(
-                    |RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
-                        Ok(StoredRow {
-                            key: key.clone(),
-                            value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-                        })
-                    },
-                );
+                let input = selected.into_iter().map(stored);
                 let actual = read::rebuild(&BlakeTwo256::hash(&expected), 3, input, None)
                     .unwrap()
                     .1
@@ -130,10 +112,7 @@ fn streaming_branch_value_chain_rebuilds() {
         .collect::<Vec<_>>();
     let mut reference = MemoryDB::<BlakeTwo256>::default();
     let expected = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
-    let input =
-        rows.into_iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
-            Ok(StoredRow { key, value: StorageBytes { hashed, bytes: value } })
-        });
+    let input = rows.into_iter().map(|RawRow { key, value }| Ok(StoredRow { key, value }));
     let (actual, found) = read::rebuild(&H256::zero(), 0, input, None).unwrap();
     assert_eq!(actual, expected);
     assert!(found.is_none());
@@ -141,30 +120,22 @@ fn streaming_branch_value_chain_rebuilds() {
 
 #[test]
 fn rebuilt_value_reaches_each_consumer() {
-    use crate::nodes::SharedCache;
-
     let value = vec![7; 1024];
     let expected = BlakeTwo256::hash(&value);
+    let root =
+        BlakeTwo256::trie_root(vec![(b"k".to_vec(), value.clone())], sp_storage::StateVersion::V1);
     for cached in [false, true] {
         for requested in [false, true] {
-            let cache = SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
-            assert!(cache.get(&expected).is_none());
-            let mut read = Read {
-                output: if requested { expected } else { H256::zero() },
-                cache: if cached { Some(&cache) } else { None },
-                depth: 0,
-                found: None,
-            };
-            let bytes = value.clone();
-            let (hash, copies) = crate::tests::allocations_of(value.len(), || read.keep(bytes));
-            writeln!(
-                std::io::stdout().lock(),
-                "rebuilt_value cached={cached} requested={requested} payload_allocations={copies}"
-            )
-            .unwrap();
+            let cache =
+                crate::nodes::SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
+            let output = if requested { expected } else { H256::zero() };
+            let row = StoredRow { key: b"k".to_vec(), value: StorageBytes::hashed(value.clone()) };
+            let ((actual, found), copies) = crate::tests::allocations_of(value.len(), || {
+                read::rebuild(&output, 0, iter::once(Ok(row)), cached.then_some(&cache)).unwrap()
+            });
             assert_eq!(copies, usize::from(cached && requested));
-            assert_eq!(hash, expected);
-            assert_eq!(read.found.as_ref(), requested.then_some(&value));
+            assert_eq!(actual, root);
+            assert_eq!(found.as_ref(), requested.then_some(&value));
             assert_eq!(cache.get(&expected).as_ref(), cached.then_some(&value));
         }
     }

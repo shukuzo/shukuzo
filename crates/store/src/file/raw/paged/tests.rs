@@ -1974,6 +1974,19 @@ fn run_extents_past_their_page_are_refused() {
     let _ = model.insert(b"big".to_vec(), vec![(66, Some(StorageBytes::inline(vec![3; 100_000])))]);
     let (file, descriptor) = segment(&rows_of(&model), domain);
     assert_eq!(open(&file, &descriptor).index().part(0), Part::Runs);
+    // Page 3 follows two value pages. A third would reach back into the Runs page.
+    let value = descriptor.maxima.value;
+    for (first, end) in [(u32::MAX, value), (0, value + PAGE as u32)] {
+        let (broken, mut descriptor) = rewritten(&file, &descriptor, 3, |page| {
+            let tail = page.last_chunk_mut::<8>().unwrap();
+            tail[..4].copy_from_slice(&end.to_le_bytes());
+            tail[4..].copy_from_slice(&first.to_le_bytes());
+        });
+        descriptor.maxima.value = end;
+        let mut pages = open(&broken, &descriptor);
+        let result = pages.select(&mut Decoding::default(), b"big", 66);
+        assert!(refused(result, StoreError::MalformedPage), "first page {first}");
+    }
     // A page past the first entry's end: its header (offset 6, key length, key, flags, count,
     // end width, a 2-byte block) ends at 17, so its one value ends 983 bytes later.
     let past = 1_000_u16;

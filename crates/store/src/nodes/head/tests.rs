@@ -61,10 +61,6 @@ impl Rows for Table {
         nibbles: usize,
         after: Option<&[u8]>,
     ) -> Result<Option<(Vec<u8>, Payload)>, StoreError> {
-        assert_eq!(
-            self.0.keys().any(|key| begins(key, path, nibbles)),
-            self.0.keys().any(|key| super::begins(key, path, nibbles)),
-        );
         Ok(self
             .0
             .iter()

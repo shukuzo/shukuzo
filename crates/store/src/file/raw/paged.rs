@@ -2442,10 +2442,7 @@ impl<'file> Pages<'file> {
         let page_bytes = NonZero::new(wide(PAGE)).expect("a page holds bytes");
         let count = size(values.div_ceil(page_bytes.get()))?;
         let key = header.key_in(bytes);
-        let values_bad = first.checked_add(count) != Some(page)
-            || (first..page).any(|value| {
-                self.index.part(value) != Part::Values || self.index.owner(value) != page
-            });
+        let values_bad = first.checked_add(count) != Some(page) || self.index.owner(first) != page;
         if !tail.is_empty() || values_bad {
             return Err(StoreError::MalformedPage);
         }

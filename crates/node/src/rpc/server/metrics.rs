@@ -75,6 +75,7 @@ pub(crate) struct Metrics {
     calls_time: HistogramVec,
     calls_started: CounterVec<U64>,
     calls_finished: CounterVec<U64>,
+    connections_rejected: Counter<U64>,
     sessions_opened: Counter<U64>,
     sessions_closed: Counter<U64>,
     sessions_time: HistogramVec,
@@ -196,6 +197,13 @@ impl Metrics {
                 )?,
                 registry,
             )?,
+            connections_rejected: register(
+                Counter::new(
+                    "substrate_rpc_connections_rejected",
+                    "Number of RPC connections rejected at the connection limit with no idle connection to replace",
+                )?,
+                registry,
+            )?,
             sessions_opened: register(
                 Counter::new(
                     "substrate_rpc_sessions_opened",
@@ -225,6 +233,10 @@ impl Metrics {
             session_time: OnceLock::new(),
             methods: methods.chain([UNKNOWN]).map(|method| (method, Default::default())).collect(),
         })
+    }
+
+    pub(crate) fn connection_rejected(&self) {
+        self.connections_rejected.inc();
     }
 
     /// A WebSocket session opens; its close is timed from the returned instant.

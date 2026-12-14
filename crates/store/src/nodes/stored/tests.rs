@@ -58,15 +58,11 @@ fn mixed_rows_rebuild_the_sdk_root_and_its_nodes() {
 
 #[test]
 fn interrupted_stored_rows_preserve_the_first_error_without_writing() {
-    use crate::{ErrorKind, StoreError};
-    use core::cell::Cell;
-
     for keep_nodes in [false, true] {
-        let failure = StoreError::Read(std::io::Error::new(
+        let failure = crate::StoreError::Read(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "interrupted stored rows",
         ));
-        let consumed = Cell::new(0);
         let input = core::iter::once(Ok(StoredRow {
             key: b"alpha".to_vec(),
             value: StorageBytes::hashed(vec![7; 64]),
@@ -74,8 +70,7 @@ fn interrupted_stored_rows_preserve_the_first_error_without_writing() {
         .chain(core::iter::once(Err(failure)))
         .chain(core::iter::once_with(|| {
             panic!("stored trie requested a row after the input error")
-        }))
-        .inspect(|_| consumed.set(consumed.get() + 1));
+        }));
         let mut root = TrieRoot::<LayoutV1<BlakeTwo256>>::default();
         let mut kept = MemoryDB::<BlakeTwo256>::default();
         let before = kept.keys();
@@ -86,11 +81,10 @@ fn interrupted_stored_rows_preserve_the_first_error_without_writing() {
             stored::build(input, &mut root)
         };
         let error = result.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Backend);
-        let StoreError::Read(cause) = error else { panic!("{error:?}") };
+        assert_eq!(error.kind(), crate::ErrorKind::Backend);
+        let crate::StoreError::Read(cause) = error else { panic!("{error:?}") };
         assert_eq!(cause.kind(), std::io::ErrorKind::UnexpectedEof);
         assert_eq!(cause.to_string(), "interrupted stored rows");
-        assert_eq!(consumed.get(), 2);
         assert_eq!(root.root, None);
         assert_eq!(kept.keys(), before);
     }

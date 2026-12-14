@@ -51,6 +51,7 @@ impl Listener {
             Arc::clone(&endpoint),
             Arc::downgrade(&methods),
             Arc::from([worker]),
+            None,
             stopping,
         ));
         Self {

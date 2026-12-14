@@ -330,7 +330,8 @@ pub(crate) async fn upgraded(socket: &mut TcpStream, received: &mut Vec<u8>) -> 
 /// returns its admission place while the listener remains open.
 #[tokio::test]
 async fn sockets_hold_the_connection_limit_from_accept() {
-    let serve = async |first_request, queued: &[&[u8]]| {
+    let deadline = Duration::from_secs(3600);
+    let serve = async |registry: Option<&Registry>, queued: &[&[u8]]| {
         let config = RpcConfiguration {
             max_connections: 2,
             message_buffer_capacity: 1,
@@ -345,13 +346,13 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         let served = start(
             &Weak::new(),
             bound,
-            None,
+            registry,
             &tokio::runtime::Handle::current(),
             module,
             Vec::new(),
             None,
             Arc::new(Semaphore::new(4)),
-            first_request,
+            deadline,
         )
         .unwrap();
         let mut sockets = Vec::new();
@@ -408,8 +409,19 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         );
         socket
     };
-    let deadline = Duration::from_secs(3600);
-    let (server, address, incomplete) = serve(deadline, &[b"POST", b"POST / HTTP/1.1\r\n"]).await;
+    let registry = Registry::new();
+    let (server, address, incomplete) =
+        serve(Some(&registry), &[b"POST", b"POST / HTTP/1.1\r\n"]).await;
+    let rejected = || {
+        registry
+            .gather()
+            .iter()
+            .filter(|family| family.get_name() == "substrate_rpc_connections_rejected")
+            .flat_map(|family| family.get_metric())
+            .map(|metric| metric.get_counter().get_value())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rejected(), [0.0]);
     let mut beyond = TcpStream::connect(address).await.unwrap();
     // reason: a refused socket is closed unread; writing first proves nothing reads it.
     let _written = beyond.write_all(b"POST").await;
@@ -418,11 +430,12 @@ async fn sockets_hold_the_connection_limit_from_accept() {
         refused.as_ref().is_ok_and(Vec::is_empty) || refused.is_err(),
         "the socket beyond the limit was answered: {refused:?}"
     );
+    assert_eq!(rejected(), [1.0]);
     drop(incomplete);
     drop(server);
 
     let (server, address, mut queued) = serve(
-        deadline,
+        None,
         &[
             b"",
             b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\

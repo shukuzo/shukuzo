@@ -261,15 +261,12 @@ fn a_configured_fork_off_the_committed_blocks_refuses_its_crossing() {
         &[fork(&chain, 0, &(first.hash(), first.number)), fork(&chain, 1, &configured)],
         chain.blocks_per_file,
     );
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         request,
         Some(crate::pruning::Pruning::default()),
-        Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     chain.bootstrap(&store);
     let (store, headers) = past_the_bound(&chain, store, &[]);
     assert_eq!(store.head().map(|(number, _)| number), Some(headers[2].number));
@@ -527,15 +524,12 @@ fn a_reopen_declaring_a_fork_above_the_finalized_head_crosses_it() {
         &[fork(&chain, 0, &at_hash(first)), fork(&chain, 1, &at_hash(&headers[2]))],
         chain.blocks_per_file,
     );
-    let reopened = Store::open(
+    let reopened = crate::testing::open(
         directory.path(),
         request,
         Some(crate::pruning::Pruning::default()),
-        Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     assert_eq!(reopened.finalized_head(), Some(at(first)));
     assert_eq!(reopened.crossing().unwrap(), Some(ControlFlow::Continue((1, headers[2].number))));
     {
@@ -632,15 +626,12 @@ fn forked_past_the_bound(
         ],
         chain.blocks_per_file,
     );
-    let store = Store::open(
+    let store = crate::testing::open(
         path,
         request,
         Some(crate::pruning::Pruning::default()),
-        Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     chain.bootstrap(&store);
     let (store, held) = past_the_bound(chain, store, digest);
     assert_eq!(held, headers);

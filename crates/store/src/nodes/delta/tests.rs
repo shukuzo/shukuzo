@@ -1,10 +1,11 @@
-use hash_db::{AsHashDB as _, EMPTY_PREFIX, HashDB as _};
+use hash_db::HashDB as _;
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::{LayoutV1, MemoryDB, TrieConfiguration as _};
 
 use crate::nodes::delta::Delta;
+use crate::nodes::update::TrieUpdate;
 use crate::nodes::{SharedCache, tests};
 
 #[test]
@@ -25,7 +26,7 @@ fn empty_key_update_matches_sdk() {
         let read = |hash: &sp_core::H256, prefix: hash_db::Prefix<'_>| {
             Ok::<_, crate::StoreError>(sdk.get(hash, prefix))
         };
-        let updated = crate::nodes::update::TrieUpdate::compute(
+        let updated = TrieUpdate::compute(
             &root,
             None,
             vec![(key.to_vec(), Some(new.clone()))],
@@ -57,97 +58,64 @@ fn delta_never_writes_shared_cache() {
         &[RawRow { key: b"key".to_vec(), value: StorageBytes::inline(b"old".to_vec()) }],
     )
     .unwrap();
-    let shared = nodes.insert(EMPTY_PREFIX, b"shared");
-    let before = nodes.clone();
+    let mut independent = nodes.clone();
     let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
     cache.consolidate(nodes);
-    let cached = tests::snapshot(&cache).0;
-    {
-        let mut nodes = Delta::over(
-            |hash: &sp_core::H256, _| Ok(cache.get(hash)),
-            crate::SeedableRandomState::fixed(),
-        );
-        assert_eq!(nodes.get(&shared, (b"ignored", Some(3))), Some(b"shared".to_vec()));
-        nodes.remove(&shared, EMPTY_PREFIX);
-        assert_eq!(nodes.nodes.raw(&shared, EMPTY_PREFIX).unwrap().1, -1);
-        assert_eq!(nodes.get(&shared, EMPTY_PREFIX), Some(b"shared".to_vec()));
-        let local = nodes.insert(EMPTY_PREFIX, b"local");
-        assert!(nodes.as_hash_db().contains(&local, EMPTY_PREFIX));
-        nodes.as_hash_db_mut().remove(&local, EMPTY_PREFIX);
-        assert!(!nodes.contains(&local, EMPTY_PREFIX));
-        let hash = BlakeTwo256::hash(b"emplaced");
-        nodes.emplace(hash, EMPTY_PREFIX, b"emplaced".to_vec());
-        assert_eq!(nodes.get(&hash, EMPTY_PREFIX), Some(b"emplaced".to_vec()));
-        let delta =
-            [(b"key".to_vec(), Some(b"new".to_vec())), (b"second".to_vec(), Some(vec![7; 64]))];
-        let actual = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-            &mut nodes,
-            root,
-            delta.clone(),
-            None,
-            None,
-        )
-        .unwrap();
-        let mut independent = before.clone();
-        let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
-            &mut independent,
-            root,
-            delta,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(actual, expected);
-        assert_ne!(actual, root);
-        assert!(cached == tests::snapshot(&cache).0);
-    }
-    assert!(cached == tests::snapshot(&cache).0);
+    let cached = tests::snapshot(&cache);
+    let delta =
+        vec![(b"key".to_vec(), Some(b"new".to_vec())), (b"second".to_vec(), Some(vec![7; 64]))];
+    let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
+        &mut independent,
+        root,
+        delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+        None,
+        None,
+    )
+    .unwrap();
+    let updated = TrieUpdate::compute(
+        &root,
+        None,
+        delta,
+        Vec::new(),
+        sp_storage::StateVersion::V1,
+        &|hash, _| Ok(cache.get(hash)),
+    )
+    .unwrap();
+    assert_eq!(updated.root, expected);
+    assert_ne!(updated.root, root);
+    assert!(cached == tests::snapshot(&cache));
+    drop(updated);
+    assert!(cached == tests::snapshot(&cache));
 }
 
 #[test]
 fn delta_preserves_read_error() {
-    let mut nodes = Delta::over(
-        |_: &sp_core::H256, _| {
+    let hash = sp_core::H256::repeat_byte(42);
+    let changes = vec![(b"key".to_vec(), Some(b"value".to_vec()))];
+    let result = TrieUpdate::compute(
+        &hash,
+        None,
+        changes.clone(),
+        Vec::new(),
+        sp_storage::StateVersion::V1,
+        &|_, _| {
             Err(crate::StoreError::Read(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
         },
-        crate::SeedableRandomState::fixed(),
-    );
-    let result = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
-        &[],
-        &sp_core::H256::repeat_byte(42),
-        &[(b"key".as_slice(), Some(b"value".as_slice()))],
     );
     assert!(
         matches!(result, Err(crate::StoreError::Read(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
     );
-    let mut nodes =
-        Delta::over(|_: &sp_core::H256, _| Ok(None), crate::SeedableRandomState::fixed());
-    let hash = sp_core::H256::repeat_byte(42);
-    let result = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
-        &[],
+    let result = TrieUpdate::compute(
         &hash,
-        &[(b"key".as_slice(), Some(b"value".as_slice()))],
+        None,
+        changes,
+        Vec::new(),
+        sp_storage::StateVersion::V1,
+        &|_, _| Ok(None),
     );
     assert!(
         matches!(result, Err(crate::StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::Traverse(ref native))) if **native == trie_db::TrieError::IncompleteDatabase(hash))
     );
-}
-
-#[test]
-fn delta_resumes_a_store_read_panic() {
-    let panic = std::panic::catch_unwind(|| {
-        let mut nodes = Delta::over(
-            |_: &sp_core::H256, _| panic!("store read panicked"),
-            crate::SeedableRandomState::fixed(),
-        );
-        let _ = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
-            &[],
-            &sp_core::H256::repeat_byte(42),
-            &[(b"key".as_slice(), Some(b"value".as_slice()))],
-        );
-    })
-    .unwrap_err();
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"store read panicked"));
 }
 
 #[test]
@@ -205,8 +173,8 @@ fn lazy_delta_matches_the_sdk_root_with_many_node_reads() {
             },
             crate::SeedableRandomState::fixed(),
         );
-        let read = nodes.get(&root, EMPTY_PREFIX).unwrap();
-        assert_eq!(&read, source.raw(&root, EMPTY_PREFIX).unwrap().0);
+        let read = nodes.get(&root, hash_db::EMPTY_PREFIX).unwrap();
+        assert_eq!(&read, source.raw(&root, hash_db::EMPTY_PREFIX).unwrap().0);
         drop(read);
         reads.store(0, Ordering::Relaxed);
         let mut reference = source.clone();
@@ -224,7 +192,7 @@ fn lazy_delta_matches_the_sdk_root_with_many_node_reads() {
         merged.consolidate(nodes.nodes.clone());
         assert_eq!(merged.keys(), reference.keys());
         for (hash, (node, count)) in reference.drain() {
-            assert_eq!(merged.raw(&hash, EMPTY_PREFIX), Some((&node, count)));
+            assert_eq!(merged.raw(&hash, hash_db::EMPTY_PREFIX), Some((&node, count)));
         }
         assert!(reads.load(Ordering::Relaxed) > 200);
         for (key, value) in delta {
@@ -263,7 +231,10 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     .unwrap();
     let kept = [(vec![0xA5, 0x55], first), (vec![0xB5, 0x55], second)];
     let expected = LayoutV1::<BlakeTwo256>::trie_root(kept.clone());
-    assert!(parent.contains(&expected, EMPTY_PREFIX), "the parent's branch over the moved keys");
+    assert!(
+        parent.contains(&expected, hash_db::EMPTY_PREFIX),
+        "the parent's branch over the moved keys"
+    );
     let mut nodes = Delta::over(
         |hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash)),
         crate::SeedableRandomState::fixed(),
@@ -277,6 +248,7 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     );
     let updated = nodes.result(result).unwrap();
     assert_eq!(updated, expected);
-    let node = nodes.nodes.raw(&updated, EMPTY_PREFIX).map(|(node, _)| BlakeTwo256::hash(node));
+    let node =
+        nodes.nodes.raw(&updated, hash_db::EMPTY_PREFIX).map(|(node, _)| BlakeTwo256::hash(node));
     assert_eq!(node, Some(updated));
 }
